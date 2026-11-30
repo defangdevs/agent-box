@@ -486,7 +486,7 @@ test('create a profile with multiple environment settings', async ({ browser }) 
   await editor.getByLabel('Environment setting name').last().fill(second);
   await editor.getByRole('button', { name: 'Save' }).click();
   const profile = page.locator('.prof-row', { hasText: name });
-  await expect(profile).toContainText('2 custom settings');
+  await expect(profile).toContainText('2 harness settings');
   await profile.locator('summary').click();
   await expect(profile).toContainText(first);
   await expect(profile).toContainText(second);

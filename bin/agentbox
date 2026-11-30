@@ -3468,6 +3468,18 @@ class Renderer:
                        f'Environment="{e["name"]}={self.contract_bin(e)}"'
                        for e in settings_contract_env("always")
                    ] + [
+                       # The profile rows' "Secrets for tools" half (issue
+                       # #922). The CLI comes from the settings contract;
+                       # the socket is the one the agent unit exports. Both
+                       # absent with secrets off, and the page then draws
+                       # no secrets half.
+                       f'Environment="{e["name"]}={self.contract_bin(e)}"'
+                       for e in settings_contract_env("secrets")
+                       if self.spec.secrets_enable
+                   ] + ([
+                       f'Environment="AGENT_BOX_SECRET_SOCKET='
+                       f'{SECRET_SOCKET_DIR}/{u.name}.sock"',
+                   ] if self.spec.secrets_enable else []) + [
                        # The settings page's Connections cards (issue
                        # #392). Same "<id>=<binary>" convention as
                        # AGENT_BOX_AGENT_BINS, and it names only what this

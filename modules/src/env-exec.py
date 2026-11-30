@@ -92,9 +92,18 @@ def main(argv):
     # of them have. What a profile buys is that sessions started with OTHER
     # profiles do not get it handed to them, not that they cannot reach it.
     profile = os.environ.get("AGENT_BOX_PROFILE", "")
+    # The profile's own harness-environment names, kept for the strip below:
+    # a name that is ALSO a broker secret never reaches the assistant, and
+    # that is said once at start rather than discovered as a missing key.
+    profile_keys = set()
     if profile and all(
         char.isascii() and (char.isalnum() or char in "_-") for char in profile
     ):
+        profile_keys = {
+            key for key, _ in load(
+                os.path.join(config, "profiles", f"{profile}.env"))
+            if key not in PROFILE_RESERVED
+        }
         load_into(
             os.environ,
             os.path.join(config, "profiles", f"{profile}.env"),
@@ -156,6 +165,14 @@ def main(argv):
                 payload = None
             if payload is not None:
                 for item in payload.get("secrets", []):
+                    if item["name"] in profile_keys:
+                        sys.stderr.write(
+                            "agent-box: %s is a secret of profile %s AND a "
+                            "harness setting in its profile file; the secret "
+                            "wins and the assistant is started without it "
+                            "(agent-box-profile rm %s %s, or pick another "
+                            "name).\n" % (item["name"], profile, profile,
+                                          item["name"]))
                     os.environ.pop(item["name"], None)
 
     # A Defang access token is minted for one fixed workspace. v3.15.5

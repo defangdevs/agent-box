@@ -30,6 +30,7 @@ section { margin: 28px 0; }
 a.back { color: #8b949e; text-decoration: none; font-size: 13px; }
 a.back:hover { color: #e6edf3; }
 .note { color: #8b949e; font-size: 13px; margin: 6px 0 0; }
+.sub-head { font-size: 13px; font-weight: 600; margin: 14px 0 0; }
 .note a { color: #58a6ff; text-decoration: none; }
 .note a:hover { text-decoration: underline; }
 code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
