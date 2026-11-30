@@ -449,13 +449,13 @@ Mappings:
   # BEGIN AMI MAP (refreshed by scripts/refresh_amis.py — do not edit by hand)
   RegionMap:
     us-east-1:
-      AMI: ami-090594359cc179e3d
+      AMI: ami-0b4b2a9495ce8fbeb
     us-west-2:
-      AMI: ami-0a10325581b487ce0
+      AMI: ami-0d8951f31074ded8e
     eu-central-1:
-      AMI: ami-0c501fd5c64d807a8
+      AMI: ami-0893a06420b7b0f06
     eu-west-1:
-      AMI: ami-0e329020993193ddb
+      AMI: ami-04811d52b2b4e9e3e
   # END AMI MAP
 
 Resources:
