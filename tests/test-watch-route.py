@@ -10,6 +10,7 @@ never reach a session it cannot reach, and never deliver as the owner.
 import importlib.util
 import json
 import os
+import subprocess
 from pathlib import Path
 import sys
 import tempfile
@@ -26,6 +27,8 @@ HOOK_ID = "99999999-8888-7777-6666-555555555555"
 
 def load(home):
     os.environ["HOME"] = str(home)
+    os.environ.pop("CLAUDE_CONFIG_DIR", None)
+    os.environ.pop("LOCAL_WEBHOOK_STATE_DIR", None)
     spec = importlib.util.spec_from_file_location("watch_route_under_test", SOURCE)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
@@ -122,6 +125,128 @@ class WatchRouteTest(unittest.TestCase):
         return {"id": "b1", "source": "github", "key": "acme/widgets", "topic": "github:acme/widgets",
                 "event": "issue_comment", "text": "[acme/widgets] comment on PR #42: please rebase",
                 "meta": dict({"number": "42"}, **meta)}
+
+    def test_daemon_discovery_requires_live_exact_child_peer(self):
+        self.register("daemon", remoteControlDaemon=True)
+        self.claude_transcript(CLAUDE_ID, [claude_line("user", "work on PR #42")])
+        instances = self.home / ".local/state/local-webhook/instances"
+        instances.mkdir(parents=True)
+        # Use a short pathname: Linux AF_UNIX socket paths are bounded.
+        with tempfile.TemporaryDirectory(prefix="wr-", dir="/tmp") as short:
+            target = Path(short) / "target.sock"
+            # Peer PID is not predictable; rename its socket after it reports.
+            parent_program = ("import os,socket,subprocess,sys,time; "
+                              "s=socket.socket(socket.AF_UNIX); s.bind(os.environ['TARGET_PATH']); "
+                              "p=subprocess.Popen([sys.executable, '-c', sys.argv[1]], env=os.environ.copy()); "
+                              "print(p.pid, flush=True); time.sleep(30)")
+            peer_program = ("import os,socket,time; s=socket.socket(socket.AF_UNIX); "
+                            "s.bind(os.environ['INSTANCES'] + '/agent-daemon.c12345678.' + str(os.getpid()) + '.sock'); "
+                            "time.sleep(30)")
+            # Symlink keeps the peer socket path under the kernel's limit.
+            short_instances = Path(short) / "i"
+            short_instances.symlink_to(instances, target_is_directory=True)
+            env = dict(os.environ, TARGET_PATH=str(target), INSTANCES=str(short_instances),
+                       LOCAL_WEBHOOK_SESSION="agent-daemon", LOCAL_WEBHOOK_CLAUDE_DELIVERY="send",
+                       CLAUDE_CODE_SESSION_ID="12345678-0000-0000-0000-000000000000", USER="agent")
+            parent = subprocess.Popen([sys.executable, "-c", parent_program, peer_program],
+                                      stdout=subprocess.PIPE, env=env, text=True)
+            def stop_parent():
+                if parent.poll() is None:
+                    parent.terminate()
+                parent.wait(timeout=5)
+                parent.stdout.close()
+            self.addCleanup(stop_parent)
+            peer_pid = int(parent.stdout.readline())
+            def stop_peer():
+                try:
+                    os.kill(peer_pid, 15)
+                except ProcessLookupError:
+                    pass
+            self.addCleanup(stop_peer)
+            peer_socket = instances / ("agent-daemon.c12345678.%d.sock" % peer_pid)
+            for _ in range(100):
+                if peer_socket.exists():
+                    break
+                time.sleep(0.01)
+            fields = Path("/proc/%d/stat" % parent.pid).read_text().rpartition(")")[2].split()
+            sessions = self.home / ".claude/sessions"
+            sessions.mkdir(parents=True)
+            (sessions / (str(parent.pid) + ".json")).write_text(json.dumps({
+                "pid": parent.pid, "procStart": fields[19], "sessionId": CLAUDE_ID,
+                "entrypoint": "sdk-cli", "tmux": "daemon:@1.%1", "messagingSocketPath": str(target)}))
+            with mock.patch.dict(os.environ, {"USER": "agent"}):
+                children = self.wr.claude_daemon_children("daemon")
+                self.assertEqual(len(children), 1)
+                self.assertEqual(children[0]["peer_key"], "agent-daemon.c12345678")
+                peer_socket.unlink()
+                self.assertEqual(self.wr.claude_daemon_children("daemon"), [])
+
+    def test_two_daemon_children_have_independent_routes(self):
+        self.register("daemon", remoteControlDaemon=True)
+        paths = [self.claude_transcript(native, [claude_line("user", "work on PR #42")])
+                 for native in (CLAUDE_ID, HOOK_ID)]
+        children = []
+        for n, (native, path) in enumerate(zip((CLAUDE_ID, HOOK_ID), paths)):
+            token = str(n + 1) * 8
+            children.append({"id": "daemon-c" + native, "parent": "daemon", "native": native,
+                             "peer_key": "agent-daemon.c" + token, "peer_native": token,
+                             "peer_pid": str(42 + n), "pid": 41 + n, "proc_start": "10",
+                             "peer_socket": "/peer" + token, "target_socket": "/target" + token,
+                             "path": str(path)})
+        # Select the second candidate as presented to the model, not a daemon name.
+        calls = []
+        def fake_run(argv, **kwargs):
+            calls.append((argv, kwargs))
+            return mock.Mock(returncode=0, stdout="", stderr="", check_returncode=mock.Mock())
+        with mock.patch.object(self.wr, "claude_daemon_children", return_value=children), \
+                mock.patch.object(self.wr, "load_router", return_value=StubRouter({"action": "CONTINUE", "thread": "B"})), \
+                mock.patch.object(self.wr, "ensure_routed_source"), \
+                mock.patch.object(self.wr, "run", side_effect=fake_run):
+            ordered, _ = self.wr.gather(self.wr.objects(self.request()))
+            result = self.wr.route(self.request())
+        selected = ordered[1]
+        self.assertEqual(result["session"], selected["id"])
+        subscribe = next((a, k) for a, k in calls if "subscribe" in a)
+        self.assertEqual(subscribe[1]["env"]["LOCAL_WEBHOOK_SESSION"], selected["peer_key"])
+        self.assertIn("routed:" + selected["id"], subscribe[0])
+
+    def test_daemon_child_is_selected_and_subscribed_using_its_exact_peer(self):
+        path = self.claude_transcript(CLAUDE_ID, [claude_line("user", "work on PR #42 in widgets")])
+        self.register("daemon", remoteControlDaemon=True)
+        child = {"id": "daemon-c" + CLAUDE_ID, "parent": "daemon", "native": CLAUDE_ID,
+                 "peer_key": "agent-daemon.c12345678", "peer_native": "12345678-0000-0000-0000-000000000000",
+                 "peer_pid": "42", "pid": 41, "proc_start": "10", "peer_socket": "/peer",
+                 "target_socket": "/target", "path": str(path)}
+        stub = StubRouter({"action": "CONTINUE", "thread": "A"})
+        calls = []
+        def fake_run(argv, **kwargs):
+            calls.append((argv, kwargs))
+            return mock.Mock(returncode=0, stdout="", stderr="", check_returncode=mock.Mock())
+        with mock.patch.object(self.wr, "claude_daemon_children", return_value=[child.copy()]), \
+                mock.patch.object(self.wr, "load_router", return_value=stub), \
+                mock.patch.object(self.wr, "ensure_routed_source"), \
+                mock.patch.object(self.wr, "run", side_effect=fake_run):
+            result = self.wr.route(self.request())
+        self.assertEqual(result["action"], "CONTINUE")
+        subscribe = next((a, k) for a, k in calls if "subscribe" in a)
+        self.assertIn("routed:" + child["id"], subscribe[0])
+        self.assertEqual(subscribe[1]["env"]["LOCAL_WEBHOOK_SESSION"], child["peer_key"])
+        self.assertEqual(subscribe[1]["env"]["CLAUDE_CODE_SESSION_ID"], child["peer_native"])
+        self.assertNotIn("CODEX_THREAD_ID", subscribe[1]["env"])
+        self.assertFalse(any("wake" in a for a, _ in calls))
+        self.assertTrue(any("emit" in a for a, _ in calls))
+
+    def test_daemon_child_changed_before_delivery_fails_closed(self):
+        path = self.claude_transcript(CLAUDE_ID, [claude_line("user", "work on PR #42 in widgets")])
+        self.register("daemon", remoteControlDaemon=True)
+        child = {"id": "daemon-c" + CLAUDE_ID, "parent": "daemon", "native": CLAUDE_ID,
+                 "peer_key": "agent-daemon.c12345678", "peer_native": "12345678-0000-0000-0000-000000000000",
+                 "peer_pid": "42", "pid": 41, "proc_start": "10", "peer_socket": "/peer",
+                 "target_socket": "/target", "path": str(path)}
+        with mock.patch.object(self.wr, "claude_daemon_children", side_effect=[[child], []]), \
+                mock.patch.object(self.wr, "load_router", return_value=StubRouter({"action": "CONTINUE", "thread": "A"})), \
+                mock.patch.object(self.wr, "run", side_effect=AssertionError("must not emit")):
+            self.assertEqual(self.wr.route(self.request())["reason"], "delivery-failed")
 
     # ------------------------------------------------------------- objects
     def test_objects_reads_number_sha_and_topic_branch_but_not_a_shared_ref(self):

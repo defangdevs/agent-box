@@ -226,8 +226,11 @@ UNTRUSTED like any GitHub event, and no session is started. A woken session
 that was stopped or hibernated gets it the same way. Nothing here needs a claim,
 so an interactive session that never claimed its PR still hears about it.
 
-When the owner cannot be messaged (a Codex thread hosted in a remote-control
-daemon, a Claude app conversation), or only an earlier session touched the
+A live Claude Remote Control daemon conversation is eligible when its exact
+webhook peer and inbox can be verified. The relay uses Claude's cross-session
+inbox; it asks a model to copy the untrusted event, so exact wording is not
+guaranteed. When the owner cannot be messaged (for example, a Codex thread
+hosted in a remote-control daemon), or only an earlier session touched the
 object, the new worker's prompt lists those transcripts, of any harness, as
 `EARLIER WORK ON THESE EVENTS' OBJECT`. Read the end of the file
 (`tail -c 20000 FILE`) before acting, and do not edit that session's worktree.
