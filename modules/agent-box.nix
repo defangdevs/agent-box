@@ -4762,15 +4762,20 @@ import sys
 
 
 def profile_harness_keys(profile):
-    """The harness-environment keys of one profile file, or an empty set when
-    there is none. The reserved launch keys are not environment."""
+    """The harness-environment keys of one profile file. A MISSING file is an
+    empty set (a profile that does not exist yet has no environment), but an
+    existing file that cannot be read raises: the shared `load` treats every
+    OSError as an empty file, and a secret registered against a profile we
+    could not read would later strip a real harness setting at start. The
+    reserved launch keys are not environment."""
     path = os.path.join(os.path.expanduser("~"), *PROFILES_DIR_PARTS,
                         f"{profile}.env")
     try:
-        data = as_dict(load(path))
-    except (OSError, EnvStoreError):
+        with open(path, "r", encoding="utf-8", errors="replace") as handle:
+            text = handle.read()
+    except FileNotFoundError:
         return set()
-    return {key for key in data if key not in PROFILE_RESERVED}
+    return {key for key, _ in parse(text) if key not in PROFILE_RESERVED}
 
 
 def main():
@@ -4817,7 +4822,14 @@ def main():
         # file is harness environment (the assistant starts with it), and
         # env-exec strips every broker name from that environment, so a
         # name in both would leave the harness setting silently unset.
-        clash = profile_harness_keys(profile)
+        try:
+            clash = profile_harness_keys(profile)
+        except OSError as exc:
+            sys.stderr.write(
+                f"agent-box-secret: cannot read profile {profile} to check "
+                f"for a harness setting of the same name ({exc.strerror}); "
+                f"refusing to store {args.name}.\n")
+            return 2
         if args.name in clash:
             sys.stderr.write(
                 f"agent-box-secret: {args.name} is already a harness setting "
@@ -13402,7 +13414,7 @@ case "$cmd" in
         (*" $k "*) ;;
         (*)
           if secret_owns "$name" "$k"; then
-            echo "'$k' is already a secret of profile '$name' (agent-box-secret --profile $name list). A secret is never in the assistant's environment, so a harness setting of that name would never arrive. Pick another name, or remove the secret first - a removed secret keeps its name reserved." >&2
+            echo "'$k' is already a secret of profile '$name' (agent-box-secret --profile $name list). A secret is never in the assistant's environment, so a harness setting of that name would never arrive. Pick another name: a removed secret keeps its name reserved too." >&2
             exit 2
           fi ;;
       esac
@@ -28713,9 +28725,9 @@ def harness_key_taken_by_secret(profile, key):
     for item in secret_entries(profile) or []:
         if item["name"] == key:
             return ("%s is already a secret of profile %s, which the assistant "
-                    "never sees. Pick another name, or remove the secret "
-                    "first (a removed secret keeps its name reserved)."
-                    % (key, profile))
+                    "never sees, so it cannot also be a harness setting. A "
+                    "removed secret keeps its name reserved too. Pick another "
+                    "name." % (key, profile))
     return ""
 
 
@@ -41340,9 +41352,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                     "is nowhere to keep a secret.", kind="error"),
                         status=400)
                     return
-                message = profile_env_key_error(key)
-                if message:
-                    self._send_html(render_page(message, kind="error"), status=400)
+                # A secret name is the broker's own namespace, not an
+                # environment name: a launch option's name (MODEL) is a valid
+                # secret, which the custody CLI accepts too.
+                if not KEY_RE.match(key):
+                    self._send_html(
+                        render_page("Invalid secret name. Use letters, digits "
+                                    "and underscores; do not start with a "
+                                    "digit.", kind="error"), status=400)
                     return
                 if action == "delsecret":
                     ok, answer = secret_call(name, "remove", key)

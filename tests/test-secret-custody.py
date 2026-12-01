@@ -405,6 +405,27 @@ class Custody(unittest.TestCase):
         self.assertEqual(run("BASE_URL", profile="elsewhere").returncode, 0)
         self.assertEqual(run("MODEL").returncode, 0)
 
+    def test_cli_refuses_when_the_profile_exists_but_cannot_be_read(self):
+        """A missing profile has no harness keys; one that exists and cannot
+        be read is UNKNOWN, and a secret stored against it could later strip
+        a real harness setting. A directory in the file's place raises the
+        same OSError a permission failure does, without needing a uid."""
+        home = tempfile.mkdtemp()
+        profiles = Path(home) / ".config" / "agent-box" / "profiles"
+        (profiles / "work.env").mkdir(parents=True)
+        cli = Path(self.tmp) / "cli.py"
+        cli.write_text(CLI)
+        result = subprocess.run(
+            [PYBIN, "-I", str(cli), "--socket", self.broker.sock,
+             "--profile", "work", "set", "A", "--stdin"],
+            input=CANARY + "\n", capture_output=True, text=True,
+            env=dict(os.environ, HOME=home))
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("cannot read profile work", result.stderr)
+        self.assertNotIn(CANARY, result.stdout + result.stderr)
+        self.assertEqual(
+            self.broker.ask({"op": "list", "profile": "work"})["secrets"], [])
+
     def test_cli_refuses_cleanly_with_no_profile_and_no_default(self):
         home = tempfile.mkdtemp()
         cli = Path(self.tmp) / "cli.py"

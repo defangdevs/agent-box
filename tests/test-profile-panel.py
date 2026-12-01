@@ -1540,6 +1540,32 @@ class ProfileSecrets(ProfileFixture):
                               key="T", value="plain")
         self.assertEqual(status, 400)
 
+    def test_a_secret_may_be_named_like_a_launch_option(self):
+        """MODEL is a profile launch option, not an environment name, and the
+        broker accepts it as a secret name. The page must neither refuse to
+        create it nor refuse to remove it once the list shows it."""
+        self.write_profile("triage", "HARNESS=claude\nMODEL=opus\n")
+        _, base = self.secret_daemon()
+        self.assertEqual(self.post(base, "/profiles/setsecret", name="triage",
+                                   key="MODEL", value="1")[0], 303)
+        self.assertEqual(self.post(base, "/profiles/delsecret", name="triage",
+                                   key="MODEL")[0], 303)
+        # The harness option itself is untouched.
+        self.assertIn("MODEL=opus", self.profile_text("triage"))
+        status, body = self.post(base, "/profiles/setsecret", name="triage",
+                                 key="1BAD", value="1")
+        self.assertEqual(status, 400)
+        self.assertIn("Invalid secret name", body)
+
+    def test_the_clash_message_does_not_offer_a_recovery_that_cannot_work(self):
+        self.write_profile("triage", "HARNESS=claude\n")
+        _, base = self.secret_daemon()
+        self.post(base, "/profiles/setsecret", name="triage", key="T", value="1")
+        _, body = self.post(base, "/profiles/setkey", name="triage",
+                            key="T", value="plain")
+        self.assertIn("Pick another name", body)
+        self.assertNotIn("remove the secret first", body)
+
     def test_a_missing_profile_cannot_gain_a_secret(self):
         _, base = self.secret_daemon()
         status, _ = self.post(base, "/profiles/setsecret", name="nosuch",

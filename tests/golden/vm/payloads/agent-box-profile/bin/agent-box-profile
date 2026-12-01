@@ -383,7 +383,7 @@ case "$cmd" in
         (*" $k "*) ;;
         (*)
           if secret_owns "$name" "$k"; then
-            echo "'$k' is already a secret of profile '$name' (agent-box-secret --profile $name list). A secret is never in the assistant's environment, so a harness setting of that name would never arrive. Pick another name, or remove the secret first - a removed secret keeps its name reserved." >&2
+            echo "'$k' is already a secret of profile '$name' (agent-box-secret --profile $name list). A secret is never in the assistant's environment, so a harness setting of that name would never arrive. Pick another name: a removed secret keeps its name reserved too." >&2
             exit 2
           fi ;;
       esac

@@ -4360,6 +4360,31 @@ class ApplyActivationTest(unittest.TestCase):
         self.assertEqual(rc, 0, err)
         self.assertNotIn(["systemctl", "restart", "agent-box-settings@agent.service"], self.calls)
 
+    def test_changed_settings_dropin_refreshes_only_active_daemons(self):
+        # The secret broker bindings live in the unit's host drop-in, so
+        # toggling secrets must reach a daemon that is already running.
+        unit = "agent-box-settings@agent.service"
+        path = "/etc/systemd/system/agent-box-settings@agent.service.d/10-host.conf"
+        self.extra_files[path] = "[Service]\nEnvironment=\"X=1\"\n"
+        self.mod.write_if_changed = lambda p, *args: p == path
+        self.mod.active_units = lambda pattern: [unit] if pattern == unit else []
+        rc, out, err = self.apply()
+        self.assertEqual(rc, 0, err)
+        self.assertIn(["systemctl", "restart", unit], self.calls)
+        self.calls.clear()
+        # Unchanged re-apply: no restart.
+        self.mod.write_if_changed = lambda *args: False
+        rc, out, err = self.apply()
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn(["systemctl", "restart", unit], self.calls)
+        self.calls.clear()
+        # Changed but not running: left to the start that follows.
+        self.mod.write_if_changed = lambda p, *args: p == path
+        self.mod.active_units = lambda pattern: []
+        rc, out, err = self.apply()
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn(["systemctl", "restart", unit], self.calls)
+
     def test_changed_reboot_helper_unit_restarts_an_active_helper(self):
         # Issue #1054 review: the helper authorizes one uid read from its
         # unit's environment at start, and `enable --now` leaves an active

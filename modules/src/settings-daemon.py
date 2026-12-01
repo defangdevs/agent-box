@@ -708,9 +708,9 @@ def harness_key_taken_by_secret(profile, key):
     for item in secret_entries(profile) or []:
         if item["name"] == key:
             return ("%s is already a secret of profile %s, which the assistant "
-                    "never sees. Pick another name, or remove the secret "
-                    "first (a removed secret keeps its name reserved)."
-                    % (key, profile))
+                    "never sees, so it cannot also be a harness setting. A "
+                    "removed secret keeps its name reserved too. Pick another "
+                    "name." % (key, profile))
     return ""
 
 
@@ -10887,9 +10887,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                     "is nowhere to keep a secret.", kind="error"),
                         status=400)
                     return
-                message = profile_env_key_error(key)
-                if message:
-                    self._send_html(render_page(message, kind="error"), status=400)
+                # A secret name is the broker's own namespace, not an
+                # environment name: a launch option's name (MODEL) is a valid
+                # secret, which the custody CLI accepts too.
+                if not KEY_RE.match(key):
+                    self._send_html(
+                        render_page("Invalid secret name. Use letters, digits "
+                                    "and underscores; do not start with a "
+                                    "digit.", kind="error"), status=400)
                     return
                 if action == "delsecret":
                     ok, answer = secret_call(name, "remove", key)
