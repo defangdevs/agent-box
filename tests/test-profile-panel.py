@@ -94,6 +94,39 @@ print(json.dumps({"harness": harness, "args": args,
 """
 
 
+# A stand-in for `agent-box-secret`. The real CLI needs `cryptography` and a
+# root broker; what the settings daemon depends on is its CONTRACT - `--json`
+# answers, a value on stdin, a refusal as a non-zero exit with one line on
+# stderr. State lives in a JSON file next to the stub, and every argv is
+# logged so a test can prove a value never travelled through one.
+FAKE_SECRET = """#!%(python)s
+import json, os, sys
+state_path = %(state)r
+args = sys.argv[1:]
+with open(%(log)r, "a") as log:
+    log.write(json.dumps(args) + "\\n")
+profile = args[args.index("--profile") + 1]
+verb = args[args.index("--json") + 1]
+state = json.load(open(state_path)) if os.path.exists(state_path) else {}
+bucket = state.setdefault(profile, {})
+if verb == "list":
+    print(json.dumps({"ok": True, "secrets": [
+        {"name": n, "version": 1, "configured": v is not None}
+        for n, v in sorted(bucket.items())]}))
+elif verb == "set":
+    bucket[args[args.index("set") + 1]] = sys.stdin.read()
+    json.dump(state, open(state_path, "w"))
+    print(json.dumps({"ok": True, "version": 1}))
+elif verb == "remove":
+    bucket[args[args.index("remove") + 1]] = None
+    json.dump(state, open(state_path, "w"))
+    print(json.dumps({"ok": True, "version": 2}))
+else:
+    sys.stderr.write("agent-box-secret: unsupported\\n")
+    sys.exit(1)
+"""
+
+
 # What a harness's `--help` looks like to the model-hint probe (issue
 # #493). Shaped on the real ones: claude publishes its aliases in the
 # `--model` option's own description and quotes values in two OTHER
@@ -1379,6 +1412,191 @@ class ProfileRoutes(ProfileFixture):
         self.assertNotIn("harness plus the model", page)
         self.assertIn("reasoning level", page)
         self.assertIn("prof-tag", page)
+
+
+class ProfileSecrets(ProfileFixture):
+    """A profile carries two kinds of value, and the page keeps them apart:
+    harness environment (the assistant starts with it) and broker secrets
+    (it never does). The cases here are the ones that go wrong silently:
+    a name in both lists (env-exec strips every broker name, so the harness
+    setting would never arrive), a value in a process argv, a value in the
+    page, and a box with no broker drawing a form that cannot work."""
+
+    SECRET = "sk-canary-0123456789"
+
+    # The HTTP helpers, without ProfileRoutes' own tests running a second
+    # time under this class.
+    serve = ProfileRoutes.serve
+    post = ProfileRoutes.post
+    profile_text = ProfileRoutes.profile_text
+
+    def secret_daemon(self, **extra):
+        state = os.path.join(self.tmp.name, "secret-state.json")
+        self.secret_log = os.path.join(self.tmp.name, "secret-argv.log")
+        stub = os.path.join(self.tmp.name, "fake-secret")
+        with open(stub, "w") as handle:
+            handle.write(FAKE_SECRET % {"python": sys.executable,
+                                        "state": state, "log": self.secret_log})
+        os.chmod(stub, 0o755)
+        extra.setdefault("AGENT_BOX_SECRET_BIN", stub)
+        extra.setdefault("AGENT_BOX_SECRET_SOCKET",
+                         os.path.join(self.tmp.name, "broker.sock"))
+        return self.serve(**extra)
+
+    def argv_log(self):
+        return open(self.secret_log).read() if os.path.exists(self.secret_log) else ""
+
+    def row(self, module):
+        return module.render_profiles(
+            module.read_profiles(),
+            secrets=module.read_profile_secrets(module.read_profiles()))
+
+    def test_a_row_shows_the_two_kinds_under_separate_headings(self):
+        self.write_profile("triage", "HARNESS=claude\nANTHROPIC_BASE_URL=https://x\n")
+        module, base = self.secret_daemon()
+        self.post(base, "/profiles/setsecret", name="triage",
+                  key="GH_TOKEN", value=self.SECRET)
+        html = self.row(module)
+        harness = html.index("Harness environment")
+        secrets = html.index("Secrets for tools")
+        self.assertLess(harness, secrets)
+        self.assertLess(html.index("ANTHROPIC_BASE_URL"), secrets)
+        self.assertGreater(html.index("GH_TOKEN"), secrets)
+        self.assertIn("1 harness setting", html)
+        self.assertIn("1 secret", html)
+
+    def test_a_secret_goes_to_the_broker_on_stdin_and_never_into_the_page(self):
+        self.write_profile("triage", "HARNESS=claude\n")
+        module, base = self.secret_daemon()
+        status, _ = self.post(base, "/profiles/setsecret", name="triage",
+                              key="GH_TOKEN", value=self.SECRET + "\r\n")
+        self.assertEqual(status, 303)
+        state = json.load(open(os.path.join(self.tmp.name, "secret-state.json")))
+        self.assertEqual(state["triage"]["GH_TOKEN"], self.SECRET + "\n")
+        self.assertNotIn(self.SECRET, self.argv_log())
+        self.assertIn("--stdin", self.argv_log())
+        # Not in the harness's profile file, and not in the page.
+        self.assertNotIn("GH_TOKEN", self.profile_text("triage"))
+        self.assertNotIn(self.SECRET, self.row(module))
+
+    def test_a_harness_setting_is_never_sent_to_the_broker(self):
+        self.write_profile("triage", "HARNESS=claude\n")
+        _, base = self.secret_daemon()
+        status, _ = self.post(base, "/profiles/setkey", name="triage",
+                              key="ANTHROPIC_API_KEY", value=self.SECRET)
+        self.assertEqual(status, 303)
+        self.assertIn("ANTHROPIC_API_KEY=", self.profile_text("triage"))
+        # The broker was only ASKED (its names, to refuse a clash); nothing
+        # was stored there, and the value never travelled in an argv.
+        for verb in ('"set"', '"remove"'):
+            self.assertNotIn(verb, self.argv_log())
+        self.assertNotIn(self.SECRET, self.argv_log())
+
+    def test_a_name_cannot_be_a_secret_and_a_harness_setting_at_once(self):
+        self.write_profile("triage", "HARNESS=claude\nBASE_URL=https://x\n")
+        _, base = self.secret_daemon()
+        self.post(base, "/profiles/setsecret", name="triage",
+                  key="GH_TOKEN", value=self.SECRET)
+        # Harness setting named like a secret.
+        status, body = self.post(base, "/profiles/setkey", name="triage",
+                                 key="GH_TOKEN", value="plain")
+        self.assertEqual(status, 400)
+        self.assertIn("already a secret", body)
+        self.assertNotIn("GH_TOKEN", self.profile_text("triage"))
+        # The same through the profile form's extra rows.
+        status, body = self.post(base, "/profiles/set", name="triage",
+                                 HARNESS="claude", env_key_0="GH_TOKEN",
+                                 env_value_0="plain")
+        self.assertEqual(status, 400)
+        self.assertNotIn("GH_TOKEN", self.profile_text("triage"))
+        # Secret named like a harness setting.
+        status, body = self.post(base, "/profiles/setsecret", name="triage",
+                                 key="BASE_URL", value=self.SECRET)
+        self.assertEqual(status, 400)
+        self.assertIn("already a harness setting", body)
+        # Refused before the broker was asked to store anything.
+        self.assertNotIn('"set"', "".join(
+            line for line in self.argv_log().splitlines() if "BASE_URL" in line))
+
+    def test_the_same_name_may_be_a_secret_in_one_profile_and_a_setting_in_another(self):
+        self.write_profile("a", "HARNESS=claude\n")
+        self.write_profile("b", "HARNESS=claude\n")
+        _, base = self.secret_daemon()
+        self.assertEqual(self.post(base, "/profiles/setsecret", name="a",
+                                   key="TOKEN", value="1")[0], 303)
+        self.assertEqual(self.post(base, "/profiles/setkey", name="b",
+                                   key="TOKEN", value="2")[0], 303)
+
+    def test_removing_a_secret_keeps_its_name_listed_as_reserved(self):
+        self.write_profile("triage", "HARNESS=claude\n")
+        module, base = self.secret_daemon()
+        self.post(base, "/profiles/setsecret", name="triage", key="T", value="1")
+        self.assertEqual(self.post(base, "/profiles/delsecret", name="triage",
+                                   key="T")[0], 303)
+        html = self.row(module)
+        self.assertIn("removed; the name stays reserved", html)
+        self.assertNotIn("0 secret", html)
+        status, _ = self.post(base, "/profiles/setkey", name="triage",
+                              key="T", value="plain")
+        self.assertEqual(status, 400)
+
+    def test_a_secret_may_be_named_like_a_launch_option(self):
+        """MODEL is a profile launch option, not an environment name, and the
+        broker accepts it as a secret name. The page must neither refuse to
+        create it nor refuse to remove it once the list shows it."""
+        self.write_profile("triage", "HARNESS=claude\nMODEL=opus\n")
+        _, base = self.secret_daemon()
+        self.assertEqual(self.post(base, "/profiles/setsecret", name="triage",
+                                   key="MODEL", value="1")[0], 303)
+        self.assertEqual(self.post(base, "/profiles/delsecret", name="triage",
+                                   key="MODEL")[0], 303)
+        # The harness option itself is untouched.
+        self.assertIn("MODEL=opus", self.profile_text("triage"))
+        status, body = self.post(base, "/profiles/setsecret", name="triage",
+                                 key="1BAD", value="1")
+        self.assertEqual(status, 400)
+        self.assertIn("Invalid secret name", body)
+
+    def test_the_clash_message_does_not_offer_a_recovery_that_cannot_work(self):
+        self.write_profile("triage", "HARNESS=claude\n")
+        _, base = self.secret_daemon()
+        self.post(base, "/profiles/setsecret", name="triage", key="T", value="1")
+        _, body = self.post(base, "/profiles/setkey", name="triage",
+                            key="T", value="plain")
+        self.assertIn("Pick another name", body)
+        self.assertNotIn("remove the secret first", body)
+
+    def test_a_missing_profile_cannot_gain_a_secret(self):
+        _, base = self.secret_daemon()
+        status, _ = self.post(base, "/profiles/setsecret", name="nosuch",
+                              key="T", value="1")
+        self.assertEqual(status, 404)
+        self.assertEqual(self.argv_log(), "")
+
+    def test_a_box_without_a_broker_draws_no_secrets_half_and_refuses_one(self):
+        self.write_profile("triage", "HARNESS=claude\nBASE_URL=https://x\n")
+        module, base = self.serve()
+        html = module.render_profiles(module.read_profiles(),
+                                      secrets=module.read_profile_secrets(
+                                          module.read_profiles()))
+        self.assertIn("Harness environment", html)
+        self.assertNotIn("Secrets for tools", html)
+        status, body = self.post(base, "/profiles/setsecret", name="triage",
+                                 key="T", value="1")
+        self.assertEqual(status, 400)
+        self.assertIn("no secret broker", body)
+        # Harness settings still work without one.
+        self.assertEqual(self.post(base, "/profiles/setkey", name="triage",
+                                   key="OTHER", value="1")[0], 303)
+
+    def test_a_broker_that_cannot_answer_does_not_block_harness_settings(self):
+        self.write_profile("triage", "HARNESS=claude\n")
+        _, base = self.secret_daemon(
+            AGENT_BOX_SECRET_BIN=os.path.join(self.tmp.name, "nope"))
+        self.assertEqual(self.post(base, "/profiles/setkey", name="triage",
+                                   key="OTHER", value="1")[0], 303)
+        self.assertEqual(self.post(base, "/profiles/setsecret", name="triage",
+                                   key="T", value="1")[0], 400)
 
 
 class ProfilesAreNotBuiltAroundABoxDefault(ProfileFixture):

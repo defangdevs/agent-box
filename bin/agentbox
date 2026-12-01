@@ -3468,6 +3468,18 @@ class Renderer:
                        f'Environment="{e["name"]}={self.contract_bin(e)}"'
                        for e in settings_contract_env("always")
                    ] + [
+                       # The profile rows' "Secrets for tools" half (issue
+                       # #922). The CLI comes from the settings contract;
+                       # the socket is the one the agent unit exports. Both
+                       # absent with secrets off, and the page then draws
+                       # no secrets half.
+                       f'Environment="{e["name"]}={self.contract_bin(e)}"'
+                       for e in settings_contract_env("secrets")
+                       if self.spec.secrets_enable
+                   ] + ([
+                       f'Environment="AGENT_BOX_SECRET_SOCKET='
+                       f'{SECRET_SOCKET_DIR}/{u.name}.sock"',
+                   ] if self.spec.secrets_enable else []) + [
                        # The settings page's Connections cards (issue
                        # #392). Same "<id>=<binary>" convention as
                        # AGENT_BOX_AGENT_BINS, and it names only what this
@@ -4914,6 +4926,17 @@ def commit(tree, args):
             if match:
                 tree.settings_restart.add(
                     f"agent-box-settings@{match.group(1)}.service")
+            # The unit's host drop-in carries environment too (the secret
+            # broker bindings among it), and `activate` only STARTS units, so
+            # an active daemon would keep the environment it started with
+            # when secrets are toggled. Only a changed drop-in queues this; a
+            # re-apply that changes nothing restarts nothing.
+            drop_in = re.fullmatch(
+                r"agent-box-settings@([a-z_][a-z0-9_-]*)\.service\.d",
+                Path(path).parent.name)
+            if drop_in and Path(path).name == "10-host.conf":
+                tree.settings_restart.add(
+                    f"agent-box-settings@{drop_in.group(1)}.service")
             # The reboot helper authorizes ONE uid, read from its unit's
             # environment at start. `enable --now` leaves an active unit
             # running, so a changed root user would keep the old uid.

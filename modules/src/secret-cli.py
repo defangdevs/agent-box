@@ -12,6 +12,9 @@ Talks to the root broker over its Unix socket. There is deliberately no verb
 that prints a value.
 
 --profile NAME puts a value in one agent-box profile's own secret bucket.
+A secret is never in the assistant's environment. A plain KEY=VALUE in the
+profile (`agent-box-profile set`) is the opposite: harness environment the
+assistant starts with. A name is one or the other in a profile, never both.
 There is no separate global bucket: omitting --profile resolves to the
 box's current default profile (`agent-box-profile default`), the same one
 a session started with neither --profile nor --harness gets - and refuses
@@ -23,6 +26,23 @@ the ones you have.
 import argparse
 import json
 import sys
+
+
+def profile_harness_keys(profile):
+    """The harness-environment keys of one profile file. A MISSING file is an
+    empty set (a profile that does not exist yet has no environment), but an
+    existing file that cannot be read raises: the shared `load` treats every
+    OSError as an empty file, and a secret registered against a profile we
+    could not read would later strip a real harness setting at start. The
+    reserved launch keys are not environment."""
+    path = os.path.join(os.path.expanduser("~"), *PROFILES_DIR_PARTS,
+                        f"{profile}.env")
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as handle:
+            text = handle.read()
+    except FileNotFoundError:
+        return set()
+    return {key for key, _ in parse(text) if key not in PROFILE_RESERVED}
 
 
 def main():
@@ -65,6 +85,25 @@ def main():
     if args.verb == "list":
         req = {"op": "list", "profile": profile}
     elif args.verb == "set":
+        # A name is ONE class per profile. A plain KEY=VALUE in the profile
+        # file is harness environment (the assistant starts with it), and
+        # env-exec strips every broker name from that environment, so a
+        # name in both would leave the harness setting silently unset.
+        try:
+            clash = profile_harness_keys(profile)
+        except OSError as exc:
+            sys.stderr.write(
+                f"agent-box-secret: cannot read profile {profile} to check "
+                f"for a harness setting of the same name ({exc.strerror}); "
+                f"refusing to store {args.name}.\n")
+            return 2
+        if args.name in clash:
+            sys.stderr.write(
+                f"agent-box-secret: {args.name} is already a harness setting "
+                f"of profile {profile}, which the assistant can read. Remove "
+                f"it first (agent-box-profile rm {profile} {args.name}) or "
+                f"pick another name.\n")
+            return 2
         value = sys.stdin.read()
         if value.endswith("\n"):
             value = value[:-1]

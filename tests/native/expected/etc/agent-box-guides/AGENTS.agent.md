@@ -233,9 +233,18 @@ plainly rather than handing it back.
   [NAME] --profile PROFILE`. A `-- EXTRA_ARGS` tail still wins over the
   profile. Signing in to Claude or Codex creates that harness's starter
   profile if needed and, when no valid default exists, makes it the default.
-  A later sign-in never replaces an existing default. Profile env is
-  convenience, not isolation: every session of this
-  user can read it out of /proc. A standing webhook watch hands its work to
+  A later sign-in never replaces an existing default. A profile holds two
+  different kinds of value. Its plain `KEY=VALUE` keys are HARNESS
+  environment: API keys, endpoint URLs and other settings the assistant
+  itself starts with (`ANTHROPIC_BASE_URL`, `ANTHROPIC_API_KEY`). The
+  assistant and every tool it runs can read them, and it is convenience, not
+  isolation: every session of this user can read it out of /proc. A value the
+  assistant must NOT see goes in the secret broker instead
+  (`agent-box-secret --profile NAME set KEY --stdin`, or "Secrets for tools"
+  in the profile's row on the settings page); only the `exec_with_secrets`
+  tool injects it, into one command. A name is one or the other in a profile,
+  never both: the broker's names are removed from the assistant's
+  environment at start, so both CLIs and the page refuse the second. A standing webhook watch hands its work to
   a profile through `agent-box-session env set AGENT_BOX_HOOK_PROFILE NAME`,
   which is how the harness a dispatched hook-* session runs gets picked at
   all. That setting is box-wide; one watch picks its OWN worker with
