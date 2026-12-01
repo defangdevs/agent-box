@@ -27,8 +27,6 @@
 import argparse
 import base64
 import contextlib
-import errno
-import fcntl
 import hashlib
 import json
 import os
@@ -37,9 +35,9 @@ import re
 import secrets
 import shutil
 import socket
+import sqlite3
 import subprocess
 import sys
-import tempfile
 import time
 import uuid
 
@@ -65,7 +63,6 @@ HARNESSES = ("claude", "codex")
 SEND_REASON = ("this slice is read-only: addressed delivery with durable "
                "receipts is #840, and no other recipient is ever guessed")
 HISTORY_REASON = "history reading is not part of this slice"
-ACTIVATE_REASON = "exact activation is not part of this slice"
 OWNERSHIP_REASON = ("conversation-scoped claims are #976; today's claims are "
                     "keyed by managed session, so no per-conversation owner "
                     "is asserted here")
@@ -600,6 +597,10 @@ def scan_codex_daemon(cov, tmux, registry):
                         obs["title"] = clean_text(thread.get("name"))
                         obs["titleSource"] = "codex-thread-name" if obs["title"] else None
                         obs["cwd"] = clean_text(thread.get("cwd"), 4096)
+                        # The rollout path only when thread/read reports it:
+                        # nothing crawls CODEX_HOME for one.
+                        rollout = clean_text(thread.get("path"), 4096)
+                        obs["transcriptPath"] = rollout if rollout and rollout.startswith("/") else None
                         obs["turnState"] = codex_turn_state(thread.get("status"))
                         status = thread.get("status")
                         obs["nativeStatus"] = clean_text(
@@ -619,117 +620,275 @@ def scan_codex_daemon(cov, tmux, registry):
 
 
 # ---------------------------------------------------------------------------
-# The persistent catalog. One JSON file under flock, replaced atomically.
-# Entries are never deleted, so an ID is never reused.
+# The persistent catalog: one SQLite database (stdlib sqlite3) in WAL mode,
+# mode 0600. Rows are never deleted, so an ID is never reused.
+#
+# Discovery must not be O(n) in catalog size (owner decision, #974 and
+# local-channels#90): every access is an indexed lookup by binding key or
+# ID, a write of only the rows the current observations touch, or a keyset
+# scan bounded by LIMIT. So a `list` costs O(live conversations * log n).
+#
+# An earlier draft of this branch kept catalog.json. No release shipped it,
+# so a leftover catalog.json is ignored, not migrated.
+
+CATALOG_FILE = "catalog.sqlite3"
+CATALOG_SCHEMA = (
+    "CREATE TABLE conversations ("
+    " id TEXT PRIMARY KEY,"
+    " binding_key TEXT NOT NULL UNIQUE,"
+    " user TEXT NOT NULL,"
+    " harness TEXT NOT NULL,"
+    " state_root_kind TEXT NOT NULL,"
+    " state_root TEXT NOT NULL,"
+    " native_id TEXT NOT NULL,"
+    " created_at TEXT NOT NULL,"
+    " revision INTEGER NOT NULL DEFAULT 1,"
+    " session_id TEXT,"
+    " session_name TEXT,"
+    " last_observed_at TEXT NOT NULL,"
+    " last_title TEXT,"
+    " last_cwd TEXT,"
+    " last_runtime_kind TEXT,"
+    " last_transcript TEXT)",
+    "CREATE INDEX conversations_observed ON conversations (last_observed_at, id)",
+)
+MINT_ATTEMPTS = 8
+
 
 def binding_key(user, harness, state_root, native_id):
     raw = json.dumps([user, harness, state_root, native_id], separators=(",", ":"))
     return hashlib.sha256(raw.encode()).hexdigest()
 
 
-@contextlib.contextmanager
-def catalog_lock():
-    directory = state_dir()
-    os.makedirs(directory, mode=0o700, exist_ok=True)
-    fd = os.open(os.path.join(directory, "catalog.lock"), os.O_RDWR | os.O_CREAT, 0o600)
-    try:
-        deadline = time.monotonic() + LOCK_WAIT
-        while True:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break
-            except OSError as exc:
-                if exc.errno not in (errno.EAGAIN, errno.EACCES) or time.monotonic() > deadline:
-                    raise Failure("capacity_refused", "the conversation catalog is locked by another writer",
-                                  retryable=True, exit_code=75)
-                time.sleep(0.05)
-        yield
-    finally:
-        os.close(fd)
+def catalog_failure(path, exc):
+    """Map a sqlite3 error to the contract's failures. A lock held past the
+    busy timeout is capacity_refused (exit 75, retryable); anything else is
+    catalog_unreadable, and the file is left exactly as it was."""
+    text = str(exc).lower()
+    if isinstance(exc, sqlite3.OperationalError) and ("locked" in text or "busy" in text):
+        return Failure("capacity_refused", "the conversation catalog is locked by another writer",
+                       retryable=True, exit_code=75)
+    return Failure("catalog_unreadable", "cannot use %s (%s: %s)"
+                   % (path, exc.__class__.__name__, clean_text(str(exc), 120)))
 
 
-def catalog_path():
-    return os.path.join(state_dir(), "catalog.json")
+def entry_from(row):
+    """A catalog row as the dict item_from() reads."""
+    return {
+        "id": row["id"], "harness": row["harness"],
+        "stateRoot": {"kind": row["state_root_kind"], "path": row["state_root"]},
+        "nativeId": row["native_id"], "createdAt": row["created_at"],
+        "revision": row["revision"],
+        "managedSession": {"id": row["session_id"], "name": row["session_name"]},
+        "lastObservedAt": row["last_observed_at"],
+        "lastObserved": {"title": row["last_title"], "cwd": row["last_cwd"],
+                         "runtimeKind": row["last_runtime_kind"],
+                         "transcript": row["last_transcript"]},
+    }
 
 
-def load_catalog():
-    try:
-        data = read_json(catalog_path())
-    except FileNotFoundError:
-        return {"version": CATALOG_VERSION, "bindings": {}}
-    except (OSError, ValueError) as exc:
-        # Never overwrite a catalog we cannot read: that would mint new IDs
-        # for every conversation and break every address already handed out.
-        raise Failure("catalog_unreadable", "cannot read %s (%s)" % (catalog_path(), exc.__class__.__name__))
-    if not isinstance(data, dict) or not isinstance(data.get("bindings"), dict):
-        raise Failure("catalog_unreadable", "%s has an unexpected shape" % catalog_path())
-    if data.get("version") != CATALOG_VERSION:
-        raise Failure("catalog_unreadable", "%s has catalog version %r, expected %d"
-                      % (catalog_path(), data.get("version"), CATALOG_VERSION))
-    return data
+class Catalog:
+    """The open catalog. Never recreates or overwrites a database it cannot
+    read: that would mint new IDs for every conversation and break every
+    address already handed out."""
 
-
-def save_catalog(data):
-    directory = state_dir()
-    fd, tmp = tempfile.mkstemp(prefix=".catalog.", dir=directory)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(data, fh, indent=1, sort_keys=True)
-            fh.write("\n")
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, catalog_path())
-    except BaseException:
-        with contextlib.suppress(OSError):
-            os.unlink(tmp)
-        raise
-    with contextlib.suppress(OSError):
-        dfd = os.open(directory, os.O_RDONLY)
+    def __init__(self):
+        directory = state_dir()
+        self.path = os.path.join(directory, CATALOG_FILE)
         try:
-            os.fsync(dfd)
-        finally:
-            os.close(dfd)
+            os.makedirs(directory, mode=0o700, exist_ok=True)
+            # Create it 0600 ourselves; SQLite gives the -wal and -shm files
+            # the database file's mode.
+            os.close(os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600))
+        except OSError as exc:
+            raise Failure("catalog_unreadable", "cannot open %s (%s)" % (self.path, exc.__class__.__name__))
+        self.db = None
+        try:
+            self.db = sqlite3.connect(self.path, timeout=LOCK_WAIT, isolation_level=None)
+            self.db.row_factory = sqlite3.Row
+            self.db.execute("PRAGMA busy_timeout = %d" % int(LOCK_WAIT * 1000))
+            self._prepare()
+        except sqlite3.Error as exc:
+            self.close()
+            raise catalog_failure(self.path, exc)
+        except Failure:
+            self.close()
+            raise
+
+    def _version(self):
+        return self.db.execute("PRAGMA user_version").fetchone()[0]
+
+    def _prepare(self):
+        version = self._version()    # a non-database file fails here, untouched
+        if version > CATALOG_VERSION:
+            raise Failure("catalog_unreadable", "%s has catalog version %d, newer than %d"
+                          % (self.path, version, CATALOG_VERSION))
+        if version not in (0, CATALOG_VERSION):
+            raise Failure("catalog_unreadable", "%s has catalog version %d, expected %d"
+                          % (self.path, version, CATALOG_VERSION))
+        self.db.execute("PRAGMA journal_mode = WAL")
+        if version == 0:
+            with self.write():
+                if self._version() == 0:    # another writer may have won
+                    if self.db.execute("SELECT count(*) FROM sqlite_master").fetchone()[0]:
+                        raise Failure("catalog_unreadable", "%s holds tables but no catalog version"
+                                      % self.path)
+                    for stmt in CATALOG_SCHEMA:
+                        self.db.execute(stmt)
+                    self.db.execute("PRAGMA user_version = %d" % CATALOG_VERSION)
+
+    @contextlib.contextmanager
+    def write(self):
+        self.db.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+        except BaseException:
+            self.db.execute("ROLLBACK")
+            raise
+        self.db.execute("COMMIT")
+
+    def close(self):
+        if self.db is not None:
+            self.db.close()
+            self.db = None
+
+    def by_key(self, key):
+        return self.db.execute("SELECT * FROM conversations WHERE binding_key = ?", (key,)).fetchone()
+
+    def by_id(self, cid):
+        return self.db.execute("SELECT * FROM conversations WHERE id = ?", (cid,)).fetchone()
+
+    def historical(self, exclude, harness, session, after, limit):
+        """One keyset page of rows not in `exclude`, newest observation
+        first. `after` is the (last_observed_at, id) of the previous page's
+        last row; the scan walks the (last_observed_at, id) index."""
+        where = []
+        args = []
+        if harness:
+            where.append("harness = ?")
+            args.append(harness)
+        if session:
+            where.append("session_name = ?")
+            args.append(session)
+        if exclude:
+            where.append("id NOT IN (%s)" % ",".join("?" * len(exclude)))
+            args.extend(sorted(exclude))
+        if after:
+            where.append("(last_observed_at, id) < (?, ?)")
+            args.extend(after)
+        sql = "SELECT * FROM conversations"
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        sql += " ORDER BY last_observed_at DESC, id DESC LIMIT ?"
+        args.append(limit)
+        return self.db.execute(sql, args).fetchall()
 
 
-def bind(catalog, user, obs, registry, now):
-    """Find or mint the conversation for one observation. Returns the
-    catalog entry; mutates the catalog."""
+def bind(cat, user, obs, registry, now):
+    """Find or mint the conversation for one observation, inside the
+    caller's write transaction. Returns the entry dict."""
     key = binding_key(user, obs["harness"], obs["stateRoot"]["path"], obs["nativeId"])
-    bindings = catalog["bindings"]
-    entry = bindings.get(key)
     container = obs.get("container")
     reg = registry.get(container) if container else None
     session = {"id": reg.get("boxSessionId") if reg else None, "name": container}
-    if entry is None:
-        used = {e.get("id") for e in bindings.values()}
-        new_id = str(uuid.uuid4())
-        while new_id in used:
-            new_id = str(uuid.uuid4())
-        entry = bindings[key] = {
-            "id": new_id, "user": user, "harness": obs["harness"],
-            "stateRoot": obs["stateRoot"], "nativeId": obs["nativeId"],
-            "createdAt": now, "revision": 1, "managedSession": session,
-        }
-    elif session["id"] and entry.get("managedSession", {}).get("id") != session["id"]:
+    row = cat.by_key(key)
+    for _ in range(MINT_ATTEMPTS):
+        if row is not None:
+            break
+        try:
+            # uuid4 plus the UNIQUE binding key: a collision is an
+            # IntegrityError and another try, never a scan of used IDs.
+            cat.db.execute(
+                "INSERT INTO conversations (id, binding_key, user, harness, state_root_kind,"
+                " state_root, native_id, created_at, revision, session_id, session_name,"
+                " last_observed_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)",
+                (str(uuid.uuid4()), key, user, obs["harness"], obs["stateRoot"]["kind"],
+                 obs["stateRoot"]["path"], obs["nativeId"], now, session["id"], session["name"], now))
+        except sqlite3.IntegrityError:
+            pass
+        row = cat.by_key(key)
+    if row is None:
+        raise Failure("internal_error", "could not mint a conversation ID")
+    revision = row["revision"]
+    sid, sname = row["session_id"], row["session_name"]
+    if session["id"] and sid != session["id"]:
         # The same native conversation now runs in another managed session
         # (a resume elsewhere). That is a proven continuation of the native
         # binding, so the ID stays and the revision moves.
-        entry["revision"] = int(entry.get("revision") or 1) + 1
-        entry["managedSession"] = session
-    elif session["name"] and entry.get("managedSession", {}).get("name") != session["name"] and not session["id"]:
-        entry["managedSession"] = session
-    entry["lastObservedAt"] = now
-    entry["lastObserved"] = {"title": obs.get("title"), "cwd": obs.get("cwd"),
-                             "runtimeKind": obs["runtime"]["kind"]}
-    return entry
+        revision += 1
+        sid, sname = session["id"], session["name"]
+    elif session["name"] and sname != session["name"] and not session["id"]:
+        sid, sname = session["id"], session["name"]
+    cat.db.execute(
+        "UPDATE conversations SET revision = ?, session_id = ?, session_name = ?,"
+        " last_observed_at = ?, last_title = COALESCE(?, last_title),"
+        " last_cwd = COALESCE(?, last_cwd), last_runtime_kind = ?,"
+        " last_transcript = COALESCE(?, last_transcript) WHERE id = ?",
+        (revision, sid, sname, now, obs.get("title"), obs.get("cwd"), obs["runtime"]["kind"],
+         obs.get("transcriptPath"), row["id"]))
+    return entry_from(cat.by_id(row["id"]))
 
 
-def capabilities():
+# ---------------------------------------------------------------------------
+# Transcripts and resume: descriptive metadata only. A transcript is located
+# with one stat and never read; exact activation is not performed.
+
+CLAUDE_PROJECT_KEY_MAX = 200
+
+
+def claude_project_key(cwd):
+    """Claude Code's directory name under projects/ for a cwd: every
+    character that is not an ASCII letter or digit becomes '-' (checked
+    against ~/.claude/projects on a live box). Daemon children and TUIs
+    both write <key>/<sessionId>.jsonl there."""
+    return re.sub(r"[^A-Za-z0-9]", "-", cwd)
+
+
+def transcript_info(entry, cwd, codex_path):
+    if entry["harness"] == "claude":
+        if not cwd or not cwd.startswith("/"):
+            return {"path": None, "exists": None, "reason": "no absolute cwd is known"}
+        key = claude_project_key(cwd)
+        if len(key) > CLAUDE_PROJECT_KEY_MAX:
+            return {"path": None, "exists": None,
+                    "reason": "Claude shortens a project directory name over %d characters "
+                              "with a hash this catalog does not reproduce" % CLAUDE_PROJECT_KEY_MAX}
+        path = os.path.join(entry["stateRoot"]["path"], "projects", key, entry["nativeId"] + ".jsonl")
+    else:
+        if not codex_path:
+            return {"path": None, "exists": None,
+                    "reason": "the Codex app-server reported no rollout path; none is searched for"}
+        path = codex_path
+    try:
+        os.stat(path)
+        exists = True
+    except FileNotFoundError:
+        exists = False
+    except OSError:
+        exists = None
+    return {"path": path, "exists": exists}
+
+
+def activate_capability(entry, cwd):
+    if entry["harness"] == "claude":
+        argv = ["claude", "--resume", entry["nativeId"]]
+        how = "the native resume is `claude --resume %s` run from %s" % (
+            entry["nativeId"], cwd or "the conversation's cwd (unknown)")
+    else:
+        argv = ["codex", "resume", entry["nativeId"]]
+        how = "the native resume is `codex resume %s`" % entry["nativeId"]
+    return {"status": "unverified",
+            "reason": how + "; agent-box does not perform exact activation yet, because the "
+                            "contract allows it only after an adapter proves it",
+            "nativeResume": {"argv": argv, "cwd": cwd}}
+
+
+def capabilities(entry, cwd):
     return {
         "discover": {"status": "supported", "reason": "found by a verified read-only source"},
         "send": {"status": "unsupported", "reason": SEND_REASON},
         "inspectHistory": {"status": "unsupported", "reason": HISTORY_REASON},
-        "activateExact": {"status": "unsupported", "reason": ACTIVATE_REASON},
+        "activateExact": activate_capability(entry, cwd),
     }
 
 
@@ -740,14 +899,18 @@ def item_from(entry, obs, registry, observed_at, conflict):
                "name": container,
                "kind": container_kind(reg) if reg else ("unmanaged" if container else None),
                "source": obs.get("containerSource") if obs else "catalog"}
+    last = entry.get("lastObserved") or {}
+    cwd = (obs.get("cwd") if obs else None) or last.get("cwd")
+    codex_path = (obs.get("transcriptPath") if obs else None) or last.get("transcript")
     item = {
         "id": entry["id"],
         "address": "conversation:" + entry["id"],
         "harness": entry["harness"],
-        "title": obs.get("title") if obs else (entry.get("lastObserved") or {}).get("title"),
-        "cwd": obs.get("cwd") if obs else (entry.get("lastObserved") or {}).get("cwd"),
+        "title": obs.get("title") if obs else last.get("title"),
+        "cwd": cwd,
         "managedSession": managed,
-        "native": {"id": entry["nativeId"], "stateRoot": entry["stateRoot"]},
+        "native": {"id": entry["nativeId"], "stateRoot": entry["stateRoot"],
+                   "transcript": transcript_info(entry, cwd, codex_path)},
         "residency": obs["residency"] if obs else "historical",
         "turnState": obs["turnState"] if obs else "unknown",
         "nativeStatus": obs.get("nativeStatus") if obs else None,
@@ -758,7 +921,7 @@ def item_from(entry, obs, registry, observed_at, conflict):
                     "lastObservedAt": entry.get("lastObservedAt"), "conflict": conflict},
         "provenance": obs["provenance"] if obs else ["catalog"],
         "routes": obs["routes"] if obs else [],
-        "capabilities": capabilities(),
+        "capabilities": capabilities(entry, cwd),
         "ownership": {"status": "unknown", "reason": OWNERSHIP_REASON, "claims": []},
     }
     if conflict:
@@ -770,9 +933,12 @@ def item_from(entry, obs, registry, observed_at, conflict):
     return item
 
 
-def discover(include_historical=False):
+def discover(then=None):
     """Run every adapter, bind observations in the catalog, and return
-    (items, coverage, containers, observed_at). Writes only the catalog."""
+    (items, coverage, containers, observed_at, extra). Items are the live
+    and cold conversations only. `then(catalog, items, observed_at,
+    registry)`, when given, runs on the same open catalog after the write
+    commits, and its result is `extra`. Writes only the catalog."""
     cov = Coverage()
     tmux = Tmux()
     registry = load_registry(cov)
@@ -783,37 +949,40 @@ def discover(include_historical=False):
     observed_at = now_iso()
     user = user_name()
     items = []
-    with catalog_lock():
-        catalog = load_catalog()
-        before = json.dumps(catalog, sort_keys=True)
-        grouped = {}
-        for obs in observations:
-            # A Codex TUI binding only names its session's current thread
-            # when that session is the one the catalog last saw it in: a
-            # deleted session's name reused by a new one carries a new
-            # boxSessionId and so never inherits the old binding.
-            if obs.get("residency") == "cold":
-                key = binding_key(user, obs["harness"], obs["stateRoot"]["path"], obs["nativeId"])
-                old = catalog["bindings"].get(key)
-                want = obs.get("requireSessionId")
-                if old is None or not want or old.get("managedSession", {}).get("id") != want:
-                    continue
-            entry = bind(catalog, user, obs, registry, observed_at)
-            grouped.setdefault(entry["id"], (entry, []))[1].append(obs)
-        for cid, (entry, group) in grouped.items():
-            loaded = [o for o in group if o["residency"] == "loaded"]
-            conflict = len({o["activation"] for o in loaded}) > 1
-            items.append(item_from(entry, (loaded or group)[0], registry, observed_at, conflict))
-        if include_historical:
-            for entry in catalog["bindings"].values():
-                if entry["id"] not in grouped:
-                    items.append(item_from(entry, None, registry, observed_at, False))
-        if json.dumps(catalog, sort_keys=True) != before:
-            save_catalog(catalog)
+    extra = None
+    grouped = {}
+    cat = Catalog()
+    try:
+        try:
+            with cat.write():
+                for obs in observations:
+                    # A cold binding only names its session's current thread
+                    # when that session is the one the catalog last saw it
+                    # in: a deleted session's name reused by a new one
+                    # carries a new boxSessionId and so never inherits the
+                    # old binding.
+                    if obs.get("residency") == "cold":
+                        key = binding_key(user, obs["harness"], obs["stateRoot"]["path"], obs["nativeId"])
+                        old = cat.by_key(key)
+                        want = obs.get("requireSessionId")
+                        if old is None or not want or old["session_id"] != want:
+                            continue
+                    entry = bind(cat, user, obs, registry, observed_at)
+                    grouped.setdefault(entry["id"], (entry, []))[1].append(obs)
+            for cid, (entry, group) in grouped.items():
+                loaded = [o for o in group if o["residency"] == "loaded"]
+                conflict = len({o["activation"] for o in loaded}) > 1
+                items.append(item_from(entry, (loaded or group)[0], registry, observed_at, conflict))
+            items.sort(key=lambda i: (i["managedSession"]["name"] or "~", i["harness"], i["id"]))
+            if then is not None:
+                extra = then(cat, items, observed_at, registry)
+        except sqlite3.Error as exc:
+            raise catalog_failure(cat.path, exc)
+    finally:
+        cat.close()
     for item in items:
-        for o in grouped.get(item["id"], (None, []))[1]:
-            if o is not None and item["binding"]["conflict"]:
-                item.setdefault("conflictingRuntimes", []).append(o["runtime"])
+        if item["binding"]["conflict"]:
+            item["conflictingRuntimes"] = [o["runtime"] for o in grouped[item["id"]][1]]
     containers = []
     names = set(registry) | (tmux.sessions if tmux.ok else set())
     for name in sorted(names):
@@ -835,28 +1004,52 @@ def discover(include_historical=False):
         cov.error("tmux", tmux.error or "tmux unavailable", "unavailable")
     else:
         cov.source("tmux", "tmux -L agent-box")["items"] = len(tmux.sessions)
-    items.sort(key=lambda i: (i["managedSession"]["name"] or "~", i["harness"], i["id"]))
-    return items, cov, containers, observed_at
+    return items, cov, containers, observed_at, extra
 
 
 # ---------------------------------------------------------------------------
 # Operations: one backend for the CLI and the MCP facade.
+#
+# A list cursor is opaque: base64 of {"v": 2, "p": "l", "o": offset} while
+# paging the live items (a bounded set), or {"v": 2, "p": "h", "k": [ts, id]}
+# for the historical keyset (k null = from the newest). A row that turns
+# live or historical between two pages can move between the two phases.
+
+CURSOR_VERSION = 2
+
 
 def parse_cursor(cursor):
     if cursor in (None, ""):
-        return 0
+        return "l", 0
     try:
         data = json.loads(base64.urlsafe_b64decode(cursor.encode() + b"=" * (-len(cursor) % 4)))
-        offset = int(data["o"])
-        if data.get("v") != 1 or offset < 0:
+        if not isinstance(data, dict) or data.get("v") != CURSOR_VERSION:
             raise ValueError
-        return offset
+        if data.get("p") == "l":
+            offset = data["o"]
+            if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
+                raise ValueError
+            return "l", offset
+        if data.get("p") == "h":
+            key = data["k"]
+            if key is None:
+                return "h", None
+            if (not isinstance(key, list) or len(key) != 2
+                    or not all(isinstance(k, str) for k in key)):
+                raise ValueError
+            return "h", (key[0], key[1])
+        raise ValueError
     except (ValueError, KeyError, TypeError):
         raise Failure("invalid_input", "invalid cursor", exit_code=2)
 
 
-def make_cursor(offset):
-    return base64.urlsafe_b64encode(json.dumps({"v": 1, "o": offset}).encode()).decode().rstrip("=")
+def make_cursor(phase, pos):
+    data = {"v": CURSOR_VERSION, "p": phase}
+    if phase == "l":
+        data["o"] = pos
+    else:
+        data["k"] = list(pos) if pos else None
+    return base64.urlsafe_b64encode(json.dumps(data, separators=(",", ":")).encode()).decode().rstrip("=")
 
 
 def op_list(harness=None, session=None, residency=None, historical=False, limit=None, cursor=None):
@@ -868,22 +1061,43 @@ def op_list(harness=None, session=None, residency=None, historical=False, limit=
         limit = LIST_DEFAULT_LIMIT
     if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1 or limit > LIST_MAX_LIMIT:
         raise Failure("invalid_input", "limit must be 1..%d" % LIST_MAX_LIMIT, exit_code=2)
-    offset = parse_cursor(cursor)
-    items, cov, containers, observed_at = discover(include_historical=historical or residency == "historical")
-    if harness:
-        items = [i for i in items if i["harness"] == harness]
+    phase, pos = parse_cursor(cursor)
+    want_live = residency != "historical"
+    want_hist = historical or residency == "historical"
+
+    def page(cat, items, observed_at, registry):
+        live = items
+        if harness:
+            live = [i for i in live if i["harness"] == harness]
+        if session:
+            live = [i for i in live if i["managedSession"]["name"] == session]
+        if residency:
+            live = [i for i in live if i["residency"] == residency]
+        out = []
+        nxt = None
+        if want_live and phase == "l":
+            out = live[pos:pos + limit]
+            if pos + limit < len(live):
+                nxt = make_cursor("l", pos + limit)
+        if want_hist and nxt is None:
+            need = limit - len(out)
+            after = pos if phase == "h" else None
+            rows = cat.historical({i["id"] for i in items}, harness, session, after, need + 1)
+            more = len(rows) > need
+            rows = rows[:need]
+            out += [item_from(entry_from(r), None, registry, observed_at, False) for r in rows]
+            if more:
+                nxt = make_cursor("h", (rows[-1]["last_observed_at"], rows[-1]["id"]) if rows else after)
+        return out, nxt, (None if want_hist else len(live))
+
+    _, cov, containers, observed_at, (out, nxt, total) = discover(page)
     if session:
-        items = [i for i in items if i["managedSession"]["name"] == session]
         containers = [c for c in containers if c["name"] == session]
-    if residency:
-        items = [i for i in items if i["residency"] == residency]
-    page = items[offset:offset + limit]
-    nxt = make_cursor(offset + limit) if offset + limit < len(items) else None
     return {
         "schemaVersion": SCHEMA_VERSION, "kind": "conversation-list",
-        "observedAt": observed_at, "scope": "historical" if historical else "registered+loaded",
-        "complete": cov.complete(), "total": len(items),
-        "items": page, "nextCursor": nxt,
+        "observedAt": observed_at, "scope": "historical" if want_hist else "registered+loaded",
+        "complete": cov.complete(), "total": total,
+        "items": out, "nextCursor": nxt,
         "coverage": cov.as_list(), "containers": containers,
     }
 
@@ -895,18 +1109,26 @@ def op_inspect(ident):
     if not m:
         raise Failure("invalid_input", "not a conversation ID or address: use the id or "
                       "address that list returned", exit_code=2)
-    items, cov, _, observed_at = discover(include_historical=True)
-    for item in items:
-        if item["id"] == m.group(1):
-            return {"schemaVersion": SCHEMA_VERSION, "kind": "conversation",
-                    "observedAt": observed_at, "complete": cov.complete(),
-                    "conversation": item, "coverage": cov.as_list()}
-    raise Failure("target_not_found", "no conversation with that ID in this user's catalog")
+    cid = m.group(1)
+
+    def find(cat, items, observed_at, registry):
+        for item in items:
+            if item["id"] == cid:
+                return item
+        row = cat.by_id(cid)
+        return item_from(entry_from(row), None, registry, observed_at, False) if row else None
+
+    _, cov, _, observed_at, item = discover(find)
+    if item is None:
+        raise Failure("target_not_found", "no conversation with that ID in this user's catalog")
+    return {"schemaVersion": SCHEMA_VERSION, "kind": "conversation",
+            "observedAt": observed_at, "complete": cov.complete(),
+            "conversation": item, "coverage": cov.as_list()}
 
 
 def resolve_self(mode):
     """Exact caller from native evidence; never a guess."""
-    items, cov, _, observed_at = discover()
+    items, cov, _, observed_at, _ = discover()
     evidence = []
     by_pid = {}
     for item in items:
@@ -1037,6 +1259,9 @@ def human_item(item):
            "  session:   %s" % (item["managedSession"]["name"] or "-"),
            "  native:    %s" % item["native"]["id"],
            "  residency: %s, turn %s" % (item["residency"], item["turnState"])]
+    transcript = item["native"].get("transcript") or {}
+    if transcript.get("path"):
+        out.append("  transcript: %s%s" % (transcript["path"], "" if transcript.get("exists") else " (missing)"))
     for route in item["routes"]:
         out.append("  route:     %s (%s)" % (route["kind"], route["status"]))
     for cap, val in sorted(item["capabilities"].items()):

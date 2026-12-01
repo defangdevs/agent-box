@@ -28,6 +28,7 @@ import os
 import pathlib
 import shutil
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -271,6 +272,9 @@ class Box:
                               env=self.env(**(env or {})), input=stdin, timeout=60)
         return proc
 
+    def catalog_path(self):
+        return self.home / ".local/state/agent-box/conversations/catalog.sqlite3"
+
     def json(self, *args, env=None, rc=0):
         proc = self.run(*args, "--json", env=env)
         if proc.returncode != rc:
@@ -368,8 +372,14 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(after[U1]["id"], first[U1]["id"])
         self.assertEqual(after[U1]["title"], "renamed")
         self.assertNotEqual(after[U1]["activation"]["id"], first[U1]["activation"]["id"])
-        catalog = json.loads((self.box.home / ".local/state/agent-box/conversations/catalog.json").read_text())
-        self.assertEqual(len(catalog["bindings"]), 3)
+        db = sqlite3.connect(str(self.box.catalog_path()))
+        try:
+            self.assertEqual(db.execute("SELECT count(*) FROM conversations").fetchone()[0], 3)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0], 1)
+            self.assertEqual(db.execute("PRAGMA journal_mode").fetchone()[0], "wal")
+        finally:
+            db.close()
+        self.assertEqual(self.box.catalog_path().stat().st_mode & 0o777, 0o600)
 
     def test_stale_and_malformed_records(self):
         self.claude_daemon_box()
@@ -529,11 +539,184 @@ class CatalogTests(unittest.TestCase):
     def test_unreadable_catalog_is_never_overwritten(self):
         self.claude_daemon_box()
         self.box.json("list")
-        path = self.box.home / ".local/state/agent-box/conversations/catalog.json"
+        path = self.box.catalog_path()
+        for f in path.parent.glob(path.name + "-*"):
+            f.unlink()
         path.write_text("{broken")
         err = self.box.json("list", rc=1)
         self.assertEqual(err["error"]["code"], "catalog_unreadable")
         self.assertEqual(path.read_text(), "{broken")
+        self.assertEqual(self.box.json("inspect", "conversation:9e2d7b8a-0000-4000-8000-000000000000",
+                                       rc=1)["error"]["code"], "catalog_unreadable")
+        self.assertEqual(path.read_text(), "{broken")
+
+    def test_newer_catalog_version_is_refused(self):
+        self.claude_daemon_box()
+        self.box.json("list")
+        db = sqlite3.connect(str(self.box.catalog_path()))
+        db.execute("PRAGMA user_version = 99")
+        db.commit()
+        db.close()
+        before = self.box.catalog_path().read_bytes()
+        err = self.box.json("list", rc=1)
+        self.assertEqual(err["error"]["code"], "catalog_unreadable")
+        self.assertIn("newer", err["error"]["message"])
+        self.assertEqual(self.box.catalog_path().read_bytes(), before)
+
+    def test_locked_catalog_is_capacity_refused(self):
+        self.claude_daemon_box()
+        self.box.json("list")
+        db = sqlite3.connect(str(self.box.catalog_path()), isolation_level=None)
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            started = time.monotonic()
+            err = self.box.json("list", rc=75)
+            self.assertEqual(err["error"]["code"], "capacity_refused")
+            self.assertTrue(err["error"]["retryable"])
+            self.assertLess(time.monotonic() - started, 30)
+        finally:
+            db.execute("ROLLBACK")
+            db.close()
+
+    # -- transcripts and resume -------------------------------------------
+    def test_transcripts_and_resume_metadata(self):
+        self.claude_daemon_box()
+        # Claude names the projects/ directory after the cwd with every
+        # non-alphanumeric character replaced by '-': "/work/same title".
+        projects = self.box.home / ".claude" / "projects" / "-work-same-title"
+        projects.mkdir(parents=True)
+        (projects / (U1 + ".jsonl")).write_text("{}\n")
+        items = self.by_native(self.box.json("list"))
+        t1 = items[U1]["native"]["transcript"]
+        self.assertEqual(t1, {"path": os.path.realpath(self.box.home / ".claude") + "/projects/-work-same-title/"
+                              + U1 + ".jsonl", "exists": True})
+        self.assertEqual(items[U2]["native"]["transcript"]["exists"], False)
+        act = items[U2]["capabilities"]["activateExact"]
+        self.assertEqual(act["status"], "unverified")
+        self.assertIn("claude --resume " + U2, act["reason"])
+        self.assertEqual(act["nativeResume"], {"argv": ["claude", "--resume", U2], "cwd": "/work/same title"})
+        # The daemon stops: its children are historical, and still carry
+        # the ordinary transcript and the native resume, from the catalog.
+        (projects / (U2 + ".jsonl")).write_text("{}\n")
+        for pid in (200, 201, 202):
+            self.box.kill(pid)
+        hist = self.by_native(self.box.json("list", "--historical"))
+        self.assertEqual(hist[U2]["residency"], "historical")
+        self.assertEqual(hist[U2]["cwd"], "/work/same title")
+        self.assertTrue(hist[U2]["native"]["transcript"]["exists"])
+        self.assertEqual(hist[U2]["capabilities"]["activateExact"]["nativeResume"]["argv"],
+                         ["claude", "--resume", U2])
+        self.assertEqual(hist[U3]["native"]["transcript"]["exists"], False)
+        inspected = self.box.json("inspect", hist[U2]["id"])["conversation"]
+        self.assertEqual(inspected["native"]["transcript"], hist[U2]["native"]["transcript"])
+
+    def test_codex_rollout_path_only_from_thread_read(self):
+        rollout = self.box.home / ".codex" / "sessions" / "rollout-t1.jsonl"
+        rollout.parent.mkdir(parents=True)
+        rollout.write_text("{}\n")
+        self.start_codex([{"id": T1, "name": "a", "cwd": "/a", "path": str(rollout), "status": {"type": "idle"}},
+                          {"id": T2, "name": "b", "cwd": "/b", "status": {"type": "idle"}}])
+        self.box.session("codex", agent="codex", remoteControl=True, boxSessionId="box-codex")
+        self.box.pane("%9", "codex")
+        items = self.by_native(self.box.json("list"))
+        self.assertEqual(items[T1]["native"]["transcript"], {"path": str(rollout), "exists": True})
+        self.assertIsNone(items[T2]["native"]["transcript"]["path"])
+        self.assertTrue(items[T2]["native"]["transcript"]["reason"])
+        act = items[T1]["capabilities"]["activateExact"]
+        self.assertEqual(act["status"], "unverified")
+        self.assertEqual(act["nativeResume"]["argv"], ["codex", "resume", T1])
+        # historical: the catalog remembers the rollout path thread/read gave
+        self.daemon.close()
+        self.daemon = None
+        self.box.codex_socket = None
+        self.box.write_codex()
+        self.box.unpane("%9")
+        hist = self.by_native(self.box.json("list", "--historical"))
+        self.assertEqual(hist[T1]["residency"], "historical")
+        self.assertEqual(hist[T1]["native"]["transcript"], {"path": str(rollout), "exists": True})
+
+    # -- scale -------------------------------------------------------------
+    def seed_historical(self, count):
+        """Write `count` historical rows straight into the catalog, with
+        observation times that tie in groups so the keyset needs its id
+        tiebreak."""
+        db = sqlite3.connect(str(self.box.catalog_path()))
+        rows = []
+        for n in range(count):
+            native = "%08x-0000-4000-8000-%012x" % (n, n)
+            rows.append(("%08x-aaaa-4aaa-8aaa-%012x" % (n, n), hashlib.sha256(native.encode()).hexdigest(),
+                         "agent", "claude" if n % 2 else "codex", "claude-config", "/seed", native,
+                         "2026-01-01T00:00:00Z", None, "old-%d" % (n % 50),
+                         "2026-01-%02dT00:00:%02dZ" % (1 + n % 28, n % 7), "seed %d" % n, "/seed/%d" % n))
+        db.executemany(
+            "INSERT INTO conversations (id, binding_key, user, harness, state_root_kind, state_root,"
+            " native_id, created_at, session_id, session_name, last_observed_at, last_title, last_cwd)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", rows)
+        db.commit()
+        db.close()
+        return {r[0] for r in rows}
+
+    def test_scale_live_listing_is_independent_of_catalog_size(self):
+        self.claude_daemon_box()
+        small = time.monotonic()
+        live = self.box.json("list")
+        small = time.monotonic() - small
+        seeded = self.seed_historical(50000)
+        before = self.box.catalog_path().stat().st_size
+        started = time.monotonic()
+        result = self.box.json("list")
+        elapsed = time.monotonic() - started
+        self.assertEqual({i["id"] for i in result["items"]}, {i["id"] for i in live["items"]})
+        self.assertEqual(result["total"], 3)
+        self.assertIsNone(result["nextCursor"])
+        # A full parse or rewrite of 50k rows would show; an indexed touch
+        # of three rows does not. Generous bound for a loaded CI runner.
+        self.assertLess(elapsed, max(5.0, small * 4), "list took %.2fs with 50k rows" % elapsed)
+        print("SCALE small=%.3f big=%.3f" % (small, elapsed), file=sys.stderr)
+        self.assertLess(self.box.catalog_path().stat().st_size, before * 2)
+        # inspect one historical row by id: one indexed lookup
+        some = sorted(seeded)[12345]
+        got = self.box.json("inspect", "conversation:" + some)["conversation"]
+        self.assertEqual(got["residency"], "historical")
+        self.assertEqual(got["cwd"], "/seed/12345")
+        # historical keyset pages: live items first, then every seeded row
+        # exactly once, newest observation first, across tied timestamps.
+        calls = []
+        seen = []
+        cursor = None
+        pages = 0
+        server = subprocess.Popen([str(self.box.subject), "mcp"], stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, text=True, env=self.box.env())
+        self.addCleanup(server.wait)
+        self.addCleanup(server.stdout.close)
+        self.addCleanup(server.stdin.close)
+        while True:
+            args = {"includeHistorical": True, "limit": 200}
+            if cursor:
+                args["cursor"] = cursor
+            server.stdin.write(json.dumps({"jsonrpc": "2.0", "id": pages, "method": "tools/call",
+                                           "params": {"name": "list_conversations",
+                                                      "arguments": args}}) + "\n")
+            server.stdin.flush()
+            res = json.loads(server.stdout.readline())["result"]["structuredContent"]
+            self.assertNotIn("error", res)
+            calls.append(res)
+            seen += [(i["id"], i["residency"], i["binding"]["lastObservedAt"]) for i in res["items"]]
+            pages += 1
+            cursor = res["nextCursor"]
+            if not cursor:
+                break
+            self.assertLess(pages, 400)
+        ids = [s[0] for s in seen]
+        self.assertEqual(len(ids), len(set(ids)), "duplicate across pages")
+        self.assertEqual(set(ids), seeded | {i["id"] for i in live["items"]})
+        self.assertEqual([s[1] for s in seen[:3]], ["loaded"] * 3)
+        hist = [(s[2], s[0]) for s in seen[3:]]
+        self.assertEqual(hist, sorted(hist, reverse=True))
+        self.assertIsNone(calls[0]["total"])
+        # the same cursor gives the same page
+        again = self.box.json("list", "--historical", "--limit", "200", "--cursor", calls[5]["nextCursor"])
+        self.assertEqual([i["id"] for i in again["items"]], [i["id"] for i in calls[6]["items"]])
 
     # -- whoami ----------------------------------------------------------
     def test_whoami_claude_child_from_ancestry_and_env(self):
