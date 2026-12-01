@@ -438,10 +438,10 @@
           ]
         },
         containers: {
-          title: 'Container view', meta: 'Processes and private state inside one agent-box user', size: [1560, 1240],
+          title: 'Container view', meta: 'Processes and private state inside one agent-box user', size: [1780, 1240],
           boundaries: [
-            { x: 220, y: 15, w: 1170, h: 1210, label: 'AGENT-BOX HOST' },
-            { x: 470, y: 170, w: 870, h: 880, label: 'LINUX USER · TRUST BOUNDARY (SHARED HOME + TMUX)' }
+            { x: 220, y: 15, w: 1370, h: 1210, label: 'AGENT-BOX HOST' },
+            { x: 470, y: 170, w: 1100, h: 880, label: 'LINUX USER · TRUST BOUNDARY (SHARED HOME + TMUX)' }
           ],
           nodes: [
             { id: 'browser', x: 10, y: 40, w: 190, h: 98, type: 'Person / browser', title: 'Web workspace', desc: ['Terminal, settings,', 'uploads + downloads'], kind: 'person', tech: ['HTTPS'] },
@@ -469,7 +469,8 @@
             { id: 'secretsmcp', x: 780, y: 920, w: 230, h: 105, type: 'Container', title: 'Secrets MCP adapter', desc: ['Per-session stdio child;', 'profile from its environment'], kind: 'platform', tech: ['agent-box-secrets-mcp', 'MCP stdio'] },
             { id: 'secretjob', x: 1080, y: 920, w: 220, h: 105, type: 'Container', title: 'Secret job', desc: ['One-shot unit; runs the', 'command as the user'], kind: 'platform', tech: ['systemd-run', 'User=<agent>'] },
             { id: 'broker', x: 780, y: 1090, w: 230, h: 105, type: 'Root service', title: 'Secret broker', desc: ['Holds values; runs jobs', 'with them as the user'], kind: 'platform', tech: ['root', 'SO_PEERCRED'] },
-            { id: 'providers', x: 1420, y: 380, w: 120, h: 300, type: 'External', title: 'APIs', desc: ['Models', 'Git', 'SaaS'], kind: 'external', tech: ['HTTPS'] }
+            { id: 'conversations', x: 1350, y: 290, w: 200, h: 105, type: 'Container + data store', title: 'Conversation catalog', desc: ['Stable addresses,', 'read-only discovery'], kind: 'platform', tech: ['CLI', 'MCP stdio'] },
+            { id: 'providers', x: 1620, y: 560, w: 140, h: 360, type: 'External', title: 'APIs', desc: ['Models', 'Git', 'SaaS'], kind: 'external', tech: ['HTTPS'] }
           ],
           rels: [
             { from: 'browser', to: 'caddy', label: 'HTTPS' },
@@ -509,7 +510,10 @@
             { from: 'codex', to: 'providers', label: 'acts through tools' },
             { from: 'daemons', to: 'providers', label: 'serves app conversations' },
             { from: 'hook', to: 'providers', label: 'triages / fixes / replies' },
-            { from: 'acp', to: 'providers', label: 'adapter + native harness' }
+            { from: 'acp', to: 'providers', label: 'adapter + native harness' },
+            { from: 'claude', to: 'conversations', label: 'list / inspect / whoami' },
+            { from: 'codex', to: 'conversations', label: 'list / inspect / whoami' },
+            { from: 'conversations', to: 'daemons', label: 'session records; loaded threads (read-only)' }
           ]
         },
         flow: {
@@ -586,6 +590,7 @@
         smtpd: { summary: 'Optional inbound mail: OpenSMTPD with an authentication filter, then per-user delivery to the bus.', responsibilities: ['Rejects unknown or disabled addresses before accepting a message', 'Requires SPF or DKIM to pass for the From domain; defers on temporary errors', 'Delivers as the recipient user with webhook.py emit; keeps content 24 hours'], tech: ['OpenSMTPD', 'agent-box-email', 'dkimpy'] },
         broker: { summary: 'A socket-activated root custodian, one per agent user, for secrets the agent must use but not read (on by default; secrets.enable turns it off).', responsibilities: ['Checks every caller by SO_PEERCRED uid and refuses any other uid', 'Keeps values encrypted in one namespace per profile, under /var/lib/agent-box-secrets/<user>/<profile>', 'Has no operation that returns a value to the caller; values are written with the agent-box-secret CLI, and the settings page does not touch the broker', 'Starts each exec job as a transient unit that runs as the agent user, then redacts the output'], tech: ['secret-broker.py', 'socket activation'] },
         secretsmcp: { summary: 'A stdio MCP server that the harness starts for each session. It is the only secret tool surface a session has.', responsibilities: ['Offers four tools: list_secret_names, exec_with_secrets, exec_with_secrets_status and exec_with_secrets_cancel; none returns a value', 'Takes its scope from AGENT_BOX_PROFILE in its own environment, or the box default profile when that is unset; no tool argument picks a profile', 'Claude: registered at user scope in ~/.claude.json at session start. Codex: registered in the profile\'s config.toml with env_vars, because Codex does not pass the session environment on', 'The scope is routing, not isolation: the broker checks only the uid'], tech: ['secrets-mcp.py', 'MCP stdio'] },
+        conversations: { summary: 'The per-user conversation catalog: one stable address per Claude or Codex conversation, daemon children included (issue #974).', responsibilities: ['Mints conversation:<uuid> once per (user, harness, state root, native ID) and keeps it in ~/.local/state/agent-box/conversations', 'Reads live Claude session records, the supervisor\'s Codex TUI binding and a running Codex app-server\'s loaded threads; starts, resumes and messages nothing', 'Resolves the caller from native evidence or answers identity_unresolved', 'Reports per-source coverage, so a timeout is partial and never an empty list'], tech: ['conversation-cli.py', 'catalog.json + flock', 'MCP stdio'] },
         secretjob: { summary: 'The one-shot process that runs a requested command with the selected secrets.', responsibilities: ['Gets the selected values over a pipe, never on a command line', 'Environment holds only the secrets the call named, plus the call\'s own non-secret env', 'Runs with NoNewPrivileges and a private /tmp; the whole cgroup is killed on cancel'], tech: ['systemd-run', 'secret-worker.py'] },
         'f-local': { summary: 'Step 2′: on-box publishers sign their events and post them to the same per-user ingress socket.', responsibilities: ['Slack daemon emits slack:<team>/<channel>', 'Mail intake emits email:<address> as the recipient user', 'WhatsApp router emits owner-trusted inbox:<name> follow-ups'], tech: ['webhook.py emit', 'Unix socket'] },
         'f-ack': { summary: 'Step 7: when a claimed session accepts a comment or a watch spawn succeeds, the box adds an eyes reaction on GitHub.', responsibilities: ['Confirms dispatch, not completion', 'Is skipped for CI events and non-GitHub sources', 'The session still replies on the issue or PR with the outcome'], tech: ['webhook-ack.py', 'GitHub reactions'] },
@@ -643,7 +648,8 @@
         secretsmcp: ['secrets-mcp.py', 'https://github.com/defangdevs/agent-box/blob/master/modules/src/secrets-mcp.py'],
         secretjob: ['secret-worker.py', 'https://github.com/defangdevs/agent-box/blob/master/modules/src/secret-worker.py'],
         acp: ['acp-cli.py', 'https://github.com/defangdevs/agent-box/blob/master/modules/src/acp-cli.py'],
-        smtpd: ['email-cli.py', 'https://github.com/defangdevs/agent-box/blob/master/modules/src/email-cli.py']
+        smtpd: ['email-cli.py', 'https://github.com/defangdevs/agent-box/blob/master/modules/src/email-cli.py'],
+        conversations: ['conversation-cli.py', 'https://github.com/defangdevs/agent-box/blob/master/modules/src/conversation-cli.py']
       };
 
       const svg = document.querySelector('#diagram');
