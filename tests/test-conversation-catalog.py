@@ -727,14 +727,34 @@ class CatalogTests(unittest.TestCase):
         b.state("work", launchSessionId=U1)
         b.live_id(U1, TUI_THREAD)
         b.codex_tui("%4", "work", 400)
-        # a `codex exec` in a second pane of the same session, another root
+        own = os.path.realpath(b.home / ".codex")
+        # a `codex exec` in a second pane of the same session, another
+        # root: it is not the session's TUI, so it never decides the root
         b.process(500, 1, 5000, ["bash"])
         b.process(501, 500, 5001, [".codex-wrapped", "exec"],
                   env={"HOME": str(b.home), "CODEX_HOME": str(b.tmp / "other")})
         b.pane("%5", "work", 500)
+        item = self.by_native(b.json("list"))[TUI_THREAD]
+        self.assertEqual(item["native"]["stateRoot"]["path"], own)
+        first = item["id"]
+        # the TUI exits and only the `codex exec` remains: unverified, and
+        # the binding keeps its own root
+        b.kill(401)
         result = b.json("list")
-        self.assertNotIn(TUI_THREAD, self.by_native(result))
+        item = self.by_native(result)[TUI_THREAD]
+        self.assertEqual((item["residency"], item["id"]), ("unknown", first))
+        self.assertEqual(item["native"]["stateRoot"]["path"], own)
         self.assertFalse(result["complete"])
+        # nor is a codex resuming ANOTHER thread taken for it
+        b.process(401, 400, 4001, ["codex", "resume", T3],
+                  env={"HOME": str(b.home), "CODEX_HOME": str(b.tmp / "other")})
+        self.assertEqual(self.by_native(b.json("list"))[TUI_THREAD]["residency"], "unknown")
+        # two TUI candidates that disagree: unknown too
+        b.process(401, 400, 4001, ["codex", "resume", TUI_THREAD], env={"HOME": str(b.home)})
+        b.process(502, 500, 5002, ["codex"], env={"HOME": str(b.home), "CODEX_HOME": str(b.tmp / "other")})
+        self.assertEqual(self.by_native(b.json("list"))[TUI_THREAD]["residency"], "unknown")
+        b.kill(502)
+        self.assertEqual(self.by_native(b.json("list"))[TUI_THREAD]["residency"], "loaded")
 
     def test_relative_codex_home_resolves_against_the_process_cwd(self):
         b = self.box
@@ -815,8 +835,16 @@ class CatalogTests(unittest.TestCase):
         codex = [c for c in result["coverage"] if c["source"] == "codex-daemon"][0]
         self.assertEqual(codex["status"], "partial")
         self.assertFalse(result["complete"])
-        # a registered daemon session: likewise
+        # absence that cannot be inspected is not absence
         sock.unlink()
+        sock.parent.chmod(0)
+        try:
+            if not os.access(str(sock.parent), os.X_OK):
+                result = self.box.json("list")
+                self.assertFalse(result["complete"])
+        finally:
+            sock.parent.chmod(0o755)
+        # a registered daemon session: likewise
         self.box.session("codex", agent="codex", remoteControl=True, boxSessionId="box-codex")
         result = self.box.json("list")
         self.assertFalse(result["complete"])

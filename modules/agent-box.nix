@@ -18228,6 +18228,24 @@ class ProcTree:
 
 
 CODEX_BASENAMES = ("codex", ".codex-wrapped")
+# codex subcommands that are not the interactive TUI a session launches.
+CODEX_NON_TUI = frozenset((
+    "exec", "e", "app-server", "mcp", "mcp-server", "login", "logout", "apply", "a",
+    "cloud", "completion", "sandbox", "debug", "proto", "help", "features", "queue"))
+
+
+def is_session_codex_tui(argv, thread):
+    """Whether argv can be the registered session's interactive TUI: no
+    non-TUI subcommand, and a `resume` names this thread if it names one."""
+    rest = argv[1:]
+    if any(a in CODEX_NON_TUI for a in rest):
+        return False
+    if "resume" in rest:
+        after = rest[rest.index("resume") + 1:]
+        named = [a for a in after if UUID_RE.match(a)]
+        if named and named[0].lower() != thread.lower():
+            return False
+    return True
 
 
 def codex_process_root(pid):
@@ -18255,16 +18273,19 @@ def codex_process_root(pid):
     return st[1], os.path.realpath(root)
 
 
-def codex_tui_process(tree, pane_pids):
+def codex_tui_process(tree, pane_pids, thread):
     """(pid, starttime, CODEX_HOME root) of the codex TUI under a session's
-    panes, or None. Every codex process there is checked: if any cannot be
-    verified, or two disagree on the root (a `codex exec` in a second pane,
-    say), the registered TUI's root is not known and None is returned
-    rather than another process's root."""
+    panes, or None. Only a process that can be the session's TUI counts
+    (not `codex exec` and the like, not a resume of another thread), and
+    every such process must verify and agree on the root; otherwise the
+    registered TUI's root is not known and None is returned rather than
+    another process's root."""
     found = []
     for pid in tree.descendants(pane_pids):
         argv = proc_cmdline(pid)
         if not argv or os.path.basename(argv[0]) not in CODEX_BASENAMES:
+            continue
+        if not is_session_codex_tui(argv, thread):
             continue
         got = codex_process_root(pid)
         if got is None:
@@ -18594,7 +18615,7 @@ def scan_codex_tui(cov, tmux, registry):
         # edited since (or overridden by the agent unit itself). With no
         # process to read, discover() uses the root the catalog bound for
         # this managed session, or binds nothing.
-        proc = codex_tui_process(tree, tmux.pane_pids.get(name, [])) if live else None
+        proc = codex_tui_process(tree, tmux.pane_pids.get(name, []), native) if live else None
         if live and proc is None:
             # Not proven loaded: a cached root may still name the binding,
             # but nothing here verified a running runtime.
@@ -18687,7 +18708,15 @@ def scan_codex_daemon(cov, tmux, registry):
         # that path, and only when no Codex daemon session is registered;
         # otherwise a failed probe establishes nothing.
         expected = os.path.join(root, "app-server-control", "app-server-control.sock")
-        if proc.returncode != 0 and not daemons and not os.path.lexists(expected):
+        absent = False
+        if proc.returncode != 0 and not daemons:
+            try:
+                os.lstat(expected)
+            except FileNotFoundError:
+                absent = True    # only a clean "no such file" proves absence
+            except OSError:
+                pass
+        if absent:
             cov.note("codex-daemon", "no Codex app-server control socket at %s" % expected)
             return out
         cov.error("codex-daemon", "codex app-server daemon version %s"
