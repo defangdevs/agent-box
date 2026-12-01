@@ -43,6 +43,8 @@ import uuid
 
 @@include-verbatim:lib/codex-control.py@@
 
+@@include-verbatim:lib/envstore.py@@
+
 
 SCHEMA_VERSION = 1
 CATALOG_VERSION = 1
@@ -241,11 +243,15 @@ class Tmux:
         self.panes = {}
         self.error = None
         binary = os.environ.get("AGENT_BOX_TMUX_BIN") or "tmux"
+        # The socket directory is the agent unit's RuntimeDirectory, never
+        # the caller's TMUX_TMPDIR: an SSH login shell can export another
+        # one (the same rule as session-cli.sh, issue #268).
+        env = dict(os.environ, TMUX_TMPDIR="/run/agent-box-" + user_name())
         try:
             proc = subprocess.run(
                 [binary, "-L", "agent-box", "list-panes", "-a", "-F",
                  "#{pane_id}\t#{session_name}"],
-                capture_output=True, text=True, timeout=5)
+                capture_output=True, text=True, timeout=5, env=env)
         except (OSError, subprocess.TimeoutExpired) as exc:
             self.error = "tmux did not run (%s)" % exc.__class__.__name__
             return
@@ -288,6 +294,22 @@ def session_native_hint(name):
     if isinstance(native, str) and UUID_RE.match(native):
         return native.lower(), "nativeSessionId"
     return None, None
+
+
+PROFILE_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}\Z")
+
+
+def session_root(entry, var, default):
+    """The state root a managed session's own harness sees, not the
+    caller's: the box env store's value of `var`, overridden by the
+    session's profile, else `default`. The precedence env-exec.py applies
+    at spawn and resolve_codex_home in lib/agents.sh mirrors."""
+    config = os.path.dirname(registry_file())
+    value = as_dict(load(os.path.join(config, "env"))).get(var)
+    profile = entry.get("profile")
+    if isinstance(profile, str) and PROFILE_NAME_RE.match(profile):
+        value = as_dict(load(os.path.join(config, "profiles", profile + ".env"))).get(var) or value
+    return os.path.realpath(value or default)
 
 
 # ---------------------------------------------------------------------------
@@ -398,7 +420,8 @@ def scan_claude(cov, tmux, registry):
             "turnState": {"busy": "active", "idle": "idle"}.get(status, "unknown"),
             "nativeStatus": clean_text(status, 64),
             "runtime": {"kind": "claude-daemon-child" if daemon_child else "claude-tui",
-                        "pid": pid, "daemonPid": info[0] if daemon_child else None,
+                        "pid": pid, "procStart": info[1],
+                        "daemonPid": info[0] if daemon_child else None,
                         "version": clean_text(record.get("version"), 64),
                         "tmuxPane": pane},
             "container": container,
@@ -425,11 +448,12 @@ def scan_claude(cov, tmux, registry):
             continue
         out.append({
             "harness": "claude",
-            "stateRoot": {"kind": "claude-config", "path": root},
+            "stateRoot": {"kind": "claude-config", "path": session_root(
+                entry, "CLAUDE_CONFIG_DIR", os.path.join(home_dir(), ".claude"))},
             "nativeId": native, "title": None, "titleSource": None,
             "cwd": clean_text(entry.get("workingDirectory"), 4096),
             "residency": "cold", "turnState": "unknown", "nativeStatus": None,
-            "runtime": {"kind": "claude-tui", "pid": None, "daemonPid": None,
+            "runtime": {"kind": "claude-tui", "pid": None, "procStart": None, "daemonPid": None,
                         "version": None, "tmuxPane": None},
             "container": name, "containerSource": "registry",
             "requireSessionId": entry.get("boxSessionId"),
@@ -448,7 +472,6 @@ def scan_claude(cov, tmux, registry):
 def scan_codex_tui(cov, tmux, registry):
     cov.source("codex-tui", os.path.join(agent_box_state_dir(), "live-session-id"))
     out = []
-    root = codex_home()
     for name in sorted(registry):
         entry = registry[name]
         if entry.get("agent") != "codex" or container_kind(entry) != "tui":
@@ -465,14 +488,17 @@ def scan_codex_tui(cov, tmux, registry):
             residency = "loaded" if live else "cold"
         out.append({
             "harness": "codex",
-            "stateRoot": {"kind": "codex-home", "path": root},
+            # The session's own CODEX_HOME, so the same thread gets one
+            # binding whichever shell or profile asks.
+            "stateRoot": {"kind": "codex-home", "path": session_root(
+                entry, "CODEX_HOME", os.path.join(home_dir(), ".codex"))},
             "nativeId": native,
             "title": None, "titleSource": None,
             "cwd": clean_text(entry.get("workingDirectory"), 4096),
             "residency": residency,
             "turnState": "unknown",
             "nativeStatus": None,
-            "runtime": {"kind": "codex-tui", "pid": None, "daemonPid": None,
+            "runtime": {"kind": "codex-tui", "pid": None, "procStart": None, "daemonPid": None,
                         "version": None, "tmuxPane": None},
             "container": name,
             "containerSource": "registry",
@@ -483,7 +509,8 @@ def scan_codex_tui(cov, tmux, registry):
         })
     if not tmux.ok:
         cov.error("codex-tui", "tmux could not be asked which sessions are live: " + (tmux.error or ""))
-    cov.note("codex-tui", "CODEX_HOME of the session is assumed to be this caller's")
+    cov.note("codex-tui", "a session's CODEX_HOME is read from the env store and its profile; "
+             "one set in the agent unit's own environment is not seen")
     cov.source("codex-tui")["items"] = len(out)
     return out
 
@@ -537,9 +564,18 @@ def scan_codex_daemon(cov, tmux, registry):
         cov.error("codex-daemon", "codex did not run (%s)" % exc.__class__.__name__, "unavailable")
         return out
     info = codexctl_daemon_info(proc.stdout) if proc.returncode == 0 else None
-    sock = codexctl_daemon_socket(proc.stdout) if info else None
+    if info is None:
+        # A failed or unrecognised probe establishes nothing, least of all
+        # that no daemon runs.
+        cov.error("codex-daemon", "codex app-server daemon version %s"
+                  % ("exited %d" % proc.returncode if proc.returncode else "gave no status"))
+        return out
+    sock = codexctl_daemon_socket(proc.stdout)
     if sock is None:
-        if live_daemons:
+        if info.get("status") == "running":
+            cov.error("codex-daemon", "the app-server daemon reports running but its control "
+                      "socket is missing", "unavailable")
+        elif live_daemons:
             cov.error("codex-daemon", "session %s is live but its app-server daemon is not running"
                       % ", ".join(sorted(live_daemons)), "unavailable")
         else:
@@ -556,61 +592,83 @@ def scan_codex_daemon(cov, tmux, registry):
     except OSError:
         activation = "codex-daemon:unknown"
     version = clean_text(info.get("appServerVersion"), 64)
+
+    def observation(tid):
+        return {
+            "harness": "codex",
+            "stateRoot": {"kind": "codex-home", "path": root},
+            "nativeId": tid,
+            "title": None, "titleSource": None, "cwd": None,
+            "residency": "loaded", "turnState": "unknown", "nativeStatus": None,
+            "runtime": {"kind": "codex-daemon-thread", "pid": None, "procStart": None, "daemonPid": None,
+                        "version": version, "tmuxPane": None},
+            "container": container,
+            "containerSource": "registry" if container else None,
+            "activation": activation,
+            "provenance": ["codex-app-server:thread/loaded/list"],
+            "routes": [{"kind": "codex-queue", "status": "metadata-only", "thread": tid,
+                        "daemonSocket": sock}],
+        }
+
+    # Every ID thread/loaded/list supplied is kept, whatever fails after it:
+    # a paging or thread/read timeout makes coverage partial and leaves the
+    # missing metadata unknown, never drops a loaded thread.
+    ids = []
     try:
         with CodexControlConnection(sock, timeout=timeout,
                                     client_name="agent-box-conversation") as conn:
-            ids = []
-            cursor = None
-            for _ in range(CODEX_PAGE_MAX):
-                page = conn.call("thread/loaded/list", {"cursor": cursor} if cursor else {})
-                if not isinstance(page, dict) or not isinstance(page.get("data"), list):
-                    raise CodexControlError("thread/loaded/list returned an unexpected shape")
-                for tid in page["data"]:
-                    tid = tid.get("id") if isinstance(tid, dict) else tid
-                    if isinstance(tid, str) and NATIVE_ID_RE.match(tid) and tid not in ids:
-                        ids.append(tid)
-                cursor = page.get("nextCursor")
-                if not cursor:
-                    break
-            else:
-                cov.error("codex-daemon", "thread/loaded/list still had pages after %d; truncated" % CODEX_PAGE_MAX)
+            usable = True
+            try:
+                cursor = None
+                for _ in range(CODEX_PAGE_MAX):
+                    page = conn.call("thread/loaded/list", {"cursor": cursor} if cursor else {})
+                    if not isinstance(page, dict) or not isinstance(page.get("data"), list):
+                        raise CodexControlError("thread/loaded/list returned an unexpected shape")
+                    for tid in page["data"]:
+                        tid = tid.get("id") if isinstance(tid, dict) else tid
+                        if isinstance(tid, str) and NATIVE_ID_RE.match(tid) and tid not in ids:
+                            ids.append(tid)
+                    cursor = page.get("nextCursor")
+                    if not cursor:
+                        break
+                else:
+                    cov.error("codex-daemon", "thread/loaded/list still had pages after %d; truncated"
+                              % CODEX_PAGE_MAX)
+            except (CodexControlError, OSError, ValueError) as exc:
+                usable = False
+                cov.error("codex-daemon", "thread/loaded/list incomplete (%s); %d thread(s) "
+                          "listed before it failed are kept"
+                          % (clean_text(str(exc), 120) or exc.__class__.__name__, len(ids)))
             for tid in ids:
-                obs = {
-                    "harness": "codex",
-                    "stateRoot": {"kind": "codex-home", "path": root},
-                    "nativeId": tid,
-                    "title": None, "titleSource": None, "cwd": None,
-                    "residency": "loaded", "turnState": "unknown", "nativeStatus": None,
-                    "runtime": {"kind": "codex-daemon-thread", "pid": None, "daemonPid": None,
-                                "version": version, "tmuxPane": None},
-                    "container": container,
-                    "containerSource": "registry" if container else None,
-                    "activation": activation,
-                    "provenance": ["codex-app-server:thread/loaded/list"],
-                    "routes": [{"kind": "codex-queue", "status": "metadata-only", "thread": tid,
-                                "daemonSocket": sock}],
-                }
+                obs = observation(tid)
+                out.append(obs)
+                if not usable:
+                    continue
                 try:
                     detail = conn.call("thread/read", {"threadId": tid, "includeTurns": False})
-                    thread = detail.get("thread") if isinstance(detail, dict) else None
-                    if isinstance(thread, dict):
-                        obs["title"] = clean_text(thread.get("name"))
-                        obs["titleSource"] = "codex-thread-name" if obs["title"] else None
-                        obs["cwd"] = clean_text(thread.get("cwd"), 4096)
-                        # The rollout path only when thread/read reports it:
-                        # nothing crawls CODEX_HOME for one.
-                        rollout = clean_text(thread.get("path"), 4096)
-                        obs["transcriptPath"] = rollout if rollout and rollout.startswith("/") else None
-                        obs["turnState"] = codex_turn_state(thread.get("status"))
-                        status = thread.get("status")
-                        obs["nativeStatus"] = clean_text(
-                            status.get("type") if isinstance(status, dict) else status, 64)
-                        obs["provenance"].append("codex-app-server:thread/read(includeTurns=false)")
-                except CodexControlError as exc:
-                    if "timed out" in str(exc):
-                        raise
-                    cov.error("codex-daemon", "thread/read failed for one loaded thread")
-                out.append(obs)
+                except (CodexControlError, OSError, ValueError) as exc:
+                    if isinstance(exc, CodexControlError) and "timed out" not in str(exc):
+                        cov.error("codex-daemon", "thread/read failed for one loaded thread")
+                        continue
+                    usable = False
+                    cov.error("codex-daemon", "thread/read did not answer (%s); the remaining "
+                              "threads have no metadata" % (clean_text(str(exc), 120)
+                                                            or exc.__class__.__name__))
+                    continue
+                thread = detail.get("thread") if isinstance(detail, dict) else None
+                if isinstance(thread, dict):
+                    obs["title"] = clean_text(thread.get("name"))
+                    obs["titleSource"] = "codex-thread-name" if obs["title"] else None
+                    obs["cwd"] = clean_text(thread.get("cwd"), 4096)
+                    # The rollout path only when thread/read reports it:
+                    # nothing crawls CODEX_HOME for one.
+                    rollout = clean_text(thread.get("path"), 4096)
+                    obs["transcriptPath"] = rollout if rollout and rollout.startswith("/") else None
+                    obs["turnState"] = codex_turn_state(thread.get("status"))
+                    status = thread.get("status")
+                    obs["nativeStatus"] = clean_text(
+                        status.get("type") if isinstance(status, dict) else status, 64)
+                    obs["provenance"].append("codex-app-server:thread/read(includeTurns=false)")
     except CodexControlError as exc:
         cov.error("codex-daemon", "control socket: %s" % clean_text(str(exc), 120))
     except (OSError, ValueError) as exc:
@@ -784,9 +842,12 @@ class Catalog:
         return self.db.execute(sql, args).fetchall()
 
 
-def bind(cat, user, obs, registry, now):
-    """Find or mint the conversation for one observation, inside the
-    caller's write transaction. Returns the entry dict."""
+def bind(cat, user, obs, registry, now, conflict=False):
+    """Find or mint the conversation for one native binding, inside the
+    caller's write transaction, once per binding. `obs` is the observation
+    that represents it. With `conflict` (two live runtimes claim it), the
+    last verified managed-session association is kept as it was. Returns
+    the entry dict."""
     key = binding_key(user, obs["harness"], obs["stateRoot"]["path"], obs["nativeId"])
     container = obs.get("container")
     reg = registry.get(container) if container else None
@@ -811,7 +872,9 @@ def bind(cat, user, obs, registry, now):
         raise Failure("internal_error", "could not mint a conversation ID")
     revision = row["revision"]
     sid, sname = row["session_id"], row["session_name"]
-    if session["id"] and sid != session["id"]:
+    if conflict:
+        pass
+    elif session["id"] and sid != session["id"]:
         # The same native conversation now runs in another managed session
         # (a resume elsewhere). That is a proven continuation of the native
         # binding, so the ID stays and the revision moves.
@@ -954,24 +1017,31 @@ def discover(then=None):
     cat = Catalog()
     try:
         try:
+            # Group by native binding first, so a binding is written once
+            # per discovery and a conflict is known before it is written.
+            by_key = {}
+            for obs in observations:
+                key = binding_key(user, obs["harness"], obs["stateRoot"]["path"], obs["nativeId"])
+                by_key.setdefault(key, []).append(obs)
             with cat.write():
-                for obs in observations:
-                    # A cold binding only names its session's current thread
-                    # when that session is the one the catalog last saw it
-                    # in: a deleted session's name reused by a new one
-                    # carries a new boxSessionId and so never inherits the
-                    # old binding.
-                    if obs.get("residency") == "cold":
-                        key = binding_key(user, obs["harness"], obs["stateRoot"]["path"], obs["nativeId"])
+                for key, group in by_key.items():
+                    loaded = [o for o in group if o["residency"] == "loaded"]
+                    if not loaded:
+                        # Without a verified live runtime (cold, or tmux
+                        # could not be asked), a session's recorded thread
+                        # only names a binding the catalog already holds for
+                        # the SAME managed session identity: a deleted
+                        # session's name reused by a new one carries a new
+                        # boxSessionId and so never inherits it.
                         old = cat.by_key(key)
-                        want = obs.get("requireSessionId")
+                        want = group[0].get("requireSessionId")
                         if old is None or not want or old["session_id"] != want:
                             continue
-                    entry = bind(cat, user, obs, registry, observed_at)
-                    grouped.setdefault(entry["id"], (entry, []))[1].append(obs)
-            for cid, (entry, group) in grouped.items():
+                    conflict = len({o["activation"] for o in loaded}) > 1
+                    entry = bind(cat, user, (loaded or group)[0], registry, observed_at, conflict)
+                    grouped[entry["id"]] = (entry, group, conflict)
+            for cid, (entry, group, conflict) in grouped.items():
                 loaded = [o for o in group if o["residency"] == "loaded"]
-                conflict = len({o["activation"] for o in loaded}) > 1
                 items.append(item_from(entry, (loaded or group)[0], registry, observed_at, conflict))
             items.sort(key=lambda i: (i["managedSession"]["name"] or "~", i["harness"], i["id"]))
             if then is not None:
@@ -982,7 +1052,8 @@ def discover(then=None):
         cat.close()
     for item in items:
         if item["binding"]["conflict"]:
-            item["conflictingRuntimes"] = [o["runtime"] for o in grouped[item["id"]][1]]
+            item["conflictingRuntimes"] = [o["runtime"] for o in grouped[item["id"]][1]
+                                           if o["residency"] == "loaded"]
     containers = []
     names = set(registry) | (tmux.sessions if tmux.ok else set())
     for name in sorted(names):
@@ -1012,39 +1083,50 @@ def discover(then=None):
 #
 # A list cursor is opaque: base64 of {"v": 2, "p": "l", "o": offset} while
 # paging the live items (a bounded set), or {"v": 2, "p": "h", "k": [ts, id]}
-# for the historical keyset (k null = from the newest). A row that turns
-# live or historical between two pages can move between the two phases.
+# for the historical keyset (k null = from the newest). Both carry "s", a
+# digest of the ordered live set the page was cut from: if that set changed,
+# an offset would skip or repeat items and a row could cross between the
+# phases unseen, so the cursor is refused as cursor_stale and the caller
+# lists again from the start.
 
 CURSOR_VERSION = 2
 
 
+def live_digest(items):
+    return hashlib.sha256("\n".join(i["id"] for i in items).encode()).hexdigest()[:16]
+
+
 def parse_cursor(cursor):
+    """(phase, position, live digest); a first page has no digest."""
     if cursor in (None, ""):
-        return "l", 0
+        return "l", 0, None
     try:
         data = json.loads(base64.urlsafe_b64decode(cursor.encode() + b"=" * (-len(cursor) % 4)))
         if not isinstance(data, dict) or data.get("v") != CURSOR_VERSION:
+            raise ValueError
+        snap = data["s"]
+        if not isinstance(snap, str):
             raise ValueError
         if data.get("p") == "l":
             offset = data["o"]
             if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
                 raise ValueError
-            return "l", offset
+            return "l", offset, snap
         if data.get("p") == "h":
             key = data["k"]
             if key is None:
-                return "h", None
+                return "h", None, snap
             if (not isinstance(key, list) or len(key) != 2
                     or not all(isinstance(k, str) for k in key)):
                 raise ValueError
-            return "h", (key[0], key[1])
+            return "h", (key[0], key[1]), snap
         raise ValueError
     except (ValueError, KeyError, TypeError):
         raise Failure("invalid_input", "invalid cursor", exit_code=2)
 
 
-def make_cursor(phase, pos):
-    data = {"v": CURSOR_VERSION, "p": phase}
+def make_cursor(phase, pos, snap):
+    data = {"v": CURSOR_VERSION, "p": phase, "s": snap}
     if phase == "l":
         data["o"] = pos
     else:
@@ -1061,11 +1143,15 @@ def op_list(harness=None, session=None, residency=None, historical=False, limit=
         limit = LIST_DEFAULT_LIMIT
     if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1 or limit > LIST_MAX_LIMIT:
         raise Failure("invalid_input", "limit must be 1..%d" % LIST_MAX_LIMIT, exit_code=2)
-    phase, pos = parse_cursor(cursor)
+    phase, pos, snap = parse_cursor(cursor)
     want_live = residency != "historical"
     want_hist = historical or residency == "historical"
 
     def page(cat, items, observed_at, registry):
+        digest = live_digest(items)
+        if snap is not None and snap != digest:
+            raise Failure("cursor_stale", "the live conversations changed since this cursor was "
+                          "issued; list again without a cursor", retryable=True, exit_code=2)
         live = items
         if harness:
             live = [i for i in live if i["harness"] == harness]
@@ -1078,7 +1164,7 @@ def op_list(harness=None, session=None, residency=None, historical=False, limit=
         if want_live and phase == "l":
             out = live[pos:pos + limit]
             if pos + limit < len(live):
-                nxt = make_cursor("l", pos + limit)
+                nxt = make_cursor("l", pos + limit, digest)
         if want_hist and nxt is None:
             need = limit - len(out)
             after = pos if phase == "h" else None
@@ -1087,7 +1173,8 @@ def op_list(harness=None, session=None, residency=None, historical=False, limit=
             rows = rows[:need]
             out += [item_from(entry_from(r), None, registry, observed_at, False) for r in rows]
             if more:
-                nxt = make_cursor("h", (rows[-1]["last_observed_at"], rows[-1]["id"]) if rows else after)
+                nxt = make_cursor("h", (rows[-1]["last_observed_at"], rows[-1]["id"]) if rows else after,
+                                  digest)
         return out, nxt, (None if want_hist else len(live))
 
     _, cov, containers, observed_at, (out, nxt, total) = discover(page)
@@ -1130,16 +1217,22 @@ def resolve_self(mode):
     """Exact caller from native evidence; never a guess."""
     items, cov, _, observed_at, _ = discover()
     evidence = []
+    # Every verified Claude runtime, conflicting ones included, keyed by
+    # (pid, start time): a PID reused since discovery verified it never
+    # matches, and the nearest runtime is found even when its binding is
+    # conflicted and another runtime is the one displayed.
     by_pid = {}
     for item in items:
-        rt = item.get("runtime") or {}
-        if item["harness"] == "claude" and rt.get("pid") and item["residency"] == "loaded":
-            by_pid[rt["pid"]] = item
+        if item["harness"] != "claude" or item["residency"] != "loaded":
+            continue
+        for rt in [item.get("runtime") or {}] + item.get("conflictingRuntimes", []):
+            if rt.get("pid") and rt.get("procStart") is not None:
+                by_pid[(rt["pid"], str(rt["procStart"]))] = item
     chain = self_ancestry()
     nearest = None
-    for pid, _start in chain:
-        if pid in by_pid:
-            nearest = ("claude", pid)
+    for pid, start in chain:
+        if (pid, start) in by_pid:
+            nearest = ("claude", pid, start)
             break
         argv = proc_cmdline(pid)
         if argv and os.path.basename(argv[0]).startswith("codex"):
@@ -1161,19 +1254,23 @@ def resolve_self(mode):
     env_pid = os.environ.get("CLAUDE_PID")
     env_sid = os.environ.get("CLAUDE_CODE_SESSION_ID")
     if nearest and nearest[0] == "claude":
-        item = by_pid[nearest[1]]
+        item = by_pid[(nearest[1], nearest[2])]
         evidence.append("process ancestor %d has a live Claude session record "
                         "with a matching start time" % nearest[1])
+        if item["binding"]["conflict"]:
+            return unresolved("process ancestor %d belongs to a conversation that two live "
+                              "runtimes claim" % nearest[1])
         if env_pid:
             if env_pid != str(nearest[1]):
                 return unresolved("CLAUDE_PID=%s is not the nearest live Claude ancestor (%d)"
                                   % (clean_text(env_pid, 20), nearest[1]))
             evidence.append("CLAUDE_PID matches that ancestor")
         if env_sid and env_sid != item["native"]["id"]:
-            if mode == "mcp":
+            if mode == "mcp" and (item.get("runtime") or {}).get("kind") == "claude-daemon-child":
                 # PR #1109: an MCP server in a daemon child sees a different
-                # session ID than Bash does. The ancestor's record is the
-                # verified source; the env value is only noted.
+                # session ID than Bash does. Only there is the ancestor's
+                # record the verified source and the env value only noted;
+                # any other contradiction stays unresolved.
                 evidence.append("CLAUDE_CODE_SESSION_ID in this MCP process differs from the "
                                 "record; the verified record wins")
             else:

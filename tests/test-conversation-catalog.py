@@ -136,10 +136,22 @@ class FakeCodexDaemon:
                 self.methods.append(method)
                 if "id" not in msg:
                     continue
+                params = msg.get("params") or {}
                 if self.mode == "hang" and method != "initialize":
                     time.sleep(30)
                     return
-                params = msg.get("params") or {}
+                if self.mode == "ping" and method != "initialize":
+                    # pings forever, never an answer
+                    for _ in range(100):
+                        conn.sendall(b"\x89\x00")
+                        time.sleep(0.3)
+                    return
+                if self.mode == "page-hang" and method == "thread/loaded/list" and params.get("cursor"):
+                    time.sleep(30)
+                    return
+                if self.mode == "read-hang" and method == "thread/read":
+                    time.sleep(30)
+                    return
                 if method == "initialize":
                     result = {"userAgent": "fake"}
                 elif method == "thread/loaded/list":
@@ -236,8 +248,9 @@ class Box:
         panes = self.tmp / "panes.txt"
         panes.write_text("".join("%s\t%s\n" % kv for kv in self.panes.items()))
         script = self.bin / "tmux"
-        script.write_text("#!/bin/sh\nif [ -e %s ]; then echo 'no server running on /tmp/x' >&2; exit 1; fi\n"
-                          "cat %s\n" % (self.tmp / "tmux-down", panes))
+        script.write_text("#!/bin/sh\necho \"$TMUX_TMPDIR\" > %s\n"
+                          "if [ -e %s ]; then echo 'no server running on /tmp/x' >&2; exit 1; fi\n"
+                          "cat %s\n" % (self.tmp / "tmux-tmpdir", self.tmp / "tmux-down", panes))
         script.chmod(0o755)
 
     def pane(self, pane, name):
@@ -316,6 +329,8 @@ class CatalogTests(unittest.TestCase):
 
     def start_codex(self, threads, page_size=2, mode="ok"):
         path = self.box.tmp / "codex.sock"
+        if path.exists():
+            path.unlink()
         self.daemon = FakeCodexDaemon(str(path), threads, page_size, mode)
         self.box.codex_socket = path
         self.box.write_codex()
@@ -501,6 +516,13 @@ class CatalogTests(unittest.TestCase):
         b.session("work", agent="codex", remoteControl=False, boxSessionId="box-new", stopped=True)
         reused = self.by_native(b.json("list"))
         self.assertNotIn(TUI_THREAD, reused)
+        # tmux cannot be asked: the reused name's stale pointer is
+        # unverified, and must not rebind the old thread either
+        (b.bin / "tmux").write_text("#!/bin/sh\nexit 3\n")
+        unknown = b.json("list")
+        self.assertFalse(unknown["complete"])
+        self.assertNotIn(TUI_THREAD, self.by_native(unknown))
+        b.write_tmux()
         hist = self.by_native(b.json("list", "--historical"))
         self.assertEqual(hist[TUI_THREAD]["residency"], "historical")
         self.assertEqual(hist[TUI_THREAD]["id"], old_id)
@@ -577,6 +599,102 @@ class CatalogTests(unittest.TestCase):
         finally:
             db.execute("ROLLBACK")
             db.close()
+
+    # -- review regressions ----------------------------------------------
+    def test_conflict_does_not_flip_the_binding(self):
+        self.claude_daemon_box()
+        first = self.by_native(self.box.json("list"))[U1]
+        # a second live runtime in ANOTHER container claims U1
+        self.box.process(110, 10, 1100, ["claude"])
+        self.box.claude_record(110, 1100, U1, "rc:@2.%2", "second writer")
+        a = self.by_native(self.box.json("list"))[U1]
+        b = self.by_native(self.box.json("list"))[U1]
+        self.assertTrue(a["binding"]["conflict"])
+        self.assertEqual(a["binding"]["revision"], first["binding"]["revision"])
+        self.assertEqual(b["binding"]["revision"], first["binding"]["revision"])
+        # whoami under the conflicted runtime that is NOT displayed is
+        # unresolved, never an outer conversation
+        self.box.process(600, 110, 6000, ["bash"])
+        self.box.set_self(ppid=600)
+        me = self.box.json("whoami", rc=1)
+        self.assertEqual(me["status"], "identity_unresolved")
+        self.box.set_self(ppid=1)
+
+    def test_stale_cursor_is_refused(self):
+        self.claude_daemon_box()
+        page1 = self.box.json("list", "--limit", "2")
+        self.box.kill(100)
+        err = self.box.json("list", "--limit", "2", "--cursor", page1["nextCursor"], rc=2)
+        self.assertEqual(err["error"]["code"], "cursor_stale")
+        self.assertTrue(err["error"]["retryable"])
+
+    def test_mcp_session_id_exception_is_daemon_children_only(self):
+        self.claude_daemon_box()
+        self.box.process(500, 100, 5000, ["python3"])
+        self.box.set_self(ppid=500)
+        res = self.mcp([("get_current_conversation", {})],
+                       env={"CLAUDE_CODE_SESSION_ID": U2})[0]
+        self.assertTrue(res["isError"])
+        self.assertEqual(res["structuredContent"]["status"], "identity_unresolved")
+        # in a daemon child the record still wins (PR #1109)
+        self.box.process(501, 202, 5001, ["python3"])
+        self.box.set_self(ppid=501)
+        res = self.mcp([("get_current_conversation", {})],
+                       env={"CLAUDE_CODE_SESSION_ID": U2})[0]
+        self.assertFalse(res["isError"])
+
+    def test_tmux_socket_is_the_units_not_the_callers(self):
+        self.claude_daemon_box()
+        self.box.json("list", env={"TMUX_TMPDIR": "/somewhere/else"})
+        got = (self.box.tmp / "tmux-tmpdir").read_text().strip()
+        self.assertTrue(got.startswith("/run/agent-box-"), got)
+
+    def test_codex_tui_root_is_the_sessions(self):
+        b = self.box
+        profiled = b.tmp / "profile-codex"
+        profiled.mkdir()
+        (b.home / ".config" / "agent-box" / "profiles").mkdir()
+        (b.home / ".config" / "agent-box" / "profiles" / "p.env").write_text(
+            "CODEX_HOME=%s\n" % profiled)
+        b.session("work", agent="codex", remoteControl=False, boxSessionId="box-w", profile="p")
+        b.state("work", launchSessionId=U1)
+        b.live_id(U1, TUI_THREAD)
+        b.pane("%4", "work")
+        one = self.by_native(b.json("list"))[TUI_THREAD]
+        two = self.by_native(b.json("list", env={"CODEX_HOME": str(b.tmp / "elsewhere")}))[TUI_THREAD]
+        self.assertEqual(one["native"]["stateRoot"]["path"], os.path.realpath(profiled))
+        self.assertEqual(one["id"], two["id"])
+
+    def test_codex_probe_failure_is_partial(self):
+        self.claude_daemon_box()
+        (self.box.bin / "codex").write_text("#!/bin/sh\necho boom >&2\nexit 1\n")
+        result = self.box.json("list")
+        codex = [c for c in result["coverage"] if c["source"] == "codex-daemon"][0]
+        self.assertEqual(codex["status"], "partial")
+        self.assertFalse(result["complete"])
+
+    def test_codex_ids_survive_paging_and_read_timeouts(self):
+        threads = [{"id": t, "name": t[-1], "status": {"type": "idle"}} for t in (T1, T2, T3)]
+        self.start_codex(threads, page_size=2, mode="page-hang")
+        result = self.box.json("list")
+        self.assertFalse(result["complete"])
+        self.assertEqual(set(self.by_native(result)), {T1, T2})
+        self.daemon.close()
+        self.start_codex(threads, page_size=2, mode="read-hang")
+        result = self.box.json("list")
+        self.assertFalse(result["complete"])
+        items = self.by_native(result)
+        self.assertEqual(set(items), {T1, T2, T3})
+        self.assertIsNone(items[T1]["title"])
+
+    def test_codex_ping_only_daemon_hits_the_deadline(self):
+        self.claude_daemon_box()
+        self.start_codex([{"id": T1, "name": "x", "status": {"type": "idle"}}], mode="ping")
+        started = time.monotonic()
+        result = self.box.json("list")
+        self.assertLess(time.monotonic() - started, 15)
+        self.assertFalse(result["complete"])
+        self.assertEqual(len(result["items"]), 3)
 
     # -- transcripts and resume -------------------------------------------
     def test_transcripts_and_resume_metadata(self):
