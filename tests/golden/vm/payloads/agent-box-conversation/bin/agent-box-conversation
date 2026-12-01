@@ -404,21 +404,52 @@ class ProcTree:
             queue.extend(sorted(self.children.get(pid, [])))
 
 
+CODEX_BASENAMES = ("codex", ".codex-wrapped")
+
+
+def codex_process_root(pid):
+    """(starttime, CODEX_HOME root) one codex process really uses, or None
+    when it cannot be verified. A relative CODEX_HOME is resolved against
+    the PROCESS's working directory, never the caller's; the start time is
+    read again after the environment, so a PID reused between the two reads
+    is never paired with another process's root."""
+    st = proc_stat(pid)
+    env = proc_environ(pid)
+    if st is None or env is None:
+        return None
+    root = env.get("CODEX_HOME") or os.path.join(env.get("HOME") or home_dir(), ".codex")
+    if not os.path.isabs(root):
+        try:
+            cwd = os.readlink(os.path.join(proc_root(), str(pid), "cwd"))
+        except OSError:
+            return None
+        if not os.path.isabs(cwd):
+            return None
+        root = os.path.join(cwd, root)
+    again = proc_stat(pid)
+    if again is None or again[1] != st[1]:
+        return None
+    return st[1], os.path.realpath(root)
+
+
 def codex_tui_process(tree, pane_pids):
-    """(pid, starttime, CODEX_HOME root) of the codex process under a
-    session's pane, or None: the root its launch really used."""
+    """(pid, starttime, CODEX_HOME root) of the codex TUI under a session's
+    panes, or None. Every codex process there is checked: if any cannot be
+    verified, or two disagree on the root (a `codex exec` in a second pane,
+    say), the registered TUI's root is not known and None is returned
+    rather than another process's root."""
+    found = []
     for pid in tree.descendants(pane_pids):
         argv = proc_cmdline(pid)
-        base = os.path.basename(argv[0]) if argv else ""
-        if base not in ("codex", ".codex-wrapped"):
+        if not argv or os.path.basename(argv[0]) not in CODEX_BASENAMES:
             continue
-        st = proc_stat(pid)
-        env = proc_environ(pid)
-        if st is None or env is None:
+        got = codex_process_root(pid)
+        if got is None:
             return None
-        root = env.get("CODEX_HOME") or os.path.join(env.get("HOME") or home_dir(), ".codex")
-        return pid, st[1], os.path.realpath(root)
-    return None
+        found.append((pid, got[0], got[1]))
+    if not found or len({f[2] for f in found}) != 1:
+        return None
+    return found[0]
 
 
 def self_ancestry():
@@ -742,8 +773,11 @@ def scan_codex_tui(cov, tmux, registry):
         # this managed session, or binds nothing.
         proc = codex_tui_process(tree, tmux.pane_pids.get(name, [])) if live else None
         if live and proc is None:
-            cov.error("codex-tui", "live Codex session %s: no codex process under its pane to "
-                      "verify its CODEX_HOME from" % name)
+            # Not proven loaded: a cached root may still name the binding,
+            # but nothing here verified a running runtime.
+            residency = "unknown"
+            cov.error("codex-tui", "live Codex session %s: its codex process and CODEX_HOME "
+                      "could not be verified under its panes" % name)
         out.append({
             "harness": "codex",
             "stateRoot": {"kind": "codex-home", "path": proc[2] if proc else None},
@@ -825,8 +859,14 @@ def scan_codex_daemon(cov, tmux, registry):
         return out
     info = codexctl_daemon_info(proc.stdout) if proc.returncode == 0 else None
     if info is None:
-        # A failed or unrecognised probe establishes nothing, least of all
-        # that no daemon runs.
+        # codex 0.165.0 fails this probe outright when its control socket
+        # does not exist. Absence is established only by a read-only look at
+        # that path, and only when no Codex daemon session is registered;
+        # otherwise a failed probe establishes nothing.
+        expected = os.path.join(root, "app-server-control", "app-server-control.sock")
+        if proc.returncode != 0 and not daemons and not os.path.lexists(expected):
+            cov.note("codex-daemon", "no Codex app-server control socket at %s" % expected)
+            return out
         cov.error("codex-daemon", "codex app-server daemon version %s"
                   % ("exited %d" % proc.returncode if proc.returncode else "gave no status"))
         return out
@@ -981,12 +1021,16 @@ CATALOG_SCHEMA = (
     " last_cwd TEXT,"
     " last_runtime_kind TEXT,"
     " last_transcript TEXT)",
-    "CREATE INDEX conversations_observed ON conversations (last_observed_at, id)",
-    # So a filtered historical page seeks instead of scanning every row.
-    "CREATE INDEX conversations_harness ON conversations (harness, last_observed_at, id)",
-    "CREATE INDEX conversations_session ON conversations (session_name, last_observed_at, id)",
-    # A Codex TUI thread keeps the root it was first bound under.
-    "CREATE INDEX conversations_native ON conversations (native_id)",
+)
+CATALOG_INDEXES = (
+    ("conversations_observed", "(last_observed_at, id)"),
+    # So a filtered historical page seeks instead of scanning every row,
+    # whichever of the two filters (or both) is given.
+    ("conversations_harness", "(harness, last_observed_at, id)"),
+    ("conversations_session", "(session_name, last_observed_at, id)"),
+    ("conversations_harness_session", "(harness, session_name, last_observed_at, id)"),
+    # A stopped session's thread is found under the root last verified.
+    ("conversations_native", "(native_id)"),
 )
 MINT_ATTEMPTS = 8
 
@@ -1071,6 +1115,14 @@ class Catalog:
                     for stmt in CATALOG_SCHEMA:
                         self.db.execute(stmt)
                     self.db.execute("PRAGMA user_version = %d" % CATALOG_VERSION)
+        # An index added since a catalog was created is added to it once.
+        have = {r[0] for r in self.db.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'conversations'")}
+        missing = [(n, c) for n, c in CATALOG_INDEXES if n not in have]
+        if missing:
+            with self.write():
+                for name, cols in missing:
+                    self.db.execute("CREATE INDEX IF NOT EXISTS %s ON conversations %s" % (name, cols))
         # Only an accepted catalog has its journal mode changed.
         self.db.execute("PRAGMA journal_mode = WAL")
 
@@ -1096,13 +1148,30 @@ class Catalog:
         return self.db.execute("SELECT * FROM conversations WHERE id = ?", (cid,)).fetchone()
 
     def bound_root(self, user, harness, native_id, session_id, kind):
-        """The state root this managed session's thread was first bound
+        """The state root this managed session's thread was last verified
         under, or None."""
         row = self.db.execute(
             "SELECT state_root FROM conversations WHERE native_id = ? AND harness = ? AND user = ?"
-            " AND session_id = ? AND state_root_kind = ? ORDER BY created_at LIMIT 1",
+            " AND session_id = ? AND state_root_kind = ?"
+            " ORDER BY last_observed_at DESC, id DESC LIMIT 1",
             (native_id, harness, user, session_id, kind)).fetchone()
         return row["state_root"] if row else None
+
+    def observed_since(self, boundary, exclude, harness, session):
+        """Whether a row not in `exclude` was observed at or after
+        `boundary` (within the filters)."""
+        sql = "SELECT 1 FROM conversations WHERE last_observed_at >= ?"
+        args = [boundary]
+        if harness:
+            sql += " AND harness = ?"
+            args.append(harness)
+        if session:
+            sql += " AND session_name = ?"
+            args.append(session)
+        if exclude:
+            sql += " AND id NOT IN (%s)" % ",".join("?" * len(exclude))
+            args.extend(sorted(exclude))
+        return self.db.execute(sql + " LIMIT 1", args).fetchone() is not None
 
     def historical(self, exclude, harness, session, after, limit):
         """One keyset page of rows not in `exclude`, newest observation
@@ -1407,36 +1476,37 @@ def live_digest(items):
 
 
 def parse_cursor(cursor):
-    """(phase, position, live digest); a first page has no digest."""
+    """(phase, position, live digest, boundary); a first page has neither
+    digest nor boundary."""
     if cursor in (None, ""):
-        return "l", 0, None
+        return "l", 0, None, None
     try:
         data = json.loads(base64.urlsafe_b64decode(cursor.encode() + b"=" * (-len(cursor) % 4)))
         if not isinstance(data, dict) or data.get("v") != CURSOR_VERSION:
             raise ValueError
-        snap = data["s"]
-        if not isinstance(snap, str):
+        snap, boundary = data["s"], data["b"]
+        if not isinstance(snap, str) or not isinstance(boundary, str):
             raise ValueError
         if data.get("p") == "l":
             offset = data["o"]
             if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
                 raise ValueError
-            return "l", offset, snap
+            return "l", offset, snap, boundary
         if data.get("p") == "h":
             key = data["k"]
             if key is None:
-                return "h", None, snap
+                return "h", None, snap, boundary
             if (not isinstance(key, list) or len(key) != 2
                     or not all(isinstance(k, str) for k in key)):
                 raise ValueError
-            return "h", (key[0], key[1]), snap
+            return "h", (key[0], key[1]), snap, boundary
         raise ValueError
     except (ValueError, KeyError, TypeError):
         raise Failure("invalid_input", "invalid cursor", exit_code=2)
 
 
-def make_cursor(phase, pos, snap):
-    data = {"v": CURSOR_VERSION, "p": phase, "s": snap}
+def make_cursor(phase, pos, snap, boundary):
+    data = {"v": CURSOR_VERSION, "p": phase, "s": snap, "b": boundary}
     if phase == "l":
         data["o"] = pos
     else:
@@ -1453,7 +1523,7 @@ def op_list(harness=None, session=None, residency=None, historical=False, limit=
         limit = LIST_DEFAULT_LIMIT
     if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1 or limit > LIST_MAX_LIMIT:
         raise Failure("invalid_input", "limit must be 1..%d" % LIST_MAX_LIMIT, exit_code=2)
-    phase, pos, snap = parse_cursor(cursor)
+    phase, pos, snap, boundary = parse_cursor(cursor)
     # A selected residency is the only one returned: `--residency loaded
     # --historical` lists loaded conversations, and nothing historical.
     want_live = residency != "historical"
@@ -1472,6 +1542,17 @@ def op_list(harness=None, session=None, residency=None, historical=False, limit=
         if snap is not None and snap != digest:
             raise Failure("cursor_stale", "the live conversations changed since this cursor was "
                           "issued; list again without a cursor", retryable=True, exit_code=2)
+        live_ids = {i["id"] for i in items}
+        # The historical order is stable only while no row turns live and
+        # historical again: such a row gets a newer observation time and
+        # would jump ahead of the keyset unseen. Every row observed since
+        # the first page (the boundary) that is not live now is exactly
+        # that, so the cursor is refused. An index range on the newest
+        # rows answers it.
+        if snap is not None and want_hist and cat.observed_since(boundary, live_ids, harness, session):
+            raise Failure("cursor_stale", "the historical conversations changed since this cursor "
+                          "was issued; list again without a cursor", retryable=True, exit_code=2)
+        mark = boundary or observed_at
         if residency:
             live = [i for i in live if i["residency"] == residency]
         out = []
@@ -1479,17 +1560,17 @@ def op_list(harness=None, session=None, residency=None, historical=False, limit=
         if want_live and phase == "l":
             out = live[pos:pos + limit]
             if pos + limit < len(live):
-                nxt = make_cursor("l", pos + limit, digest)
+                nxt = make_cursor("l", pos + limit, digest, mark)
         if want_hist and nxt is None:
             need = limit - len(out)
             after = pos if phase == "h" else None
-            rows = cat.historical({i["id"] for i in items}, harness, session, after, need + 1)
+            rows = cat.historical(live_ids, harness, session, after, need + 1)
             more = len(rows) > need
             rows = rows[:need]
             out += [item_from(entry_from(r), None, registry, observed_at, False) for r in rows]
             if more:
                 nxt = make_cursor("h", (rows[-1]["last_observed_at"], rows[-1]["id"]) if rows else after,
-                                  digest)
+                                  digest, mark)
         return out, nxt, (None if want_hist else len(live))
 
     _, cov, containers, observed_at, (out, nxt, total) = discover(page)
@@ -1550,7 +1631,7 @@ def resolve_self(mode):
             nearest = ("claude", pid, start)
             break
         argv = proc_cmdline(pid)
-        if argv and os.path.basename(argv[0]).startswith("codex"):
+        if argv and os.path.basename(argv[0]) in CODEX_BASENAMES:
             nearest = ("codex", pid)
             break
 

@@ -712,13 +712,113 @@ class CatalogTests(unittest.TestCase):
         result = b.json("list")
         self.assertNotIn(TUI_THREAD, self.by_native(result))
         self.assertFalse(result["complete"])
+        # bound once with a verified process; the process then goes while
+        # the pane stays: the cached root names it, but not as loaded
+        b.codex_tui("%4", "work", 400)
+        self.assertEqual(self.by_native(b.json("list"))[TUI_THREAD]["residency"], "loaded")
+        b.kill(401)
+        gone = self.by_native(b.json("list"))[TUI_THREAD]
+        self.assertEqual(gone["residency"], "unknown")
+        self.assertIsNone(gone["activation"])
+
+    def test_codex_tui_root_needs_one_agreeing_process(self):
+        b = self.box
+        b.session("work", agent="codex", remoteControl=False, boxSessionId="box-w")
+        b.state("work", launchSessionId=U1)
+        b.live_id(U1, TUI_THREAD)
+        b.codex_tui("%4", "work", 400)
+        # a `codex exec` in a second pane of the same session, another root
+        b.process(500, 1, 5000, ["bash"])
+        b.process(501, 500, 5001, [".codex-wrapped", "exec"],
+                  env={"HOME": str(b.home), "CODEX_HOME": str(b.tmp / "other")})
+        b.pane("%5", "work", 500)
+        result = b.json("list")
+        self.assertNotIn(TUI_THREAD, self.by_native(result))
+        self.assertFalse(result["complete"])
+
+    def test_relative_codex_home_resolves_against_the_process_cwd(self):
+        b = self.box
+        work = b.tmp / "sessiondir"
+        (work / ".codex-work").mkdir(parents=True)
+        b.session("work", agent="codex", remoteControl=False, boxSessionId="box-w")
+        b.state("work", launchSessionId=U1)
+        b.live_id(U1, TUI_THREAD)
+        b.codex_tui("%4", "work", 400, codex_home=".codex-work")
+        os.symlink(str(work), str(b.proc / "401" / "cwd"))
+        item = self.by_native(b.json("list"))[TUI_THREAD]
+        self.assertEqual(item["native"]["stateRoot"]["path"], os.path.realpath(work / ".codex-work"))
+        # no readable cwd: unverified, not the caller's directory
+        (b.proc / "401" / "cwd").unlink()
+        result = b.json("list")
+        self.assertEqual(self.by_native(result)[TUI_THREAD]["residency"], "unknown")
+        self.assertFalse(result["complete"])
+
+    def test_historical_order_change_makes_the_cursor_stale(self):
+        self.claude_daemon_box()
+        self.box.json("list")
+        self.seed_historical(5)
+        page1 = self.box.json("list", "--residency", "historical", "--limit", "1")
+        self.assertTrue(page1["nextCursor"])
+        # an older historical row is observed (loaded) and unloads again
+        db = sqlite3.connect(str(self.box.catalog_path()))
+        older = db.execute("SELECT id FROM conversations WHERE session_name LIKE 'old-%'"
+                           " ORDER BY last_observed_at LIMIT 1").fetchone()[0]
+        db.execute("UPDATE conversations SET last_observed_at = '2099-01-01T00:00:00Z' WHERE id = ?", (older,))
+        db.commit()
+        db.close()
+        err = self.box.json("list", "--residency", "historical", "--limit", "1",
+                            "--cursor", page1["nextCursor"], rc=2)
+        self.assertEqual(err["error"]["code"], "cursor_stale")
+
+    def test_whoami_accepts_the_wrapped_codex_name(self):
+        self.start_codex([{"id": T2, "name": "u", "status": {"type": "idle"}}])
+        self.box.session("codex", agent="codex", remoteControl=True, boxSessionId="box-codex")
+        self.box.pane("%9", "codex")
+        self.box.process(700, 1, 7000, ["/nix/store/x/bin/.codex-wrapped"])
+        self.box.process(701, 700, 7001, ["bash"])
+        self.box.set_self(ppid=701)
+        me = self.box.json("whoami", env={"CODEX_THREAD_ID": T2})
+        self.assertEqual(me["status"], "resolved")
+
+    def test_missing_index_is_added_and_both_filters_seek(self):
+        self.claude_daemon_box()
+        self.box.json("list")
+        db = sqlite3.connect(str(self.box.catalog_path()))
+        db.execute("DROP INDEX conversations_harness_session")
+        db.commit()
+        db.close()
+        self.box.json("list")
+        db = sqlite3.connect(str(self.box.catalog_path()))
+        try:
+            names = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type = 'index'")}
+            self.assertIn("conversations_harness_session", names)
+            plan = " ".join(r[3] for r in db.execute(
+                "EXPLAIN QUERY PLAN SELECT * FROM conversations WHERE harness = ? AND session_name = ?"
+                " AND id NOT IN (?) ORDER BY last_observed_at DESC, id DESC LIMIT 5", ("claude", "s", "x")))
+        finally:
+            db.close()
+        self.assertIn("conversations_harness_session", plan)
 
     def test_codex_probe_failure_is_partial(self):
         self.claude_daemon_box()
         (self.box.bin / "codex").write_text("#!/bin/sh\necho boom >&2\nexit 1\n")
+        # no control socket and no daemon session: codex 0.165.0 fails the
+        # probe exactly like this when nothing runs, so it is a note
+        result = self.box.json("list")
+        codex = [c for c in result["coverage"] if c["source"] == "codex-daemon"][0]
+        self.assertEqual(codex["status"], "complete")
+        # a socket that exists: the failure establishes nothing
+        sock = self.box.home / ".codex" / "app-server-control" / "app-server-control.sock"
+        sock.parent.mkdir(parents=True)
+        sock.write_text("")
         result = self.box.json("list")
         codex = [c for c in result["coverage"] if c["source"] == "codex-daemon"][0]
         self.assertEqual(codex["status"], "partial")
+        self.assertFalse(result["complete"])
+        # a registered daemon session: likewise
+        sock.unlink()
+        self.box.session("codex", agent="codex", remoteControl=True, boxSessionId="box-codex")
+        result = self.box.json("list")
         self.assertFalse(result["complete"])
 
     def test_codex_ids_survive_paging_and_read_timeouts(self):
@@ -812,6 +912,15 @@ class CatalogTests(unittest.TestCase):
         finally:
             db.close()
         self.assertEqual(row, (None, None))
+        # both runtimes stop and the TUI session names the thread: no
+        # session was ever verified, so it is not reported as cold
+        self.box.state("tui", nativeSessionId="66666666-6666-4666-8666-666666666666")
+        for pid in (110, 111, 100):
+            self.box.kill(pid)
+            (self.box.home / ".claude" / "sessions" / ("%d.json" % pid)).unlink()
+        self.box.unpane("%1")
+        listed = self.by_native(self.box.json("list"))
+        self.assertNotIn("66666666-6666-4666-8666-666666666666", listed)
 
     def test_cold_binding_accepts_any_matching_session(self):
         b = self.box
