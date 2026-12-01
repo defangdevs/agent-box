@@ -23,6 +23,13 @@ context:
       --note "PR 42: waiting on CI + review" \
       --claim 42 --claim branch:fix/42-thing --events actionable
 
+The CLI refuses a claim if it cannot verify a live peer for this conversation.
+That check is a snapshot, not a guarantee of later delivery: the receiver,
+peer, model-based Claude relay or target may fail after registration. A saved
+subscription is not proof that an event was processed. Check the command's
+exit status; if piping its output, enable pipefail so a failing subscribe
+cannot be hidden by a successful final command.
+
 `--claim` names the object: `42` for an issue or PR by number, `branch:NAME`
 for everything CI reports against a branch, `sha:<40 characters>` for
 everything it reports against ONE commit. Repeat it, and the clauses OR

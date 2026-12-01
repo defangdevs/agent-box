@@ -423,15 +423,116 @@ class Watches(unittest.TestCase):
         self.assertFalse((self.state / ('filter.%s-rc.json' % user)).exists())
         p = run('old', *args)
         self.assertEqual(p.returncode, 2, p.stderr)
-        # A daemon the supervisor started with inbox delivery
-        # (local-channels#149) can take session events.
+        # Send mode alone is not proof of a live, correctly addressed peer.
         p = run('rc', *args, delivery='send')
-        self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn('cannot verify', p.stderr)
         p = run('tui', *args)
-        self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn('live session peer', p.stderr)
         p = run('rc', 'subscribe', 'owner/repo', '--deliver-to', 'subagent',
                 '--note', 'n', '--when', '{"path":"action","in":["opened"]}')
         self.assertEqual(p.returncode, 0, p.stderr + p.stdout)
+
+    def test_codex_claim_refuses_before_writing_when_peer_cannot_start(self):
+        env = dict(self.env, LOCAL_WEBHOOK_SESSION='test-codex',
+                   CODEX_THREAD_ID='11111111-2222-3333-4444-555555555555',
+                   LOCAL_WEBHOOK_CODEX_BIN='/nonexistent/codex')
+        p = subprocess.run(['bash', str(REPO / 'modules/src/webhook-cli.sh'),
+                            'subscribe', 'owner/repo', '--claim', '7',
+                            '--events', 'actionable'], env=env,
+                           capture_output=True, text=True, timeout=15)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn('codex peer unavailable', p.stderr)
+        self.assertFalse((self.state / 'filter.test-codex.json').exists())
+
+    def test_codex_claim_does_not_report_success_if_peer_fails_after_preflight(self):
+        instances = self.state / 'instances'
+        instances.mkdir(exist_ok=True)
+        code = ("import os,socket,time; s=socket.socket(socket.AF_UNIX); "
+                "d=os.open(os.environ['LOCAL_WEBHOOK_STATE_DIR']+'/instances',os.O_RDONLY); "
+                "s.bind('/proc/self/fd/%d/test-codex.%d.sock' % (d,os.getpid())); "
+                "s.listen(8); print('ready',flush=True); time.sleep(30)")
+        peer = subprocess.Popen([sys.executable, '-c', code], env=self.env,
+                                stdout=subprocess.PIPE, text=True)
+        self.addCleanup(peer.stdout.close)
+        def stop_peer():
+            if peer.poll() is None:
+                peer.terminate()
+            peer.wait(timeout=5)
+        self.addCleanup(stop_peer)
+        self.assertEqual(peer.stdout.readline().strip(), 'ready')
+        fake = self.root / 'fake-webhook.py'
+        fake.write_text("""import os, sys
+FILTER_KEY = 'test-codex'
+INSTANCE_DIR = os.path.join(os.environ['LOCAL_WEBHOOK_STATE_DIR'], 'instances')
+def codex_thread_from_env(): return os.environ['CODEX_THREAD_ID']
+def ensure_codex_peer(thread): return {'state': 'running', 'pid': int(os.environ['FAKE_PEER_PID'])}
+if __name__ == '__main__':
+    print('subscribed')
+    print('local-webhook: WARNING - subscribed, but codex delivery is NOT wired: failed', file=sys.stderr)
+""")
+        env = dict(self.env, LOCAL_WEBHOOK_SESSION='test-codex',
+                   CODEX_THREAD_ID='11111111-2222-3333-4444-555555555555',
+                   AGENT_BOX_WEBHOOK_SCRIPT=str(fake), FAKE_PEER_PID=str(peer.pid))
+        p = subprocess.run(['bash', str(REPO / 'modules/src/webhook-cli.sh'),
+                            'subscribe', 'owner/repo', '--claim', '7',
+                            '--events', 'actionable'], env=env,
+                           capture_output=True, text=True, timeout=15)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertNotIn('subscribed', p.stdout)
+        self.assertIn('claim was stored but its Codex peer failed', p.stderr)
+    def test_daemon_claim_resolves_peer_id_from_the_calling_child(self):
+        # The SDK child gives Bash and its MCP peer different IDs. Run the
+        # CLI and a socket-owning fake peer under the same real parent process.
+        native = '6b4809ba-2da0-54d1-b97f-1788a4e8af6d'
+        peer_id = '40e5c05c-344c-409d-8262-a1d77a6e4ac2'
+        user = subprocess.run(['id', '-un'], capture_output=True, text=True, check=True).stdout.strip()
+        owner = self.root / 'owner.py'
+        owner.write_text("""import json, os, pathlib, socket, subprocess, sys, tempfile
+state = pathlib.Path(os.environ['LOCAL_WEBHOOK_STATE_DIR'])
+inst = state / 'instances'; inst.mkdir(exist_ok=True)
+config = pathlib.Path(os.environ['HOME']) / '.claude' / 'sessions'; config.mkdir(parents=True)
+with tempfile.TemporaryDirectory(prefix='wh-') as short:
+    target = socket.socket(socket.AF_UNIX); target.bind(short + '/inbox')
+    fields = open('/proc/%d/stat' % os.getpid()).read().rpartition(')')[2].split()
+    (config / ('%d.json' % os.getpid())).write_text(json.dumps({'pid': os.getpid(),
+        'sessionId': os.environ['CLAUDE_CODE_SESSION_ID'], 'procStart': fields[19],
+        'entrypoint': 'sdk-cli', 'messagingSocketPath': short + '/inbox'}))
+    code = "import os,socket,time; s=socket.socket(socket.AF_UNIX); d=os.open(os.environ['LOCAL_WEBHOOK_STATE_DIR']+'/instances',os.O_RDONLY); s.bind('/proc/self/fd/%d/%s.c40e5c05c.%d.sock' % (d,os.environ['LOCAL_WEBHOOK_SESSION'],os.getpid())); s.listen(10); print('ready',flush=True); time.sleep(30)"
+    peer = subprocess.Popen([sys.executable, '-c', code],
+        env=dict(os.environ, CLAUDE_CODE_SESSION_ID=sys.argv[2]), stdout=subprocess.PIPE, text=True)
+    try:
+        assert peer.stdout.readline().strip() == 'ready'
+        cmd = ['bash', sys.argv[1], 'subscribe', 'owner/repo', '--claim', '7', '--events', 'actionable']
+        good = subprocess.run(cmd, env=os.environ, capture_output=True, text=True)
+        peer.terminate(); peer.wait()
+        bad = subprocess.run(cmd, env=os.environ, capture_output=True, text=True)
+        peer.stdout.close()
+        peer = subprocess.Popen([sys.executable, '-c', code],
+            env=dict(os.environ, CLAUDE_CODE_SESSION_ID=sys.argv[2],
+                     LOCAL_WEBHOOK_CLAUDE_TARGET=short + '/wrong'), stdout=subprocess.PIPE, text=True)
+        assert peer.stdout.readline().strip() == 'ready'
+        wrong = subprocess.run(cmd, env=os.environ, capture_output=True, text=True)
+        print(json.dumps({'good': good.returncode, 'bad': bad.returncode,
+                          'wrong': wrong.returncode, 'error': bad.stderr}))
+    finally:
+        if peer.poll() is None: peer.terminate(); peer.wait()
+        peer.stdout.close(); target.close()
+""")
+        env = dict(self.env, LOCAL_WEBHOOK_SESSION=user + '-rc',
+                   LOCAL_WEBHOOK_CLAUDE_DELIVERY='send', CLAUDE_CODE_SESSION_ID=native)
+        env.pop('CODEX_THREAD_ID', None)
+        result = subprocess.run([sys.executable, str(owner),
+                                 str(REPO / 'modules/src/webhook-cli.sh'), peer_id],
+                                env=env, capture_output=True, text=True, timeout=30, check=True)
+        values = json.loads(result.stdout)
+        self.assertEqual(values['good'], 0, values)
+        self.assertNotEqual(values['bad'], 0, values)
+        self.assertNotEqual(values['wrong'], 0, values)
+        self.assertIn('cannot verify', values['error'])
+        self.assertTrue((self.state / ('filter.%s-rc.c40e5c05c.json' % user)).is_file())
+        self.assertFalse((self.state / ('filter.%s-rc.c6b4809ba.json' % user)).exists())
 
 
 if __name__ == '__main__':

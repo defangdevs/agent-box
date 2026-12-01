@@ -62,7 +62,8 @@ CODEX_THREADS = HOME / ".local/state/local-whatsapp/codex-threads.json"
 CLAUDE_CONFIG = Path(os.environ.get("CLAUDE_CONFIG_DIR") or HOME / ".claude")
 CLAUDE_PROJECTS = CLAUDE_CONFIG / "projects"
 CLAUDE_SESSIONS = CLAUDE_CONFIG / "sessions"
-WEBHOOK_INSTANCES = Path(os.environ.get("LOCAL_WEBHOOK_STATE_DIR") or HOME / ".local/state/local-webhook") / "instances"
+WEBHOOK_STATE = Path(os.environ.get("LOCAL_WEBHOOK_STATE_DIR") or HOME / ".local/state/local-webhook")
+WEBHOOK_INSTANCES = WEBHOOK_STATE / "instances"
 CODEX_SESSIONS = Path(os.environ.get("CODEX_HOME") or HOME / ".codex") / "sessions"
 SESSION_BIN = os.environ.get("AGENT_BOX_SESSION_BIN", "agent-box-session")
 WEBHOOK_BIN = os.environ.get("AGENT_BOX_WEBHOOK_BIN", "agent-box-webhook")
@@ -303,6 +304,11 @@ def registry():
     return value if isinstance(value, dict) else {}
 
 
+def claude_target_matches(env, target):
+    override = env.get(b"LOCAL_WEBHOOK_CLAUDE_TARGET", b"").decode().strip()
+    return not override or override == target
+
+
 def claude_daemon_children(name):
     """Live daemon children with an exact transcript and an attached webhook peer.
 
@@ -346,6 +352,7 @@ def claude_daemon_children(name):
                     valid = [ppid == pid, stat.S_ISSOCK(sock.stat().st_mode),
                              env.get(b"LOCAL_WEBHOOK_CLAUDE_DELIVERY") == b"send",
                              env.get(b"LOCAL_WEBHOOK_SESSION", b"").decode() == prefix[:-2],
+                             claude_target_matches(env, target_socket),
                              suffix == key[-8:]]
                     if all(valid):
                         peers.append((key, str(sock), peer_pid, env[b"CLAUDE_CODE_SESSION_ID"].decode()))
@@ -359,8 +366,24 @@ def claude_daemon_children(name):
                                  "peer_native": peer_native, "target_socket": target_socket})
         except (OSError, ValueError, KeyError, TypeError, IndexError):
             continue
-    # An eight-character key collision would send to both peers. Refuse it.
-    return [c for c in children if sum(x["peer_key"] == c["peer_key"] for x in children) == 1]
+
+    # The receiver shares one inbox for every live peer with the key, even
+    # when the other peer has no discoverable transcript or session record.
+    def unique_peer(child):
+        count = 0
+        pattern = re.compile(re.escape(child["peer_key"]) + r"\.([0-9]+)\.sock")
+        for sock in WEBHOOK_INSTANCES.glob("*.sock"):
+            match = pattern.fullmatch(sock.name)
+            if not match:
+                continue
+            try:
+                os.kill(int(match.group(1)), 0)
+                if stat.S_ISSOCK(sock.stat().st_mode):
+                    count += 1
+            except OSError:
+                continue
+        return count == 1
+    return [c for c in children if unique_peer(c)]
 
 
 def gather(objs):
@@ -542,7 +565,7 @@ def run(argv, **kwargs):
 
 def ensure_routed_source():
     """The `routed` source: untrusted (no trust field), routed by session name."""
-    sources = HOME / ".local/state/local-webhook/sources.json"
+    sources = WEBHOOK_STATE / "sources.json"
 
     def good():
         try:

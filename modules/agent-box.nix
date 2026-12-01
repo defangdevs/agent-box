@@ -890,6 +890,13 @@ let
             --note "PR 42: waiting on CI + review" \
             --claim 42 --claim branch:fix/42-thing --events actionable
 
+      The CLI refuses a claim if it cannot verify a live peer for this conversation.
+      That check is a snapshot, not a guarantee of later delivery: the receiver,
+      peer, model-based Claude relay or target may fail after registration. A saved
+      subscription is not proof that an event was processed. Check the command's
+      exit status; if piping its output, enable pipefail so a failing subscribe
+      cannot be hidden by a successful final command.
+
       `--claim` names the object: `42` for an issue or PR by number, `branch:NAME`
       for everything CI reports against a branch, `sha:<40 characters>` for
       everything it reports against ONE commit. Repeat it, and the clauses OR
@@ -12287,7 +12294,8 @@ CODEX_THREADS = HOME / ".local/state/local-whatsapp/codex-threads.json"
 CLAUDE_CONFIG = Path(os.environ.get("CLAUDE_CONFIG_DIR") or HOME / ".claude")
 CLAUDE_PROJECTS = CLAUDE_CONFIG / "projects"
 CLAUDE_SESSIONS = CLAUDE_CONFIG / "sessions"
-WEBHOOK_INSTANCES = Path(os.environ.get("LOCAL_WEBHOOK_STATE_DIR") or HOME / ".local/state/local-webhook") / "instances"
+WEBHOOK_STATE = Path(os.environ.get("LOCAL_WEBHOOK_STATE_DIR") or HOME / ".local/state/local-webhook")
+WEBHOOK_INSTANCES = WEBHOOK_STATE / "instances"
 CODEX_SESSIONS = Path(os.environ.get("CODEX_HOME") or HOME / ".codex") / "sessions"
 SESSION_BIN = os.environ.get("AGENT_BOX_SESSION_BIN", "agent-box-session")
 WEBHOOK_BIN = os.environ.get("AGENT_BOX_WEBHOOK_BIN", "agent-box-webhook")
@@ -12528,6 +12536,11 @@ def registry():
     return value if isinstance(value, dict) else {}
 
 
+def claude_target_matches(env, target):
+    override = env.get(b"LOCAL_WEBHOOK_CLAUDE_TARGET", b"").decode().strip()
+    return not override or override == target
+
+
 def claude_daemon_children(name):
     """Live daemon children with an exact transcript and an attached webhook peer.
 
@@ -12571,6 +12584,7 @@ def claude_daemon_children(name):
                     valid = [ppid == pid, stat.S_ISSOCK(sock.stat().st_mode),
                              env.get(b"LOCAL_WEBHOOK_CLAUDE_DELIVERY") == b"send",
                              env.get(b"LOCAL_WEBHOOK_SESSION", b"").decode() == prefix[:-2],
+                             claude_target_matches(env, target_socket),
                              suffix == key[-8:]]
                     if all(valid):
                         peers.append((key, str(sock), peer_pid, env[b"CLAUDE_CODE_SESSION_ID"].decode()))
@@ -12584,8 +12598,24 @@ def claude_daemon_children(name):
                                  "peer_native": peer_native, "target_socket": target_socket})
         except (OSError, ValueError, KeyError, TypeError, IndexError):
             continue
-    # An eight-character key collision would send to both peers. Refuse it.
-    return [c for c in children if sum(x["peer_key"] == c["peer_key"] for x in children) == 1]
+
+    # The receiver shares one inbox for every live peer with the key, even
+    # when the other peer has no discoverable transcript or session record.
+    def unique_peer(child):
+        count = 0
+        pattern = re.compile(re.escape(child["peer_key"]) + r"\.([0-9]+)\.sock")
+        for sock in WEBHOOK_INSTANCES.glob("*.sock"):
+            match = pattern.fullmatch(sock.name)
+            if not match:
+                continue
+            try:
+                os.kill(int(match.group(1)), 0)
+                if stat.S_ISSOCK(sock.stat().st_mode):
+                    count += 1
+            except OSError:
+                continue
+        return count == 1
+    return [c for c in children if unique_peer(c)]
 
 
 def gather(objs):
@@ -12767,7 +12797,7 @@ def run(argv, **kwargs):
 
 def ensure_routed_source():
     """The `routed` source: untrusted (no trust field), routed by session name."""
-    sources = HOME / ".local/state/local-webhook/sources.json"
+    sources = WEBHOOK_STATE / "sources.json"
 
     def good():
         try:
@@ -14283,15 +14313,109 @@ _hc_main "$@"
     export LOCAL_WEBHOOK_STATE_DIR="$STATE_DIR"
     # Never let a CLI invocation bind the ingress the daemon owns.
     export LOCAL_WEBHOOK_PORT=0
-    # A Claude Remote Control daemon gives every app conversation the same
-    # LOCAL_WEBHOOK_SESSION. In claude-send mode local-webhook keys the filter per
-    # conversation instead (webhook.py conversation_scoped):
-    # "<LOCAL_WEBHOOK_SESSION>.c<first 8 hex of CLAUDE_CODE_SESSION_ID>". Export the
-    # same key, so this CLI's own reads of filter.<key>.json (stored notes, codex
-    # wake) look at the file the plugin delivers from. webhook.py leaves an
-    # already-scoped key alone. Without this, one conversation's subscription was
-    # delivered to every conversation of the daemon.
+    # A daemon child has TWO Claude IDs on current Claude Code: Bash sees the
+    # native transcript ID, but its MCP server sees a different ID. The peer keys
+    # its filter with the latter. Resolve the live peer by process ancestry, never
+    # by recency or the daemon pane, and give webhook.py the peer's actual ID.
+    _claude_scope_verified=""
     if [ "''${LOCAL_WEBHOOK_CLAUDE_DELIVERY:-}" = send ] && [ -n "''${LOCAL_WEBHOOK_SESSION:-}" ]; then
+      case "$LOCAL_WEBHOOK_SESSION" in
+        (*.c????????) ;;
+        (*)
+          _peer_id="$("$PY" - "$STATE_DIR" "$LOCAL_WEBHOOK_SESSION" <<'PYCODE'
+    import glob
+    import json
+    import os
+    import re
+    import socket
+    import stat
+    import sys
+
+    state, key = sys.argv[1:]
+    config = os.environ.get('CLAUDE_CONFIG_DIR') or os.path.expanduser('~/.claude')
+    native = os.environ.get('CLAUDE_CODE_SESSION_ID', ''')
+    if not re.fullmatch(r'[A-Za-z0-9_-]+', key) or not re.fullmatch(r'[0-9a-fA-F-]{36}', native):
+        sys.exit(1)
+    pid = os.getppid()
+    owners = []
+    for _ in range(16):
+        if pid <= 1:
+            break
+        try:
+            fields = open('/proc/%d/stat' % pid).read().rpartition(')')[2].split()
+            try:
+                with open(os.path.join(config, 'sessions', '%d.json' % pid)) as fh:
+                    record = json.load(fh)
+                if (record.get('pid') == pid and record.get('sessionId') == native
+                        and str(record.get('procStart')) == fields[19]
+                        and record.get('entrypoint') == 'sdk-cli'
+                        and stat.S_ISSOCK(os.stat(record['messagingSocketPath']).st_mode)):
+                    owners.append((pid, record['messagingSocketPath']))
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
+            pid = int(fields[1])
+        except (OSError, ValueError, IndexError):
+            break
+    if len(owners) != 1:
+        sys.exit(1)
+    peers = []
+    for path in glob.glob(os.path.join(state, 'instances', key + '.c*.sock')):
+        name = os.path.basename(path)
+        match = re.fullmatch(re.escape(key) + r'\.c([0-9a-f]{8})\.([0-9]+)\.sock', name)
+        if not match:
+            continue
+        try:
+            peer = int(match.group(2))
+            fields = open('/proc/%d/stat' % peer).read().rpartition(')')[2].split()
+            if int(fields[1]) != owners[0][0] or not stat.S_ISSOCK(os.stat(path).st_mode):
+                continue
+            fd = os.open(os.path.dirname(path), os.O_RDONLY)
+            try:
+                with socket.socket(socket.AF_UNIX) as conn:
+                    conn.settimeout(1)
+                    conn.connect('/proc/self/fd/%d/%s' % (fd, os.path.basename(path)))
+            finally:
+                os.close(fd)
+            with open('/proc/%d/environ' % peer, 'rb') as fh:
+                env = dict(x.split(b'=', 1) for x in fh.read().split(b'\0') if b'=' in x)
+            ident = env.get(b'CLAUDE_CODE_SESSION_ID', b''').decode()
+            override = env.get(b'LOCAL_WEBHOOK_CLAUDE_TARGET', b''').decode().strip()
+            if (env.get(b'LOCAL_WEBHOOK_SESSION', b''').decode() == key
+                    and env.get(b'LOCAL_WEBHOOK_CLAUDE_DELIVERY') == b'send'
+                    and (not override or override == owners[0][1])
+                    and re.fullmatch(r'[0-9a-fA-F-]{36}', ident)
+                    and re.sub(r'[^0-9a-f]', ''', ident.lower())[:8] == match.group(1)):
+                peers.append((ident, match.group(1)))
+        except (OSError, ValueError, UnicodeError, IndexError):
+            continue
+    if len(peers) != 1:
+        sys.exit(1)
+    ident, suffix = peers[0]
+    # local-webhook's receiver shares the inbox among all live peers of a key,
+    # including a peer whose owner cannot be discovered here.
+    live = 0
+    for path in glob.glob(os.path.join(state, 'instances', key + '.c' + suffix + '.*.sock')):
+        match = re.fullmatch(re.escape(key) + r'\.c' + suffix + r'\.([0-9]+)\.sock', os.path.basename(path))
+        if not match:
+            continue
+        try:
+            os.kill(int(match.group(1)), 0)
+            if stat.S_ISSOCK(os.stat(path).st_mode):
+                live += 1
+        except OSError:
+            continue
+    if live != 1:
+        sys.exit(1)
+    print(ident)
+    PYCODE
+    )" || _peer_id=""
+          if [ -n "$_peer_id" ]; then
+            CLAUDE_CODE_SESSION_ID="$_peer_id"
+            export CLAUDE_CODE_SESSION_ID
+            _claude_scope_verified=1
+          fi
+          ;;
+      esac
       _conv="$(printf '%s' "''${CLAUDE_CODE_SESSION_ID:-}" | tr 'A-Z' 'a-z' | tr -cd '0-9a-f' | cut -c1-8)"
       if [ "''${#_conv}" -eq 8 ]; then
         case "$LOCAL_WEBHOOK_SESSION" in
@@ -15501,6 +15625,16 @@ _hc_main "$@"
                  "watch (--deliver-to subagent), or work in an interactive session" >&2
             exit 2
           fi
+          # A scope derived only from the caller's ID can name a different filter
+          # than its live MCP peer. Refuse before writing an ownership rule.
+          # An explicitly scoped key is reserved for router delivery, not claims.
+          if [ "$deliver_to" = session ] && [ -n "''${claims:-}" ] \
+              && [ "''${LOCAL_WEBHOOK_CLAUDE_DELIVERY:-}" = send ] \
+              && [ -z "$_claude_scope_verified" ]; then
+            echo "agent-box-webhook: cannot verify this Claude conversation's live" \
+                 "webhook peer and inbox; refusing the claim before writing a filter." >&2
+            exit 1
+          fi
           # The relevance dimension, resolved once: a named policy or the
           # caller's own predicate, never both — they are two spellings of the
           # same thing and a precedence rule between them would be a coin toss.
@@ -15719,7 +15853,112 @@ _hc_main "$@"
             fi
           fi
         fi
-        "$PY" "$SCRIPT" "$cmd" "$@" || exit $?
+        # A claim suppresses another worker only while a peer owns its key.
+        # Codex normally starts its peer after writing the filter; its CLI warns
+        # but exits zero if that startup fails. Check it first so a claim cannot
+        # report success with no route at all.
+        if [ "$cmd" = subscribe ] && [ "$deliver_to" = session ] && [ -n "''${claims:-}" ] \
+            && [ -n "''${CODEX_THREAD_ID:-''${CODEX_SESSION_ID:-}}" ]; then
+          if ! "$PY" - "$SCRIPT" <<'PYCODE'
+    import importlib.util
+    import os
+    import socket
+    import stat
+    import sys
+    import time
+
+    spec = importlib.util.spec_from_file_location('webhook_claim_preflight', sys.argv[1])
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    if not os.environ.get('LOCAL_WEBHOOK_SESSION'):
+        print('agent-box-webhook: refusing claim: no session delivery key', file=sys.stderr)
+        sys.exit(1)
+    thread = module.codex_thread_from_env()
+    result = module.ensure_codex_peer(thread)
+    if result.get('state') == 'failed':
+        print('agent-box-webhook: refusing claim: codex peer unavailable: %s' % result.get('error'), file=sys.stderr)
+        sys.exit(1)
+    path = os.path.join(module.INSTANCE_DIR, '%s.%s.sock' % (module.FILTER_KEY, result['pid']))
+    for _ in range(20):
+        try:
+            if stat.S_ISSOCK(os.stat(path).st_mode):
+                fd = os.open(os.path.dirname(path), os.O_RDONLY)
+                try:
+                    with socket.socket(socket.AF_UNIX) as conn:
+                        conn.settimeout(1)
+                        conn.connect('/proc/self/fd/%d/%s' % (fd, os.path.basename(path)))
+                finally:
+                    os.close(fd)
+                break
+        except OSError:
+            pass
+        time.sleep(0.1)
+    else:
+        print('agent-box-webhook: refusing claim: codex peer has no live socket', file=sys.stderr)
+        sys.exit(1)
+    PYCODE
+          then exit 1; fi
+        fi
+        if [ "$cmd" = subscribe ] && [ "$deliver_to" = session ] && [ -n "''${claims:-}" ] \
+            && [ -z "''${CODEX_THREAD_ID:-''${CODEX_SESSION_ID:-}}" ] \
+            && [ "''${LOCAL_WEBHOOK_CLAUDE_DELIVERY:-}" != send ]; then
+          if ! "$PY" - <<'PYCODE'
+    import glob
+    import os
+    import re
+    import socket
+    import stat
+    import sys
+    key = os.environ.get('LOCAL_WEBHOOK_SESSION', ''')
+    state = os.environ['LOCAL_WEBHOOK_STATE_DIR']
+    if not re.fullmatch(r'[A-Za-z0-9._-]+', key):
+        print('agent-box-webhook: refusing claim: no session delivery key', file=sys.stderr)
+        sys.exit(1)
+    live = []
+    for path in glob.glob(os.path.join(state, 'instances', glob.escape(key) + '.*.sock')):
+        match = re.fullmatch(re.escape(key) + r'\.([0-9]+)\.sock', os.path.basename(path))
+        if not match:
+            continue
+        try:
+            os.kill(int(match.group(1)), 0)
+            if stat.S_ISSOCK(os.stat(path).st_mode):
+                fd = os.open(os.path.dirname(path), os.O_RDONLY)
+                try:
+                    with socket.socket(socket.AF_UNIX) as conn:
+                        conn.settimeout(1)
+                        conn.connect('/proc/self/fd/%d/%s' % (fd, os.path.basename(path)))
+                finally:
+                    os.close(fd)
+                live.append(path)
+        except OSError:
+            continue
+    if len(live) != 1:
+        print('agent-box-webhook: refusing claim: expected one live session peer, found %d' % len(live),
+              file=sys.stderr)
+        sys.exit(1)
+    PYCODE
+          then exit 1; fi
+        fi
+        if [ "$cmd" = subscribe ] && [ "$deliver_to" = session ] && [ -n "''${claims:-}" ] \
+            && [ -n "''${CODEX_THREAD_ID:-''${CODEX_SESSION_ID:-}}" ]; then
+          _claim_out="$(mktemp "$STATE_DIR/.claim-out.XXXXXX")" || exit 1
+          _claim_err="$(mktemp "$STATE_DIR/.claim-err.XXXXXX")" || { rm -f "$_claim_out"; exit 1; }
+          _claim_status=0
+          "$PY" "$SCRIPT" "$cmd" "$@" >"$_claim_out" 2>"$_claim_err" || _claim_status=$?
+          if grep -Fq 'codex delivery is NOT wired' "$_claim_err"; then
+            cat "$_claim_err" >&2
+            echo "agent-box-webhook: claim was stored but its Codex peer failed;" \
+                 "delivery is unavailable. Retry or unsubscribe." >&2
+            rm -f "$_claim_out" "$_claim_err"
+            exit 1
+          fi
+          cat "$_claim_out"
+          cat "$_claim_err" >&2
+          rm -f "$_claim_out" "$_claim_err"
+          [ "$_claim_status" -eq 0 ] || exit "$_claim_status"
+        else
+          "$PY" "$SCRIPT" "$cmd" "$@" || exit $?
+        fi
         if [ "$deliver_to" = session ] && [ -n "''${claims:-}" ]; then
           claim_coverage_hints "$topic" "$claim_any"
         fi
@@ -15737,6 +15976,10 @@ _hc_main "$@"
         self_echo_hint
         if [ "$deliver_to" = session ] && [ -n "''${topic:-}" ]; then
           remember_codex_wake
+        fi
+        if [ "$cmd" = subscribe ] && [ "$deliver_to" = session ] && [ -n "''${claims:-}" ]; then
+          echo "agent-box-webhook: a claim records a subscription; delivery depends on" \
+               "the peer, receiver and target remaining healthy and is not guaranteed." >&2
         fi
         ;;
       unsubscribe)

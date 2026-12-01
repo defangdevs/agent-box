@@ -126,6 +126,21 @@ class WatchRouteTest(unittest.TestCase):
                 "event": "issue_comment", "text": "[acme/widgets] comment on PR #42: please rebase",
                 "meta": dict({"number": "42"}, **meta)}
 
+    def test_routed_source_uses_configured_webhook_state(self):
+        state = self.home / "custom-webhook"
+        state.mkdir()
+        (state / "sources.json").write_text(json.dumps({"sources": {"routed": {
+            "keyPath": "session", "format": "generic", "retainPayload": True}}}))
+        with mock.patch.object(self.wr, "WEBHOOK_STATE", state), \
+                mock.patch.object(self.wr, "run", side_effect=AssertionError("unnecessary setup")):
+            self.wr.ensure_routed_source()
+
+    def test_daemon_inbox_override_must_name_the_exact_target(self):
+        target = "/run/user/123/cc-socks/77.sock"
+        self.assertTrue(self.wr.claude_target_matches({}, target))
+        self.assertTrue(self.wr.claude_target_matches({b"LOCAL_WEBHOOK_CLAUDE_TARGET": target.encode()}, target))
+        self.assertFalse(self.wr.claude_target_matches({b"LOCAL_WEBHOOK_CLAUDE_TARGET": b"/tmp/other.sock"}, target))
+
     def test_daemon_discovery_requires_live_exact_child_peer(self):
         self.register("daemon", remoteControlDaemon=True)
         self.claude_transcript(CLAUDE_ID, [claude_line("user", "work on PR #42")])
@@ -178,6 +193,21 @@ class WatchRouteTest(unittest.TestCase):
                 children = self.wr.claude_daemon_children("daemon")
                 self.assertEqual(len(children), 1)
                 self.assertEqual(children[0]["peer_key"], "agent-daemon.c12345678")
+                # A live peer with the same key but no registered transcript
+                # can consume the shared inbox; it must block this route.
+                collision = subprocess.Popen([sys.executable, "-c", peer_program], env=env)
+                try:
+                    collision_path = instances / ("agent-daemon.c12345678.%d.sock" % collision.pid)
+                    for _ in range(100):
+                        if collision_path.exists():
+                            break
+                        time.sleep(0.01)
+                    self.assertTrue(collision_path.exists())
+                    self.assertEqual(self.wr.claude_daemon_children("daemon"), [])
+                finally:
+                    collision.terminate()
+                    collision.wait(timeout=5)
+                self.assertEqual(len(self.wr.claude_daemon_children("daemon")), 1)
                 peer_socket.unlink()
                 self.assertEqual(self.wr.claude_daemon_children("daemon"), [])
 
