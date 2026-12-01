@@ -21,6 +21,11 @@ class CodexControlError(Exception):
     callers that show it to a person (the settings page) redact it first."""
 
 
+class CodexControlRpcError(CodexControlError):
+    """The daemon answered the request with a JSON-RPC error. The
+    connection is still usable, unlike after any other CodexControlError."""
+
+
 def _codexctl_recv_exact(sock, count, arm=None):
     buf = b""
     while len(buf) < count:
@@ -155,7 +160,7 @@ class CodexControlConnection:
                 detail = reply["error"]
                 if isinstance(detail, dict):
                     detail = detail.get("message")
-                raise CodexControlError(str(detail) if detail else "request failed")
+                raise CodexControlRpcError(str(detail) if detail else "request failed")
             return reply.get("result")
 
     def close(self):

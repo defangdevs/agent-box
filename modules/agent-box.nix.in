@@ -1190,7 +1190,7 @@ GH_BIN = "${pkgs.gh}/bin/gh"
   # discovery is useful on any box. Its Codex control-socket client is
   # lib/codex-control.py, the same one the settings daemon pairs with.
   conversationCli = pkgs.writers.writePython3Bin "agent-box-conversation" {
-    flakeIgnore = [ "E501" "E302" "E305" "E402" "W503" "F811" ];
+    flakeIgnore = [ "E501" "E302" "E305" "E402" "W503" ];
   } ''
 @@include:src/conversation-cli.py@@
   '';

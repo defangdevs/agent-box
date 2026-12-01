@@ -5,7 +5,7 @@
 #
 # Why this is a library and not another copy of the loop
 # -----------------------------------------------------
-# Six places used to parse this format independently — the env-exec wrapper,
+# Six places used to parse this format independently - the env-exec wrapper,
 # `agent-box-session env`, `agent-box-profile`, the settings daemon, the
 # webhook spawner, and the profile reader inside the wrapper. Every one of
 # them re-derived the same three rules (skip a comment, validate the key,
@@ -24,7 +24,7 @@
 # ---------------
 #   * A line whose first non-blank character is `#`, or that is blank, is a
 #     comment. A line with no `=` is skipped, as is one whose key is not
-#     [A-Za-z_][A-Za-z0-9_]* — a hand-edited file must never be able to make a
+#     [A-Za-z_][A-Za-z0-9_]* - a hand-edited file must never be able to make a
 #     reader do something other than set a variable.
 #   * An UNQUOTED value ends at the end of its line, with trailing whitespace
 #     removed. Use quotes to keep whitespace. `KEY = value` is not an
@@ -32,7 +32,7 @@
 #   * A DOUBLE-QUOTED value may span lines: it ends at the next unescaped `"`,
 #     however many newlines away that is. `\"` is a literal quote and `\\` a
 #     literal backslash; every other backslash is itself, and a newline is a
-#     newline. `\n` is NOT an escape — this is systemd's env-file rule
+#     newline. `\n` is NOT an escape - this is systemd's env-file rule
 #     (env-file.c), which is what an operator moving a PEM off a systemd box
 #     expects, and it means a value can never smuggle in a character the file
 #     does not literally contain.
@@ -43,8 +43,8 @@
 #     taken as a legacy raw value and parsing resumes with the next one, so
 #     one corrupt entry costs one entry.
 #   * A value may not contain NUL, and an entry that does is skipped on read
-#     and refused on write. execve cannot carry one anyway — the variable
-#     would silently truncate at it — and NUL is what frames the argument
+#     and refused on write. execve cannot carry one anyway - the variable
+#     would silently truncate at it - and NUL is what frames the argument
 #     vectors this store feeds (see session-cli.sh's profile decode), so a
 #     value holding one could turn itself into two arguments.
 #
@@ -57,9 +57,9 @@
 # writers that both started from the same base: the second one publishes a
 # file that never contained the first one's key, and a secret disappears with
 # no error anywhere. That is agent-box#254 in another file. One lock covers
-# every writer here because every writer now goes through this function —
+# every writer here because every writer now goes through this function -
 # in-process for the settings daemon, through agent-box-envstore for the
-# shell CLIs — which is the point of the format having one owner.
+# shell CLIs - which is the point of the format having one owner.
 import contextlib
 import fcntl
 import json
@@ -85,7 +85,7 @@ PROFILE_RESERVED = ("HARNESS", "MODEL", "EFFORT", "SYSTEM_PROMPT")
 
 def profile_header(name):
     return (
-        f'# agent-box agent profile "{name}" — managed by agent-box-profile.\n'
+        f'# agent-box agent profile "{name}" - managed by agent-box-profile.\n'
         "# KEY=value, one per line. HARNESS/MODEL/EFFORT/SYSTEM_PROMPT become\n"
         "# harness arguments; any other key becomes session environment, which\n"
         "# every session of this user can read (issue #135).\n"
@@ -122,7 +122,7 @@ def _scan_quoted(rest, lines, index):
 
     `rest` is what followed that quote on its own line, `lines[index:]` the
     lines after it. Returns (value, next_index), or None when the quote is
-    never closed — the caller then falls back to the legacy single-line
+    never closed - the caller then falls back to the legacy single-line
     reading rather than losing every entry below it.
     """
     chunks = []
@@ -296,14 +296,14 @@ def update(path, assignments, header="", drop=(), must_exist=False):
     """Rewrite `path` with `drop` and the assigned keys removed, then append.
 
     One read-modify-write under the lock, so `set` keeps the file's order for
-    untouched keys and moves a re-set key to the end — the behavior the shell
-    `env_rewrite` and the daemon's `set_key` both had — and a concurrent
+    untouched keys and moves a re-set key to the end - the behavior the shell
+    `env_rewrite` and the daemon's `set_key` both had - and a concurrent
     writer cannot drop the key this one did not touch.
 
     `must_exist` refuses to CREATE the file, and is why the check belongs
     here rather than in the caller: an `os.path.exists` before this call sits
     outside the lock, so a concurrent delete lands between the two and the
-    write recreates the file the other writer had just removed — with values
+    write recreates the file the other writer had just removed - with values
     from a form that may itself be stale. Returns whether anything was
     written; False only ever means "it was gone".
     """
@@ -317,7 +317,7 @@ def update(path, assignments, header="", drop=(), must_exist=False):
 
 
 def keys(path):
-    """Sorted, de-duplicated key NAMES — never the values.
+    """Sorted, de-duplicated key NAMES - never the values.
 
     The settings page and both CLIs list keys and refuse to show values; that
     rule belongs to the format's owner, not to each caller.
@@ -4492,6 +4492,11 @@ class CodexControlError(Exception):
     callers that show it to a person (the settings page) redact it first."""
 
 
+class CodexControlRpcError(CodexControlError):
+    """The daemon answered the request with a JSON-RPC error. The
+    connection is still usable, unlike after any other CodexControlError."""
+
+
 def _codexctl_recv_exact(sock, count, arm=None):
     buf = b""
     while len(buf) < count:
@@ -4626,7 +4631,7 @@ class CodexControlConnection:
                 detail = reply["error"]
                 if isinstance(detail, dict):
                     detail = detail.get("message")
-                raise CodexControlError(str(detail) if detail else "request failed")
+                raise CodexControlRpcError(str(detail) if detail else "request failed")
             return reply.get("result")
 
     def close(self):

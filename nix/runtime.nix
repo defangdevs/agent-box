@@ -169,7 +169,7 @@ let
         exit 1
       fi
       flake8 --show-source \
-        --ignore E501,E302,E305,E402,W503,F811 conversation.py
+        --ignore E501,E302,E305,E402,W503 conversation.py
       install -d $out/bin
       { printf '#!%s\n' ${pkgs.python3}/bin/python3; cat conversation.py; } \
         > $out/bin/agent-box-conversation

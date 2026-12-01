@@ -27,6 +27,7 @@ import json
 import os
 import pathlib
 import shutil
+import selectors
 import socket
 import sqlite3
 import subprocess
@@ -152,6 +153,19 @@ class FakeCodexDaemon:
                 if self.mode == "read-hang" and method == "thread/read":
                     time.sleep(30)
                     return
+                if self.mode == "read-close" and method == "thread/read":
+                    return
+                if self.mode == "read-error" and method == "thread/read" and params.get("threadId") == self.threads[0]["id"]:
+                    self.send_frame(conn, json.dumps({"jsonrpc": "2.0", "id": msg["id"],
+                                                      "error": {"message": "no such thread"}}))
+                    continue
+                if self.mode == "empty-read" and method == "thread/read":
+                    self.send_frame(conn, json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {}}))
+                    continue
+                if self.mode == "bad-cursor" and method == "thread/loaded/list":
+                    self.send_frame(conn, json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {
+                        "data": [t["id"] for t in self.threads], "nextCursor": []}}))
+                    continue
                 if method == "initialize":
                     result = {"userAgent": "fake"}
                 elif method == "thread/loaded/list":
@@ -200,11 +214,23 @@ class Box:
         self.write_codex()
         self.set_self(ppid=1)
 
-    def process(self, pid, ppid, start, argv):
+    def process(self, pid, ppid, start, argv, env=None):
         d = self.proc / str(pid)
         d.mkdir(exist_ok=True)
         (d / "stat").write_text(stat_line(pid, ppid, start))
         (d / "cmdline").write_bytes(b"\0".join(a.encode() for a in argv) + b"\0")
+        if env is not None:
+            (d / "environ").write_bytes(b"".join(("%s=%s" % kv).encode() + b"\0" for kv in env.items()))
+
+    def codex_tui(self, pane, name, pid, codex_home=None):
+        """A pane whose process tree holds a codex TUI, launched with
+        `codex_home` (None: unset, so ~/.codex)."""
+        self.process(pid, 1, pid * 10, ["bash"])
+        env = {"HOME": str(self.home)}
+        if codex_home:
+            env["CODEX_HOME"] = str(codex_home)
+        self.process(pid + 1, pid, pid * 10 + 1, ["codex", "resume"], env=env)
+        self.pane(pane, name, pid)
 
     def kill(self, pid):
         shutil.rmtree(self.proc / str(pid))
@@ -246,15 +272,15 @@ class Box:
 
     def write_tmux(self):
         panes = self.tmp / "panes.txt"
-        panes.write_text("".join("%s\t%s\n" % kv for kv in self.panes.items()))
+        panes.write_text("".join("%s\t%s\t%s\n" % (k, v[0], v[1] or "") for k, v in self.panes.items()))
         script = self.bin / "tmux"
         script.write_text("#!/bin/sh\necho \"$TMUX_TMPDIR\" > %s\n"
                           "if [ -e %s ]; then echo 'no server running on /tmp/x' >&2; exit 1; fi\n"
                           "cat %s\n" % (self.tmp / "tmux-tmpdir", self.tmp / "tmux-down", panes))
         script.chmod(0o755)
 
-    def pane(self, pane, name):
-        self.panes[pane] = name
+    def pane(self, pane, name, pid=None):
+        self.panes[pane] = (name, pid)
         self.write_tmux()
 
     def unpane(self, pane):
@@ -498,7 +524,7 @@ class CatalogTests(unittest.TestCase):
         b.session("work", agent="codex", remoteControl=False, boxSessionId="box-old")
         b.state("work", launchSessionId=U1)
         b.live_id(U1, TUI_THREAD)
-        b.pane("%4", "work")
+        b.codex_tui("%4", "work", 400)
         live = self.by_native(b.json("list"))
         self.assertEqual(live[TUI_THREAD]["residency"], "loaded")
         self.assertEqual(live[TUI_THREAD]["runtime"]["kind"], "codex-tui")
@@ -604,8 +630,10 @@ class CatalogTests(unittest.TestCase):
     def test_conflict_does_not_flip_the_binding(self):
         self.claude_daemon_box()
         first = self.by_native(self.box.json("list"))[U1]
-        # a second live runtime in ANOTHER container claims U1
-        self.box.process(110, 10, 1100, ["claude"])
+        # a second live runtime in ANOTHER container claims U1; it runs
+        # under daemon child 201 (U2), the outer Claude ancestor whoami
+        # must not fall back to
+        self.box.process(110, 201, 1100, ["claude"])
         self.box.claude_record(110, 1100, U1, "rc:@2.%2", "second writer")
         a = self.by_native(self.box.json("list"))[U1]
         b = self.by_native(self.box.json("list"))[U1]
@@ -649,21 +677,41 @@ class CatalogTests(unittest.TestCase):
         got = (self.box.tmp / "tmux-tmpdir").read_text().strip()
         self.assertTrue(got.startswith("/run/agent-box-"), got)
 
-    def test_codex_tui_root_is_the_sessions(self):
+    def test_codex_tui_root_is_its_process(self):
         b = self.box
-        profiled = b.tmp / "profile-codex"
-        profiled.mkdir()
+        launched = b.tmp / "launched-codex"
+        launched.mkdir()
+        # A profile edited since launch, and a caller with its own
+        # CODEX_HOME, must not move the root: the process's own value wins,
+        # wherever it came from (profile, env store or the agent unit).
         (b.home / ".config" / "agent-box" / "profiles").mkdir()
         (b.home / ".config" / "agent-box" / "profiles" / "p.env").write_text(
-            "CODEX_HOME=%s\n" % profiled)
+            "CODEX_HOME=%s\n" % (b.tmp / "edited-since"))
         b.session("work", agent="codex", remoteControl=False, boxSessionId="box-w", profile="p")
         b.state("work", launchSessionId=U1)
         b.live_id(U1, TUI_THREAD)
-        b.pane("%4", "work")
+        b.codex_tui("%4", "work", 400, codex_home=launched)
         one = self.by_native(b.json("list"))[TUI_THREAD]
         two = self.by_native(b.json("list", env={"CODEX_HOME": str(b.tmp / "elsewhere")}))[TUI_THREAD]
-        self.assertEqual(one["native"]["stateRoot"]["path"], os.path.realpath(profiled))
+        self.assertEqual(one["native"]["stateRoot"]["path"], os.path.realpath(launched))
         self.assertEqual(one["id"], two["id"])
+        self.assertEqual(one["runtime"]["pid"], 401)
+        # stopped: the catalog's root for this managed session is used
+        b.unpane("%4")
+        b.registry["work"]["stopped"] = True
+        b.session_file_write()
+        cold = self.by_native(b.json("list"))[TUI_THREAD]
+        self.assertEqual((cold["residency"], cold["id"]), ("cold", one["id"]))
+
+    def test_codex_tui_with_no_verifiable_process_is_not_bound(self):
+        b = self.box
+        b.session("work", agent="codex", remoteControl=False, boxSessionId="box-w")
+        b.state("work", launchSessionId=U1)
+        b.live_id(U1, TUI_THREAD)
+        b.pane("%4", "work")    # no codex process under the pane
+        result = b.json("list")
+        self.assertNotIn(TUI_THREAD, self.by_native(result))
+        self.assertFalse(result["complete"])
 
     def test_codex_probe_failure_is_partial(self):
         self.claude_daemon_box()
@@ -695,6 +743,165 @@ class CatalogTests(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 15)
         self.assertFalse(result["complete"])
         self.assertEqual(len(result["items"]), 3)
+
+    # -- second review ---------------------------------------------------
+    def codex_items(self, mode, threads=None):
+        threads = threads or [{"id": t, "name": t[-1], "cwd": "/x", "status": {"type": "idle"}}
+                              for t in (T1, T2, T3)]
+        self.start_codex(threads, page_size=5, mode=mode)
+        return self.box.json("list")
+
+    def test_codex_invalid_cursor_and_empty_read_are_partial(self):
+        result = self.codex_items("bad-cursor")
+        self.assertFalse(result["complete"])
+        self.assertEqual(set(self.by_native(result)), {T1, T2, T3})
+        self.daemon.close()
+        result = self.codex_items("empty-read")
+        self.assertFalse(result["complete"])
+        self.assertEqual(set(self.by_native(result)), {T1, T2, T3})
+
+    def test_codex_rpc_error_continues_but_a_closed_socket_stops(self):
+        result = self.codex_items("read-error")
+        items = self.by_native(result)
+        self.assertFalse(result["complete"])
+        self.assertIsNone(items[T1]["title"])
+        self.assertEqual(items[T2]["title"], T2[-1])
+        self.assertEqual(items[T3]["title"], T3[-1])
+        self.daemon.close()
+        self.daemon.methods.clear()
+        result = self.codex_items("read-close")
+        self.assertFalse(result["complete"])
+        self.assertEqual(set(self.by_native(result)), {T1, T2, T3})
+        self.assertEqual(self.daemon.methods.count("thread/read"), 1)
+        errors = [c for c in result["coverage"] if c["source"] == "codex-daemon"][0]["errors"]
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("did not answer", errors[0])
+
+    def test_codex_unrecognised_probe_status_is_partial(self):
+        self.claude_daemon_box()
+        (self.box.bin / "codex").write_text("#!/bin/sh\necho '{}'\n")
+        result = self.box.json("list")
+        codex = [c for c in result["coverage"] if c["source"] == "codex-daemon"][0]
+        self.assertEqual(codex["status"], "partial")
+        (self.box.bin / "codex").write_text("#!/bin/sh\necho '{\"status\": \"notRunning\"}'\n")
+        result = self.box.json("list")
+        codex = [c for c in result["coverage"] if c["source"] == "codex-daemon"][0]
+        self.assertEqual(codex["status"], "complete")
+
+    def test_rollout_path_is_kept_exactly(self):
+        odd = self.box.home / ".codex" / "sessions" / "a\nb"
+        odd.mkdir(parents=True)
+        rollout = odd / "rollout.jsonl"
+        rollout.write_text("{}\n")
+        result = self.codex_items("ok", [{"id": T1, "name": "a", "path": str(rollout), "status": {"type": "idle"}}])
+        self.assertEqual(self.by_native(result)[T1]["native"]["transcript"], {"path": str(rollout), "exists": True})
+        human = self.box.run("inspect", self.by_native(result)[T1]["id"]).stdout
+        self.assertNotIn("a\nb", human)
+
+    def test_first_conflicted_mint_has_no_session(self):
+        self.claude_daemon_box()
+        self.box.process(110, 10, 1100, ["claude"])
+        self.box.claude_record(110, 1100, "66666666-6666-4666-8666-666666666666", "rc:@2.%2", "x")
+        self.box.process(111, 10, 1110, ["claude"])
+        self.box.claude_record(111, 1110, "66666666-6666-4666-8666-666666666666", "tui:@1.%1", "y")
+        self.box.json("list")
+        db = sqlite3.connect(str(self.box.catalog_path()))
+        try:
+            row = db.execute("SELECT session_id, session_name FROM conversations WHERE native_id = ?",
+                             ("66666666-6666-4666-8666-666666666666",)).fetchone()
+        finally:
+            db.close()
+        self.assertEqual(row, (None, None))
+
+    def test_cold_binding_accepts_any_matching_session(self):
+        b = self.box
+        b.session("a", agent="claude", remoteControl=False, boxSessionId="box-a")
+        b.session("b", agent="claude", remoteControl=False, boxSessionId="box-b")
+        b.pane("%2", "b")
+        b.process(100, 10, 1000, ["claude"])
+        b.claude_record(100, 1000, U1, "b:@2.%2", "moved")
+        first = self.by_native(b.json("list"))[U1]
+        self.assertEqual(first["managedSession"]["name"], "b")
+        # both stop; "a" (sorted first) still names the same thread
+        b.kill(100)
+        (b.home / ".claude" / "sessions" / "100.json").unlink()
+        b.unpane("%2")
+        b.state("a", nativeSessionId=U1)
+        b.state("b", nativeSessionId=U1)
+        cold = self.by_native(b.json("list"))
+        self.assertEqual(cold[U1]["residency"], "cold")
+        self.assertEqual(cold[U1]["managedSession"]["name"], "b")
+        self.assertEqual(cold[U1]["id"], first["id"])
+
+    def test_wal_is_not_set_on_a_refused_file(self):
+        path = self.box.catalog_path()
+        path.parent.mkdir(parents=True)
+        db = sqlite3.connect(str(path))
+        db.execute("CREATE TABLE other (x)")
+        db.commit()
+        db.close()
+        err = self.box.json("list", rc=1)
+        self.assertEqual(err["error"]["code"], "catalog_unreadable")
+        db = sqlite3.connect(str(path))
+        try:
+            self.assertEqual(db.execute("PRAGMA journal_mode").fetchone()[0], "delete")
+        finally:
+            db.close()
+
+    def test_selected_residency_is_the_only_one_returned(self):
+        self.claude_daemon_box()
+        self.box.json("list")
+        self.box.kill(202)
+        got = self.box.json("list", "--residency", "loaded", "--historical")
+        self.assertEqual({i["residency"] for i in got["items"]}, {"loaded"})
+        hist = self.box.json("list", "--residency", "historical")
+        self.assertEqual({i["residency"] for i in hist["items"]}, {"historical"})
+
+    def test_residency_change_makes_the_cursor_stale(self):
+        self.claude_daemon_box()
+        self.box.state("tui", nativeSessionId=U1)
+        page1 = self.box.json("list", "--residency", "loaded", "--limit", "1")
+        self.assertTrue(page1["nextCursor"])
+        # the TUI stops: U1 turns cold, same ids in the same order
+        self.box.kill(100)
+        (self.box.home / ".claude" / "sessions" / "100.json").unlink()
+        self.box.unpane("%1")
+        self.assertEqual(self.by_native(self.box.json("list"))[U1]["residency"], "cold")
+        err = self.box.json("list", "--residency", "loaded", "--limit", "1",
+                            "--cursor", page1["nextCursor"], rc=2)
+        self.assertEqual(err["error"]["code"], "cursor_stale")
+
+    def test_whoami_rejects_a_conflicted_codex_thread(self):
+        self.start_codex([{"id": TUI_THREAD, "name": "t", "status": {"type": "idle"}}])
+        self.box.session("codex", agent="codex", remoteControl=True, boxSessionId="box-codex")
+        self.box.pane("%9", "codex")
+        self.box.session("work", agent="codex", remoteControl=False, boxSessionId="box-w")
+        self.box.state("work", launchSessionId=U1)
+        self.box.live_id(U1, TUI_THREAD)
+        self.box.codex_tui("%4", "work", 400)
+        item = self.by_native(self.box.json("list"))[TUI_THREAD]
+        self.assertTrue(item["binding"]["conflict"])
+        self.box.process(700, 1, 7000, ["/nix/store/x/bin/codex", "app-server"])
+        self.box.process(701, 700, 7001, ["bash"])
+        self.box.set_self(ppid=701)
+        me = self.box.json("whoami", rc=1, env={"CODEX_THREAD_ID": TUI_THREAD})
+        self.assertEqual(me["status"], "identity_unresolved")
+
+    def test_human_transcript_states(self):
+        self.claude_daemon_box()
+        items = self.by_native(self.box.json("list"))
+        self.assertIn("(missing)", self.box.run("inspect", items[U1]["id"]).stdout)
+        projects = self.box.home / ".claude" / "projects"
+        projects.mkdir()
+        projects.chmod(0)
+        try:
+            if os.access(str(projects), os.X_OK):
+                self.skipTest("running with privileges that ignore directory modes")
+            out = self.box.run("inspect", items[U1]["id"]).stdout
+            self.assertIn("(not accessible)", out)
+            self.assertNotIn("(missing)", out)
+        finally:
+            projects.chmod(0o755)
 
     # -- transcripts and resume -------------------------------------------
     def test_transcripts_and_resume_metadata(self):
@@ -805,9 +1012,19 @@ class CatalogTests(unittest.TestCase):
         pages = 0
         server = subprocess.Popen([str(self.box.subject), "mcp"], stdin=subprocess.PIPE,
                                   stdout=subprocess.PIPE, text=True, env=self.box.env())
-        self.addCleanup(server.wait)
-        self.addCleanup(server.stdout.close)
-        self.addCleanup(server.stdin.close)
+
+        def stop():
+            server.stdin.close()
+            try:
+                server.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                server.kill()
+                server.wait(timeout=10)
+            server.stdout.close()
+        self.addCleanup(stop)
+        reader = selectors.DefaultSelector()
+        reader.register(server.stdout, selectors.EVENT_READ)
+        self.addCleanup(reader.close)
         while True:
             args = {"includeHistorical": True, "limit": 200}
             if cursor:
@@ -816,6 +1033,9 @@ class CatalogTests(unittest.TestCase):
                                            "params": {"name": "list_conversations",
                                                       "arguments": args}}) + "\n")
             server.stdin.flush()
+            if not reader.select(timeout=60):
+                server.kill()
+                self.fail("the MCP server did not answer page %d within 60s" % pages)
             res = json.loads(server.stdout.readline())["result"]["structuredContent"]
             self.assertNotIn("error", res)
             calls.append(res)
@@ -832,6 +1052,20 @@ class CatalogTests(unittest.TestCase):
         hist = [(s[2], s[0]) for s in seen[3:]]
         self.assertEqual(hist, sorted(hist, reverse=True))
         self.assertIsNone(calls[0]["total"])
+        # filtered historical pages seek an index: a zero-match session and
+        # a sparse harness answer without walking 50k rows
+        for args in (("--session", "no-such-session"), ("--harness", "claude", "--session", "old-3")):
+            started = time.monotonic()
+            self.box.json("list", "--historical", "--limit", "200", *args)
+            self.assertLess(time.monotonic() - started, max(5.0, small * 4))
+        db = sqlite3.connect(str(self.box.catalog_path()))
+        try:
+            plan = " ".join(r[3] for r in db.execute(
+                "EXPLAIN QUERY PLAN SELECT * FROM conversations WHERE harness = ? AND id NOT IN (?)"
+                " ORDER BY last_observed_at DESC, id DESC LIMIT 5", ("claude", "x")))
+        finally:
+            db.close()
+        self.assertIn("conversations_harness", plan)
         # the same cursor gives the same page
         again = self.box.json("list", "--historical", "--limit", "200", "--cursor", calls[5]["nextCursor"])
         self.assertEqual([i["id"] for i in again["items"]], [i["id"] for i in calls[6]["items"]])
