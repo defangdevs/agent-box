@@ -1369,6 +1369,7 @@ GH_BIN = "${pkgs.gh}/bin/gh"
     "agent-box-env-exec" = "${envExecWrapper}";
     "agent-box-supervisor" = "${supervisorScript}/bin/agent-box-supervisor";
     python3 = webhookPython;
+    "agent-box-secret" = "${secretCli}/bin/agent-box-secret";
     "agent-box-secret-broker" = "${secretBrokerBin}/bin/agent-box-secret-broker";
     "agent-box-secret-worker" = "${secretWorkerBin}/bin/agent-box-secret-worker";
   };
@@ -4915,6 +4916,14 @@ in
             # Pinned rather than resolved from PATH, like every other
             # AGENT_BOX_*_BIN on this unit.
             AGENT_BOX_PROFILE_BIN = "${profileCli}/bin/agent-box-profile";
+          }
+          // lib.optionalAttrs secretsEnabled {
+            # The profile rows' "Secrets for tools" half (issue #922):
+            # AGENT_BOX_SECRET_BIN (the CLI) comes from the settings
+            # contract; the broker's socket is the same path the agent unit
+            # exports. Absent when secrets are off, and the page then draws
+            # no secrets half at all.
+            AGENT_BOX_SECRET_SOCKET = "/run/agent-box-secrets/${name}.sock";
           }
           // lib.optionalAttrs webhookEnabled {
             # Webhook subscriptions panel (issue #227). The daemon runs

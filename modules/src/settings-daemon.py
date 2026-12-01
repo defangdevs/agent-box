@@ -148,6 +148,16 @@ PROFILES_DIR = os.path.join(os.path.dirname(ENV_FILE), "profiles")
 # disagree. Empty on a box whose unit predates this: the editor still works,
 # only the resolved launch line and its warnings go missing.
 PROFILE_BIN = os.environ.get("AGENT_BOX_PROFILE_BIN", "")
+# Secret broker (issue #922). A profile carries two DIFFERENT kinds of value,
+# and this page keeps them apart: harness environment (the profile file; the
+# assistant starts with it, so an API key or an endpoint URL goes here) and
+# broker secrets (never in the assistant's environment; only a tool call
+# `exec_with_secrets` can inject one, into one command). The daemon is stdlib
+# only and the broker client needs `cryptography`, so it calls the pinned CLI
+# and sends a value on its stdin - never in argv. Both are empty when the box
+# has no broker, and the page then shows no secrets half at all.
+SECRET_BIN = os.environ.get("AGENT_BOX_SECRET_BIN", "")
+SECRET_SOCKET = os.environ.get("AGENT_BOX_SECRET_SOCKET", "")
 # Same charset and length the CLI's valid_name() enforces (profile-cli.sh):
 # one file per profile, so the name is also a path component.
 PROFILE_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}\Z")
@@ -631,6 +641,77 @@ def profile_remove(name):
         # is then nothing to delete either.
         pass
     clear_default_profile(name)
+
+
+def secrets_enabled():
+    return bool(SECRET_BIN and SECRET_SOCKET)
+
+
+def secret_call(profile, verb, name="", value=None):
+    """One `agent-box-secret` call for `profile`: (True, payload) or
+    (False, message). The value goes in on stdin, never argv, and no
+    response carries one (the broker has no verb that reads a value back)."""
+    cmd = [SECRET_BIN, "--socket", SECRET_SOCKET, "--profile", profile,
+           "--json", verb]
+    if name:
+        cmd.append(name)
+    if value is not None:
+        cmd.append("--stdin")
+    try:
+        done = subprocess.run(cmd, input=value, capture_output=True,
+                              text=True, timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        return False, "The secret broker did not answer."
+    if done.returncode != 0:
+        text = (done.stderr or "").strip().splitlines()
+        text = text[-1] if text else "The secret broker refused that."
+        return False, text.replace("agent-box-secret: ", "", 1)[:300]
+    try:
+        payload = json.loads(done.stdout)
+    except ValueError:
+        return False, "The secret broker gave an answer this page cannot read."
+    return True, payload if isinstance(payload, dict) else {}
+
+
+def secret_entries(profile):
+    """[{name, configured}] for one profile, or None when the broker is off or
+    cannot be asked. A removed secret stays listed (configured false): the
+    broker keeps its name reserved, and env-exec still strips that name from
+    the assistant's environment."""
+    if not secrets_enabled():
+        return None
+    ok, payload = secret_call(profile, "list")
+    if not ok:
+        return None
+    return [{"name": item.get("name", ""),
+             "configured": bool(item.get("configured"))}
+            for item in payload.get("secrets", []) if isinstance(item, dict)]
+
+
+def read_profile_secrets(profiles):
+    """{profile: entries} for every profile; empty when the broker is off."""
+    out = {}
+    if not secrets_enabled():
+        return out
+    for name in profiles:
+        entries = secret_entries(name)
+        if entries is not None:
+            out[name] = entries
+    return out
+
+
+def harness_key_taken_by_secret(profile, key):
+    """The refusal text when `key` is already a broker secret name of this
+    profile, else "". env-exec strips every broker name from the assistant's
+    environment, so a harness setting of that name would silently never
+    arrive - refuse it where it is written instead."""
+    for item in secret_entries(profile) or []:
+        if item["name"] == key:
+            return ("%s is already a secret of profile %s, which the assistant "
+                    "never sees, so it cannot also be a harness setting. A "
+                    "removed secret keeps its name reserved too. Pick another "
+                    "name." % (key, profile))
+    return ""
 
 
 # The default profile: ONE pointer file naming it, the same one
@@ -5884,7 +5965,7 @@ def render_model_hints(profiles):
             % (MODEL_HINTS_ID, blob))
 
 
-def render_profiles(profiles, usage=None):
+def render_profiles(profiles, usage=None, secrets=None):
     """The profiles list. Each row folds open onto its launch config and its
     environment KEY NAMES — never a value, the rule `agent-box-profile show`
     and `env ls` already keep, and the one that matters most here because a
@@ -5896,8 +5977,15 @@ def render_profiles(profiles, usage=None):
     mistake is a watch quietly starting the box default agent instead - no
     error, no dropped events, just a worker nobody chose. Defaults to none
     in use, for a caller (a unit test, mainly) that has no watch list to
-    hand and does not care."""
+    hand and does not care.
+
+    `secrets` is read_profile_secrets(): {profile: [{name, configured}]}.
+    A profile folds open onto TWO lists that must not be confused - harness
+    environment (the assistant starts with it) and secrets for tools (the
+    assistant never sees them). None, or a profile missing from it, means
+    the broker is off or did not answer, and that half is not drawn."""
     usage = usage or {}
+    secrets = secrets or {}
     base = html.escape(BASE)
     default = default_profile(profiles)
     rows = []
@@ -5915,8 +6003,13 @@ def render_profiles(profiles, usage=None):
             bits.append("instructions")
         env_keys = profiles[name]["env"]
         if env_keys:
-            bits.append("%d custom setting%s" % (
+            bits.append("%d harness setting%s" % (
                 len(env_keys), "" if len(env_keys) == 1 else "s"))
+        secret_items = secrets.get(name)
+        configured = [i for i in secret_items or [] if i["configured"]]
+        if configured:
+            bits.append("%d secret%s" % (
+                len(configured), "" if len(configured) == 1 else "s"))
         topics = usage.get(name) or []
         watch_warn = ""
         if topics:
@@ -5962,7 +6055,45 @@ def render_profiles(profiles, usage=None):
                 f'</span></li>'
             )
         env_list = ('<ul class="tbl subs">' + "".join(chips) + "</ul>") if chips else (
-            '<p class="note">No custom settings.</p>')
+            '<p class="note">No harness settings.</p>')
+        secret_half = ""
+        if secret_items is not None:
+            rows_s = []
+            for item in secret_items:
+                n = html.escape(item["name"])
+                if item["configured"]:
+                    rows_s.append(
+                        f'<li><span class="nm">{ICON_LOCK}<code>{n}</code></span>'
+                        f'<span class="acts"><form class="inline" method="post" '
+                        f'action="{base}/profiles/delsecret" '
+                        f'onsubmit="return confirm(\'Remove secret {n} from profile {safe}?\');">'
+                        f'<input type="hidden" name="name" value="{safe}">'
+                        f'<input type="hidden" name="key" value="{n}">'
+                        f'<button type="submit" class="icon idanger" aria-label="Remove" '
+                        f'title="Remove secret {n} from {safe}">{ICON_TRASH}</button>'
+                        f'</form></span></li>')
+                else:
+                    rows_s.append(
+                        f'<li><span class="nm">{ICON_LOCK}<code>{n}</code></span>'
+                        f'<span class="meta">removed; the name stays reserved</span></li>')
+            secret_list = ('<ul class="tbl subs">' + "".join(rows_s) + "</ul>") if rows_s else (
+                '<p class="note">No secrets.</p>')
+            secret_half = (
+                f'<p class="sub-head">Secrets for tools</p>'
+                f'<p class="note">Values the assistant never sees. It can only '
+                f'ask a tool (<code>exec_with_secrets</code>) to run one command '
+                f'with chosen secrets. Values are hidden after you save them. '
+                f'A name can be a secret or a harness setting, not both.</p>'
+                f'{secret_list}'
+                f'<form class="row" method="post" action="{base}/profiles/setsecret">'
+                f'<input type="hidden" name="name" value="{safe}">'
+                f'<input type="text" name="key" placeholder="SECRET_NAME" required '
+                f'pattern="[A-Za-z_][A-Za-z0-9_]*" autocomplete="off" '
+                f'aria-label="Secret name for {safe}">'
+                f'<textarea name="value" class="secret-value" rows="1" '
+                f'spellcheck="false" placeholder="value" required '
+                f'autocomplete="off" aria-label="Secret value for {safe}"></textarea>'
+                f'<button type="submit" class="btn">Add secret</button></form>')
         # Pre-filled edit form: the launch fields come back as they are
         # stored, so an edit is an edit and not a retype. SYSTEM_PROMPT is a
         # textarea for the same reason it is one above — it can span lines.
@@ -6030,10 +6161,12 @@ def render_profiles(profiles, usage=None):
             f'spellcheck="false" placeholder="instructions" '
             f'aria-label="Instructions for {safe}">{prompt_val}</textarea></div>'
             f'</form>'
-            f'<p class="note">These values are added whenever a session starts '
-            f'with this profile. They are hidden here, but sessions under the '
-            f'same account can access one another&rsquo;s values. Do not use '
-            f'profiles to separate trusted and untrusted work.</p>'
+            f'<p class="sub-head">Harness environment</p>'
+            f'<p class="note">Variables the assistant itself starts with: API '
+            f'keys, endpoint URLs and other settings that control how it runs. '
+            f'The assistant and every tool it runs can read them, and so can '
+            f'other sessions under the same account. Do not use profiles to '
+            f'separate trusted and untrusted work. Values are hidden here.</p>'
             f'{env_list}'
             f'<form class="row" method="post" action="{base}/profiles/setkey">'
             f'<input type="hidden" name="name" value="{safe}">'
@@ -6042,7 +6175,8 @@ def render_profiles(profiles, usage=None):
             f'aria-label="Setting name for {safe}">'
             f'<input type="password" name="value" placeholder="value" required '
             f'autocomplete="off" aria-label="Value for that key">'
-            f'<button type="submit" class="btn">Add</button></form>'
+            f'<button type="submit" class="btn">Add setting</button></form>'
+            f'{secret_half}'
             f'</div></details></li>'
         )
     body = "".join(rows) if rows else (
@@ -7455,7 +7589,8 @@ def render_page(message="", kind="ok", prefer_connect_feedback=False,
                 base=html.escape(BASE),
                 harnesses=render_harness_options(),
                 effort=render_effort_options(),
-                profiles=render_profiles(profiles, usage),
+                profiles=render_profiles(profiles, usage,
+                                         read_profile_secrets(profiles)),
                 modelhints=render_model_hints(profiles),
             ) if want("profiles-list") else "",
             webhooks_section=webhooks_section,
@@ -9879,6 +10014,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                "it up at their next start."), "ok"),
         "profile_key_deleted": (("Setting removed from the profile. Sessions on it "
                                  "drop it at their next start."), "ok"),
+        "profile_secret_saved": (("Secret saved for the profile. Its value is "
+                                  "hidden; tools can use it from now on."), "ok"),
+        "profile_secret_deleted": (("Secret removed from the profile. Its name "
+                                    "stays reserved."), "ok"),
     }
 
     def _portal_handoff(self, form):
@@ -10700,7 +10839,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             # every message below says "from now on" rather than "applied".
             action = path[len(BASE + "/profiles/"):]
             name = (form.get("name", [""])[0]).strip()
-            if action not in ("set", "delete", "setkey", "delkey", "default"):
+            if action not in ("set", "delete", "setkey", "delkey", "default",
+                              "setsecret", "delsecret"):
                 self._send_html("<h1>404</h1>", status=404)
                 return
             if not PROFILE_NAME_RE.fullmatch(name):
@@ -10732,6 +10872,57 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     clear_default_profile(name)
                     self._redirect("ok=profile_default_cleared")
                 return
+            if action in ("setsecret", "delsecret"):
+                key = (form.get("key", [""])[0]).strip()
+                profiles_now = read_profiles()
+                if name not in profiles_now:
+                    self._send_html(
+                        render_page("No profile named '%s' \u2014 it may have "
+                                    "just been deleted." % name, kind="error"),
+                        status=404)
+                    return
+                if not secrets_enabled():
+                    self._send_html(
+                        render_page("This box has no secret broker, so there "
+                                    "is nowhere to keep a secret.", kind="error"),
+                        status=400)
+                    return
+                # A secret name is the broker's own namespace, not an
+                # environment name: a launch option's name (MODEL) is a valid
+                # secret, which the custody CLI accepts too.
+                if not KEY_RE.match(key):
+                    self._send_html(
+                        render_page("Invalid secret name. Use letters, digits "
+                                    "and underscores; do not start with a "
+                                    "digit.", kind="error"), status=400)
+                    return
+                if action == "delsecret":
+                    ok, answer = secret_call(name, "remove", key)
+                    if not ok:
+                        self._send_html(render_page(answer, kind="error"), status=400)
+                        return
+                    self._redirect("ok=profile_secret_deleted")
+                    return
+                # A name is ONE class per profile. The assistant is started
+                # with every harness setting, and env-exec then strips every
+                # broker name from that environment, so a name in both would
+                # leave the harness setting silently unset.
+                if key in profiles_now[name]["env"]:
+                    self._send_html(
+                        render_page("%s is already a harness setting of "
+                                    "profile %s, which the assistant can read. "
+                                    "Remove it there first, or pick another "
+                                    "name." % (key, name), kind="error"),
+                        status=400)
+                    return
+                value = form.get("value", [""])[0]
+                value = value.replace("\r\n", "\n").replace("\r", "\n")
+                ok, answer = secret_call(name, "set", key, value)
+                if not ok:
+                    self._send_html(render_page(answer, kind="error"), status=400)
+                    return
+                self._redirect("ok=profile_secret_saved")
+                return
             if action == "delkey":
                 key = (form.get("key", [""])[0]).strip()
                 # A reserved key is launch config and is cleared by saving the
@@ -10758,7 +10949,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 key = (form.get("key", [""])[0]).strip()
                 value = form.get("value", [""])[0]
                 value = value.replace("\r\n", "\n").replace("\r", "\n")
-                message = profile_env_key_error(key)
+                message = (profile_env_key_error(key)
+                           or harness_key_taken_by_secret(name, key))
                 if message:
                     self._send_html(render_page(message, kind="error"), status=400)
                     return
@@ -10854,7 +11046,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                             kind="error"), status=400)
                         return
                     continue
-                message = profile_env_key_error(env_key)
+                message = (profile_env_key_error(env_key)
+                           or harness_key_taken_by_secret(name, env_key))
                 if not message and env_key in seen:
                     message = "Each environment setting must have a different name."
                 if message:
