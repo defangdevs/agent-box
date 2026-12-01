@@ -8499,8 +8499,25 @@ signed_in() { "$codex" login status >/dev/null 2>&1; }
 # `AGENT_BOX_CODEX_SESSION_DEFAULT=daemon` is the signal. In that mode the
 # pane signs in and reports status on its own; it mints a code only when
 # someone presses Enter. Keep the old `remote-control` value for compatibility.
+# The same key may sit in a profile (issue #1111): the daemon pane has no
+# profile of its own, so look where the settings page looks - the default
+# profile when it runs codex, else the starter profile named `codex` - and
+# fall back to this environment, which is the env store's copy.
+session_default="''${AGENT_BOX_CODEX_SESSION_DEFAULT:-}"
+profdir="''${AGENT_BOX_CONFIG_DIR:-''${XDG_CONFIG_HOME:-$HOME/.config}/agent-box}/profiles"
+profval() { # FILE KEY -> last unquoted KEY=value line, if any
+  [ -r "$1" ] || return 0
+  sed -n "s/^$2=//p" "$1" | tail -n 1 | tr -d '"'
+}
+for cand in "$(head -n 1 "$profdir/.default" 2>/dev/null)" codex; do
+  case "$cand" in '''|*[!A-Za-z0-9._-]*) continue ;; esac
+  f="$profdir/$cand.env"
+  [ "$cand" = codex ] || [ "$(profval "$f" HARNESS)" = codex ] || continue
+  v="$(profval "$f" AGENT_BOX_CODEX_SESSION_DEFAULT)"
+  if [ -n "$v" ]; then session_default=$v; break; fi
+done
 quiet=false
-case "''${AGENT_BOX_CODEX_SESSION_DEFAULT:-}" in
+case "$session_default" in
   daemon|remote-control) quiet=true ;;
 esac
 # Run the sign-in HERE rather than printing the command for someone to paste
@@ -31527,20 +31544,44 @@ CODEX_REDACT_RES = (
 )
 
 
-def codex_session_default():
-    """"daemon" or "tui": what a finished Codex sign-in starts.
+def session_default(key, harness):
+    """"daemon" or "tui": what a finished sign-in of `harness` starts.
 
-    A runtime setting read from the env store (the module deliberately has no
-    option for it: `agent-box-session env set` needs no root and no rebuild).
-    The value is not a secret, so reading the one key is fine; nothing else
-    in the store is looked at.
+    Resolved profile first, then the env store (issue #1111). The profile is
+    the default profile when it runs `harness`, else the starter profile named
+    after the harness; the key is an ordinary profile env entry there. The
+    env-store key stays as the fallback for boxes that already set it. The
+    value is not a secret, so reading the one key is fine; nothing else is
+    looked at. codex-remote-control.sh resolves the same order.
     """
     value = ""
     try:
-        value = as_dict(load(ENV_FILE)).get(CODEX_SESSION_DEFAULT_KEY, "")
+        names = []
+        pointer = read_default_pointer()
+        if pointer:
+            names.append(pointer)
+        names.append(harness)
+        for name in names:
+            path = profile_path(name)
+            if not os.path.exists(path):
+                continue
+            data = as_dict(load(path))
+            if name == pointer and data.get("HARNESS") != harness:
+                continue
+            if data.get(key, "").strip():
+                value = data[key]
+                break
+        else:
+            value = as_dict(load(ENV_FILE)).get(key, "")
     except (OSError, ValueError):
         pass
     return "daemon" if value.strip() in ("daemon", "remote-control") else "tui"
+
+
+def codex_session_default():
+    """"daemon" or "tui": what a finished Codex sign-in starts. See
+    session_default for where the value is read from."""
+    return session_default(CODEX_SESSION_DEFAULT_KEY, "codex")
 
 
 def claude_session_default():
@@ -31550,12 +31591,7 @@ def claude_session_default():
     flag. This opt-in mirrors AGENT_BOX_CODEX_SESSION_DEFAULT without
     reinterpreting existing Claude sessions after an update.
     """
-    value = ""
-    try:
-        value = as_dict(load(ENV_FILE)).get(CLAUDE_SESSION_DEFAULT_KEY, "")
-    except (OSError, ValueError):
-        pass
-    return "daemon" if value.strip() in ("daemon", "remote-control") else "tui"
+    return session_default(CLAUDE_SESSION_DEFAULT_KEY, "claude")
 
 
 def codex_redact(text):
