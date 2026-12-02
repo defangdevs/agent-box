@@ -2885,6 +2885,33 @@ open(sys.argv[3], "w").write(header + yaml.safe_dump(data, sort_keys=True))' \
               cp log "$out"
             '';
 
+          # agent-box-conversation, the read-only conversation catalog
+          # (issue #974). The subject is resolved from modules/src, and
+          # /proc, tmux and codex are fixtures - the Codex daemon is a real
+          # WebSocket server on a Unix socket - so it runs natively on
+          # every architecture. Pins stable IDs, name-reuse fencing, partial
+          # coverage, the read-only daemon methods, whoami, and CLI/MCP
+          # equivalence.
+          conversation-catalog =
+            pkgs.runCommand "agent-box-conversation-catalog"
+              {
+                nativeBuildInputs = [ pkgs.python3 pkgs.coreutils ];
+                src = ./modules/src;
+                assembler = ./bin/assemble-module.py;
+                tests = ./tests/test-conversation-catalog.py;
+              } ''
+              install -d repo/modules repo/bin repo/tests
+              cp -r "$src" repo/modules/src
+              cp "$assembler" repo/bin/assemble-module.py
+              cp "$tests" repo/tests/test-conversation-catalog.py
+              python3 repo/tests/test-conversation-catalog.py > log 2>&1 || {
+                cat log
+                exit 1
+              }
+              cat log
+              cp log "$out"
+            '';
+
           # The Codex remote-control wrapper ends an app-server that only an
           # older CLI's legacy pid file records (issue #904).
           codex-legacy-app-server =
