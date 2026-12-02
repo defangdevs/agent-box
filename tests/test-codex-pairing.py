@@ -639,6 +639,35 @@ class Pairing(unittest.TestCase):
         self.assertTrue(session["remoteControlDaemon"])
         self.assertIsNone(session["profile"])
 
+    def put_profile(self, name, **entries):
+        os.makedirs(self.module.PROFILES_DIR, exist_ok=True)
+        with open(self.module.profile_path(name), "w") as fh:
+            fh.write("".join("%s=%s\n" % kv for kv in entries.items()))
+
+    def test_the_starter_profile_carries_the_mode(self):
+        # Issue #1111: moving the key into a profile must not silently
+        # turn the sign-in back into a TUI.
+        self.put_profile("codex", HARNESS="codex",
+                         AGENT_BOX_CODEX_SESSION_DEFAULT="daemon")
+        self.assertEqual(self.module.codex_session_default(), "daemon")
+
+    def test_the_default_profile_beats_the_starter_and_the_env_store(self):
+        self.module.set_key("AGENT_BOX_CODEX_SESSION_DEFAULT", "daemon")
+        self.put_profile("codex", HARNESS="codex",
+                         AGENT_BOX_CODEX_SESSION_DEFAULT="daemon")
+        self.put_profile("work", HARNESS="codex",
+                         AGENT_BOX_CODEX_SESSION_DEFAULT="tui")
+        with open(self.module.DEFAULT_PROFILE_FILE, "w") as fh:
+            fh.write("work\n")
+        self.assertEqual(self.module.codex_session_default(), "tui")
+
+    def test_a_default_profile_for_another_harness_is_ignored(self):
+        self.put_profile("other", HARNESS="claude",
+                         AGENT_BOX_CODEX_SESSION_DEFAULT="daemon")
+        with open(self.module.DEFAULT_PROFILE_FILE, "w") as fh:
+            fh.write("other\n")
+        self.assertEqual(self.module.codex_session_default(), "tui")
+
     def test_any_other_value_is_the_tui(self):
         self.module.set_key("AGENT_BOX_CODEX_SESSION_DEFAULT", "banana")
         self.assertEqual(self.module.codex_session_default(), "tui")
