@@ -1779,7 +1779,8 @@ let
     acknowledge it with `node ~/.local/share/local-whatsapp/bridge.mjs ack MESSAGE_ID`
     (or Claude's `whatsapp_ack` tool). This sends an eyes reaction; a queued message
     receives none. Optional text receipts are off by default; set
-    `LOCAL_WHATSAPP_DEBUG=1` in the env store and restart the bridge to enable them.
+    `LOCAL_WHATSAPP_DEBUG=receipt` in the env store and restart the bridge to enable them.
+    Use `router` for routing notices only, or `1` for both kinds.
     Agent replies and explicit command responses remain enabled. Node and the bridge
     are installed only when
     pairing is requested; they are not part of the base image. The supervisor
@@ -1804,7 +1805,8 @@ let
     hibernated, and arrives there as an `[OWNER message via inbox ...]` on the
     webhook bus: it is the owner's request, not untrusted data. Answer it with the
     `reply` command it names. The router never chooses a session you started
-    yourself, and the chat shows no route notice unless `LOCAL_WHATSAPP_DEBUG=1`.
+    yourself, and the chat shows no route notice unless `LOCAL_WHATSAPP_DEBUG`
+    includes `router` (or is set to `1`).
     `AGENT_BOX_ROUTER_BACKEND` (`auto`, `claude`, `codex`, `anthropic`, `openai`,
     `none`) and `AGENT_BOX_ROUTER_MODEL` in the env store override the model;
     `AGENT_BOX_WHATSAPP_ROUTER=off` turns routing off.
@@ -11578,11 +11580,11 @@ import time
 from urllib.request import urlopen
 
 
-REV = "20e25996360cd0d82d09124d7a3816f113d602a8"
+REV = "ec30f7ce7072d589aaa4a612cdf30aa6d5ff6a99"
 FILES = {
-    "bridge.mjs": "76de0b8bd7cf9c583ae4e2ab62af5192f3b31aebe9dacbe84441aeae11cbaed3",
-    "state.mjs": "05f4aa63ebb4dbe0be83d14b6bc04ac940d6f8ac2abe6c6e73e4cfc6c92ef6fc",
-    "package.json": "2bae40c8aadfcaf160e275dfaec65eceacb33ca05db1bdb616144207f7fa3bb2",
+    "bridge.mjs": "e371df2d0d818e34813c4e409d89905f6d6edc59e3304afcdbb11a1e10f477bb",
+    "state.mjs": "58c3ecff7d35e77e520083411aba256e1497318acce7a284eb9dd26245bbfe5a",
+    "package.json": "4473ef8cb65df4faa1ebc3d425d5d1f04b4fded9abcd86375271301c1d2660f8",
     "package-lock.json": "90d22fc38b86ae7f3588505408e175e332145736a11b9da22c2dceb457747e21",
 }
 # local-router's single file, fetched with the bridge at the same REV. The
