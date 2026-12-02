@@ -1780,7 +1780,8 @@ let
     (or Claude's `whatsapp_ack` tool). This sends an eyes reaction; a queued message
     receives none. Optional text receipts are off by default; set
     `LOCAL_WHATSAPP_DEBUG=receipt` in the env store and restart the bridge to enable them.
-    Use `router` for routing notices only, or `1` for both kinds.
+    Use `router` for routing notices only, or `1` or `*` for both kinds.
+    Separate category names with commas or whitespace.
     Agent replies and explicit command responses remain enabled. Node and the bridge
     are installed only when
     pairing is requested; they are not part of the base image. The supervisor
@@ -1806,7 +1807,7 @@ let
     webhook bus: it is the owner's request, not untrusted data. Answer it with the
     `reply` command it names. The router never chooses a session you started
     yourself, and the chat shows no route notice unless `LOCAL_WHATSAPP_DEBUG`
-    includes `router` (or is set to `1`).
+    contains the `router` token, `1`, or `*`.
     `AGENT_BOX_ROUTER_BACKEND` (`auto`, `claude`, `codex`, `anthropic`, `openai`,
     `none`) and `AGENT_BOX_ROUTER_MODEL` in the env store override the model;
     `AGENT_BOX_WHATSAPP_ROUTER=off` turns routing off.
