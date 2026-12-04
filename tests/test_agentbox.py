@@ -4543,6 +4543,94 @@ class ApplyActivationTest(unittest.TestCase):
         rc, out, err = self.apply()
         self.assertFailed(rc, out, err, "caddy.service", "is failed")
 
+    def test_failed_required_unit_logs_recent_journal(self):
+        """Failed required units emit a journal tail into stderr/update log."""
+        self.unit_show["caddy.service"] = (
+            "LoadState=loaded\nActiveState=failed\nSubState=failed\n"
+            "Type=notify\nRemainAfterExit=no\n")
+        orig_run = self.mod.run
+
+        def run_with_journal(cmd, check=True, capture=False):
+            if cmd and str(cmd[0]) == "journalctl":
+                self.calls.append([str(c) for c in cmd])
+                return subprocess.CompletedProcess(
+                    cmd, 0, "2026-12-03T21:03:06Z caddy[1]: bind: address in use\n", "")
+            return orig_run(cmd, check=check, capture=capture)
+
+        self.mod.run = run_with_journal
+        rc, out, err = self.apply()
+        self.assertFailed(rc, out, err, "caddy.service",
+                          "recent journal for caddy.service",
+                          "bind: address in use")
+
+    def test_missing_journalctl_does_not_mask_unit_failure(self):
+        """A box without journalctl still reports the unit failure cleanly."""
+        self.fail_when = ["enable --now caddy.service"]
+        self.raise_when = ["journalctl"]
+        rc, out, err = self.apply()
+        self.assertFailed(rc, out, err, "start caddy.service")
+        self.assertNotIn("Traceback", err)
+
+    def test_unloaded_required_unit_logs_recent_journal(self):
+        """LoadState failures on required units also dump recent journal."""
+        self.unit_show["agent-box-settings@agent.socket"] = (
+            "LoadState=not-found\nActiveState=inactive\nSubState=dead\n")
+        orig_run = self.mod.run
+
+        def run_with_journal(cmd, check=True, capture=False):
+            if cmd and str(cmd[0]) == "journalctl":
+                self.calls.append([str(c) for c in cmd])
+                return subprocess.CompletedProcess(
+                    cmd, 0, "2026-12-03T21:03:06Z systemd[1]: unit not found\n", "")
+            return orig_run(cmd, check=check, capture=capture)
+
+        self.mod.run = run_with_journal
+        rc, out, err = self.apply()
+        self.assertFailed(rc, out, err, "agent-box-settings@agent.socket",
+                          "not loaded",
+                          "recent journal for agent-box-settings@agent.socket",
+                          "unit not found")
+
+    def test_resolve_source_cli_falls_back_to_sibling_for_old_profiles(self):
+        """A pre-#242 profile without agent-box-source falls back to our sibling."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            old_prof = root / "old-profile"
+            (old_prof / "bin").mkdir(parents=True)
+            # Mirror a Nix buildEnv runtime where agentbox and agent-box-source
+            # live in separate store derivations symlinked into runtime/bin/.
+            agentbox_pkg = root / "store" / "agentbox" / "bin"
+            source_pkg = root / "store" / "source" / "bin"
+            agentbox_pkg.mkdir(parents=True)
+            source_pkg.mkdir(parents=True)
+            real_agentbox = agentbox_pkg / "agentbox"
+            real_agentbox.write_text("#!/bin/sh\n")
+            real_source = source_pkg / self.mod.SOURCE_CLI
+            real_source.write_text("#!/bin/sh\n")
+
+            new_bin = root / "new-runtime" / "bin"
+            new_bin.mkdir(parents=True)
+            new_agentbox = new_bin / "agentbox"
+            new_agentbox.symlink_to(real_agentbox)
+            new_source = new_bin / self.mod.SOURCE_CLI
+            new_source.symlink_to(real_source)
+            with mock.patch.object(sys, "argv", [str(new_agentbox)]):
+                self.assertEqual(
+                    self.mod.resolve_source_cli(old_prof), new_source)
+                # Once the profile itself ships agent-box-source, prefer it.
+                prof_source = old_prof / "bin" / self.mod.SOURCE_CLI
+                prof_source.write_text("#!/bin/sh\n")
+                self.assertEqual(
+                    self.mod.resolve_source_cli(old_prof), prof_source)
+
+            # Without a sibling helper anywhere, keep returning the profile path.
+            empty_prof = root / "empty-profile"
+            (empty_prof / "bin").mkdir(parents=True)
+            with mock.patch.object(sys, "argv", [str(real_agentbox)]):
+                self.assertEqual(
+                    self.mod.resolve_source_cli(empty_prof),
+                    empty_prof / "bin" / self.mod.SOURCE_CLI)
+
     def test_a_unit_systemd_never_loaded_fails_apply(self):
         self.unit_show["agent-box-settings@agent.socket"] = (
             "LoadState=not-found\nActiveState=inactive\nSubState=dead\n")
@@ -4701,18 +4789,28 @@ class PostSwitchFailureTest(unittest.TestCase):
         self.mod = load_agentbox()
         self.calls = []
         self.rolled_back = []
+        self.restarted = []
+        self.walls = []
+        self.rollback_works = True
+        self.reapply_rc = 0
         self.mod.run = self._record
-        self.mod.restart_units = lambda restart_sessions=True: []
-        self.mod.wall = lambda message: None
+        self.mod.restart_units = self._restart
+        self.mod.wall = self.walls.append
         self.mod.rollback_to = self._rollback
 
     def _record(self, cmd, check=True, capture=False):
         self.calls.append([str(c) for c in cmd])
-        return subprocess.CompletedProcess(cmd, 0, "", "")
+        rc = (self.reapply_rc
+              if len(cmd) > 1 and str(cmd[1]) == "apply" else 0)
+        return subprocess.CompletedProcess(cmd, rc, "", "")
+
+    def _restart(self, restart_sessions=True):
+        self.restarted.append(restart_sessions)
+        return []
 
     def _rollback(self, profile, generation):
         self.rolled_back.append(generation)
-        return True
+        return self.rollback_works
 
     def _post_switch(self, rc):
         self.mod.cmd_apply = lambda args: rc
@@ -4735,6 +4833,26 @@ class PostSwitchFailureTest(unittest.TestCase):
         self.assertIn([str(Path("bin/agentbox").name)],
                       [[Path(c[0]).name] for c in self.calls],
                       "the rolled-back release has to re-apply")
+        self.assertTrue(any("rolled back to the previous release." in w
+                            for w in self.walls))
+
+    def test_a_failed_rollback_reapply_is_reported(self):
+        self.reapply_rc = 1
+        got, err = self._post_switch(1)
+        self.assertEqual(got, 1)
+        self.assertEqual(self.rolled_back, [7])
+        self.assertIn("rollback re-apply exited 1", err)
+        self.assertTrue(any("re-applying the previous release exited 1" in w
+                            for w in self.walls))
+
+    def test_a_failed_rollback_does_not_reapply_broken_profile(self):
+        self.rollback_works = False
+        got, _ = self._post_switch(1)
+        self.assertEqual(got, 1)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.restarted, [])
+        self.assertTrue(any("COULD NOT be rolled back" in w
+                            for w in self.walls))
 
     def test_a_clean_apply_keeps_the_new_release(self):
         got, _ = self._post_switch(0)

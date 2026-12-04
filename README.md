@@ -117,6 +117,21 @@ refused, and a failure rolls back to what was running.
 Verifying releases against an offline signing key is tracked in
 [issue 46](https://github.com/defangdevs/agent-box/issues/46).
 
+**Recovering a stuck native box.** Native boxes installed from a pinned
+`github:` URL before PR #1046 fail self-update with `the profile's ... entry
+is not locked to a commit` (and show `000000000000` on the settings page)
+because the installed `agentbox` did not strip `?narHash=...` from the profile
+manifest. Run the latest `agentbox` once as `root` to jump past it:
+
+```bash
+export PATH="/nix/var/nix/profiles/agent-box/bin:/nix/var/nix/profiles/default/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+new_rt=$(nix --extra-experimental-features 'nix-command flakes' build --no-link --print-out-paths github:defangdevs/agent-box/master#runtime | tail -n1)
+"$new_rt/bin/agentbox" update --config /etc/agent-box/config.yaml --profile /nix/var/nix/profiles/agent-box 2>&1 | tee /var/log/agent-box-update.log
+```
+
+Once that completes, the profile moves onto `/var/lib/agent-box/src` and the
+Settings page's Update button works normally for future updates.
+
 Template source: [`deploy/aws/lightsail-template.yaml`](./deploy/aws/lightsail-template.yaml).
 See [`deploy/aws/README.md`](./deploy/aws/README.md) for design notes and the S3-hosting
 setup.
