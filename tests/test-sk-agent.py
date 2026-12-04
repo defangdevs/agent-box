@@ -138,6 +138,22 @@ class Core(unittest.TestCase):
             self.assertEqual(reply, bytes([sk.AGENT_FAILURE]))
         self.assertEqual(self.key.seen, [])
 
+    def test_truncated_der_fails_cleanly(self):
+        for der in (b"\x30\x02\x02\x00", b"\x30\x03\x02\x05\x01",
+                    b"\x30", b"\x30\x80"):
+            with self.assertRaises(ValueError):
+                sk.der_ecdsa_to_rs(der)
+        agent = sk.Agent([self.key.entry()], lambda request: {
+            "authenticator_data": b"\0" * 37, "client_data_json": b"{}",
+            "signature": b"\x30\x02\x02\x00"})
+        reply = agent.handle(sign_msg(self.blob, userauth(self.blob)), {})
+        self.assertEqual(reply, bytes([sk.AGENT_FAILURE]))
+
+    def test_accepts_sha384_session_id(self):
+        payload = userauth(self.blob).replace(
+            sk.pack_string(b"\x11" * 32), sk.pack_string(b"\x11" * 48), 1)
+        self.assertEqual(sk.parse_userauth(payload)["user"], "git")
+
     def test_denied(self):
         agent = sk.Agent([self.key.entry()], lambda request: None)
         reply = agent.handle(sign_msg(self.blob, userauth(self.blob)), {})

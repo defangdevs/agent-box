@@ -107,6 +107,8 @@ def spki_point(spki):
 def der_ecdsa_to_rs(der):
     """(r, s) integers from a DER ECDSA-Sig-Value."""
     def length(buf, pos):
+        if pos >= len(buf):
+            raise ValueError("truncated DER")
         first = buf[pos]
         if first < 0x80:
             return first, pos + 1
@@ -123,9 +125,11 @@ def der_ecdsa_to_rs(der):
         raise ValueError("bad DER sequence length")
     values = []
     for _ in range(2):
-        if der[pos] != 0x02:
+        if pos >= len(der) or der[pos] != 0x02:
             raise ValueError("expected a DER integer")
         size, pos = length(der, pos + 1)
+        if pos + size > len(der):
+            raise ValueError("truncated DER integer")
         values.append(int.from_bytes(der[pos:pos + size], "big"))
         pos += size
     if pos != len(der):
@@ -159,7 +163,8 @@ def parse_userauth(payload):
         raise ProtocolError("trailing userauth bytes")
     if service != b"ssh-connection":
         raise ProtocolError("unexpected service")
-    if len(session_id) != 32 and len(session_id) != 64:
+    # SHA-256, SHA-384 or SHA-512 exchange hash
+    if len(session_id) not in (32, 48, 64):
         raise ProtocolError("unexpected session id length")
     return {"session_id": session_id, "user": user.decode("utf-8", "replace"),
             "key_blob": key_blob, "host_key": host_key}
