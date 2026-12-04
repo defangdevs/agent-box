@@ -21,6 +21,7 @@ import socket
 import struct
 import sys
 import threading
+import time
 
 SK_TYPE = b"sk-ecdsa-sha2-nistp256@openssh.com"
 WEBAUTHN_SIG = b"webauthn-sk-ecdsa-sha2-nistp256@openssh.com"
@@ -305,7 +306,119 @@ def serve_connection(agent, conn):
         conn.close()
 
 
-def serve(path, agent):
+def b64u_decode(text):
+    return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+
+
+def load_keys(path):
+    """Enrolled keys from the 0600 JSON store the settings daemon writes."""
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            doc = json.load(handle)
+        out = []
+        for item in doc.get("keys", []):
+            out.append({
+                "point": b64u_decode(item["point"]),
+                "application": item["rp_id"].encode(),
+                "label": item.get("label", "") or "key",
+                "credential_id": b64u_decode(item["id"]),
+            })
+        return out
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return []
+
+
+class Broker:
+    """Holds sign requests until the browser answers or the wait runs out."""
+
+    def __init__(self, timeout=60.0):
+        self.timeout = timeout
+        self.cond = threading.Condition()
+        self.pending = {}
+        self.counter = 0
+
+    def ask(self, request):
+        with self.cond:
+            self.counter += 1
+            rid = "r%d" % self.counter
+            entry = {"request": dict(request, id=rid), "answer": None,
+                     "done": False}
+            self.pending[rid] = entry
+            deadline = time.monotonic() + self.timeout
+            while not entry["done"]:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    break
+                self.cond.wait(left)
+            self.pending.pop(rid, None)
+            return entry["answer"]
+
+    def list(self):
+        with self.cond:
+            return [e["request"] for e in self.pending.values()
+                    if not e["done"]]
+
+    def answer(self, rid, assertion):
+        """assertion None is a denial. Returns False for an unknown id."""
+        with self.cond:
+            entry = self.pending.get(rid)
+            if entry is None or entry["done"]:
+                return False
+            entry["answer"] = assertion
+            entry["done"] = True
+            self.cond.notify_all()
+            return True
+
+
+def control_request(broker, message):
+    op = message.get("op")
+    if op == "pending":
+        return {"ok": True, "pending": broker.list()}
+    if op == "answer":
+        rid = message.get("id")
+        if message.get("deny"):
+            return {"ok": broker.answer(rid, None)}
+        try:
+            assertion = {
+                "authenticator_data": b64u_decode(
+                    message["authenticator_data"]),
+                "client_data_json": b64u_decode(message["client_data_json"]),
+                "signature": b64u_decode(message["signature"]),
+            }
+        except (KeyError, ValueError, TypeError):
+            return {"ok": False}
+        return {"ok": broker.answer(rid, assertion)}
+    return {"ok": False}
+
+
+def serve_control(path, broker):
+    """One JSON object per line in, one per line out."""
+    listener = bind_unix(path)
+    while True:
+        conn, _ = listener.accept()
+        threading.Thread(target=control_connection, args=(broker, conn),
+                         daemon=True).start()
+
+
+def control_connection(broker, conn):
+    try:
+        data = b""
+        while b"\n" not in data and len(data) < MAX_MESSAGE:
+            chunk = conn.recv(65536)
+            if not chunk:
+                break
+            data += chunk
+        try:
+            reply = control_request(broker, json.loads(data.split(b"\n")[0]))
+        except (ValueError, AttributeError):
+            reply = {"ok": False}
+        conn.sendall(json.dumps(reply).encode() + b"\n")
+    finally:
+        conn.close()
+
+
+def bind_unix(path):
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
     if os.path.exists(path):
         os.unlink(path)
     old = os.umask(0o177)
@@ -315,6 +428,31 @@ def serve(path, agent):
     finally:
         os.umask(old)
     listener.listen(8)
+    return listener
+
+
+def main():
+    state = os.environ.get("AGENT_BOX_SK_DIR") or os.path.join(
+        os.path.expanduser("~"), ".local", "state", "agent-box", "sk")
+    keys_path = os.environ.get("AGENT_BOX_SK_KEYS") or os.path.join(
+        os.path.expanduser("~"), ".config", "agent-box", "sk-keys.json")
+    broker = Broker()
+
+    class Live(Agent):
+        # Enrollment changes the store while the agent runs.
+        @property
+        def keys(self):
+            return load_keys(keys_path)
+
+        @keys.setter
+        def keys(self, value):
+            pass
+
+    agent = Live([], broker.ask)
+    threading.Thread(target=serve_control,
+                     args=(os.path.join(state, "control.sock"), broker),
+                     daemon=True).start()
+    listener = bind_unix(os.path.join(state, "agent.sock"))
     while True:
         conn, _ = listener.accept()
         threading.Thread(target=serve_connection, args=(agent, conn),
@@ -322,6 +460,4 @@ def serve(path, agent):
 
 
 if __name__ == "__main__":
-    sys.stderr.write("agent-box-sk-agent: the browser transport is not wired "
-                     "yet (issue #1117)\n")
-    sys.exit(2)
+    main()

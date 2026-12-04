@@ -1811,4 +1811,113 @@
   // Still armed for the moment before the feed reports itself open; it
   // no-ops from then on.
   startPolling(8);
+  // Security keys (issue #1117): enrollment, removal, and the touch prompt
+  // for SSH sign requests that the box's ssh-agent hands to this tab.
+  (function () {
+    var section = function () { return document.getElementById("sk-section"); };
+    var supported = !!(window.PublicKeyCredential && navigator.credentials);
+    function b64u(buf) {
+      var bytes = new Uint8Array(buf), text = "";
+      for (var i = 0; i < bytes.length; i++) { text += String.fromCharCode(bytes[i]); }
+      return btoa(text).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    }
+    function unb64u(text) {
+      var pad = text.replace(/-/g, "+").replace(/_/g, "/");
+      while (pad.length % 4) { pad += "="; }
+      var raw = atob(pad), out = new Uint8Array(raw.length);
+      for (var i = 0; i < raw.length; i++) { out[i] = raw.charCodeAt(i); }
+      return out;
+    }
+    function post(path, body) {
+      return fetch(section().getAttribute("data-sk-base") + path, {
+        method: "POST", credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body)
+      }).then(function (r) { return r.json().catch(function () { return { ok: false }; }); });
+    }
+    function say(text) {
+      var el = document.getElementById("sk-status");
+      if (el) { el.textContent = text; }
+    }
+    function enroll() {
+      var label = window.prompt("Name for this security key", "security key");
+      if (!label) { return; }
+      say("Touch your security key...");
+      navigator.credentials.create({ publicKey: {
+        rp: { id: location.hostname, name: "Agent Box" },
+        user: { id: crypto.getRandomValues(new Uint8Array(16)), name: "ssh", displayName: "ssh" },
+        challenge: crypto.getRandomValues(new Uint8Array(32)),
+        pubKeyCredParams: [{ type: "public-key", alg: -7 }],
+        authenticatorSelection: { userVerification: "discouraged" },
+        attestation: "none"
+      } }).then(function (cred) {
+        return post("/enroll", {
+          credential_id: b64u(cred.rawId),
+          spki: b64u(cred.response.getPublicKey()),
+          rp_id: location.hostname, label: label
+        });
+      }).then(function (reply) {
+        if (reply.ok) { location.reload(); } else { say("Could not add the key: " + (reply.reason || "failed")); }
+      }, function () { say("The key was not added."); });
+    }
+    document.addEventListener("click", function (event) {
+      var target = event.target.closest ? event.target.closest("[data-sk-enroll],[data-sk-delete]") : null;
+      if (!target || !section()) { return; }
+      if (target.hasAttribute("data-sk-enroll")) { enroll(); return; }
+      if (window.confirm("Remove this security key?")) {
+        post("/delete", { id: target.getAttribute("data-sk-delete") }).then(function () { location.reload(); });
+      }
+    });
+    var prompting = false;
+    function prompt(request) {
+      prompting = true;
+      var bar = document.createElement("div");
+      bar.id = "sk-prompt";
+      bar.setAttribute("role", "alertdialog");
+      bar.style.cssText = "position:fixed;left:16px;right:16px;bottom:16px;z-index:1000;padding:12px 16px;border:1px solid #30363d;border-radius:8px;background:#161b22;color:#e6edf3";
+      var text = document.createElement("span");
+      text.textContent = "Touch your security key to SSH as " + request.user +
+        (request.host_fingerprint ? " to host " + request.host_fingerprint : "") + ". ";
+      var deny = document.createElement("button");
+      deny.type = "button"; deny.className = "btn"; deny.textContent = "Deny";
+      bar.appendChild(text); bar.appendChild(deny);
+      document.body.appendChild(bar);
+      var done = function () { bar.remove(); prompting = false; };
+      deny.addEventListener("click", function () {
+        post("/answer", { id: request.id, deny: true }).then(done, done);
+      });
+      navigator.credentials.get({ publicKey: {
+        challenge: unb64u(request.challenge), rpId: request.rp_id,
+        allowCredentials: [{ type: "public-key", id: unb64u(request.credential_id) }],
+        userVerification: "discouraged"
+      } }).then(function (assertion) {
+        return post("/answer", {
+          id: request.id,
+          authenticator_data: b64u(assertion.response.authenticatorData),
+          client_data_json: b64u(assertion.response.clientDataJSON),
+          signature: b64u(assertion.response.signature)
+        });
+      }).then(done, function () {
+        post("/answer", { id: request.id, deny: true }).then(done, done);
+      });
+    }
+    function poll() {
+      var el = section();
+      if (!supported || !el || prompting) { return; }
+      fetch(el.getAttribute("data-sk-base") + "/pending", { credentials: "same-origin" })
+        .then(function (r) { return r.json(); })
+        .then(function (reply) {
+          if (reply.pending && reply.pending.length && !prompting) { prompt(reply.pending[0]); }
+        }).catch(function () {});
+    }
+    function init() {
+      var el = section();
+      if (!el) { return; }
+      var add = el.querySelector("[data-sk-enroll]");
+      if (add && supported) { add.hidden = false; }
+    }
+    init();
+    document.addEventListener("DOMContentLoaded", init);
+    setInterval(poll, 2000);
+  })();
 })();

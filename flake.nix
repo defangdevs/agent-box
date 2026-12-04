@@ -3280,6 +3280,29 @@ open(sys.argv[3], "w").write(header + yaml.safe_dump(data, sort_keys=True))' \
               cp log "$out"
             '';
 
+          # Security-key routes of the assembled settings daemon (issue
+          # #1117): enrollment, the authorized_keys line, and the touch
+          # prompt round trip through a real agent broker.
+          sk-daemon =
+            pkgs.runCommand "agent-box-sk-daemon-test"
+              {
+                nativeBuildInputs = [ pkgs.python3 pkgs.openssl ];
+                daemon = ./tests/golden/web/payloads/agent-box-settings/bin/agent-box-settings;
+              } ''
+              install -d repo/tests/golden/web/payloads/agent-box-settings/bin \
+                repo/modules/src repo/bin
+              cp "$daemon" \
+                repo/tests/golden/web/payloads/agent-box-settings/bin/agent-box-settings
+              cp ${./modules/src/sk-agent.py} repo/modules/src/sk-agent.py
+              cp ${./tests/test-sk-daemon.py} repo/tests/test-sk-daemon.py
+              python3 repo/tests/test-sk-daemon.py > log 2>&1 || {
+                cat log
+                exit 1
+              }
+              cat log
+              cp log "$out"
+            '';
+
           # The settings daemon's session routes against a registry that
           # does not parse (issue #279). Same shape and same subject as the
           # two above: the GOLDEN PAYLOAD, the daemon as it actually ships.

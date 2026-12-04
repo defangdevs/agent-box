@@ -27669,6 +27669,7 @@ import shutil
 import signal
 import socket
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -28506,6 +28507,125 @@ def receive_publish(partial, wanted, slot):
         receive_fsync_dir(RECEIVE_UPLOAD_DIR)
         return name
     raise OSError(errno.EEXIST, "an upload already owns that name")
+
+# Security keys for browser-signed SSH (issue #1117).
+# Security-key store and agent control client (issue #1117).
+#
+# Included into settings-daemon.py. Keep every name sk_-prefixed: the daemon
+# is a large stdlib-only program. The key store is read by agent-box-sk-agent
+# (modules/src/sk-agent.py, load_keys), so keep the two formats in step.
+
+SK_KEYS_PATH = os.environ.get("AGENT_BOX_SK_KEYS") or os.path.join(
+    HOME_DIR, ".config", "agent-box", "sk-keys.json")
+SK_CONTROL_SOCK = os.environ.get("AGENT_BOX_SK_CONTROL") or os.path.join(
+    HOME_DIR, ".local", "state", "agent-box", "sk", "control.sock")
+SK_TYPE = "sk-ecdsa-sha2-nistp256@openssh.com"
+SK_B64U_RE = re.compile(r"^[A-Za-z0-9_-]{1,2048}\Z")
+SK_RPID_RE = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?\Z")
+SK_LABEL_RE = re.compile(r"^[A-Za-z0-9 ._@-]{1,64}\Z")
+SK_MAX_KEYS = 16
+
+
+def sk_b64u_decode(text):
+    return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+
+
+def sk_b64u_encode(raw):
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+def sk_string(raw):
+    return struct.pack(">I", len(raw)) + raw
+
+
+def sk_authorized_line(entry):
+    """The authorized_keys line for one stored key."""
+    point = sk_b64u_decode(entry["point"])
+    blob = (sk_string(SK_TYPE.encode()) + sk_string(b"nistp256")
+            + sk_string(point) + sk_string(entry["rp_id"].encode()))
+    return "%s %s %s" % (SK_TYPE, base64.b64encode(blob).decode("ascii"),
+                         entry["label"])
+
+
+def sk_load():
+    try:
+        with open(SK_KEYS_PATH, "r", encoding="utf-8") as handle:
+            keys = json.load(handle).get("keys", [])
+    except (OSError, ValueError, AttributeError):
+        return []
+    return [k for k in keys if isinstance(k, dict)
+            and all(isinstance(k.get(f), str) for f in
+                    ("id", "point", "rp_id", "label"))]
+
+
+def sk_save(keys):
+    directory = os.path.dirname(SK_KEYS_PATH)
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    tmp = "%s.%d.tmp" % (SK_KEYS_PATH, os.getpid())
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        json.dump({"keys": keys}, handle)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(tmp, SK_KEYS_PATH)
+
+
+def sk_enroll(doc):
+    """Validate an enrollment body and store it. Returns (entry, error)."""
+    cred = doc.get("credential_id")
+    spki = doc.get("spki")
+    rp_id = doc.get("rp_id")
+    label = (doc.get("label") or "security key")
+    if not all(isinstance(v, str) for v in (cred, spki, rp_id, label)):
+        return None, "bad request"
+    if not (SK_B64U_RE.match(cred) and SK_B64U_RE.match(spki)
+            and SK_RPID_RE.match(rp_id) and SK_LABEL_RE.match(label)):
+        return None, "bad request"
+    try:
+        der = sk_b64u_decode(spki)
+    except ValueError:
+        return None, "bad request"
+    point = der[-65:]
+    # A P-256 SubjectPublicKeyInfo is 91 bytes and ends in the point.
+    if len(der) != 91 or point[0] != 4:
+        return None, "not a P-256 key"
+    keys = sk_load()
+    if any(k["id"] == cred for k in keys):
+        return None, "already enrolled"
+    if len(keys) >= SK_MAX_KEYS:
+        return None, "too many keys"
+    entry = {"id": cred, "point": sk_b64u_encode(point), "rp_id": rp_id,
+             "label": label}
+    keys.append(entry)
+    sk_save(keys)
+    return entry, ""
+
+
+def sk_delete(cred):
+    keys = sk_load()
+    rest = [k for k in keys if k["id"] != cred]
+    if len(rest) == len(keys):
+        return False
+    sk_save(rest)
+    return True
+
+
+def sk_control(message):
+    """One request to the running agent; None when it is not reachable."""
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+            conn.settimeout(5)
+            conn.connect(SK_CONTROL_SOCK)
+            conn.sendall(json.dumps(message).encode() + b"\n")
+            data = b""
+            while b"\n" not in data and len(data) < 1 << 20:
+                chunk = conn.recv(65536)
+                if not chunk:
+                    break
+                data += chunk
+        return json.loads(data.split(b"\n")[0])
+    except (OSError, ValueError):
+        return None
 
 
 def session_url(name):
@@ -33990,6 +34110,39 @@ BODY = """<main>
 </html>
 """
 
+SK_SECTION_TPL = """<section id="sk-section" data-sk-base="{base}/sk">
+    <div class="sec-head">
+      <h2 id="security-keys">Security keys</h2>
+      <button type="button" class="btn" data-sk-enroll hidden>Add security key</button>
+    </div>
+    <p class="note">Sign in over SSH from this box with a hardware key,
+    touched in this browser tab. No private key is stored here. Add each
+    key's line below to the server's <code>authorized_keys</code>.</p>
+    <ul class="tbl">{rows}</ul>
+    <span class="note" id="sk-status" role="status" aria-live="polite"></span>
+  </section>
+"""
+
+
+def render_sk_section():
+    rows = []
+    for key in sk_load():
+        rows.append(
+            '<li><span class="dz"><strong>%s</strong>'
+            '<span class="note">%s</span>'
+            '<textarea readonly rows="2" class="sk-line" '
+            'aria-label="authorized_keys line for %s">%s</textarea></span>'
+            '<button type="button" class="btn danger-btn" '
+            'data-sk-delete="%s">Remove</button></li>' % (
+                html.escape(key["label"]), html.escape(key["rp_id"]),
+                html.escape(key["label"], quote=True),
+                html.escape(sk_authorized_line(key)),
+                html.escape(key["id"], quote=True)))
+    if not rows:
+        rows.append('<li><span class="note">No security keys yet.</span></li>')
+    return SK_SECTION_TPL.format(base=html.escape(BASE), rows="".join(rows))
+
+
 PASSWORD_SECTION = """<section>
     <div class="sec-head">
       <h2 id="account">Account<a class="heading-anchor" href="#account" aria-label="Copy link to Account" title="Copy link to Account"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M7.775 3.275a3.25 3.25 0 0 1 4.596 0l.354.354a3.25 3.25 0 0 1 0 4.596l-2.25 2.25a3.25 3.25 0 0 1-4.596 0 .75.75 0 0 1 1.06-1.06 1.75 1.75 0 0 0 2.475 0l2.25-2.25a1.75 1.75 0 0 0 0-2.475l-.354-.354a1.75 1.75 0 0 0-2.475 0L7.7 5.47a.75.75 0 1 1-1.06-1.06Zm.45 9.45a3.25 3.25 0 0 1-4.596 0l-.354-.354a3.25 3.25 0 0 1 0-4.596l2.25-2.25a3.25 3.25 0 0 1 4.596 0 .75.75 0 0 1-1.06 1.06 1.75 1.75 0 0 0-2.475 0l-2.25 2.25a1.75 1.75 0 0 0 0 2.475l.354.354a1.75 1.75 0 0 0 2.475 0L8.3 10.53a.75.75 0 1 1 1.06 1.06Z"/></svg></a></h2>
@@ -36017,6 +36170,115 @@ var Idiomorph=function(){"use strict";const e=()=>{};const n={morphStyle:"outerH
   // Still armed for the moment before the feed reports itself open; it
   // no-ops from then on.
   startPolling(8);
+  // Security keys (issue #1117): enrollment, removal, and the touch prompt
+  // for SSH sign requests that the box's ssh-agent hands to this tab.
+  (function () {
+    var section = function () { return document.getElementById("sk-section"); };
+    var supported = !!(window.PublicKeyCredential && navigator.credentials);
+    function b64u(buf) {
+      var bytes = new Uint8Array(buf), text = "";
+      for (var i = 0; i < bytes.length; i++) { text += String.fromCharCode(bytes[i]); }
+      return btoa(text).replace(/\\+/g, "-").replace(/\\//g, "_").replace(/=+$/, "");
+    }
+    function unb64u(text) {
+      var pad = text.replace(/-/g, "+").replace(/_/g, "/");
+      while (pad.length % 4) { pad += "="; }
+      var raw = atob(pad), out = new Uint8Array(raw.length);
+      for (var i = 0; i < raw.length; i++) { out[i] = raw.charCodeAt(i); }
+      return out;
+    }
+    function post(path, body) {
+      return fetch(section().getAttribute("data-sk-base") + path, {
+        method: "POST", credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body)
+      }).then(function (r) { return r.json().catch(function () { return { ok: false }; }); });
+    }
+    function say(text) {
+      var el = document.getElementById("sk-status");
+      if (el) { el.textContent = text; }
+    }
+    function enroll() {
+      var label = window.prompt("Name for this security key", "security key");
+      if (!label) { return; }
+      say("Touch your security key...");
+      navigator.credentials.create({ publicKey: {
+        rp: { id: location.hostname, name: "Agent Box" },
+        user: { id: crypto.getRandomValues(new Uint8Array(16)), name: "ssh", displayName: "ssh" },
+        challenge: crypto.getRandomValues(new Uint8Array(32)),
+        pubKeyCredParams: [{ type: "public-key", alg: -7 }],
+        authenticatorSelection: { userVerification: "discouraged" },
+        attestation: "none"
+      } }).then(function (cred) {
+        return post("/enroll", {
+          credential_id: b64u(cred.rawId),
+          spki: b64u(cred.response.getPublicKey()),
+          rp_id: location.hostname, label: label
+        });
+      }).then(function (reply) {
+        if (reply.ok) { location.reload(); } else { say("Could not add the key: " + (reply.reason || "failed")); }
+      }, function () { say("The key was not added."); });
+    }
+    document.addEventListener("click", function (event) {
+      var target = event.target.closest ? event.target.closest("[data-sk-enroll],[data-sk-delete]") : null;
+      if (!target || !section()) { return; }
+      if (target.hasAttribute("data-sk-enroll")) { enroll(); return; }
+      if (window.confirm("Remove this security key?")) {
+        post("/delete", { id: target.getAttribute("data-sk-delete") }).then(function () { location.reload(); });
+      }
+    });
+    var prompting = false;
+    function prompt(request) {
+      prompting = true;
+      var bar = document.createElement("div");
+      bar.id = "sk-prompt";
+      bar.setAttribute("role", "alertdialog");
+      bar.style.cssText = "position:fixed;left:16px;right:16px;bottom:16px;z-index:1000;padding:12px 16px;border:1px solid #30363d;border-radius:8px;background:#161b22;color:#e6edf3";
+      var text = document.createElement("span");
+      text.textContent = "Touch your security key to SSH as " + request.user +
+        (request.host_fingerprint ? " to host " + request.host_fingerprint : "") + ". ";
+      var deny = document.createElement("button");
+      deny.type = "button"; deny.className = "btn"; deny.textContent = "Deny";
+      bar.appendChild(text); bar.appendChild(deny);
+      document.body.appendChild(bar);
+      var done = function () { bar.remove(); prompting = false; };
+      deny.addEventListener("click", function () {
+        post("/answer", { id: request.id, deny: true }).then(done, done);
+      });
+      navigator.credentials.get({ publicKey: {
+        challenge: unb64u(request.challenge), rpId: request.rp_id,
+        allowCredentials: [{ type: "public-key", id: unb64u(request.credential_id) }],
+        userVerification: "discouraged"
+      } }).then(function (assertion) {
+        return post("/answer", {
+          id: request.id,
+          authenticator_data: b64u(assertion.response.authenticatorData),
+          client_data_json: b64u(assertion.response.clientDataJSON),
+          signature: b64u(assertion.response.signature)
+        });
+      }).then(done, function () {
+        post("/answer", { id: request.id, deny: true }).then(done, done);
+      });
+    }
+    function poll() {
+      var el = section();
+      if (!supported || !el || prompting) { return; }
+      fetch(el.getAttribute("data-sk-base") + "/pending", { credentials: "same-origin" })
+        .then(function (r) { return r.json(); })
+        .then(function (reply) {
+          if (reply.pending && reply.pending.length && !prompting) { prompt(reply.pending[0]); }
+        }).catch(function () {});
+    }
+    function init() {
+      var el = section();
+      if (!el) { return; }
+      var add = el.querySelector("[data-sk-enroll]");
+      if (add && supported) { add.hidden = false; }
+    }
+    init();
+    document.addEventListener("DOMContentLoaded", init);
+    setInterval(poll, 2000);
+  })();
 })();
 </script>
 """
@@ -38104,7 +38366,7 @@ def render_page(message="", kind="ok", prefer_connect_feedback=False,
             password_section=(
                 PASSWORD_SECTION.format(base=html.escape(BASE))
                 if PASSWORD_CMD else ""
-            ),
+            ) + render_sk_section(),
             # Neither row is a region a partial render can keep, and each
             # asks systemd for its unit's state.
             update_row=(
@@ -40930,6 +41192,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
         # headers, so the browser withholds the body even with the
         # operator's credentials attached. no-store comes from
         # _send_json, so it is never written to the browser's cache.
+        if parsed.path.rstrip("/") == BASE + "/sk/keys":
+            self._send_json({"ok": True, "keys": [
+                dict(id=k["id"], label=k["label"], rp_id=k["rp_id"],
+                     authorized_key=sk_authorized_line(k))
+                for k in sk_load()]})
+            return
+        if parsed.path.rstrip("/") == BASE + "/sk/pending":
+            reply = sk_control({"op": "pending"})
+            if reply is None:
+                reply = {"ok": True, "pending": [], "agent": False}
+            else:
+                reply["agent"] = True
+            self._send_json(reply)
+            return
         if parsed.path.rstrip("/") == BASE + "/webhooks/secret" and WEBHOOKS:
             source = (params.get("source", [""])[0]).strip()
             secret = webhook_secret(source) if SOURCE_RE.match(source or "") else ""
@@ -41014,6 +41290,42 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._send_drop(parsed.path[len(DL_BASE):], body=False)
             return
         self.send_error(501, "Unsupported method (HEAD)")
+
+    def _sk_post(self, path):
+        """JSON routes for security keys (issue #1117). Same-origin only."""
+        declared = int(self.headers.get("Content-Length", "0") or "0")
+        if declared > TOKEN_MAX_BYTES:
+            self.close_connection = True
+            self._send_json({"ok": False, "reason": "too large"}, status=413)
+            return
+        try:
+            doc = json.loads(self.rfile.read(declared) if declared else b"")
+        except ValueError:
+            doc = None
+        if not isinstance(doc, dict):
+            self._send_json({"ok": False, "reason": "bad request"}, status=400)
+            return
+        if path.endswith("/enroll"):
+            entry, error = sk_enroll(doc)
+            if entry is None:
+                self._send_json({"ok": False, "reason": error}, status=400)
+                return
+            self._send_json({"ok": True, "authorized_key":
+                             sk_authorized_line(entry)})
+        elif path.endswith("/delete"):
+            ok = isinstance(doc.get("id"), str) and sk_delete(doc["id"])
+            self._send_json({"ok": bool(ok)}, status=200 if ok else 404)
+        else:
+            message = {"op": "answer", "id": doc.get("id")}
+            if doc.get("deny"):
+                message["deny"] = True
+            else:
+                for field in ("authenticator_data", "client_data_json",
+                              "signature"):
+                    message[field] = doc.get(field)
+            reply = sk_control(message)
+            ok = bool(reply and reply.get("ok"))
+            self._send_json({"ok": ok}, status=200 if ok else 404)
 
     def _read_form(self):
         length = int(self.headers.get("Content-Length", "0") or "0")
@@ -41120,6 +41432,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 "<h1>403</h1><p>Cross-site request blocked.</p>",
                 status=403,
             )
+            return
+        if path in (BASE + "/sk/enroll", BASE + "/sk/delete",
+                    BASE + "/sk/answer"):
+            self._sk_post(path)
             return
         form = self._read_form()
         if path == BASE + "/password" and PASSWORD_CMD:
