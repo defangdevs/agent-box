@@ -30942,6 +30942,10 @@ class ProbeCache:
         self._guard = threading.Lock()
         self._pool = concurrent.futures.ThreadPoolExecutor(
             max_workers=workers, thread_name_prefix="probe")
+        # Background refreshes get their own workers: a render that is
+        # served from the cache must never queue behind them.
+        self._refresh_pool = concurrent.futures.ThreadPoolExecutor(
+            max_workers=workers, thread_name_prefix="refresh")
 
     @staticmethod
     def signature(paths):
@@ -31003,7 +31007,8 @@ class ProbeCache:
                         self._refreshing.add(name)
                 if start:
                     try:
-                        self._pool.submit(self._refresh, name, paths, compute)
+                        self._refresh_pool.submit(
+                            self._refresh, name, paths, compute)
                     except RuntimeError:
                         with self._guard:
                             self._refreshing.discard(name)
@@ -31439,7 +31444,9 @@ def webhook_view():
     # read once, under the user key, whatever the sessions answer.
     keys = [webhook_key("")] + [webhook_key(n) for n in names]
     answers = PROBES.map(webhook_subscriptions, keys)
-    watches = webhook_entries(answers[0], dispatch=True)
+    # An empty answer is a failed probe, not an empty list: say so, so the
+    # page does not claim there are no watches.
+    watches = webhook_entries(answers[0], dispatch=True) if answers[0] else None
     for name, data in zip(names, answers[1:]):
         topics = webhook_entries(data, dispatch=False)
         if not data:
@@ -38673,7 +38680,13 @@ def email_list_text():
         result = email_cli(["list"])
     except (OSError, subprocess.SubprocessError):
         return None
-    return None if result.returncode else result.stdout
+    if result.returncode:
+        return None
+    try:
+        json.loads(result.stdout)
+    except ValueError:
+        return None   # malformed output is not an answer worth keeping
+    return result.stdout
 
 
 def render_email_addresses():
@@ -39526,6 +39539,9 @@ def render_page(message="", kind="ok", prefer_connect_feedback=False,
         if not unavailable and want("sessions-list", "profiles-list",
                                     "webhooks-list"):
             subs, watches = webhook_view()
+            if watches is None:
+                watches = []
+                unavailable = "The standing watches could not be read."
     # One directory scan per render, feeding the picker in the Sessions row
     # and the panel below it — the same rule the subscription pass above
     # states, for the same reason.
