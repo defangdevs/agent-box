@@ -28,12 +28,17 @@ extract_fn() {
 
 for fn in session_state_file session_gemini_id record_gemini_session \
           session_gemini_import_alias record_gemini_import_alias \
-          gemini_project_chats_dir gemini_transcript_state \
-          gemini_find_imported_id gemini_mint_uuid gemini_prepare_cmd; do
+          session_gemini_worktree_path record_gemini_worktree_path \
+          gemini_project_chats_dir gemini_worktree_project_root \
+          gemini_find_worktree_wd gemini_transcript_state \
+          gemini_find_imported_id gemini_mint_uuid gemini_prepare_cmd \
+          sweep_session_state; do
   extract_fn "$SUPERVISOR" "$fn" "$TEST_ROOT/fn_${fn}.sh"
   # shellcheck source=/dev/null
   . "$TEST_ROOT/fn_${fn}.sh"
 done
+NL="
+"
 extract_fn "$AGENTS_LIB" resolve_gemini_home "$TEST_ROOT/fn_resolve_gemini_home.sh"
 # shellcheck source=/dev/null
 . "$TEST_ROOT/fn_resolve_gemini_home.sh"
@@ -74,6 +79,7 @@ assert_argv() {
 # --- 1. resolve_gemini_home precedence & relative path resolution -----------
 cat > "$TEST_ROOT/fake-envstore.sh" <<EOF
 #!${BASH}
+if [ "\${2:-}" != "GEMINI_CLI_HOME" ]; then exit 1; fi
 store_val="\${FAKE_STORE_HOME-__UNSET__}"
 prof_val="\${FAKE_PROF_HOME-__UNSET__}"
 if [ "\${3:-}" = "--profile" ]; then
@@ -226,6 +232,7 @@ run_prepare() {
   resuming="${RESUMING:-false}"
   rotated=false
   prompt="${PROMPT:-}"
+  ip="${IP:-}"
   sname="${SNAME:-gem1}"
   sprofile="${SPROFILE:-}"
   wd="${WD:-$proj_a}"
@@ -381,17 +388,19 @@ SNAME=gem-ov-a BID="$bid_a" LAUNCHED=true RESUMING=true PROMPT="" \
 assert_argv "A resumes A's imported id" \
   /bin/gemini --approval-mode yolo --skip-trust --resume "$imp_a_id" -m gemini-2.5-pro
 
-# Retryable missing file: first launch fails without creating a transcript; retry preserves --session-file!
-SNAME=gem-missing BID="$bid_m" LAUNCHED=false RESUMING=false PROMPT="" \
-  run_prepare "{\"extraArgs\":[\"--session-file\",\"$missing_path\"]}"
+# Retryable missing file: first launch fails without creating a transcript; retry preserves --session-file AND initialPrompt!
+SNAME=gem-missing BID="$bid_m" LAUNCHED=false RESUMING=false PROMPT="Kickoff task" \
+  IP="Kickoff task" run_prepare "{\"extraArgs\":[\"--session-file\",\"$missing_path\"]}"
+assert_eq "pending import flag on first launch" "true" "$gemini_import_pending"
 alias_m="$gemini_record_import_alias"
 record_gemini_import_alias gem-missing "$alias_m"
-# Retry after operator restores file (launched=true, still no transcript) -> keeps --session-file!
+# Retry after operator restores file (launched=true, prompt empty from resuming, ip preserved) -> keeps --session-file and -i!
 SNAME=gem-missing BID="$bid_m" LAUNCHED=true RESUMING=true PROMPT="" \
-  run_prepare "{\"extraArgs\":[\"--session-file\",\"$missing_path\"]}"
-assert_argv "retry on failed import keeps --session-file until transcript confirmed" \
-  /bin/gemini --approval-mode yolo --skip-trust --session-file "$alias_m"
-# Once Gemini creates the transcript, respawn strips --session-file and resumes it!
+  IP="Kickoff task" run_prepare "{\"extraArgs\":[\"--session-file\",\"$missing_path\"]}"
+assert_eq "pending import flag on retry" "true" "$gemini_import_pending"
+assert_argv "retry on failed import keeps --session-file and kickoff prompt until transcript confirmed" \
+  /bin/gemini --approval-mode yolo --skip-trust --session-file "$alias_m" -i "Kickoff task"
+# Once Gemini creates the transcript, respawn strips --session-file, resumes it, and marks import confirmed!
 imp_m_id="eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee"
 cat > "$chats/session-1700000025-eeeeeeee.jsonl" <<EOF
 {"sessionId":"$imp_m_id","projectHash":"abc","startTime":"2026-01-01T00:00:25Z"}
@@ -399,14 +408,160 @@ cat > "$chats/session-1700000025-eeeeeeee.jsonl" <<EOF
 {"id":"m1","type":"user","content":"imported after restore"}
 EOF
 SNAME=gem-missing BID="$bid_m" LAUNCHED=true RESUMING=true PROMPT="" \
-  run_prepare "{\"extraArgs\":[\"--session-file\",\"$missing_path\"]}"
-assert_argv "after confirmed import, respawn resumes imported id" \
+  IP="Kickoff task" run_prepare "{\"extraArgs\":[\"--session-file\",\"$missing_path\"]}"
+assert_eq "confirmed import flag on resume" "true" "$gemini_import_confirmed"
+assert_eq "pending import flag cleared on resume" "false" "$gemini_import_pending"
+assert_argv "after confirmed import, respawn resumes imported id without re-sending kickoff" \
   /bin/gemini --approval-mode yolo --skip-trust --resume "$imp_m_id"
 
-# --- 4. Wiring checks in supervisor.sh --------------------------------------
+# --- 4. Profile HOME fallback, ownership check, symlinked chats, non-text turns, worktrees, alias failure, orphan sweep ---
+
+# 4a. resolve_gemini_home honors profile HOME > box store HOME > supervisor HOME,
+# and treats empty GEMINI_CLI_HOME as unset.
+fake_envstore_home="$TEST_ROOT/fake-envstore-home"
+cat > "$fake_envstore_home" <<EOF
+#!${BASH}
+case "\$*" in
+  ("get GEMINI_CLI_HOME") exit 1 ;;
+  ("get HOME") printf '%s' "/box-home" ;;
+  ("get GEMINI_CLI_HOME --profile p-home") printf '%s' "" ;;
+  ("get HOME --profile p-home") printf '%s' "/prof-home" ;;
+  ("get GEMINI_CLI_HOME --profile p-box") exit 1 ;;
+  ("get HOME --profile p-box") exit 1 ;;
+  (*) exit 1 ;;
+esac
+EOF
+chmod +x "$fake_envstore_home"
+assert_eq "resolve_gemini_home uses profile HOME when GEMINI_CLI_HOME is empty" "/prof-home" \
+  "$(AGENT_BOX_ENVSTORE_BIN="$fake_envstore_home" GEMINI_CLI_HOME=/ignored resolve_gemini_home p-home "$proj_a")"
+assert_eq "resolve_gemini_home uses box store HOME when profile leaves HOME unset" "/box-home" \
+  "$(AGENT_BOX_ENVSTORE_BIN="$fake_envstore_home" GEMINI_CLI_HOME="" resolve_gemini_home p-box "$proj_a")"
+
+# 4b. Stale projects.json slug whose .project_root belongs to another project is rejected.
+stale_home="$TEST_ROOT/stale-home"
+stale_proj_a="$TEST_ROOT/stale-proj-a"
+stale_proj_b="$TEST_ROOT/stale-proj-b"
+mkdir -p "$stale_proj_a" "$stale_proj_b" "$stale_home/.gemini/tmp/old/chats" "$stale_home/.gemini/tmp/real-a/chats"
+printf '%s\n' "$stale_proj_b" > "$stale_home/.gemini/tmp/old/.project_root"
+printf '%s\n' "$stale_proj_a" > "$stale_home/.gemini/tmp/real-a/.project_root"
+printf '{"projects":{"%s":"old"}}\n' "$stale_proj_a" > "$stale_home/.gemini/projects.json"
+assert_eq "stale projects.json slug rejected in favor of verified .project_root" \
+  "$stale_home/.gemini/tmp/real-a/chats" \
+  "$(gemini_project_chats_dir "$stale_proj_a" "$stale_home")"
+
+# 4c. Symlinked project chats directory is traversed by both transcript scans.
+sym_home="$TEST_ROOT/sym-home"
+sym_proj="$TEST_ROOT/sym-proj"
+sym_target="$TEST_ROOT/sym-chats-storage"
+mkdir -p "$sym_proj" "$sym_home/.gemini/tmp/symproj" "$sym_target"
+printf '%s\n' "$sym_proj" > "$sym_home/.gemini/tmp/symproj/.project_root"
+ln -s "$sym_target" "$sym_home/.gemini/tmp/symproj/chats"
+sym_id="abababab-1111-4111-8111-111111111111"
+sym_alias="$SESSION_STATE_DIR/imports/sym-test.jsonl"
+cat > "$sym_target/session-1700000030-abababab.jsonl" <<EOF
+{"sessionId":"$sym_id","projectHash":"sym","startTime":"2026-01-01T00:00:30Z"}
+{"id":"imp-sym","type":"info","content":"Imported session from $sym_alias"}
+{"id":"m1","type":"user","content":"hello from symlinked chats"}
+EOF
+assert_eq "symlinked chats dir found by gemini_transcript_state" "resumable" \
+  "$(gemini_transcript_state "$sym_id" "$sym_home" "$sym_proj")"
+assert_eq "symlinked chats dir found by gemini_find_imported_id" "$sym_id" \
+  "$(gemini_find_imported_id "$sym_alias" "$sym_home" "$sym_proj")"
+
+# 4d. Non-text (image-only inlineData) user turn is resumable, not empty.
+img_id="cdcdcdcd-2222-4222-8222-222222222222"
+cat > "$chats/session-1700000031-cdcdcdcd.jsonl" <<EOF
+{"sessionId":"$img_id","projectHash":"abc"}
+{"id":"m1","type":"user","content":[{"inlineData":{"mimeType":"image/png","data":"iVBORw0KGgo="}}]}
+EOF
+assert_eq "image-only inlineData user turn is resumable" "resumable" \
+  "$(gemini_transcript_state "$img_id" "$HOME" "$proj_a")"
+
+# 4e. If $SESSION_STATE_DIR/imports cannot be created (regular file), gemini_prepare_cmd fails cleanly.
+bad_state_dir="$TEST_ROOT/bad-state"
+mkdir -p "$bad_state_dir"
+: > "$bad_state_dir/imports"
+if (
+  SESSION_STATE_DIR="$bad_state_dir"
+  sname="gem-bad-alias"
+  bid="f0f0f0f0-3333-4333-8333-333333333333"
+  launched=false; resuming=false; skip=true; prompt=""; ip=""; rotated=false
+  wd="$proj_a"; sprofile=""; gemhome="$HOME"
+  sjson="{\"extraArgs\":[\"--session-file\",\"$import_path\"]}"
+  cmd="/bin/gemini"
+  gemini_prepare_cmd 2>/dev/null
+); then
+  echo "FAIL: expected gemini_prepare_cmd to fail when imports path is a regular file" >&2
+  exit 1
+fi
+
+# 4f. Worktree restarts: named --worktree AND runtime-generated unnamed --worktree.
+wt_repo="$TEST_ROOT/wt-repo"
+wt_named="$wt_repo/.gemini/worktrees/feat-a"
+wt_auto="$wt_repo/.gemini/worktrees/2026-12-04-auto1"
+wt_other="$TEST_ROOT/unrelated-repo"
+wt_home="$TEST_ROOT/wt-home"
+mkdir -p "$wt_repo" "$wt_named" "$wt_auto" "$wt_other" \
+  "$wt_home/.gemini/tmp/wt-named/chats" \
+  "$wt_home/.gemini/tmp/wt-auto/chats" \
+  "$wt_home/.gemini/tmp/other/chats"
+printf '%s\n' "$wt_named" > "$wt_home/.gemini/tmp/wt-named/.project_root"
+printf '%s\n' "$wt_auto" > "$wt_home/.gemini/tmp/wt-auto/.project_root"
+printf '%s\n' "$wt_other" > "$wt_home/.gemini/tmp/other/.project_root"
+
+wt_named_id="12121212-4444-4444-8444-444444444444"
+cat > "$wt_home/.gemini/tmp/wt-named/chats/session-1700000040-12121212.jsonl" <<EOF
+{"sessionId":"$wt_named_id","projectHash":"wtn"}
+{"id":"m1","type":"user","content":"named worktree turn"}
+EOF
+WD="$wt_repo" GEMHOME="$wt_home" SNAME=gem-wt-named BID="$wt_named_id" LAUNCHED=true RESUMING=true PROMPT="" \
+  run_prepare '{"extraArgs":["--worktree","feat-a","-m","gemini-2.5-pro"]}'
+assert_eq "named worktree restart sets pane wd to existing worktree" "$wt_named" "$gemini_pane_wd"
+assert_argv "named worktree restart resumes saved id and strips --worktree" \
+  /bin/gemini --approval-mode yolo --skip-trust --resume "$wt_named_id" -m gemini-2.5-pro
+
+# Unnamed --worktree: unrelated repo has same ID (must NOT match), auto worktree holds real transcript!
+wt_auto_id="34343434-5555-4555-8555-555555555555"
+cat > "$wt_home/.gemini/tmp/other/chats/session-1700000041-34343434.jsonl" <<EOF
+{"sessionId":"$wt_auto_id","projectHash":"oth"}
+{"id":"m1","type":"user","content":"unrelated project turn"}
+EOF
+cat > "$wt_home/.gemini/tmp/wt-auto/chats/session-1700000042-34343434.jsonl" <<EOF
+{"sessionId":"$wt_auto_id","projectHash":"wta"}
+{"id":"m1","type":"user","content":"auto worktree turn"}
+EOF
+WD="$wt_repo" GEMHOME="$wt_home" SNAME=gem-wt-auto BID="$wt_auto_id" LAUNCHED=true RESUMING=true PROMPT="" \
+  run_prepare '{"extraArgs":["--worktree","-m","gemini-2.5-pro"]}'
+assert_eq "unnamed worktree restart discovers runtime worktree path" "$wt_auto" "$gemini_record_worktree_path"
+assert_eq "unnamed worktree restart sets pane wd to discovered worktree" "$wt_auto" "$gemini_pane_wd"
+assert_argv "unnamed worktree restart resumes saved id and strips --worktree" \
+  /bin/gemini --approval-mode yolo --skip-trust --resume "$wt_auto_id" -m gemini-2.5-pro
+
+# 4g. Orphan sweep removes abandoned import aliases while preserving listed sessions' aliases.
+sweep_dir="$TEST_ROOT/sweep-state"
+mkdir -p "$sweep_dir/imports"
+REGISTRY_FILE="$TEST_ROOT/sweep-sessions.json"
+cat > "$REGISTRY_FILE" <<'EOF'
+{"version":1,"sessions":{"keep-sess":{"boxSessionId":"11111111-1111-4111-8111-111111111111"}}}
+EOF
+printf '{"geminiImportAlias":"%s/imports/keep-sess-11111111-1111-4111-8111-111111111111.json"}\n' "$sweep_dir" \
+  > "$sweep_dir/keep-sess.json"
+printf '{"geminiImportAlias":"%s/imports/gone-sess-99999999-9999-4999-8999-999999999999.json"}\n' "$sweep_dir" \
+  > "$sweep_dir/gone-sess.json"
+ln -s "$import_path" "$sweep_dir/imports/keep-sess-11111111-1111-4111-8111-111111111111.json"
+ln -s "$import_path" "$sweep_dir/imports/gone-sess-99999999-9999-4999-8999-999999999999.json"
+SESSION_STATE_DIR="$sweep_dir" sweep_session_state
+[ -L "$sweep_dir/imports/keep-sess-11111111-1111-4111-8111-111111111111.json" ] \
+  || { echo "FAIL: sweep deleted alias for listed session" >&2; exit 1; }
+[ ! -L "$sweep_dir/imports/gone-sess-99999999-9999-4999-8999-999999999999.json" ] \
+  || { echo "FAIL: sweep left orphan alias for delisted session" >&2; exit 1; }
+
+# --- 5. Wiring checks in supervisor.sh --------------------------------------
 grep -qF 'gemhome="$(resolve_gemini_home "$sprofile" "$wd")"' "$SUPERVISOR"
 grep -qF 'ln -s "$AGENT_BOX_GUIDE_TARGET" "$gemhome/.gemini/GEMINI.md"' "$SUPERVISOR"
 grep -qF 'record_gemini_session "$sname" "$gemini_record_id"' "$SUPERVISOR"
 grep -qF 'record_gemini_import_alias "$sname" "$gemini_record_import_alias"' "$SUPERVISOR"
+grep -qF 'record_gemini_worktree_path "$sname" "$gemini_record_worktree_path"' "$SUPERVISOR"
+grep -qF 'mark_started "$sname" "$bid" keep_prompt' "$SUPERVISOR"
 
 echo "gemini supervisor: OK"

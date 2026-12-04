@@ -640,24 +640,30 @@ resolve_codex_home() {
   printf '%s' "${_rch_home:-$HOME/.codex}"
 }
 
-# The $GEMINI_CLI_HOME a session's own gemini process will see once
-# AGENT_BOX_ENV_EXEC applies its environment inside the tmux pane: the box
-# store's value, overridden by the named profile's (same precedence as
-# env-exec.py). Gemini CLI places its state under $GEMINI_CLI_HOME/.gemini
-# (falling back to $HOME when unset or empty), and resolves relative values
-# against the pane's working directory ($2), so both transcript discovery
-# and the global GEMINI.md symlink follow this root.
+# The effective Gemini home a session's own gemini process will see once
+# AGENT_BOX_ENV_EXEC applies its environment inside the tmux pane:
+#   1. Nonempty GEMINI_CLI_HOME (profile > box env store > process env)
+#   2. Otherwise nonempty HOME (profile > box env store > supervisor $HOME)
+# Empty GEMINI_CLI_HOME is treated as unset (matching Gemini CLI), and relative
+# paths are resolved against the pane's working directory ($2), so both
+# transcript discovery and the global GEMINI.md symlink follow the same root.
 resolve_gemini_home() {
   _rgh_home="${GEMINI_CLI_HOME:-}"
+  _rgh_pane_home="$HOME"
   if [ -n "${AGENT_BOX_ENVSTORE_BIN:-}" ]; then
     _rgh_v="$("$AGENT_BOX_ENVSTORE_BIN" get GEMINI_CLI_HOME 2>/dev/null)" \
       && _rgh_home="$_rgh_v"
+    _rgh_v="$("$AGENT_BOX_ENVSTORE_BIN" get HOME 2>/dev/null)" \
+      && [ -n "$_rgh_v" ] && _rgh_pane_home="$_rgh_v"
     if [ -n "${1:-}" ]; then
       _rgh_v="$("$AGENT_BOX_ENVSTORE_BIN" get GEMINI_CLI_HOME --profile "$1" 2>/dev/null)" \
         && _rgh_home="$_rgh_v"
+      _rgh_v="$("$AGENT_BOX_ENVSTORE_BIN" get HOME --profile "$1" 2>/dev/null)" \
+        && [ -n "$_rgh_v" ] && _rgh_pane_home="$_rgh_v"
     fi
   fi
-  _rgh_res="${_rgh_home:-$HOME}"
+  _rgh_res="${_rgh_home:-$_rgh_pane_home}"
+  [ -n "$_rgh_res" ] || _rgh_res="$HOME"
   case "$_rgh_res" in
     (/*) ;;
     (*)
