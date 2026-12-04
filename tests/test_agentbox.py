@@ -5199,6 +5199,94 @@ class PortalHandoff(unittest.TestCase):
         self.assertIn("handle /bob/auth/*", caddyfile)
 
 
+class DoctorTest(unittest.TestCase):
+    """Read-only `agentbox doctor` drop-in diagnostics (issue #1130)."""
+
+    def _run_doctor(self, prof, root, config=CONFIG_JSON):
+        return subprocess.run(
+            [sys.executable, str(AGENTBOX), "doctor",
+             "--config", str(config),
+             "--profile", str(prof),
+             "--root", str(root)],
+            capture_output=True, text=True, check=False,
+        )
+
+    def test_clean_rendered_tree_reports_ok(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            prof = build_fake_profile(tmp)
+            out = Path(tmp) / "root"
+            subprocess.run(
+                [sys.executable, str(AGENTBOX), "apply",
+                 "--config", str(CONFIG_JSON),
+                 "--profile", str(prof),
+                 "--root", str(out)],
+                check=True, capture_output=True, text=True,
+            )
+            before = tree_manifest(out)
+            proc = self._run_doctor(prof, out)
+            self.assertEqual(0, proc.returncode, proc.stderr)
+            self.assertIn("doctor: ok", proc.stdout)
+            self.assertEqual(before, tree_manifest(out))
+
+    def test_reports_only_unmanaged_agent_box_dropins_and_exits_zero(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            prof = build_fake_profile(tmp)
+            out = Path(tmp) / "root"
+            subprocess.run(
+                [sys.executable, str(AGENTBOX), "apply",
+                 "--config", str(CONFIG_JSON),
+                 "--profile", str(prof),
+                 "--root", str(out)],
+                check=True, capture_output=True, text=True,
+            )
+            sysd = out / "etc" / "systemd" / "system"
+
+            # Unmanaged drop-ins under agent-box concrete, template, and
+            # instance unit .d/ directories must be reported.
+            expected = [
+                sysd / "agent-box-docker@agent.service.d" / "override.conf",
+                sysd / "agent-box@.service.d" / "override.conf",
+                sysd / "agent-box@agent.service.d" / "99-local.conf",
+                sysd / "caddy.service.d" / "override.conf",
+            ]
+            for p in expected:
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text("[Service]\nEnvironment=FOO=1\n")
+
+            # Non-.conf files and drop-ins on non-agent-box system units
+            # (including units where agentbox only contributes a drop-in)
+            # must NOT be flagged.
+            ignored = [
+                sysd / "caddy.service.d" / "README.txt",
+                sysd / "multi-user.target.d" / "99-local.conf",
+                sysd / "nix-daemon.service.d" / "99-local.conf",
+                sysd / "sshd.service.d" / "override.conf",
+            ]
+            for p in ignored:
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text("[Service]\n")
+
+            proc = self._run_doctor(prof, out)
+            self.assertEqual(0, proc.returncode, proc.stderr)
+            self.assertIn("found 4 unmanaged systemd drop-in(s)", proc.stdout)
+            for p in expected:
+                self.assertIn(str(p), proc.stdout)
+            for p in ignored:
+                self.assertNotIn(str(p), proc.stdout)
+            # Managed drop-ins rendered by apply must not be flagged.
+            self.assertNotIn("05-tls.conf", proc.stdout)
+            self.assertNotIn("10-host.conf", proc.stdout)
+
+    def test_missing_systemd_dir_exits_zero(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            prof = build_fake_profile(tmp)
+            empty_root = Path(tmp) / "empty"
+            empty_root.mkdir()
+            proc = self._run_doctor(prof, empty_root)
+            self.assertEqual(0, proc.returncode, proc.stderr)
+            self.assertIn("doctor: ok", proc.stdout)
+
+
 if __name__ == "__main__":
     if "--update" in sys.argv:
         update_fixture()
