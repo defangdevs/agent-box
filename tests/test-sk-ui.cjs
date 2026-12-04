@@ -122,7 +122,62 @@ async function runRecovery() {
   listeners.focus();
   assert.equal(fetched.length, 2);
 }
-runRecovery().then(
+
+// CodeRabbit round 4 on PR #1118: an answer of ok:false (agent unreachable) is
+// retried like a failed request, and a reply from an older lookup never
+// overrides a newer one.
+function replyStub(pending) {
+  const delays = [];
+  const listeners = {};
+  const sandbox = {
+    window: {
+      PublicKeyCredential: function () {},
+      addEventListener: (name, fn) => { listeners[name] = fn; },
+    },
+    navigator: { credentials: {} },
+    location: { hostname: 'box.example.test' },
+    document: {
+      visibilityState: 'visible',
+      getElementById: () => null,
+      addEventListener() {},
+      querySelector: () => ({ getAttribute: () => '/alice/settings/sk' }),
+    },
+    setInterval() {},
+    setTimeout: (fn, ms) => { delays.push(ms); return fn; },
+    fetch: () => new Promise((resolve) => {
+      pending.push((body) => resolve({ json: () => Promise.resolve(body) }));
+    }),
+    crypto: {}, btoa: () => '', atob: () => '',
+    Date: { now: () => 1e9 },
+  };
+  vm.runInNewContext(block, sandbox); // NOSONAR
+  return { delays, listeners };
+}
+const tick = () => new Promise((resolve) => setImmediate(resolve));
+async function runReplies() {
+  // ok:false is retried; ok:true with no keys is a plain success.
+  let pending = [];
+  let stub = replyStub(pending);
+  pending[0]({ ok: false, reason: 'agent unreachable' });
+  await tick();
+  assert.deepEqual(stub.delays, [5000]);
+  pending = [];
+  stub = replyStub(pending);
+  pending[0]({ ok: true, keys: [] });
+  await tick();
+  assert.deepEqual(stub.delays, []);
+  // A stale failure arriving after a newer lookup found a key is dropped.
+  pending = [];
+  stub = replyStub(pending);
+  stub.listeners.focus();
+  assert.equal(pending.length, 2);
+  pending[1]({ ok: true, keys: [{ id: 'k', label: 'a', rp_id: 'h', authorized_key: 'x' }] });
+  await tick();
+  pending[0]({ ok: false });
+  await tick();
+  assert.deepEqual(stub.delays, []);
+}
+runRecovery().then(runReplies).then(
   () => console.log('sk-ui recovery ok'),
   (error) => { console.error(error); process.exitCode = 1; },
 );

@@ -1986,15 +1986,28 @@
     // answers, so a box without the feature shows nothing. Reading from the
     // browser (and not while rendering the page) keeps the settings page from
     // starting the agent each time it is drawn.
+    // Replies can arrive out of order, so only the newest lookup may change
+    // state; an older one (for example from before an enrollment) is dropped.
+    var generation = 0;
     function refresh() {
+      var mine = ++generation;
       return fetch(base() + "/keys", { credentials: "same-origin" })
         .then(function (r) { return r.json(); })
         .then(function (reply) {
+          if (mine !== generation) { return; }
+          if (!reply.ok) {
+            // The agent was not reachable: same recovery as a failed request.
+            hasKeys = false;
+            var gone = section();
+            if (gone) { gone.hidden = true; }
+            retryRefresh();
+            return;
+          }
           var el = section();
-          var keys = reply.ok ? reply.keys || [] : [];
+          var keys = reply.keys || [];
           hasKeys = keys.length > 0;
           if (!el) { return; }
-          el.hidden = !reply.ok;
+          el.hidden = false;
           var rows = document.getElementById("sk-rows");
           if (!rows) { return; }
           while (rows.firstChild) { rows.removeChild(rows.firstChild); }
@@ -2030,7 +2043,11 @@
             item.appendChild(cell); item.appendChild(remove);
             rows.appendChild(item);
           });
-        }, function () { hasKeys = false; retryRefresh(); });
+        }, function () {
+          if (mine !== generation) { return; }
+          hasKeys = false;
+          retryRefresh();
+        });
     }
     // Key discovery must recover without a reload: the first lookup can fail,
     // and a key can be added in another tab. A failed lookup is retried a few
