@@ -492,8 +492,11 @@ assert_eq "empty import rotation binds gemini_record_kickoff_id to replacement i
 assert_eq "empty import rotation keeps kickoff pending" "true" "$gemini_kickoff_pending"
 assert_argv "empty import rotation launches replacement --session-id with -i" \
   /bin/gemini --approval-mode yolo --skip-trust --session-id "$rot_emp_id" -i "Kickoff after empty import"
-record_gemini_session gem-empty-imp "$rot_emp_id"
 record_gemini_kickoff_id gem-empty-imp "$rot_emp_id"
+assert_eq "record_gemini_kickoff_id atomically persists geminiSessionId too" "$rot_emp_id" \
+  "$(session_gemini_id gem-empty-imp)"
+assert_eq "record_gemini_kickoff_id persists geminiKickoffId" "$rot_emp_id" \
+  "$(session_gemini_kickoff_id gem-empty-imp)"
 # Replacement conversation starts fresh (no import marker) and accepts the kickoff turn:
 cat > "$chats/session-1700000028-${rot_emp_id:0:8}.jsonl" <<EOF
 {"sessionId":"$rot_emp_id","projectHash":"abc","startTime":"2026-01-01T00:00:28Z"}
@@ -581,6 +584,44 @@ printf '%s\n' "$stale_proj_c" > "$stale_home/.gemini/history/hist-only/.project_
 assert_eq "history-only .project_root marker accepted when tmp marker is absent" \
   "$stale_home/.gemini/tmp/hist-only/chats" \
   "$(gemini_project_chats_dir "$stale_proj_c" "$stale_home")"
+
+# Embedded newline in --cwd / .project_root is read completely (not truncated to line 1).
+nl_proj="$TEST_ROOT/proj-line1"$'\n'"line2"
+mkdir -p "$nl_proj" "$stale_home/.gemini/tmp/nl-slug/chats"
+printf '%s\n' "$nl_proj" > "$stale_home/.gemini/tmp/nl-slug/.project_root"
+assert_eq "embedded newline in .project_root matched by marker recovery" \
+  "$stale_home/.gemini/tmp/nl-slug/chats" \
+  "$(gemini_project_chats_dir "$nl_proj" "$stale_home")"
+
+# Content-based export message counting: JSONL stored in a .json file counts all records,
+# while unrecognized JSON returns empty (unknown, not 0).
+jsonl_named_json="$TEST_ROOT/jsonl-export.json"
+cat > "$jsonl_named_json" <<'EOF'
+{"sessionId":"old-jsonl","projectHash":"abc"}
+{"id":"j1","type":"user","content":"first"}
+{"id":"j2","type":"gemini","content":"reply"}
+EOF
+assert_eq "JSONL content in .json file counted by format not suffix" "2" \
+  "$(gemini_export_message_count "$jsonl_named_json")"
+bad_export="$TEST_ROOT/not-a-transcript.json"
+printf '{"unrelated":true}\n' > "$bad_export"
+assert_eq "unrecognized export returns empty instead of 0" "" \
+  "$(gemini_export_message_count "$bad_export")"
+
+# Relative --session-file with --worktree resolves from the worktree dir, not base checkout.
+wt_sfile_repo="$TEST_ROOT/wt-sfile-repo"
+wt_sfile_home="$TEST_ROOT/wt-sfile-home"
+wt_sfile_dir="$wt_sfile_repo/.gemini/worktrees/wt-imp"
+mkdir -p "$wt_sfile_dir" "$wt_sfile_home"
+cat > "$wt_sfile_dir/rel-export.json" <<'EOF'
+{"sessionId":"wt-exp","messages":[{"id":"w1","type":"user","content":"from worktree"}]}
+EOF
+WD="$wt_sfile_repo" GEMHOME="$wt_sfile_home" SNAME=gem-wt-sfile BID="9a9a9a9a-1111-4111-8111-111111111111" LAUNCHED=false RESUMING=false PROMPT="" \
+  run_prepare '{"extraArgs":["--worktree","wt-imp","--session-file","rel-export.json"]}'
+assert_eq "relative --session-file with --worktree resolves inside worktree" \
+  "$wt_sfile_dir/rel-export.json" "$(readlink "$gemini_record_import_alias")"
+assert_eq "relative --session-file with --worktree counts worktree export messages" "1" \
+  "$gemini_record_import_export_count"
 
 # 4c. Symlinked project chats directory is traversed by both transcript scans.
 sym_home="$TEST_ROOT/sym-home"

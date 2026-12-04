@@ -2262,25 +2262,31 @@ session_gemini_kickoff_id() {
 }
 
 record_gemini_kickoff_id() {
-  [ -n "${2:-}" ] || return 0
-  mkdir -p "$SESSION_STATE_DIR" 2>/dev/null || return 0
+  # Atomically persist both geminiSessionId and geminiKickoffId in one sidecar
+  # write so a replacement conversation and its pending kickoff pointer never
+  # diverge across crashes or partial writes. Returns non-zero on failure.
+  [ -n "${2:-}" ] || return 1
+  mkdir -p "$SESSION_STATE_DIR" 2>/dev/null || return 1
   _f="$(session_state_file "$1")"
-  _current="$($JQ -r '.geminiKickoffId // empty' "$_f" 2>/dev/null)" || _current=""
-  [ "$_current" != "$2" ] || return 0
-  _t="$(mktemp "$_f.XXXXXX" 2>/dev/null)" || return 0
+  _current_id="$($JQ -r '.geminiSessionId // empty' "$_f" 2>/dev/null)" || _current_id=""
+  _current_k="$($JQ -r '.geminiKickoffId // empty' "$_f" 2>/dev/null)" || _current_k=""
+  if [ "$_current_id" = "$2" ] && [ "$_current_k" = "$2" ]; then
+    return 0
+  fi
+  _t="$(mktemp "$_f.XXXXXX" 2>/dev/null)" || return 1
   if [ -r "$_f" ]; then
     $JQ --arg k "$2" \
-      '(if type == "object" then . else {} end) | .geminiKickoffId = $k' \
-      "$_f" > "$_t" 2>/dev/null || { rm -f "$_t"; return 0; }
+      '(if type == "object" then . else {} end) | .geminiSessionId = $k | .geminiKickoffId = $k' \
+      "$_f" > "$_t" 2>/dev/null || { rm -f "$_t"; return 1; }
   else
-    $JQ -n --arg k "$2" '{geminiKickoffId: $k}' \
-      > "$_t" 2>/dev/null || { rm -f "$_t"; return 0; }
+    $JQ -n --arg k "$2" '{geminiSessionId: $k, geminiKickoffId: $k}' \
+      > "$_t" 2>/dev/null || { rm -f "$_t"; return 1; }
   fi
-  if [ -s "$_t" ]; then
-    mv -f "$_t" "$_f" 2>/dev/null || rm -f "$_t"
-  else
-    rm -f "$_t"
+  if [ -s "$_t" ] && mv -f "$_t" "$_f" 2>/dev/null; then
+    return 0
   fi
+  rm -f "$_t"
+  return 1
 }
 
 clear_gemini_kickoff_id() {
@@ -2352,12 +2358,12 @@ mark_started() {
     registry_edit --arg s "$1" --arg b "$2" \
       'if .sessions | has($s)
        then (.sessions[$s]) |= (.hasRun = true | .boxSessionId = $b)
-       else . end' 2>/dev/null || true
+       else . end' 2>/dev/null
   else
     registry_edit --arg s "$1" --arg b "$2" \
       'if .sessions | has($s)
        then (.sessions[$s]) |= (.hasRun = true | .boxSessionId = $b | .initialPrompt = null)
-       else . end' 2>/dev/null || true
+       else . end' 2>/dev/null
   fi
 }
 
@@ -2408,8 +2414,8 @@ gemini_project_chats_dir() {
       _gso_marker="$_gpcd_gdir/$_gso_base/$_gso_slug/.project_root"
       if [ -e "$_gso_marker" ] || [ -L "$_gso_marker" ]; then
         if [ -r "$_gso_marker" ]; then
-          _gso_mval=""
-          IFS= read -r _gso_mval < "$_gso_marker" 2>/dev/null || [ -n "$_gso_mval" ] || _gso_mval=""
+          _gso_mval="$(cat "$_gso_marker" 2>/dev/null && printf x)" || _gso_mval=""
+          _gso_mval="${_gso_mval%x}"
           if [ -z "$_gso_mval" ] || ! _gpcd_matches "$_gso_mval"; then
             return 1
           fi
@@ -2437,8 +2443,9 @@ gemini_project_chats_dir() {
   for _gpcd_base in tmp history; do
     for _gpcd_pr in "$_gpcd_gdir/$_gpcd_base"/*/.project_root; do
       [ -r "$_gpcd_pr" ] || continue
-      _gpcd_val=""
-      IFS= read -r _gpcd_val < "$_gpcd_pr" 2>/dev/null || [ -n "$_gpcd_val" ] || continue
+      _gpcd_val="$(cat "$_gpcd_pr" 2>/dev/null && printf x)" || continue
+      _gpcd_val="${_gpcd_val%x}"
+      [ -n "$_gpcd_val" ] || continue
       if _gpcd_matches "$_gpcd_val"; then
         _gpcd_slug="${_gpcd_pr%/.project_root}"
         _gpcd_slug="${_gpcd_slug##*/}"
@@ -2785,63 +2792,67 @@ gemini_export_message_count() {
   # Count the exported user/gemini messages (matching Gemini CLI 0.47.0's
   # gemini.tsx import filter and loadConversationRecord ID deduplication) that
   # Gemini writes immediately after its "Imported session from <alias>" marker.
+  # Detects legacy JSON vs JSONL from record content rather than filename suffix
+  # and emits nothing when the format is unrecognized.
   _gemc_file="${1:-}"
   [ -n "$_gemc_file" ] && [ -r "$_gemc_file" ] || return 0
-  case "$_gemc_file" in
-    (*.jsonl)
-      $JQ -Rrs '
-        def rebuild_idx:
-          .msgs as $m
-          | .idx = (reduce range(0; ($m | length)) as $i ({}; .[$m[$i].id] = $i));
-        [ split("\n")[] | select(length > 0) | fromjson? | select(type == "object") ]
-        | (reduce .[] as $rec (
-            {msgs: [], idx: {}};
-            if ($rec | has("$rewindTo") and (."$rewindTo" | type) == "string") then
-              ($rec."$rewindTo") as $rid
-              | (.idx[$rid] // null) as $pos
-              | if $pos != null then (.msgs = .msgs[:$pos] | rebuild_idx)
-                else (.msgs = [] | .idx = {})
-                end
-            elif ($rec | has("id") and (.id | type) == "string") then
-              (.idx[$rec.id] // null) as $pos
-              | if $pos != null then .msgs[$pos] = $rec
-                else (.idx[$rec.id] = (.msgs | length) | .msgs += [$rec])
-                end
-            elif ($rec | has("$set") and (."$set" | type) == "object") then
-              if ($rec."$set" | has("messages") and (.messages | type) == "array") then
-                (.msgs = [ $rec."$set".messages[] | select(type == "object" and has("id") and (.id | type) == "string") ] | rebuild_idx)
-              else .
-              end
-            elif ($rec | has("sessionId") and (.sessionId | type) == "string") then
-              if ($rec | has("messages") and (.messages | type) == "array") then
-                (.msgs = [ $rec.messages[] | select(type == "object" and has("id") and (.id | type) == "string") ] | rebuild_idx)
-              else .
-              end
-            else .
+  $JQ -Rrs '
+    def rebuild_idx:
+      .msgs as $m
+      | .idx = (reduce range(0; ($m | length)) as $i ({}; .[$m[$i].id] = $i));
+    def count_legacy:
+      if (type == "object") and (.messages | type) == "array" then
+        (reduce (.messages[]
+          | select(type == "object"
+            and (.type == "user" or .type == "gemini")
+            and has("content")
+            and has("id") and (.id | type) == "string")) as $rec (
+          {msgs: [], idx: {}};
+          (.idx[$rec.id] // null) as $pos
+          | if $pos != null then .msgs[$pos] = $rec
+            else (.idx[$rec.id] = (.msgs | length) | .msgs += [$rec])
             end
-          ))
-        | [ .msgs[] | select((.type == "user" or .type == "gemini") and has("content")) ] | length
-      ' "$_gemc_file" 2>/dev/null || :
-      ;;
-    (*)
-      $JQ -sr '
-        if length > 0 and (.[0] | type) == "object" and (.[0].messages | type) == "array" then
-          (reduce (.[0].messages[]
-            | select(type == "object"
-              and (.type == "user" or .type == "gemini")
-              and has("content")
-              and has("id") and (.id | type) == "string")) as $rec (
-            {msgs: [], idx: {}};
-            (.idx[$rec.id] // null) as $pos
-            | if $pos != null then .msgs[$pos] = $rec
-              else (.idx[$rec.id] = (.msgs | length) | .msgs += [$rec])
+        ) | .msgs | length)
+      else empty
+      end;
+    (try fromjson catch null) as $whole
+    | if ($whole | type) == "object" and ($whole.messages | type) == "array" then
+        ($whole | count_legacy)
+      else
+        [ split("\n")[] | select(length > 0) | fromjson? | select(type == "object") ] as $recs
+        | if ($recs | length) == 0 then empty
+          elif ($recs | any(has("sessionId") or has("id") or has("$set") or has("$rewindTo"))) then
+            (reduce $recs[] as $rec (
+              {msgs: [], idx: {}};
+              if ($rec | has("$rewindTo") and (."$rewindTo" | type) == "string") then
+                ($rec."$rewindTo") as $rid
+                | (.idx[$rid] // null) as $pos
+                | if $pos != null then (.msgs = .msgs[:$pos] | rebuild_idx)
+                  else (.msgs = [] | .idx = {})
+                  end
+              elif ($rec | has("id") and (.id | type) == "string") then
+                (.idx[$rec.id] // null) as $pos
+                | if $pos != null then .msgs[$pos] = $rec
+                  else (.idx[$rec.id] = (.msgs | length) | .msgs += [$rec])
+                  end
+              elif ($rec | has("$set") and (."$set" | type) == "object") then
+                if ($rec."$set" | has("messages") and (.messages | type) == "array") then
+                  (.msgs = [ $rec."$set".messages[] | select(type == "object" and has("id") and (.id | type) == "string") ] | rebuild_idx)
+                else .
+                end
+              elif ($rec | has("sessionId") and (.sessionId | type) == "string") then
+                if ($rec | has("messages") and (.messages | type) == "array") then
+                  (.msgs = [ $rec.messages[] | select(type == "object" and has("id") and (.id | type) == "string") ] | rebuild_idx)
+                else .
+                end
+              else .
               end
-          ) | .msgs | length)
-        else empty
-        end
-      ' "$_gemc_file" 2>/dev/null || :
-      ;;
-  esac
+            ))
+            | [ .msgs[] | select((.type == "user" or .type == "gemini") and has("content")) ] | length
+          else empty
+          end
+      end
+  ' "$_gemc_file" 2>/dev/null || :
 }
 
 gemini_import_kickoff_accepted() {
@@ -3241,7 +3252,7 @@ gemini_prepare_cmd() {
       else
         case "$_gp_sfile" in
           (/*) _gp_src="$_gp_sfile" ;;
-          (*) _gp_src="${_gp_wd%/}/$_gp_sfile" ;;
+          (*) _gp_src="${_gp_lookup_wd:-$_gp_wd}"; _gp_src="${_gp_src%/}/$_gp_sfile" ;;
         esac
         if ! mkdir -p "$SESSION_STATE_DIR/imports" 2>/dev/null \
              || ! ln -sfn "$_gp_src" "$_gp_alias" 2>/dev/null \
@@ -4292,11 +4303,12 @@ start_session() {
         gemhome="$(resolve_gemini_home "$sprofile" "${gemini_pane_wd:-$wd}" "${gemini_pane_tmp:-}" && printf x)"
         gemhome="${gemhome%x}"
       fi
-      if [ ! -e "$gemhome/.gemini/GEMINI.md" ]; then
-        mkdir -p "$gemhome/.gemini"
-        ln -s "$AGENT_BOX_GUIDE_TARGET" "$gemhome/.gemini/GEMINI.md"
+      if [ -e "$gemhome/.gemini/GEMINI.md" ]; then
+        rm -f "$SESSION_STATE_DIR/pending-guides/$sname.json" 2>/dev/null || :
+      elif mkdir -p "$gemhome/.gemini" 2>/dev/null \
+           && ln -s "$AGENT_BOX_GUIDE_TARGET" "$gemhome/.gemini/GEMINI.md" 2>/dev/null; then
+        rm -f "$SESSION_STATE_DIR/pending-guides/$sname.json" 2>/dev/null || :
       fi
-      rm -f "$SESSION_STATE_DIR/pending-guides/$sname.json" 2>/dev/null || :
     fi
   fi
   # The env-exec wrapper loads ~/.config/agent-box/env NOW — at spawn
@@ -4449,6 +4461,13 @@ start_session() {
       return 0
     fi
   fi
+  if [ "$agent" = gemini ] && [ -n "${gemini_record_kickoff_id:-}" ]; then
+    if ! record_gemini_kickoff_id "$sname" "$gemini_record_kickoff_id"; then
+      echo "supervisor: $sname: failed to persist Gemini replacement session '$gemini_record_kickoff_id'; aborting spawn" >&2
+      registry_unlock
+      return 0
+    fi
+  fi
   if $TMUX new-session -d -s "$sname" -c "$pane_wd" $whargs $pargs \
        -e AGENT_BOX_SESSION_ID="$bid" \
        "${AGENT_BOX_ENV_EXEC:?} $cmd$epilogue" 9>&-; then
@@ -4480,14 +4499,11 @@ start_session() {
          && [ -n "$codex_target" ]; then
       record_native_session "$sname" "$codex_target"
     elif [ "$agent" = gemini ]; then
-      [ -z "${gemini_record_id:-}" ] || record_gemini_session "$sname" "$gemini_record_id"
+      if [ -z "${gemini_record_kickoff_id:-}" ]; then
+        [ -z "${gemini_record_id:-}" ] || record_gemini_session "$sname" "$gemini_record_id"
+      fi
       [ -z "${gemini_record_import_alias:-}" ] || record_gemini_import_alias "$sname" "$gemini_record_import_alias"
       [ -z "${gemini_record_import_export_count:-}" ] || record_gemini_import_export_count "$sname" "$gemini_record_import_export_count"
-      if [ "${gemini_clear_kickoff_id:-false}" = true ]; then
-        clear_gemini_kickoff_id "$sname"
-      elif [ -n "${gemini_record_kickoff_id:-}" ]; then
-        record_gemini_kickoff_id "$sname" "$gemini_record_kickoff_id"
-      fi
       [ -z "${gemini_record_worktree_path:-}" ] || record_gemini_worktree_path "$sname" "$gemini_record_worktree_path"
       if [ "${gemini_defer_global_guide:-false}" = true ] \
            && [ -n "${AGENT_BOX_GUIDE_TARGET:-}" ] \
@@ -4499,11 +4515,15 @@ start_session() {
     if [ "$agent" = gemini ] \
          && { [ "${gemini_import_pending:-false}" = true ] || [ "${gemini_kickoff_pending:-false}" = true ]; }; then
       if [ "$launched" != true ] || [ "$rotated" = true ]; then
-        mark_started "$sname" "$bid" keep_prompt
+        mark_started "$sname" "$bid" keep_prompt || true
       fi
     elif [ "$launched" != true ] || [ "$rotated" = true ] \
          || { [ "$agent" = gemini ] && [ "${gemini_import_confirmed:-false}" = true ]; }; then
-      mark_started "$sname" "$bid"
+      if mark_started "$sname" "$bid"; then
+        if [ "$agent" = gemini ] && [ "${gemini_clear_kickoff_id:-false}" = true ]; then
+          clear_gemini_kickoff_id "$sname"
+        fi
+      fi
     fi
     # A crash recorded died=<status> (src/mark-stopped.sh) and left a
     # post-mortem pane behind. THIS spawn is the answer to it, so the flag
