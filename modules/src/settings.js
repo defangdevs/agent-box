@@ -1833,7 +1833,7 @@
         method: "POST", credentials: "same-origin",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body)
-      }).then(function (r) { return r.json().catch(function () { return { ok: false }; }); });
+      }).then(function (r) { return r.json().catch(function () { return { ok: false, reason: "unreadable response" }; }); });
     }
     function say(text) {
       var el = document.getElementById("sk-status");
@@ -1919,9 +1919,10 @@
           client_data_json: b64u(assertion.response.clientDataJSON),
           signature: b64u(assertion.response.signature)
         }).then(function (reply) {
-          if (!reply.ok && reply.reason === "agent unavailable") {
-            // Not a refusal: the answer never reached the agent. Leave the
-            // request eligible, so the next poll shows it again.
+          if (!reply.ok && (reply.reason === "agent unavailable" || reply.reason === "unreadable response")) {
+            // Not a refusal: the answer may never have reached the agent
+            // (or its reply could not be read). Leave the request eligible,
+            // so the next poll shows it again.
             say("Could not reach the agent; check the settings service.");
             bar.remove();
             if (active === me) { active = null; }
