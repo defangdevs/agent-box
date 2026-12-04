@@ -10619,7 +10619,8 @@ def render_webhooks(watches):
     that explains why that wording exists."""
     rows = []
     stamp = hook_args_stamp()
-    for entry in watches:
+    failed = watches is None   # the shared probe did not answer
+    for entry in watches or []:
         topic = str(entry.get("topic") or "")
         if topic.startswith("email:") and entry.get("name") == "email-address":
             continue  # Managed together with SMTP acceptance in the address editor.
@@ -10642,7 +10643,9 @@ def render_webhooks(watches):
             watch_name=str(entry.get("name") or ""),
             editor=render_watch_editor(entry),
         ))
-    if not rows:
+    if failed:
+        rows.append('<li class="empty">Automatic session rules could not be read.</li>')
+    elif not rows:
         rows.append('<li class="empty">No automatic session rules.</li>')
     return ('<div class="sec-head"><h3>Automatic session rules</h3>'
             '<button type="button" class="btn" data-toggle="watch-editor" aria-controls="watch-editor" aria-expanded="true">Add rule</button></div>'
@@ -11535,9 +11538,6 @@ def render_page(message="", kind="ok", prefer_connect_feedback=False,
         if not unavailable and want("sessions-list", "profiles-list",
                                     "webhooks-list"):
             subs, watches = webhook_view()
-            if watches is None:
-                watches = []
-                unavailable = "The standing watches could not be read."
     # One directory scan per render, feeding the picker in the Sessions row
     # and the panel below it — the same rule the subscription pass above
     # states, for the same reason.
@@ -11547,7 +11547,7 @@ def render_page(message="", kind="ok", prefer_connect_feedback=False,
     # now (#582) - computed once here, from the same `watches` the webhooks
     # panel below already walks, so the profiles panel's delete warning and
     # that panel's per-row badge never disagree about what "in use" means.
-    usage = profile_usage(watches) if want("profiles-list") else {}
+    usage = profile_usage(watches or []) if want("profiles-list") else {}
     if unavailable:
         webhooks_section = WEBHOOK_UNAVAILABLE_TPL.format(text=unavailable)
     elif want("webhook-endpoint", "webhooks-list"):
