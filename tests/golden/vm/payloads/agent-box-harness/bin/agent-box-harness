@@ -640,30 +640,53 @@ resolve_codex_home() {
   printf '%s' "${_rch_home:-$HOME/.codex}"
 }
 
-# The effective Gemini home a session's own gemini process will see once
-# AGENT_BOX_ENV_EXEC applies its environment inside the tmux pane:
+# The effective Gemini storage root a session's own gemini process will see
+# once AGENT_BOX_ENV_EXEC applies its environment inside the tmux pane:
 #   1. Nonempty GEMINI_CLI_HOME (profile > box env store > process env)
 #   2. Otherwise nonempty HOME (profile > box env store > supervisor $HOME)
+#   3. If HOME is explicitly empty (""), Gemini's os.tmpdir() fallback
+#      (TMPDIR > TMP > TEMP > /tmp, applying profile > box store > pane TMPDIR)
 # Empty GEMINI_CLI_HOME is treated as unset (matching Gemini CLI), and relative
-# paths are resolved against the pane's working directory ($2), so both
+# paths are resolved against Gemini's storage working directory ($2), so both
 # transcript discovery and the global GEMINI.md symlink follow the same root.
 resolve_gemini_home() {
   _rgh_home="${GEMINI_CLI_HOME:-}"
   _rgh_pane_home="$HOME"
+  _rgh_tmpdir="${3:-${TMPDIR:-}}"
+  _rgh_tmp="${TMP:-}"
+  _rgh_temp="${TEMP:-}"
   if [ -n "${AGENT_BOX_ENVSTORE_BIN:-}" ]; then
     _rgh_v="$("$AGENT_BOX_ENVSTORE_BIN" get GEMINI_CLI_HOME 2>/dev/null)" \
       && _rgh_home="$_rgh_v"
     _rgh_v="$("$AGENT_BOX_ENVSTORE_BIN" get HOME 2>/dev/null)" \
-      && [ -n "$_rgh_v" ] && _rgh_pane_home="$_rgh_v"
+      && _rgh_pane_home="$_rgh_v"
+    _rgh_v="$("$AGENT_BOX_ENVSTORE_BIN" get TMPDIR 2>/dev/null)" \
+      && _rgh_tmpdir="$_rgh_v"
+    _rgh_v="$("$AGENT_BOX_ENVSTORE_BIN" get TMP 2>/dev/null)" \
+      && _rgh_tmp="$_rgh_v"
+    _rgh_v="$("$AGENT_BOX_ENVSTORE_BIN" get TEMP 2>/dev/null)" \
+      && _rgh_temp="$_rgh_v"
     if [ -n "${1:-}" ]; then
       _rgh_v="$("$AGENT_BOX_ENVSTORE_BIN" get GEMINI_CLI_HOME --profile "$1" 2>/dev/null)" \
         && _rgh_home="$_rgh_v"
       _rgh_v="$("$AGENT_BOX_ENVSTORE_BIN" get HOME --profile "$1" 2>/dev/null)" \
-        && [ -n "$_rgh_v" ] && _rgh_pane_home="$_rgh_v"
+        && _rgh_pane_home="$_rgh_v"
+      _rgh_v="$("$AGENT_BOX_ENVSTORE_BIN" get TMPDIR --profile "$1" 2>/dev/null)" \
+        && _rgh_tmpdir="$_rgh_v"
+      _rgh_v="$("$AGENT_BOX_ENVSTORE_BIN" get TMP --profile "$1" 2>/dev/null)" \
+        && _rgh_tmp="$_rgh_v"
+      _rgh_v="$("$AGENT_BOX_ENVSTORE_BIN" get TEMP --profile "$1" 2>/dev/null)" \
+        && _rgh_temp="$_rgh_v"
     fi
   fi
-  _rgh_res="${_rgh_home:-$_rgh_pane_home}"
-  [ -n "$_rgh_res" ] || _rgh_res="$HOME"
+  if [ -n "$_rgh_home" ]; then
+    _rgh_res="$_rgh_home"
+  elif [ -n "$_rgh_pane_home" ]; then
+    _rgh_res="$_rgh_pane_home"
+  else
+    _rgh_res="${_rgh_tmpdir:-${_rgh_tmp:-${_rgh_temp:-/tmp}}}"
+    [ -n "$_rgh_res" ] || _rgh_res="/tmp"
+  fi
   case "$_rgh_res" in
     (/*) ;;
     (*)
