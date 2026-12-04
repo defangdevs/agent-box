@@ -1861,7 +1861,7 @@
         user: { id: crypto.getRandomValues(new Uint8Array(16)), name: "ssh", displayName: "ssh" },
         challenge: crypto.getRandomValues(new Uint8Array(32)),
         pubKeyCredParams: [{ type: "public-key", alg: -7 }],
-        authenticatorSelection: { authenticatorAttachment: "cross-platform", userVerification: "discouraged" },
+        authenticatorSelection: { authenticatorAttachment: "cross-platform", userVerification: "preferred" },
         attestation: "none"
       } }).then(function (cred) {
         return post("/enroll", {
