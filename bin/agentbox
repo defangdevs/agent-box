@@ -5274,14 +5274,19 @@ def verify_units(units, advisory, act, skip=()):
     finished talking about them.
     """
     for unit in sorted(units):
+        required = unit not in advisory
         if unit in skip:
             # Its start already failed and is already in the report; asking
             # systemd what became of it adds a second line about one fault.
+            # Dump its recent journal tail so /var/log/agent-box-update.log
+            # carries the actual cause instead of only systemctl's generic
+            # "See journalctl -xeu ..." hint.
+            if required:
+                log_unit_journal(unit)
             continue
         props = unit_properties(unit)
         load = props.get("LoadState", "")
         state = props.get("ActiveState", "")
-        required = unit not in advisory
         if load != "loaded":
             act.failed(unit, f"is not loaded by systemd (LoadState="
                              f"{load or 'unknown'})", required)
@@ -5297,6 +5302,32 @@ def verify_units(units, advisory, act, skip=()):
         act.failed(unit, f"is {state or 'in an unknown state'}"
                          + (f" ({sub})" if sub else "") + " after apply",
                    required)
+        if required:
+            log_unit_journal(unit)
+
+
+def log_unit_journal(unit, lines=15):
+    """Best-effort tail of a failed unit's journal onto stderr.
+
+    `agent-box-update.service` captures stderr into /var/log/agent-box-update.log
+    so an unprivileged agent or operator can read why an update failed without
+    system-journal access. `systemctl start/restart` itself prints only
+    `See "journalctl -xeu <unit>"`, which leaves that log without the actual
+    error.
+    """
+    try:
+        out = run(["journalctl", "-u", unit, "-n", str(lines),
+                   "--no-pager", "--output=short-iso"],
+                  check=False, capture=True)
+    except OSError:
+        return
+    if out.returncode != 0:
+        return
+    body = (out.stdout or "").strip()
+    if not body:
+        return
+    print(f"--- recent journal for {unit} ---\n{body}\n"
+          f"--- end journal for {unit} ---", file=sys.stderr, flush=True)
 
 
 def unit_properties(unit, names=("LoadState", "ActiveState", "SubState",
@@ -5808,7 +5839,8 @@ def cmd_update(args):
         child += ["--from-generation", str(generation)]
     if args.no_restart_sessions:
         child.append("--no-restart-sessions")
-    print(f"switched to {target[:12]}; applying with the new agentbox")
+    print(f"switched to {target[:12]}; applying with the new agentbox",
+          flush=True)
     try:
         rc = subprocess.run(child).returncode
     except OSError as e:
@@ -5852,22 +5884,35 @@ def recover_handover(args, profile, generation, target, rc):
     if current is not None and current <= generation:
         return rc                       # phase two already put it back
     rolled = rollback_to(profile, generation)
+    reapply_rc = 0
     if rolled:
         # Re-apply with the rolled-back release, as a fresh process for
         # the same version-skew reason phase one handed over at all. The
         # profile is a symlink, so it now resolves to the OLD agentbox.
-        run([str(profile / "bin" / "agentbox"), "apply",
-             "--config", args.config, "--profile", str(profile)], check=False)
+        reapply_rc = run(
+            [str(profile / "bin" / "agentbox"), "apply",
+             "--config", args.config, "--profile", str(profile)],
+            check=False).returncode
         restart_units(restart_sessions=not args.no_restart_sessions)
+    if not rolled:
+        status = ("COULD NOT be rolled back; see journalctl -u "
+                  f"{UPDATE_UNIT}.")
+    elif reapply_rc:
+        status = (f"rolled back, but re-applying the previous release "
+                  f"exited {reapply_rc}; host config may need attention "
+                  f"(see {UPDATE_LOG}).")
+    else:
+        status = "rolled back to the previous release."
     wall(f"update to {target[:12]} FAILED before the new release could run "
-         "its post-switch phase — profile "
-         + ("rolled back to the previous release."
-            if rolled else "COULD NOT be rolled back; see journalctl -u "
-                           f"{UPDATE_UNIT}."))
+         f"its post-switch phase - profile {status}")
     print("agentbox: the new release could not run its post-switch phase "
           f"(exit {rc}); profile "
           + ("rolled back" if rolled else "NOT rolled back"),
           file=sys.stderr)
+    if rolled and reapply_rc:
+        print(f"agentbox: rollback re-apply exited {reapply_rc}; "
+              "host files may still reflect the failed release",
+              file=sys.stderr)
     return rc
 
 
@@ -6133,15 +6178,31 @@ def post_switch(args, profile):
             retarget_nix_registry(
                 resolved_pin, (previous_pin or "").strip() or CHANNEL_NIXPKGS)
         # Re-apply with the rolled-back code, as a fresh process for the
-        # same version-skew reason phase one handed over to us.
-        run([str(profile / "bin" / "agentbox"), "apply",
-             "--config", args.config, "--profile", str(profile)], check=False)
-        restart_units(restart_sessions=restart_sessions)
-        wall(f"update FAILED ({e}) — profile "
-             + ("rolled back to the previous release."
-                if rolled else "COULD NOT be rolled back; see journalctl "
-                               f"-u {UPDATE_UNIT}."))
+        # same version-skew reason phase one handed over to us. Only when the
+        # rollback actually moved the profile back: re-applying against a
+        # still-switched profile would re-run the broken release.
+        reapply_rc = 0
+        if rolled:
+            reapply_rc = run(
+                [str(profile / "bin" / "agentbox"), "apply",
+                 "--config", args.config, "--profile", str(profile)],
+                check=False).returncode
+            restart_units(restart_sessions=restart_sessions)
+        if not rolled:
+            status = ("COULD NOT be rolled back; see journalctl "
+                      f"-u {UPDATE_UNIT}.")
+        elif reapply_rc:
+            status = (f"rolled back, but re-applying the previous release "
+                      f"exited {reapply_rc}; host config may need attention "
+                      f"(see {UPDATE_LOG}).")
+        else:
+            status = "rolled back to the previous release."
+        wall(f"update FAILED ({e}) - profile {status}")
         print(f"agentbox: update failed: {e}", file=sys.stderr)
+        if rolled and reapply_rc:
+            print(f"agentbox: rollback re-apply exited {reapply_rc}; "
+                  "host files may still reflect the failed release",
+                  file=sys.stderr)
         return 1
     start_harness_upgrades(args.config, profile)
     _, now = profile_origin(profile)
