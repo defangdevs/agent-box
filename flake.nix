@@ -3260,6 +3260,26 @@ open(sys.argv[3], "w").write(header + yaml.safe_dump(data, sort_keys=True))' \
               cp log "$out"
             '';
 
+          # The browser-signed ssh-agent (issue #1117). A software P-256 key
+          # stands in for the authenticator, and the real ssh client talks to
+          # a real sshd on loopback, because sshd cannot tell it from a
+          # YubiKey.
+          sk-agent =
+            pkgs.runCommand "agent-box-sk-agent-test"
+              {
+                nativeBuildInputs = [ pkgs.python3 pkgs.openssl pkgs.openssh ];
+              } ''
+              install -d repo/modules/src repo/tests
+              cp ${./modules/src/sk-agent.py} repo/modules/src/sk-agent.py
+              cp ${./tests/test-sk-agent.py} repo/tests/test-sk-agent.py
+              python3 repo/tests/test-sk-agent.py > log 2>&1 || {
+                cat log
+                exit 1
+              }
+              cat log
+              cp log "$out"
+            '';
+
           # The settings daemon's session routes against a registry that
           # does not parse (issue #279). Same shape and same subject as the
           # two above: the GOLDEN PAYLOAD, the daemon as it actually ships.
