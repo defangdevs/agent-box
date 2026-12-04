@@ -1865,7 +1865,7 @@
       if (!target || !section()) { return; }
       if (target.hasAttribute("data-sk-enroll")) { enroll(); return; }
       if (window.confirm("Remove this security key?")) {
-        post("/delete", { id: target.getAttribute("data-sk-delete") }).then(function () { location.reload(); });
+        post("/delete", { id: target.getAttribute("data-sk-delete") }).then(function () { location.reload(); }, function () { say("Could not remove the key."); });
       }
     });
     var prompting = false;
