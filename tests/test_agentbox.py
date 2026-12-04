@@ -296,6 +296,60 @@ class RenderTest(unittest.TestCase):
             self.assertIn("import internal_ca", site)
             self.assertNotIn("import acme_", site)
 
+    def test_web_tls_mode_internal_and_root_ca_wiring(self):
+        # web.tlsMode = "internal" enables tls internal even for DNS hostnames
+        # (e.g. Tailscale MagicDNS *.ts.net or .lan) and wires the public
+        # root.crt publisher + AGENT_BOX_INTERNAL_CA_CERT into settings.
+        mod = load_agentbox()
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "config.json"
+            cfg.write_text(json.dumps({
+                "domain": "mybox.tailnet.ts.net",
+                "web": {"enable": True, "tlsMode": "internal"},
+                "users": {"agent": {"root": True}},
+            }))
+            out = render(tmp, cfg)
+            caddyfile = (out / "etc/agent-box/Caddyfile").read_text()
+            self.assertNotIn("default_sni ", caddyfile)
+            site = caddyfile.split("\nmybox.tailnet.ts.net {", 1)[1].split("\n}", 1)[0]
+            self.assertIn("import internal_ca", site)
+            self.assertNotIn("import acme_", site)
+            caddy_unit = (out / "etc/systemd/system/caddy.service").read_text()
+            self.assertIn("ExecStartPost=-/etc/agent-box/bin/caddy-publish-root-ca", caddy_unit)
+            helper = out / "etc/agent-box/bin/caddy-publish-root-ca"
+            self.assertTrue(helper.is_file())
+            self.assertIn("PRIVATE KEY", helper.read_text())
+            senv = (out / "etc/agent-box/units/agent-box-settings-agent.env").read_text()
+            self.assertIn("AGENT_BOX_INTERNAL_CA_CERT=/run/caddy/root.crt", senv)
+
+            # Switching back to tlsMode = "auto" on a DNS name restores ACME
+            # and removes the internal CA publisher and settings env var.
+        with tempfile.TemporaryDirectory() as tmp2:
+            cfg2 = Path(tmp2) / "config.json"
+            cfg2.write_text(json.dumps({
+                "domain": "mybox.tailnet.ts.net",
+                "web": {"enable": True, "tlsMode": "auto"},
+                "users": {"agent": {"root": True}},
+            }))
+            out2 = render(tmp2, cfg2)
+            caddyfile2 = (out2 / "etc/agent-box/Caddyfile").read_text()
+            site2 = caddyfile2.split("\nmybox.tailnet.ts.net {", 1)[1].split("\n}", 1)[0]
+            self.assertIn("import acme_alpn_only", site2)
+            self.assertNotIn("import internal_ca", site2)
+            self.assertFalse((out2 / "etc/agent-box/bin/caddy-publish-root-ca").exists())
+            caddy_unit2 = (out2 / "etc/systemd/system/caddy.service").read_text()
+            self.assertNotIn("caddy-publish-root-ca", caddy_unit2)
+            senv2 = (out2 / "etc/agent-box/units/agent-box-settings-agent.env").read_text()
+            self.assertNotIn("AGENT_BOX_INTERNAL_CA_CERT", senv2)
+
+            # Invalid tlsMode is rejected by schema validation.
+            with self.assertRaises(mod.ConfigError):
+                mod.Spec({
+                    "domain": "mybox.tailnet.ts.net",
+                    "web": {"enable": True, "tlsMode": "bogus"},
+                    "users": {"agent": {"root": True}},
+                }, Path(tmp2) / "profile")
+
     def test_ip_certificate_and_optional_dns_alias(self):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = Path(tmp) / "config.json"

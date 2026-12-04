@@ -379,5 +379,106 @@ class StreamTest(unittest.TestCase):
         self.assertEqual(got["resources"], {"ok": True, "cpu": None})
 
 
+class InternalCaDownloadTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        handle, cls.env_file = tempfile.mkstemp(prefix="abx-ca-env.")
+        os.close(handle)
+        cls.daemon = load_daemon(cls.env_file)
+        cls.server = cls.daemon.make_server()
+        cls.thread = threading.Thread(target=cls.server.serve_forever,
+                                      daemon=True)
+        cls.thread.start()
+        cls.port = cls.server.server_address[1]
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+        os.unlink(cls.env_file)
+
+    def _get(self, path):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            conn.request("GET", path)
+            resp = conn.getresponse()
+            body = resp.read()
+            return resp.status, dict(resp.getheaders()), body
+        finally:
+            conn.close()
+
+    def test_absent_when_internal_ca_not_configured(self):
+        with mock.patch.object(self.daemon, "INTERNAL_CA_CERT", ""):
+            status, _hdrs, _body = self._get("/agent/settings/internal-ca.crt")
+            self.assertEqual(status, 404)
+            pstatus, _phdrs, pbody = self._get("/agent/settings/")
+            self.assertEqual(pstatus, 200)
+            self.assertNotIn(b'id="tls-ca"', pbody)
+
+    def test_serves_public_cert_and_renders_download_card(self):
+        pem = (
+            b"-----BEGIN CERTIFICATE-----\n"
+            b"MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAtest\n"
+            b"-----END CERTIFICATE-----\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            cert_path = os.path.join(tmp, "root.crt")
+            with open(cert_path, "wb") as fh:
+                fh.write(pem)
+            with mock.patch.object(self.daemon, "INTERNAL_CA_CERT", cert_path):
+                status, hdrs, body = self._get("/agent/settings/internal-ca.crt")
+                self.assertEqual(status, 200)
+                self.assertEqual(body, pem)
+                self.assertEqual(hdrs.get("Content-Type"),
+                                 "application/x-x509-ca-cert")
+                self.assertEqual(
+                    hdrs.get("Content-Disposition"),
+                    'attachment; filename="agent-box-root-ca.crt"',
+                )
+                self.assertEqual(hdrs.get("Cache-Control"), "no-store")
+                self.assertEqual(hdrs.get("X-Content-Type-Options"), "nosniff")
+                self.assertEqual(hdrs.get("Content-Security-Policy"),
+                                 "sandbox; frame-ancestors 'none'")
+                pstatus, _phdrs, pbody = self._get("/agent/settings/")
+                self.assertEqual(pstatus, 200)
+                self.assertIn(b'id="tls-ca"', pbody)
+                self.assertIn(b'/agent/settings/internal-ca.crt', pbody)
+                self.assertNotIn(b"not published yet", pbody)
+
+    def test_rejects_missing_symlink_and_private_key(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = os.path.join(tmp, "missing.crt")
+            with mock.patch.object(self.daemon, "INTERNAL_CA_CERT", missing):
+                status, _hdrs, _body = self._get("/agent/settings/internal-ca.crt")
+                self.assertEqual(status, 503)
+                pstatus, _phdrs, pbody = self._get("/agent/settings/")
+                self.assertEqual(pstatus, 200)
+                self.assertIn(b"not published yet", pbody)
+
+            real = os.path.join(tmp, "real.crt")
+            with open(real, "wb") as fh:
+                fh.write(
+                    b"-----BEGIN CERTIFICATE-----\n"
+                    b"MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAtest\n"
+                    b"-----END CERTIFICATE-----\n"
+                )
+            link = os.path.join(tmp, "link.crt")
+            os.symlink(real, link)
+            with mock.patch.object(self.daemon, "INTERNAL_CA_CERT", link):
+                status, _hdrs, _body = self._get("/agent/settings/internal-ca.crt")
+                self.assertEqual(status, 503)
+
+            key_file = os.path.join(tmp, "key.crt")
+            with open(key_file, "wb") as fh:
+                fh.write(
+                    b"-----BEGIN CERTIFICATE-----\n"
+                    b"-----BEGIN PRIVATE KEY-----\n"
+                    b"-----END CERTIFICATE-----\n"
+                )
+            with mock.patch.object(self.daemon, "INTERNAL_CA_CERT", key_file):
+                status, _hdrs, _body = self._get("/agent/settings/internal-ca.crt")
+                self.assertEqual(status, 503)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -788,6 +788,9 @@ BOX_SCHEMA = _Obj({
     # touches a box and no public key is committed anywhere; portalJwksUrl
     # only overrides that path.
     "web": _Obj({"enable": BOOL, "rebootButton": BOOL,
+                 "tlsMode": _Scalar(
+                     '"auto" or "internal"',
+                     lambda v: isinstance(v, str) and v in ("auto", "internal")),
                  "alias": DOMAIN_SUFFIX, "aliases": STR_LIST,
                  "portalIssuer": STR, "portalJwksUrl": STR,
                  "portalRedirectUrl": STR}),
@@ -969,6 +972,18 @@ class Spec:
         self.portal_issuer = web.get("portalIssuer") or ""
         self.portal_redirect_url = web.get("portalRedirectUrl") or ""
         self.portal_jwks_url = web.get("portalJwksUrl") or ""
+        self.tls_mode = web.get("tlsMode") or "auto"
+        try:
+            _domain_ip = ipaddress.ip_address(self.domain)
+        except ValueError:
+            _domain_ip = None
+        self.domain_is_ipv4 = isinstance(_domain_ip, ipaddress.IPv4Address)
+        self.domain_is_private_ipv4 = (
+            self.domain_is_ipv4 and private_ipv4(_domain_ip)
+        )
+        self.internal_tls = (
+            self.tls_mode == "internal" or self.domain_is_private_ipv4
+        )
         self.protect_memory = bool(data.get("protectMemory", True))
         # Rootless containers for the agent users (issue #600).
         # Deliberately not a "the box has docker" switch:
@@ -3040,7 +3055,9 @@ class Renderer:
             # secrets (WEB_PASSWORD_HASH_*, WEB_COOKIE_SECRET_*) come from.
             f"ExecStart={self.bin}/caddy run "
             f"--config {CADDYFILE} --adapter caddyfile\n"
-            f"ExecReload={self.bin}/caddy reload "
+            + ("ExecStartPost=-/etc/agent-box/bin/caddy-publish-root-ca\n"
+               if self.spec.internal_tls else "")
+            + f"ExecReload={self.bin}/caddy reload "
             f"--config {CADDYFILE} --adapter caddyfile --force\n"
             "EnvironmentFile=/run/agent-box-web/env\n"
             # Caddy puts its ACME certificates under $XDG_DATA_HOME/caddy,
@@ -3247,6 +3264,10 @@ class Renderer:
                 # the tmpfiles rule below creates and ~/downloads points at.
                 ("AGENT_BOX_DOWNLOADS_DIR",
                  f"/var/lib/agent-box-downloads/{u.name}"),
+                *(
+                    [("AGENT_BOX_INTERNAL_CA_CERT", "/run/caddy/root.crt")]
+                    if self.spec.internal_tls else []
+                ),
                 # Agent profiles (issue #321, step 5). The settings page
                 # resolves a profile onto harness arguments by running this,
                 # never by mapping the keys itself — one resolver, shared
@@ -4189,7 +4210,7 @@ class Renderer:
                 except ValueError:
                     ip = None
                 ipv4 = isinstance(ip, ipaddress.IPv4Address)
-                policy = ("internal_ca" if ipv4 and private_ipv4(ip)
+                policy = ("internal_ca" if self.spec.internal_tls
                           else "acme_ip_shortlived" if ipv4
                           else "acme_alpn_only")
                 text = text.replace("@TLS_POLICY@", policy)
@@ -4274,6 +4295,34 @@ class Renderer:
         # a disabled terminal left its vhost config on disk.
         t.file(self.p(CADDYFILE),
                GENERATED_HEADER + "\n".join(parts), 0o644)
+        publish_ca = self.p("/etc/agent-box/bin/caddy-publish-root-ca")
+        if self.spec.internal_tls:
+            t.file(
+                publish_ca,
+                "#!/bin/sh\n"
+                + GENERATED_HEADER
+                + "set -eu\n"
+                'src="${XDG_DATA_HOME:-$HOME/.local/share}/caddy/pki/authorities/local/root.crt"\n'
+                'out="/run/caddy/root.crt"\n'
+                "i=0\n"
+                'while [ "$i" -lt 20 ]; do\n'
+                '  if [ -f "$src" ] && [ ! -L "$src" ] && [ -s "$src" ]; then\n'
+                '    if grep -q -- "-----BEGIN CERTIFICATE-----" "$src" \\\n'
+                '       && ! grep -qi -- "PRIVATE KEY" "$src"; then\n'
+                '      tmp="${out}.tmp.$$"\n'
+                '      install -m 0644 "$src" "$tmp"\n'
+                '      mv -f "$tmp" "$out"\n'
+                "      exit 0\n"
+                "    fi\n"
+                "  fi\n"
+                "  i=$((i + 1))\n"
+                "  sleep 0.5\n"
+                "done\n"
+                "exit 0\n",
+                0o755,
+            )
+        else:
+            t.gone(publish_ca)
 
         # The per-user password helper. It crosses sudo, so its paths are
         # compiled in here rather than read from env — an env-supplied path
