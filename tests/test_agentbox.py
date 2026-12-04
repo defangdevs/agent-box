@@ -4597,20 +4597,39 @@ class ApplyActivationTest(unittest.TestCase):
             root = Path(tmp)
             old_prof = root / "old-profile"
             (old_prof / "bin").mkdir(parents=True)
+            # Mirror a Nix buildEnv runtime where agentbox and agent-box-source
+            # live in separate store derivations symlinked into runtime/bin/.
+            agentbox_pkg = root / "store" / "agentbox" / "bin"
+            source_pkg = root / "store" / "source" / "bin"
+            agentbox_pkg.mkdir(parents=True)
+            source_pkg.mkdir(parents=True)
+            real_agentbox = agentbox_pkg / "agentbox"
+            real_agentbox.write_text("#!/bin/sh\n")
+            real_source = source_pkg / self.mod.SOURCE_CLI
+            real_source.write_text("#!/bin/sh\n")
+
             new_bin = root / "new-runtime" / "bin"
             new_bin.mkdir(parents=True)
             new_agentbox = new_bin / "agentbox"
-            new_agentbox.write_text("#!/bin/sh\n")
+            new_agentbox.symlink_to(real_agentbox)
             new_source = new_bin / self.mod.SOURCE_CLI
-            new_source.write_text("#!/bin/sh\n")
+            new_source.symlink_to(real_source)
             with mock.patch.object(sys, "argv", [str(new_agentbox)]):
                 self.assertEqual(
-                    self.mod.resolve_source_cli(old_prof), new_source.resolve())
+                    self.mod.resolve_source_cli(old_prof), new_source)
                 # Once the profile itself ships agent-box-source, prefer it.
                 prof_source = old_prof / "bin" / self.mod.SOURCE_CLI
                 prof_source.write_text("#!/bin/sh\n")
                 self.assertEqual(
                     self.mod.resolve_source_cli(old_prof), prof_source)
+
+            # Without a sibling helper anywhere, keep returning the profile path.
+            empty_prof = root / "empty-profile"
+            (empty_prof / "bin").mkdir(parents=True)
+            with mock.patch.object(sys, "argv", [str(real_agentbox)]):
+                self.assertEqual(
+                    self.mod.resolve_source_cli(empty_prof),
+                    empty_prof / "bin" / self.mod.SOURCE_CLI)
 
     def test_a_unit_systemd_never_loaded_fails_apply(self):
         self.unit_show["agent-box-settings@agent.socket"] = (

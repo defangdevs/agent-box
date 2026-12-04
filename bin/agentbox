@@ -5690,14 +5690,19 @@ def resolve_source_cli(profile):
     Prefer the target profile's copy so normal updates keep using the
     installed helper. When a newer `agentbox` is invoked manually against an
     older profile that predates #242 and lacks `agent-box-source`, fall back
-    to the sibling binary beside this `agentbox`.
+    to the sibling binary beside this `agentbox` (checking the unresolved
+    invocation path first so a Nix buildEnv runtime's symlinked `bin/` keeps
+    pointing at its sibling `agent-box-source`).
     """
     candidate = profile / "bin" / SOURCE_CLI
     if candidate.is_file():
         return candidate
-    sibling = Path(sys.argv[0]).resolve().parent / SOURCE_CLI
-    if sibling.is_file():
-        return sibling
+    if sys.argv and sys.argv[0]:
+        invoked = Path(os.path.abspath(sys.argv[0]))
+        for base in (invoked.parent, invoked.resolve().parent):
+            sibling = base / SOURCE_CLI
+            if sibling.is_file():
+                return sibling
     return candidate
 
 
