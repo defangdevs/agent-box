@@ -278,6 +278,7 @@ class WhatsAppRouteTest(unittest.TestCase):
             (bins / name).chmod(0o700)
         self.cli.SESSION_BIN = str(bins / "agent-box-session")
         self.cli.WEBHOOK_BIN = str(bins / "agent-box-webhook")
+        self.cli.PROFILE_BIN = str(bins / "missing-profile")
         self.env = mock.patch.dict(self.cli.os.environ, {
             "STUB_LOG": str(self.log), "STUB_ANSWERS": str(self.answers), "USER": "agent",
             "STUB_SOURCES": str(self.root / ".local/state/local-webhook/sources.json")})
@@ -905,6 +906,48 @@ class WhatsAppRouteTest(unittest.TestCase):
         self.assertEqual(len(seen), 2)
         self.assertEqual(seen[0][3:5], ["--profile", "work"])
         self.assertEqual(seen[1][3:5], ["--profile", "work"])
+
+    def test_trailing_space_in_default_pointer_matches_profile_cli(self):
+        profiles = self.root / ".config/agent-box/profiles"
+        profiles.mkdir(parents=True)
+        (profiles / "worker.env").write_text("HARNESS=gemini\n")
+        # Trailing space is rejected by `agent-box-profile default`, so on a
+        # Claude-default box routing must fall back to Claude instead of
+        # selecting the Gemini `worker` profile.
+        (profiles / ".default").write_text("worker \n")
+        with mock.patch.dict(self.cli.os.environ, {"AGENT_BOX_DEFAULT_AGENT": "claude"}):
+            out = self.cli.route_request(self.REQUEST, FakeRouter(
+                {"action": "NEW", "session": None, "links": [], "topic": "Greece", "reason": "llm"}))
+        self.assertEqual(out["session"], "wa-greece")
+        adds = [c for c in self.calls("agent-box-session") if c["argv"][0] == "add"]
+        self.assertEqual(len(adds), 1)
+        self.assertNotIn("--profile", adds[0]["argv"])
+
+        # Same check through an explicit PROFILE_BIN matching profile-cli.sh.
+        prof_bin = self.root / "bin" / "agent-box-profile"
+        prof_bin.write_text(
+            "#!/bin/sh\n"
+            "if [ \"$1\" = default ]; then\n"
+            "  IFS= read -r d < \"$HOME/.config/agent-box/profiles/.default\" 2>/dev/null || exit 0\n"
+            "  case \"$d\" in (*[!A-Za-z0-9_-]*|'') exit 0 ;; esac\n"
+            "  printf '%s\\n' \"$d\"\n"
+            "fi\n"
+        )
+        prof_bin.chmod(0o700)
+        self.cli.PROFILE_BIN = str(prof_bin)
+        with mock.patch.dict(self.cli.os.environ, {"AGENT_BOX_DEFAULT_AGENT": "claude"}):
+            out2 = self.cli.route_request(
+                dict(self.REQUEST, message=dict(self.REQUEST["message"], id="M-trail")),
+                FakeRouter({"action": "NEW", "session": None, "links": [], "topic": "Spain", "reason": "llm"}))
+        self.assertEqual(out2["session"], "wa-spain")
+
+        # A valid pointer (no trailing space) still rejects Gemini.
+        (profiles / ".default").write_text("worker\n")
+        with mock.patch.dict(self.cli.os.environ, {"AGENT_BOX_DEFAULT_AGENT": "claude"}):
+            with self.assertRaisesRegex(self.cli.RouteError, "default profile 'worker'.*gemini"):
+                self.cli.route_request(
+                    dict(self.REQUEST, message=dict(self.REQUEST["message"], id="M-valid")),
+                    FakeRouter({"action": "NEW", "session": None, "links": [], "topic": "Rome", "reason": "llm"}))
 
 
 if __name__ == "__main__":

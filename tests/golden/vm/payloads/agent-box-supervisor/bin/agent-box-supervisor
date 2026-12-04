@@ -1944,8 +1944,9 @@ resolve_codex_home() {
 # AGENT_BOX_ENV_EXEC applies its environment inside the tmux pane: the box
 # store's value, overridden by the named profile's (same precedence as
 # env-exec.py). Gemini CLI places its state under $GEMINI_CLI_HOME/.gemini
-# (falling back to $HOME when unset or empty), so both transcript discovery
-# and the global GEMINI.md symlink must follow this root.
+# (falling back to $HOME when unset or empty), and resolves relative values
+# against the pane's working directory ($2), so both transcript discovery
+# and the global GEMINI.md symlink follow this root.
 resolve_gemini_home() {
   _rgh_home="${GEMINI_CLI_HOME:-}"
   if [ -n "${AGENT_BOX_ENVSTORE_BIN:-}" ]; then
@@ -1956,7 +1957,16 @@ resolve_gemini_home() {
         && _rgh_home="$_rgh_v"
     fi
   fi
-  printf '%s' "${_rgh_home:-$HOME}"
+  _rgh_res="${_rgh_home:-$HOME}"
+  case "$_rgh_res" in
+    (/*) ;;
+    (*)
+      if [ -n "${2:-}" ]; then
+        _rgh_res="${2%/}/$_rgh_res"
+      fi
+      ;;
+  esac
+  printf '%s' "$_rgh_res"
 }
 
 # The box's own sources, on the box (issue #242). Backgrounded on purpose:
@@ -2143,24 +2153,25 @@ record_gemini_session() {
   fi
 }
 
-session_gemini_import_pre() {
-  _v="$($JQ -c 'if (.geminiImportPre | type) == "array" then .geminiImportPre else [] end' \
-    "$(session_state_file "$1")" 2>/dev/null)" || _v='[]'
-  [ -n "$_v" ] || _v='[]'
+session_gemini_import_alias() {
+  _v="$($JQ -r '.geminiImportAlias // empty' "$(session_state_file "$1")" 2>/dev/null)" \
+    || _v=""
   printf '%s' "$_v"
 }
 
-record_gemini_import_pre() {
+record_gemini_import_alias() {
   [ -n "${2:-}" ] || return 0
   mkdir -p "$SESSION_STATE_DIR" 2>/dev/null || return 0
   _f="$(session_state_file "$1")"
+  _current="$($JQ -r '.geminiImportAlias // empty' "$_f" 2>/dev/null)" || _current=""
+  [ "$_current" != "$2" ] || return 0
   _t="$(mktemp "$_f.XXXXXX" 2>/dev/null)" || return 0
   if [ -r "$_f" ]; then
-    $JQ --argjson p "$2" \
-      '(if type == "object" then . else {} end) | .geminiImportPre = $p' \
+    $JQ --arg a "$2" \
+      '(if type == "object" then . else {} end) | .geminiImportAlias = $a' \
       "$_f" > "$_t" 2>/dev/null || { rm -f "$_t"; return 0; }
   else
-    $JQ -n --argjson p "$2" '{geminiImportPre: $p}' \
+    $JQ -n --arg a "$2" '{geminiImportAlias: $a}' \
       > "$_t" 2>/dev/null || { rm -f "$_t"; return 0; }
   fi
   if [ -s "$_t" ]; then
@@ -2208,20 +2219,83 @@ claude_has_transcript() {
     | $GREP -q .
 }
 
+gemini_project_chats_dir() {
+  # Resolve the chats directory Gemini CLI 0.47.0 uses for working directory $1
+  # under effective Gemini home ${2:-$HOME}:
+  #   1. $gemhome/.gemini/projects.json -> .projects[$wd] (slug shortId)
+  #   2. $gemhome/.gemini/tmp/*/.project_root matching $wd
+  #   3. legacy sha256($wd) directory under $gemhome/.gemini/tmp/<hash>/chats
+  # Prints nothing when no project directory exists for $1 yet, so a session in
+  # project A never reads or resumes a transcript from project B.
+  _gpcd_wd="${1:-}"
+  _gpcd_home="${2:-$HOME}"
+  _gpcd_gdir="$_gpcd_home/.gemini"
+  [ -n "$_gpcd_wd" ] && [ -d "$_gpcd_gdir/tmp" ] || return 0
+  _gpcd_norm="${_gpcd_wd%/}"
+  [ -n "$_gpcd_norm" ] || _gpcd_norm="/"
+  _gpcd_real="$(readlink -f "$_gpcd_norm" 2>/dev/null)" || _gpcd_real="$_gpcd_norm"
+
+  if [ -r "$_gpcd_gdir/projects.json" ]; then
+    _gpcd_id="$($JQ -r --arg a "$_gpcd_norm" --arg b "$_gpcd_real" '
+      (.projects // {}) | if type == "object" then (.[$a] // .[$b] // empty) else empty end
+    ' "$_gpcd_gdir/projects.json" 2>/dev/null)" || _gpcd_id=""
+    case "$_gpcd_id" in
+      (*[!a-z0-9-]*|"") _gpcd_id="" ;;
+    esac
+    if [ -n "$_gpcd_id" ] && [ -d "$_gpcd_gdir/tmp/$_gpcd_id/chats" ]; then
+      printf '%s' "$_gpcd_gdir/tmp/$_gpcd_id/chats"
+      return 0
+    fi
+  fi
+
+  for _gpcd_pr in "$_gpcd_gdir/tmp"/*/.project_root; do
+    [ -r "$_gpcd_pr" ] || continue
+    _gpcd_val=""
+    IFS= read -r _gpcd_val < "$_gpcd_pr" 2>/dev/null || [ -n "$_gpcd_val" ] || continue
+    _gpcd_val="${_gpcd_val%/}"
+    [ -n "$_gpcd_val" ] || _gpcd_val="/"
+    if [ "$_gpcd_val" = "$_gpcd_norm" ] || [ "$_gpcd_val" = "$_gpcd_real" ]; then
+      _gpcd_cand="${_gpcd_pr%/.project_root}/chats"
+      if [ -d "$_gpcd_cand" ]; then
+        printf '%s' "$_gpcd_cand"
+        return 0
+      fi
+    fi
+  done
+
+  if command -v sha256sum >/dev/null 2>&1; then
+    for _gpcd_p in "$_gpcd_norm" "$_gpcd_real"; do
+      _gpcd_hash="$(printf '%s' "$_gpcd_p" | sha256sum | cut -d' ' -f1)"
+      if [ -n "$_gpcd_hash" ] && [ -d "$_gpcd_gdir/tmp/$_gpcd_hash/chats" ]; then
+        printf '%s' "$_gpcd_gdir/tmp/$_gpcd_hash/chats"
+        return 0
+      fi
+    done
+  fi
+}
+
 gemini_transcript_state() {
   # Classify Gemini CLI's on-disk transcript state for session id $1 under
-  # effective Gemini home ${2:-$HOME}:
+  # effective Gemini home ${2:-$HOME} and optional working directory ${3:-}:
   #   resumable - a non-subagent transcript carries real conversational content
-  #               (matches Gemini CLI 0.47.0's isResumableMessageRecord +
-  #               isIgnoredUserContent), so `--resume "$1"` will succeed.
-  #   empty     - a file with `sessionId == $1` exists on disk (startup-only,
-  #               command-only, internal-context-only, or subagent), so Gemini
-  #               rejects BOTH `--resume "$1"` AND `--session-id "$1"`.
-  #   missing   - no file with `sessionId == $1` exists, so `--session-id "$1"`
-  #               is safe.
+  #               after replaying JSONL updates ($rewindTo, $set, message
+  #               upserts) matching Gemini CLI 0.47.0's loadConversationRecord
+  #               and isResumableMessageRecord + isIgnoredUserContent.
+  #   empty     - a file with `sessionId == $1` exists on disk in this project
+  #               (startup-only, rewound-to-empty, command-only, internal-
+  #               context-only, or subagent), so Gemini rejects BOTH `--resume`
+  #               AND `--session-id` for `$1`.
+  #   missing   - no file with `sessionId == $1` exists in this project.
   [ -n "${1:-}" ] || { printf 'missing'; return 0; }
-  _gts_root="${2:-$HOME}/.gemini/tmp"
-  [ -d "$_gts_root" ] || { printf 'missing'; return 0; }
+  _gts_home="${2:-$HOME}"
+  _gts_wd="${3:-}"
+  if [ -n "$_gts_wd" ]; then
+    _gts_chats="$(gemini_project_chats_dir "$_gts_wd" "$_gts_home")"
+    [ -n "$_gts_chats" ] && [ -d "$_gts_chats" ] || { printf 'missing'; return 0; }
+  else
+    _gts_chats="$_gts_home/.gemini/tmp"
+    [ -d "$_gts_chats" ] || { printf 'missing'; return 0; }
+  fi
   _gts_short="${1:0:8}"
   case "$_gts_short" in
     (*[\*\?\[\\]*|"") _gts_pat="session-*" ;;
@@ -2253,20 +2327,53 @@ gemini_transcript_state() {
         or ((.thoughts // [] | length) > 0)
       else false
       end;
-    if length == 0 or (.[0] | type != "object") or (.[0].sessionId // "") != $id then
-      "none"
-    elif (.[0].kind // "") == "subagent" then
-      "empty"
+    if $is_jsonl == "1" then
+      (reduce .[] as $rec (
+        {meta: {}, msgs: []};
+        if ($rec | has("$rewindTo") and (."$rewindTo" | type) == "string") then
+          ($rec."$rewindTo") as $rid
+          | (.msgs | map(.id) | index($rid)) as $idx
+          | if $idx != null then .msgs = .msgs[:$idx] else .msgs = [] end
+        elif ($rec | has("id") and (.id | type) == "string") then
+          (.msgs | map(.id) | index($rec.id)) as $idx
+          | if $idx != null then .msgs[$idx] = $rec else .msgs += [$rec] end
+        elif ($rec | has("$set") and (."$set" | type) == "object") then
+          .meta = (.meta + $rec."$set")
+          | if ($rec."$set" | has("messages") and (.messages | type) == "array") then
+              .msgs = [ $rec."$set".messages[] | select(type == "object" and has("id") and (.id | type) == "string") ]
+            else .
+            end
+        elif ($rec | has("sessionId") and (.sessionId | type) == "string") then
+          .meta = (.meta + $rec)
+          | if ($rec | has("messages") and (.messages | type) == "array") then
+              .msgs = [ $rec.messages[] | select(type == "object" and has("id") and (.id | type) == "string") ]
+            else .
+            end
+        else .
+        end
+      )) as $state
+      | if ($state.meta.sessionId // "") != $id then "none"
+        elif ($state.meta.kind // "") == "subagent" then "empty"
+        elif ($state.msgs | any(resumable_msg)) then "resumable"
+        else "empty"
+        end
     else
-      (if $is_jsonl == "1" then
-         (.[1:] | map(select(type == "object" and has("id"))))
-       else
-         (.[0].messages // [] | if type == "array" then . else [] end)
-       end) as $msgs
-      | if ($msgs | any(resumable_msg)) then "resumable" else "empty" end
+      if length == 0 or (.[0] | type != "object") or (.[0].sessionId // "") != $id then
+        "none"
+      elif (.[0].kind // "") == "subagent" then
+        "empty"
+      else
+        (.[0].messages // [] | if type == "array" then . else [] end) as $msgs
+        | if ($msgs | any(resumable_msg)) then "resumable" else "empty" end
+      end
     end
   '
   _gts_found_empty=false
+  if [ -n "$_gts_wd" ]; then
+    _gts_find_args=("$_gts_chats" -maxdepth 1 \( -name "${_gts_pat}.json" -o -name "${_gts_pat}.jsonl" \))
+  else
+    _gts_find_args=("$_gts_chats" -maxdepth 3 -path '*/chats/session-*' \( -name "${_gts_pat}.json" -o -name "${_gts_pat}.jsonl" \))
+  fi
   while IFS= read -r _gts_file; do
     [ -n "$_gts_file" ] || continue
     case "$_gts_file" in
@@ -2286,8 +2393,7 @@ gemini_transcript_state() {
     elif [ "$_gts_res" = empty ]; then
       _gts_found_empty=true
     fi
-  done < <($FIND "$_gts_root" -maxdepth 3 -path '*/chats/session-*' \
-             \( -name "${_gts_pat}.json" -o -name "${_gts_pat}.jsonl" \) 2>/dev/null)
+  done < <($FIND "${_gts_find_args[@]}" 2>/dev/null)
   if [ "$_gts_found_empty" = true ]; then
     printf 'empty'
   else
@@ -2295,70 +2401,33 @@ gemini_transcript_state() {
   fi
 }
 
-gemini_imported_session_ids() {
-  # JSON array of Gemini sessionIds already imported from file $1 under
-  # effective Gemini home ${2:-$HOME}. Gemini 0.47.0 stamps imported JSONL
-  # transcripts with an info message "Imported session from <path>".
-  _gis_root="${2:-$HOME}/.gemini/tmp"
-  [ -n "${1:-}" ] && [ -d "$_gis_root" ] || { printf '[]'; return 0; }
-  _gis_ids=""
-  while IFS= read -r _gis_file; do
-    [ -n "$_gis_file" ] || continue
-    _gis_id="$($JQ -Rrs --arg sf "$1" '
-      [ split("\n")[] | select(length > 0) | fromjson? | select(type == "object") ]
-      | if length > 1
-           and (.[0].sessionId | type) == "string"
-           and (.[0].sessionId | length) > 0
-           and (.[1:] | any(.type == "info" and .content == ("Imported session from " + $sf)))
-        then .[0].sessionId
-        else empty
-        end
-    ' "$_gis_file" 2>/dev/null)" || _gis_id=""
-    [ -n "$_gis_id" ] && _gis_ids="${_gis_ids}${_gis_id}"$'\n'
-  done < <($FIND "$_gis_root" -maxdepth 3 -path '*/chats/session-*.jsonl' 2>/dev/null)
-  printf '%s' "$_gis_ids" | $JQ -Rsc 'split("\n") | map(select(length > 0)) | unique'
-}
-
-gemini_sibling_session_ids() {
-  # JSON array of geminiSessionId values already claimed by OTHER sessions'
-  # sidecars, so a respawned --session-file session cannot steal a sibling's
-  # already-adopted conversation.
-  _gss_self="${1:-}"
-  [ -d "${SESSION_STATE_DIR:-}" ] || { printf '[]'; return 0; }
-  _gss_ids=""
-  for _gss_f in "$SESSION_STATE_DIR"/*.json; do
-    [ -r "$_gss_f" ] || continue
-    _gss_name="${_gss_f##*/}"
-    _gss_name="${_gss_name%.json}"
-    [ "$_gss_name" != "$_gss_self" ] || continue
-    _gss_id="$($JQ -r '.geminiSessionId // empty' "$_gss_f" 2>/dev/null)" || _gss_id=""
-    [ -n "$_gss_id" ] && _gss_ids="${_gss_ids}${_gss_id}"$'\n'
-  done
-  printf '%s' "$_gss_ids" | $JQ -Rsc 'split("\n") | map(select(length > 0)) | unique'
-}
-
 gemini_find_imported_id() {
-  # Earliest Gemini sessionId imported from file $1 under effective Gemini home
-  # ${2:-$HOME} that was neither present before launch (${3:-[]}) nor already
-  # claimed by a sibling session (${4:-}). Sorting ascending by immutable
-  # creation metadata (`startTime`, then the `session-<ms>-...` filename)
-  # ensures session A still resumes A's own import even if session B later
-  # imports the same file or A receives later turns that advance its mtime.
-  _gfi_root="${2:-$HOME}/.gemini/tmp"
-  _gfi_pre="${3:-[]}"
-  _gfi_self="${4:-}"
-  [ -n "${1:-}" ] && [ -d "$_gfi_root" ] || return 0
-  _gfi_siblings="$(gemini_sibling_session_ids "$_gfi_self")"
-  _gfi_exclude="$($JQ -cn --argjson a "$_gfi_pre" --argjson b "$_gfi_siblings" '$a + $b | unique')"
+  # Find the Gemini sessionId created by importing the per-session alias path
+  # $1 under effective Gemini home ${2:-$HOME} and optional working directory
+  # ${3:-}. Each session passes a unique symlink alias to `--session-file`, so
+  # Gemini's "Imported session from <alias>" info message binds the created
+  # transcript strictly to the owning session even across overlapping launches.
+  _gfi_alias="${1:-}"
+  _gfi_home="${2:-$HOME}"
+  _gfi_wd="${3:-}"
+  [ -n "$_gfi_alias" ] || return 0
+  if [ -n "$_gfi_wd" ]; then
+    _gfi_chats="$(gemini_project_chats_dir "$_gfi_wd" "$_gfi_home")"
+    [ -n "$_gfi_chats" ] && [ -d "$_gfi_chats" ] || return 0
+    _gfi_find_args=("$_gfi_chats" -maxdepth 1 -name 'session-*.jsonl')
+  else
+    _gfi_chats="$_gfi_home/.gemini/tmp"
+    [ -d "$_gfi_chats" ] || return 0
+    _gfi_find_args=("$_gfi_chats" -maxdepth 3 -path '*/chats/session-*.jsonl')
+  fi
   _gfi_rows=""
   while IFS= read -r _gfi_file; do
     [ -n "$_gfi_file" ] || continue
-    _gfi_pair="$($JQ -Rrs --arg sf "$1" --argjson excl "$_gfi_exclude" '
+    _gfi_pair="$($JQ -Rrs --arg sf "$_gfi_alias" '
       [ split("\n")[] | select(length > 0) | fromjson? | select(type == "object") ]
       | if length > 1
            and (.[0].sessionId | type) == "string"
            and (.[0].sessionId | length) > 0
-           and ((.[0].sessionId as $sid | $excl | index($sid)) == null)
            and (.[1:] | any(.type == "info" and .content == ("Imported session from " + $sf)))
         then ((.[0].startTime // "~") + "\t" + .[0].sessionId)
         else empty
@@ -2370,7 +2439,7 @@ gemini_find_imported_id() {
       _gfi_id="${_gfi_pair#*$'\t'}"
       _gfi_rows="${_gfi_rows}${_gfi_st}"$'\t'"${_gfi_bn}"$'\t'"${_gfi_id}"$'\n'
     fi
-  done < <($FIND "$_gfi_root" -maxdepth 3 -path '*/chats/session-*.jsonl' 2>/dev/null)
+  done < <($FIND "${_gfi_find_args[@]}" 2>/dev/null)
   [ -n "$_gfi_rows" ] || return 0
   printf '%s' "$_gfi_rows" | LC_ALL=C sort -t $'\t' -k1,1 -k2,2 | head -n1 | cut -f3
 }
@@ -2385,19 +2454,20 @@ gemini_mint_uuid() {
 
 gemini_prepare_cmd() {
   # Build the Gemini CLI launch command into `cmd` (mutating `bid`, `rotated`,
-  # `gemini_record_id`, `gemini_record_import_pre` when needed). Separated into
-  # a function so selector parsing, respawn conversion, startup-only recovery
-  # and `-i` placement before `--` are directly unit-testable.
+  # `gemini_record_id`, `gemini_record_import_alias` when needed). Separated
+  # into a function so selector parsing, approval-mode deduplication,
+  # per-session --session-file aliasing, retryable imports, startup-only
+  # recovery, project scoping, and `-i` placement before `--` are directly
+  # unit-testable.
   gemini_record_id=""
-  gemini_record_import_pre=""
-  _gp_home="${gemhome:-$(resolve_gemini_home "${sprofile:-}")}"
-  [ "$skip" = true ] && cmd="$cmd --approval-mode yolo"
-  cmd="$cmd --skip-trust"
+  gemini_record_import_alias=""
+  _gp_wd="${wd:-$HOME}"
+  _gp_home="${gemhome:-$(resolve_gemini_home "${sprofile:-}" "$_gp_wd")}"
 
   _gp_sel="$($JQ -c '
     (.extraArgs // [])
     | reduce .[] as $a (
-        {seen_dd: false, expect: null, has_resume: false, has_sid: false, sid: "", has_sfile: false, sfile: ""};
+        {seen_dd: false, expect: null, has_approval: false, has_resume: false, has_sid: false, sid: "", has_sfile: false, sfile: ""};
         if .seen_dd then .
         elif .expect == "sid" then
           if $a == "--" then .expect = null | .seen_dd = true
@@ -2408,6 +2478,12 @@ gemini_prepare_cmd() {
           else .sfile = $a | .expect = null
           end
         elif $a == "--" then .seen_dd = true
+        elif ($a == "--yolo" or $a == "-y" or $a == "--no-yolo"
+              or ($a | startswith("--yolo="))
+              or ($a | startswith("-y="))
+              or $a == "--approval-mode"
+              or ($a | startswith("--approval-mode="))) then
+          .has_approval = true
         elif ($a == "--resume" or $a == "-r"
               or ($a | startswith("--resume="))
               or ($a | startswith("-r="))) then
@@ -2423,52 +2499,117 @@ gemini_prepare_cmd() {
         else .
         end
       )
+    | .sid = (.sid | gsub("^\\s+|\\s+$"; ""))
   ' <<<"$sjson")"
+  _gp_has_approval="$($JQ -r '.has_approval' <<<"$_gp_sel")"
   _gp_has_resume="$($JQ -r '.has_resume' <<<"$_gp_sel")"
   _gp_has_sid="$($JQ -r '.has_sid' <<<"$_gp_sel")"
   _gp_sid="$($JQ -r '.sid' <<<"$_gp_sel")"
   _gp_has_sfile="$($JQ -r '.has_sfile' <<<"$_gp_sel")"
   _gp_sfile="$($JQ -r '.sfile' <<<"$_gp_sel")"
 
+  if [ "$skip" = true ] && [ "$_gp_has_approval" != true ]; then
+    cmd="$cmd --approval-mode yolo"
+  fi
+  cmd="$cmd --skip-trust"
+
   _gp_strip_creation=false
+  _gp_rewrite_sfile=""
   if [ "$_gp_has_resume" = true ]; then
-    # Explicit --resume / -r target: preserve verbatim on every launch.
+    # Explicit --resume / -r target: preserve verbatim on every launch
+    # (including explicit `--resume latest`).
     :
-  elif [ "$launched" != true ] && { [ "$_gp_has_sid" = true ] || [ "$_gp_has_sfile" = true ]; }; then
-    # First launch with an explicit creation selector: preserve it as given
-    # and record what is needed to resume the resulting conversation on respawn.
-    if [ "$_gp_has_sid" = true ] && [ -n "$_gp_sid" ]; then
-      gemini_record_id="$_gp_sid"
+  elif [ "$_gp_has_sfile" = true ] && [ -n "$_gp_sfile" ]; then
+    # Per-session symlink alias so concurrent sessions importing the same file
+    # get distinct "Imported session from <alias>" markers, and a failed import
+    # (e.g. missing file) stays retryable until Gemini creates its transcript.
+    _gp_alias="$(session_gemini_import_alias "$sname")"
+    if [ -z "$_gp_alias" ]; then
+      case "$_gp_sfile" in
+        (*.jsonl) _gp_ext=".jsonl" ;;
+        (*) _gp_ext=".json" ;;
+      esac
+      _gp_alias="$SESSION_STATE_DIR/imports/${sname}-${bid:-import}${_gp_ext}"
+      gemini_record_import_alias="$_gp_alias"
     fi
-    if [ "$_gp_has_sfile" = true ] && [ -n "$_gp_sfile" ]; then
-      gemini_record_import_pre="$(gemini_imported_session_ids "$_gp_sfile" "$_gp_home")"
+    _gp_confirmed=""
+    _gp_rec="$(session_gemini_id "$sname")"
+    if [ -n "$_gp_rec" ] && [ "$_gp_rec" != latest ]; then
+      _gp_rec_state="$(gemini_transcript_state "$_gp_rec" "$_gp_home" "$_gp_wd")"
+      if [ "$_gp_rec_state" != missing ]; then
+        _gp_confirmed="$_gp_rec"
+      fi
     fi
+    if [ -z "$_gp_confirmed" ]; then
+      _gp_found="$(gemini_find_imported_id "$_gp_alias" "$_gp_home" "$_gp_wd")"
+      if [ -n "$_gp_found" ] && [ "$_gp_found" != latest ]; then
+        _gp_confirmed="$_gp_found"
+        gemini_record_id="$_gp_found"
+      fi
+    fi
+    if [ -n "$_gp_confirmed" ]; then
+      _gp_strip_creation=true
+      rm -f "$_gp_alias" 2>/dev/null || :
+      _gp_state="$(gemini_transcript_state "$_gp_confirmed" "$_gp_home" "$_gp_wd")"
+      if [ "$_gp_state" = resumable ]; then
+        cmd="$cmd --resume $(printf '%q' "$_gp_confirmed")"
+      else
+        _gp_new="$(gemini_mint_uuid)"
+        if [ -n "$_gp_new" ] && [ "$_gp_new" != "$_gp_confirmed" ]; then
+          bid="$_gp_new"
+          gemini_record_id="$_gp_new"
+          rotated=true
+          cmd="$cmd --session-id $(printf '%q' "$_gp_new")"
+        fi
+      fi
+    else
+      case "$_gp_sfile" in
+        (/*) _gp_src="$_gp_sfile" ;;
+        (*) _gp_src="${_gp_wd%/}/$_gp_sfile" ;;
+      esac
+      mkdir -p "$SESSION_STATE_DIR/imports" 2>/dev/null || :
+      ln -sfn "$_gp_src" "$_gp_alias" 2>/dev/null || :
+      _gp_rewrite_sfile="$_gp_alias"
+    fi
+  elif [ "$launched" != true ] && [ "$_gp_has_sid" = true ] && [ "$_gp_sid" != latest ]; then
+    # First launch with an explicit non-reserved --session-id: preserve the
+    # caller's original argument verbatim while recording the normalized
+    # (trimmed) ID Gemini persists on disk.
+    [ -z "$_gp_sid" ] || gemini_record_id="$_gp_sid"
   else
-    # Default selector path, OR respawn after consuming a first-launch
-    # --session-id / --session-file selector.
+    # Default selector path, respawn after consuming --session-id, or replacing
+    # a reserved `--session-id latest` creation ID so it can never become an
+    # implicit `--resume latest` targeting a sibling conversation.
     if [ "$_gp_has_sid" = true ] || [ "$_gp_has_sfile" = true ]; then
       _gp_strip_creation=true
     fi
     _gp_target="$(session_gemini_id "$sname")"
-    if [ -z "$_gp_target" ] && [ "$_gp_has_sfile" = true ] && [ -n "$_gp_sfile" ]; then
-      _gp_target="$(gemini_find_imported_id "$_gp_sfile" "$_gp_home" "$(session_gemini_import_pre "$sname")" "$sname")"
-      [ -z "$_gp_target" ] || gemini_record_id="$_gp_target"
-    fi
-    if [ -z "$_gp_target" ] && [ "$_gp_has_sid" = true ] && [ -n "$_gp_sid" ]; then
+    if [ -z "$_gp_target" ] && [ "$_gp_has_sid" = true ] && [ -n "$_gp_sid" ] \
+         && [ "$_gp_sid" != latest ]; then
       _gp_target="$_gp_sid"
       gemini_record_id="$_gp_target"
     fi
     [ -n "$_gp_target" ] || _gp_target="$bid"
+    if [ "$_gp_target" = latest ]; then
+      _gp_new="$(gemini_mint_uuid)"
+      if [ -n "$_gp_new" ]; then
+        bid="$_gp_new"
+        gemini_record_id="$_gp_new"
+        rotated=true
+        _gp_target="$_gp_new"
+      else
+        _gp_target=""
+      fi
+    fi
 
     if [ -n "$_gp_target" ]; then
-      _gp_state="$(gemini_transcript_state "$_gp_target" "$_gp_home")"
+      _gp_state="$(gemini_transcript_state "$_gp_target" "$_gp_home" "$_gp_wd")"
       if [ "$_gp_state" = resumable ]; then
         cmd="$cmd --resume $(printf '%q' "$_gp_target")"
       elif [ "$_gp_state" = empty ]; then
-        # Startup-only / non-resumable file exists for $_gp_target: Gemini
-        # rejects BOTH --resume (not resumable) and --session-id (duplicate).
-        # Rotate to a fresh UUID so the session recovers cleanly instead of
-        # crashing into a post-mortem shell.
+        # Startup-only / rewound-to-empty / subagent file exists for
+        # $_gp_target in this project: Gemini rejects BOTH --resume and
+        # --session-id. Rotate to a fresh UUID so recovery succeeds cleanly.
         _gp_new="$(gemini_mint_uuid)"
         if [ -n "$_gp_new" ] && [ "$_gp_new" != "$_gp_target" ]; then
           bid="$_gp_new"
@@ -2482,10 +2623,11 @@ gemini_prepare_cmd() {
     fi
   fi
 
-  # Assemble extraArgs (stripping consumed creation selectors before `--` on
-  # respawn) and insert `-i "$prompt"` BEFORE the first `--` delimiter so Yargs
-  # parses `-i` as an option rather than positional text.
-  _gp_args_json="$($JQ -c --arg strip "$_gp_strip_creation" '
+  # Assemble extraArgs (stripping consumed creation selectors or rewriting
+  # --session-file to the per-session alias before `--`) and insert
+  # `-i "$prompt"` BEFORE the first `--` delimiter so Yargs parses `-i` as an
+  # option rather than positional text.
+  _gp_args_json="$($JQ -c --arg strip "$_gp_strip_creation" --arg rw "$_gp_rewrite_sfile" '
     (.extraArgs // [])
     | if $strip == "true" then
         reduce .[] as $a (
@@ -2498,6 +2640,20 @@ gemini_prepare_cmd() {
           elif $a == "--" then .seen_dd = true | .out += [$a]
           elif ($a == "--session-id" or $a == "--session-file") then .skip_next = true
           elif (($a | startswith("--session-id=")) or ($a | startswith("--session-file="))) then .
+          else .out += [$a]
+          end
+        ) | .out
+      elif ($rw | length) > 0 then
+        reduce .[] as $a (
+          {seen_dd: false, replace_next: false, out: []};
+          if .seen_dd then .out += [$a]
+          elif .replace_next then
+            if $a == "--" then .replace_next = false | .seen_dd = true | .out += [$a]
+            else .replace_next = false | .out += [$rw]
+            end
+          elif $a == "--" then .seen_dd = true | .out += [$a]
+          elif $a == "--session-file" then .replace_next = true | .out += [$a]
+          elif ($a | startswith("--session-file=")) then .out += ["--session-file=" + $rw]
           else .out += [$a]
           end
         ) | .out
@@ -3264,10 +3420,10 @@ start_session() {
       # Gemini CLI. -i runs the kickoff prompt and then stays interactive
       # (plain `gemini PROMPT` also does, but -i cannot be mistaken for the
       # headless -p). gemini_prepare_cmd handles GEMINI_CLI_HOME resolution,
-      # resumable vs startup-only transcript detection, one-shot consumption of
-      # --session-id/--session-file creation selectors, explicit --resume
-      # preservation, and placing -i before any `--` delimiter in extraArgs.
-      gemhome="$(resolve_gemini_home "$sprofile")"
+      # project-scoped transcript classification, approval-mode deduplication,
+      # per-session --session-file aliasing and retryable imports, reserved ID
+      # handling, explicit --resume preservation, and `-i` before `--`.
+      gemhome="$(resolve_gemini_home "$sprofile" "$wd")"
       gemini_prepare_cmd
       ;;
     shell)
@@ -3355,7 +3511,7 @@ start_session() {
       ln -s AGENTS.md "$wd/GEMINI.md"
     fi
     if [ -n "${AGENT_BOX_GUIDE_TARGET:-}" ]; then
-      gemhome="$(resolve_gemini_home "$sprofile")"
+      gemhome="$(resolve_gemini_home "$sprofile" "$wd")"
       if [ ! -e "$gemhome/.gemini/GEMINI.md" ]; then
         mkdir -p "$gemhome/.gemini"
         ln -s "$AGENT_BOX_GUIDE_TARGET" "$gemhome/.gemini/GEMINI.md"
@@ -3525,7 +3681,7 @@ start_session() {
       record_native_session "$sname" "$codex_target"
     elif [ "$agent" = gemini ]; then
       [ -z "${gemini_record_id:-}" ] || record_gemini_session "$sname" "$gemini_record_id"
-      [ -z "${gemini_record_import_pre:-}" ] || record_gemini_import_pre "$sname" "$gemini_record_import_pre"
+      [ -z "${gemini_record_import_alias:-}" ] || record_gemini_import_alias "$sname" "$gemini_record_import_alias"
     fi
     if [ "$launched" != true ] || [ "$rotated" = true ]; then
       mark_started "$sname" "$bid"

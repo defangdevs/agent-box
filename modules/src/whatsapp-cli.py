@@ -458,6 +458,36 @@ def profile_dir():
     return Path(raw) if raw else HOME / ".config/agent-box/profiles"
 
 
+def default_profile_name():
+    """Default profile name matching `agent-box-profile default` semantics.
+
+    Prefers `PROFILE_BIN default` when available and AGENT_BOX_PROFILES_DIR is
+    not overridden; otherwise mirrors profile-cli.sh's `default_name()` (first
+    line up to LF without stripping spaces, validated name, existing file).
+    """
+    base = profile_dir()
+    if not os.environ.get("AGENT_BOX_PROFILES_DIR") and shutil.which(PROFILE_BIN):
+        try:
+            env = dict(os.environ, HOME=str(HOME))
+            res = subprocess.run([PROFILE_BIN, "default"], capture_output=True,
+                                 text=True, timeout=10, env=env)
+            if res.returncode == 0:
+                raw = res.stdout.split("\n", 1)[0]
+                return raw if re.fullmatch(r"[A-Za-z0-9_-]{1,64}", raw) else None
+        except (OSError, subprocess.SubprocessError):
+            pass
+    try:
+        raw = (base / ".default").read_text(encoding="utf-8").split("\n", 1)[0]
+    except OSError:
+        return None
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", raw):
+        return None
+    default_path = base / (raw + ".env")
+    if default_path.is_symlink() or not default_path.is_file():
+        return None
+    return raw
+
+
 def resolved_profile_harness(configured):
     """(profile_name, harness) for the WhatsApp profile or box default.
 
@@ -467,18 +497,9 @@ def resolved_profile_harness(configured):
     profile or its HARNESS is unreadable so `add` keeps owning those errors.
     """
     base = profile_dir()
-    name = configured
+    name = configured if configured else default_profile_name()
     if not name:
-        try:
-            raw = (base / ".default").read_text(encoding="utf-8").strip()
-            name = raw if re.fullmatch(r"[A-Za-z0-9_-]{1,64}", raw) else None
-        except OSError:
-            return None, None
-        if not name:
-            return None, None
-        default_path = base / (name + ".env")
-        if default_path.is_symlink() or not default_path.is_file():
-            return None, None
+        return None, None
     path = base / (name + ".env")
     if path.is_symlink() or not path.is_file():
         return name, None
