@@ -9137,6 +9137,11 @@ var Idiomorph=function(){"use strict";const e=()=>{};const n={morphStyle:"outerH
       var el = document.getElementById("sk-status");
       if (el) { el.textContent = text; }
     }
+    // WebAuthn needs a domain name as the relying-party id: an IP literal
+    // makes create() throw SecurityError, so enrollment is not offered there.
+    function hostIsIp() {
+      return /^\\d{1,3}(\\.\\d{1,3}){3}$/.test(location.hostname) || location.hostname.indexOf(":") !== -1;
+    }
     function enroll() {
       var label = window.prompt("Name for this security key", "security key");
       if (!label) { return; }
@@ -9146,7 +9151,7 @@ var Idiomorph=function(){"use strict";const e=()=>{};const n={morphStyle:"outerH
         user: { id: crypto.getRandomValues(new Uint8Array(16)), name: "ssh", displayName: "ssh" },
         challenge: crypto.getRandomValues(new Uint8Array(32)),
         pubKeyCredParams: [{ type: "public-key", alg: -7 }],
-        authenticatorSelection: { userVerification: "discouraged" },
+        authenticatorSelection: { authenticatorAttachment: "cross-platform", userVerification: "discouraged" },
         attestation: "none"
       } }).then(function (cred) {
         return post("/enroll", {
@@ -9163,28 +9168,45 @@ var Idiomorph=function(){"use strict";const e=()=>{};const n={morphStyle:"outerH
       if (!target || !section()) { return; }
       if (target.hasAttribute("data-sk-enroll")) { enroll(); return; }
       if (window.confirm("Remove this security key?")) {
-        post("/delete", { id: target.getAttribute("data-sk-delete") }).then(function () { location.reload(); }, function () { say("Could not remove the key."); });
+        post("/delete", { id: target.getAttribute("data-sk-delete") }).then(function (reply) {
+          if (reply.ok) { location.reload(); } else { say("Could not remove the key."); }
+        }, function () { say("Could not remove the key."); });
       }
     });
-    var prompting = false;
+    // At most one prompt at a time. Each prompt owns a token, so a late
+    // WebAuthn or fetch callback from an earlier prompt cannot clear the
+    // busy state of the one now showing. Answered ids are remembered so a
+    // delayed /pending response cannot reopen a request that was handled.
+    var active = null;
+    var answered = {};
+    var polling = false;
     function prompt(request) {
-      prompting = true;
+      var me = { abort: new AbortController() };
+      active = me;
       var bar = document.createElement("div");
       bar.id = "sk-prompt";
       bar.setAttribute("role", "alertdialog");
+      bar.setAttribute("aria-label", "SSH security-key request");
+      bar.setAttribute("aria-describedby", "sk-prompt-text");
       bar.style.cssText = "position:fixed;left:16px;right:16px;bottom:16px;z-index:1000;padding:12px 16px;border:1px solid #30363d;border-radius:8px;background:#161b22;color:#e6edf3";
       var text = document.createElement("span");
+      text.id = "sk-prompt-text";
       text.textContent = "Touch your security key to SSH as " + request.user +
         (request.host_fingerprint ? " to host " + request.host_fingerprint : "") + ". ";
       var deny = document.createElement("button");
       deny.type = "button"; deny.className = "btn"; deny.textContent = "Deny";
       bar.appendChild(text); bar.appendChild(deny);
       document.body.appendChild(bar);
-      var done = function () { bar.remove(); prompting = false; };
+      var done = function () {
+        answered[request.id] = true;
+        bar.remove();
+        if (active === me) { active = null; }
+      };
       deny.addEventListener("click", function () {
+        me.abort.abort();
         post("/answer", { id: request.id, deny: true }).then(done, done);
       });
-      navigator.credentials.get({ publicKey: {
+      navigator.credentials.get({ signal: me.abort.signal, publicKey: {
         challenge: unb64u(request.challenge), rpId: request.rp_id,
         allowCredentials: [{ type: "public-key", id: unb64u(request.credential_id) }],
         userVerification: "discouraged"
@@ -9194,25 +9216,42 @@ var Idiomorph=function(){"use strict";const e=()=>{};const n={morphStyle:"outerH
           authenticator_data: b64u(assertion.response.authenticatorData),
           client_data_json: b64u(assertion.response.clientDataJSON),
           signature: b64u(assertion.response.signature)
+        }).then(function (reply) {
+          if (!reply.ok) { say("The agent did not accept the answer; the request may have expired."); }
+          done();
+        }, function () {
+          // The touch happened but delivery is uncertain: do not deny.
+          // Drop the prompt without marking the request answered, so the
+          // next poll shows it again if the agent is still waiting.
+          say("Could not reach the agent; check the settings service.");
+          bar.remove();
+          if (active === me) { active = null; }
         });
-      }).then(done, function () {
+      }, function () {
+        // The ceremony itself failed or was cancelled.
+        if (me.abort.signal.aborted) { return; }
         post("/answer", { id: request.id, deny: true }).then(done, done);
       });
     }
     function poll() {
       var el = section();
-      if (!supported || !el || prompting) { return; }
+      if (!supported || !el || active || polling) { return; }
+      polling = true;
       fetch(el.getAttribute("data-sk-base") + "/pending", { credentials: "same-origin" })
         .then(function (r) { return r.json(); })
         .then(function (reply) {
-          if (reply.pending && reply.pending.length && !prompting) { prompt(reply.pending[0]); }
-        }).catch(function () {});
+          var fresh = (reply.pending || []).filter(function (item) { return !answered[item.id]; });
+          if (fresh.length && !active) { prompt(fresh[0]); }
+        }).catch(function () {}).then(function () { polling = false; });
     }
     function init() {
       var el = section();
       if (!el) { return; }
       var add = el.querySelector("[data-sk-enroll]");
-      if (add && supported) { add.hidden = false; }
+      if (add && supported && !hostIsIp()) { add.hidden = false; }
+      if (add && supported && hostIsIp()) {
+        say("Adding a security key needs this box to be opened by a DNS name, not an IP address.");
+      }
     }
     init();
     document.addEventListener("DOMContentLoaded", init);
@@ -14232,10 +14271,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def _sk_post(self, path):
         """JSON routes for security keys (issue #1117). Same-origin only."""
-        declared = int(self.headers.get("Content-Length", "0") or "0")
-        if declared > TOKEN_MAX_BYTES:
+        try:
+            declared = int(self.headers.get("Content-Length", "0") or "0")
+        except ValueError:
+            declared = -1
+        if declared < 0 or declared > TOKEN_MAX_BYTES:
+            # Unframed or oversized: answer without reading and close, so a
+            # negative length cannot make the read wait for EOF.
             self.close_connection = True
-            self._send_json({"ok": False, "reason": "too large"}, status=413)
+            self._send_json({"ok": False, "reason": "too large"},
+                            status=400 if declared < 0 else 413)
             return
         try:
             doc = json.loads(self.rfile.read(declared) if declared else b"")

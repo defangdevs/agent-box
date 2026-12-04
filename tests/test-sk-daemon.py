@@ -154,6 +154,15 @@ class SkDaemonTest(unittest.TestCase):
                 self.call("POST", "/sk/enroll", dict(base, **patch))[0], 400)
         self.assertEqual(daemon.sk_load(), [])
 
+    def test_bad_content_length_refused(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        conn.putrequest("POST", "/alice/settings/sk/enroll")
+        conn.putheader("Sec-Fetch-Site", "same-origin")
+        conn.putheader("Content-Length", "-1")
+        conn.endheaders()
+        self.assertEqual(conn.getresponse().status, 400)
+        conn.close()
+
     def test_cross_site_post_refused(self):
         status, _ = self.call("POST", "/sk/enroll", {}, site="cross-site")
         self.assertEqual(status, 403)
@@ -204,9 +213,13 @@ class SkDaemonTest(unittest.TestCase):
         self.assertEqual(pending[0]["user"], "git")
         auth = (hashlib.sha256(b"box.example.test").digest() + b"\x01"
                 + (7).to_bytes(4, "big"))
+        # Browser-shaped clientDataJSON: compact, in the key order sshd
+        # compares byte for byte.
         client = json.dumps({"type": "webauthn.get",
                              "challenge": pending[0]["challenge"],
-                             "origin": "https://box.example.test"}).encode()
+                             "origin": "https://box.example.test",
+                             "crossOrigin": False},
+                            separators=(",", ":")).encode()
         der = subprocess.run(
             ["openssl", "dgst", "-sha256", "-sign", self.pem],
             input=auth + hashlib.sha256(client).digest(), check=True,
@@ -217,6 +230,19 @@ class SkDaemonTest(unittest.TestCase):
         self.assertEqual((status, json.loads(raw)["ok"]), (200, True))
         worker.join(10)
         self.assertEqual(result["reply"][0], sk.SIGN_RESPONSE)
+        # The signature carries clientData unchanged, and it starts with the
+        # preamble OpenSSH expects for this challenge and origin.
+        blob = sk.Reader(sk.Reader(result["reply"][1:]).string())
+        self.assertEqual(blob.string(), sk.WEBAUTHN_SIG)
+        blob.string()
+        blob.byte()
+        blob.take(4)
+        origin = blob.string()
+        sent = blob.string()
+        self.assertEqual(origin, b"https://box.example.test")
+        self.assertTrue(sent.startswith(
+            b'{"type":"webauthn.get","challenge":"%s","origin":"%s"' % (
+                pending[0]["challenge"].encode(), origin)))
         # An id that is already answered is refused.
         status, _ = self.call("POST", "/sk/answer", {
             "id": pending[0]["id"], "deny": True})

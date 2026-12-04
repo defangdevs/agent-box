@@ -10583,10 +10583,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def _sk_post(self, path):
         """JSON routes for security keys (issue #1117). Same-origin only."""
-        declared = int(self.headers.get("Content-Length", "0") or "0")
-        if declared > TOKEN_MAX_BYTES:
+        try:
+            declared = int(self.headers.get("Content-Length", "0") or "0")
+        except ValueError:
+            declared = -1
+        if declared < 0 or declared > TOKEN_MAX_BYTES:
+            # Unframed or oversized: answer without reading and close, so a
+            # negative length cannot make the read wait for EOF.
             self.close_connection = True
-            self._send_json({"ok": False, "reason": "too large"}, status=413)
+            self._send_json({"ok": False, "reason": "too large"},
+                            status=400 if declared < 0 else 413)
             return
         try:
             doc = json.loads(self.rfile.read(declared) if declared else b"")
