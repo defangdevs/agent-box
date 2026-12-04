@@ -316,6 +316,11 @@ class RenderTest(unittest.TestCase):
             self.assertNotIn("import acme_", site)
             caddy_unit = (out / "etc/systemd/system/caddy.service").read_text()
             self.assertIn("ExecStartPost=-/etc/agent-box/bin/caddy-publish-root-ca", caddy_unit)
+            self.assertIn("ExecReload=-/etc/agent-box/bin/caddy-publish-root-ca", caddy_unit)
+            self.assertLess(
+                caddy_unit.index("caddy reload"),
+                caddy_unit.index("ExecReload=-/etc/agent-box/bin/caddy-publish-root-ca"),
+            )
             helper = out / "etc/agent-box/bin/caddy-publish-root-ca"
             self.assertTrue(helper.is_file())
             self.assertIn("PRIVATE KEY", helper.read_text())

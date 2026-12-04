@@ -3059,7 +3059,9 @@ class Renderer:
                if self.spec.internal_tls else "")
             + f"ExecReload={self.bin}/caddy reload "
             f"--config {CADDYFILE} --adapter caddyfile --force\n"
-            "EnvironmentFile=/run/agent-box-web/env\n"
+            + ("ExecReload=-/etc/agent-box/bin/caddy-publish-root-ca\n"
+               if self.spec.internal_tls else "")
+            + "EnvironmentFile=/run/agent-box-web/env\n"
             # Caddy puts its ACME certificates under $XDG_DATA_HOME/caddy,
             # defaulting to $HOME/.local/share — and systemd takes HOME from
             # passwd, where a system caddy user has /home/caddy. With

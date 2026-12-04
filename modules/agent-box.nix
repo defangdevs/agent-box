@@ -45029,6 +45029,7 @@ if __name__ == "__main__":
           # configuration caddy cannot load.
           Restart = lib.mkForce "always";
           ExecStartPost = lib.mkIf webUseInternalTls [ "-${caddyPublishRootCa}" ];
+          ExecReload = lib.mkIf webUseInternalTls (lib.mkAfter [ "-${caddyPublishRootCa}" ]);
         };
       }
       // lib.optionalAttrs rebootButton {
