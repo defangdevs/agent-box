@@ -1057,12 +1057,13 @@ let
 
   # The WhatsApp protocol client and Node dependencies are installed only
   # when this per-user CLI pairs a device. The CLI itself is Python stdlib,
-  # so the base image gains no Node closure.
+  # so the base image gains no Node closure. envStoreLib is spliced in above
+  # it so profile HARNESS parsing matches agent-box-profile and env-exec.py.
   whatsappCli = pkgs.writers.writePython3Bin "agent-box-whatsapp" {
-    flakeIgnore = [ "E501" "E302" "E305" ];
-  } ''
+    flakeIgnore = [ "E402" "F811" "E501" "E302" "E305" "W503" "W504" ];
+  } (envStoreLib + "\n\n" + ''
 @@include:src/whatsapp-cli.py@@
-  '';
+  '');
 
   # Routes a standing-watch batch to a session that already works on its
   # object (issue #1056). Called by agent-box-webhook-spawn before it starts

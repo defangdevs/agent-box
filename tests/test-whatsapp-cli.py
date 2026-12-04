@@ -2,24 +2,26 @@
 """Optional WhatsApp runtime upgrades preserve the working installation."""
 
 import hashlib
-import importlib.util
 import io
 import json
 from pathlib import Path
 import shutil
 import sys
 import tempfile
+import types
 import unittest
 from unittest import mock
 
 
+ENVSTORE = Path(__file__).resolve().parent.parent / "modules/src/lib/envstore.py"
 SOURCE = Path(__file__).resolve().parent.parent / "modules/src/whatsapp-cli.py"
 
 
 def load_cli():
-    spec = importlib.util.spec_from_file_location("whatsapp_cli_under_test", SOURCE)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    module = types.ModuleType("whatsapp_cli_under_test")
+    module.__file__ = str(SOURCE)
+    code = ENVSTORE.read_text() + "\n\n" + SOURCE.read_text()
+    exec(compile(code, str(SOURCE), "exec"), module.__dict__)
     return module
 
 
@@ -803,7 +805,89 @@ class WhatsAppRouteTest(unittest.TestCase):
         out = self.cli.route_request(self.REQUEST, FakeRouter(
             {"action": "NEW", "session": None, "links": [], "topic": "Greece", "reason": "llm"}))
         self.assertEqual(out["session"], "wa-greece")
-        self.assertEqual(len([c for c in self.calls("agent-box-session") if c["argv"][0] == "add"]), 1)
+        adds = [c for c in self.calls("agent-box-session") if c["argv"][0] == "add"]
+        self.assertEqual(len(adds), 1)
+        # Pin the resolved default profile so retries cannot drift if .default changes.
+        self.assertEqual(adds[0]["argv"][2:4], ["--profile", "work"])
+
+    def test_profile_harness_uses_shared_envstore_parser(self):
+        profiles = self.root / ".config/agent-box/profiles"
+        profiles.mkdir(parents=True)
+        # Last HARNESS wins (envstore.py semantics), and multiline quoted values
+        # containing HARNESS=gemini must not shadow the real HARNESS=claude.
+        (profiles / ".default").write_text("work\n")
+        (profiles / "work.env").write_text(
+            'HARNESS=gemini\n'
+            'SYSTEM_PROMPT="line one\n'
+            'HARNESS=gemini\n'
+            'line three"\n'
+            'HARNESS=claude\n'
+        )
+        out = self.cli.route_request(self.REQUEST, FakeRouter(
+            {"action": "NEW", "session": None, "links": [], "topic": "Greece", "reason": "llm"}))
+        self.assertEqual(out["session"], "wa-greece")
+
+        # Conversely, HARNESS=claude followed by HARNESS=gemini resolves to gemini.
+        (profiles / "gem.env").write_text("HARNESS=claude\nHARNESS=gemini\n")
+        self.cli.profile("gem")
+        with self.assertRaisesRegex(self.cli.RouteError, "WhatsApp profile 'gem'.*gemini"):
+            self.cli.route_request(self.REQUEST, FakeRouter(
+                {"action": "NEW", "session": None, "links": [], "topic": "Italy", "reason": "llm"}))
+
+    def test_no_profile_fallback_validates_box_default_harness(self):
+        # Box default agent in env: gemini is rejected before spawning.
+        with mock.patch.dict(self.cli.os.environ, {"AGENT_BOX_DEFAULT_AGENT": "gemini"}):
+            with self.assertRaisesRegex(self.cli.RouteError, "box default harness.*gemini"):
+                self.cli.route_request(self.REQUEST, FakeRouter(
+                    {"action": "NEW", "session": None, "links": [], "topic": "Greece", "reason": "llm"}))
+        self.assertEqual([c for c in self.calls("agent-box-session") if c["argv"][0] == "add"], [])
+
+        # Box default agent in generated wrapper script: also rejected.
+        wrapper = self.root / "bin" / "wrapped-session"
+        wrapper.write_text("#!/bin/sh\nexport AGENT_BOX_DEFAULT_AGENT='gemini'\nexit 0\n")
+        wrapper.chmod(0o700)
+        self.cli.SESSION_BIN = str(wrapper)
+        with mock.patch.dict(self.cli.os.environ, {"AGENT_BOX_DEFAULT_AGENT": ""}):
+            with self.assertRaisesRegex(self.cli.RouteError, "box default harness.*gemini"):
+                self.cli.route_request(self.REQUEST, FakeRouter(
+                    {"action": "NEW", "session": None, "links": [], "topic": "Greece", "reason": "llm"}))
+
+        # Claude / Codex fallback without any profile continues to route.
+        self.cli.SESSION_BIN = str(self.root / "bin" / "agent-box-session")
+        for ok_harness in ("claude", "codex"):
+            with self.subTest(harness=ok_harness):
+                with mock.patch.dict(self.cli.os.environ, {"AGENT_BOX_DEFAULT_AGENT": ok_harness}):
+                    out = self.cli.route_request(
+                        dict(self.REQUEST, message=dict(self.REQUEST["message"], id="M-" + ok_harness)),
+                        FakeRouter({"action": "NEW", "session": None, "links": [],
+                                    "topic": "Trip " + ok_harness, "reason": "llm"}))
+                    self.assertTrue(out["session"].startswith("wa-trip-"))
+
+    def test_default_profile_is_pinned_across_retries(self):
+        profiles = self.root / ".config/agent-box/profiles"
+        profiles.mkdir(parents=True)
+        (profiles / ".default").write_text("work\n")
+        (profiles / "work.env").write_text("HARNESS=claude\n")
+        (profiles / "gem.env").write_text("HARNESS=gemini\n")
+        seen = []
+
+        def fake_run(argv, **kwargs):
+            if argv[0] == self.cli.SESSION_BIN and argv[1] == "add":
+                seen.append(list(argv))
+                if len(seen) == 1:
+                    # Flip default profile concurrently before retry.
+                    (profiles / ".default").write_text("gem\n")
+                    return self.cli.subprocess.CompletedProcess(
+                        argv, 2, "", "session 'wa-greece' already exists\n")
+                return self.cli.subprocess.CompletedProcess(argv, 0, "", "")
+            return self.cli.subprocess.CompletedProcess(argv, 0, "", "")
+
+        with mock.patch.object(self.cli.subprocess, "run", side_effect=fake_run):
+            got = self.cli.start_session("wa-greece", "hello")
+        self.assertEqual(got, "wa-greece-2")
+        self.assertEqual(len(seen), 2)
+        self.assertEqual(seen[0][3:5], ["--profile", "work"])
+        self.assertEqual(seen[1][3:5], ["--profile", "work"])
 
 
 if __name__ == "__main__":

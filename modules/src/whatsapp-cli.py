@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shlex
 import shutil
 import socket
 import subprocess
@@ -460,8 +461,10 @@ def profile_dir():
 def resolved_profile_harness(configured):
     """(profile_name, harness) for the WhatsApp profile or box default.
 
-    Returns (name, None) when no profile or harness is readable so the normal
-    `add` path keeps owning missing/broken-profile errors.
+    Uses the shared envstore parser (spliced above this file) so duplicate
+    HARNESS assignments (last wins) and multiline quoted values match
+    agent-box-profile and env-exec.py. Returns (name, None) when a configured
+    profile or its HARNESS is unreadable so `add` keeps owning those errors.
     """
     base = profile_dir()
     name = configured
@@ -471,20 +474,40 @@ def resolved_profile_harness(configured):
             name = raw if re.fullmatch(r"[A-Za-z0-9_-]{1,64}", raw) else None
         except OSError:
             return None, None
-    if not name:
-        return None, None
+        if not name:
+            return None, None
+        default_path = base / (name + ".env")
+        if default_path.is_symlink() or not default_path.is_file():
+            return None, None
     path = base / (name + ".env")
-    if path.is_symlink():
+    if path.is_symlink() or not path.is_file():
         return name, None
+    harness = as_dict(load(str(path))).get("HARNESS", "").strip()
+    return name, harness or None
+
+
+def fallback_harness():
+    """Effective default harness when no profile is selected, or None."""
+    env_default = os.environ.get("AGENT_BOX_DEFAULT_AGENT", "").strip()
+    if env_default:
+        return env_default
+    resolved = shutil.which(SESSION_BIN) or SESSION_BIN
     try:
-        for line in path.read_text(encoding="utf-8").splitlines():
-            stripped = line.strip()
-            if stripped.startswith("HARNESS="):
-                val = stripped[len("HARNESS="):].strip().strip("\"'")
-                return name, val or None
+        text = Path(resolved).read_text(encoding="utf-8", errors="ignore")
     except OSError:
-        return name, None
-    return name, None
+        return None
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("export AGENT_BOX_DEFAULT_AGENT="):
+            try:
+                parts = shlex.split(stripped)
+            except ValueError:
+                continue
+            if len(parts) >= 2 and parts[1].startswith("AGENT_BOX_DEFAULT_AGENT="):
+                val = parts[1].split("=", 1)[1].strip()
+                if val:
+                    return val
+    return None
 
 
 def start_session(name, prompt, before_attempt=None, route_start=None):
@@ -494,9 +517,14 @@ def start_session(name, prompt, before_attempt=None, route_start=None):
     base, n, hibernated = checked_name(name), 2, False
     configured = profile()
     selected_profile, harness = resolved_profile_harness(configured)
+    if not selected_profile and not harness:
+        harness = fallback_harness()
     if harness and harness not in WHATSAPP_HARNESSES:
-        source = ("WhatsApp profile '%s'" % selected_profile
-                  if configured else "default profile '%s'" % selected_profile)
+        if selected_profile:
+            source = ("WhatsApp profile '%s'" % selected_profile
+                      if configured else "default profile '%s'" % selected_profile)
+        else:
+            source = "box default harness"
         raise RouteError(
             2,
             "WhatsApp cannot route to %s (harness '%s' is not supported; "
@@ -509,8 +537,8 @@ def start_session(name, prompt, before_attempt=None, route_start=None):
         argv = [SESSION_BIN, "add", checked_name(name), "--origin", "webhook", "--prompt", prompt]
         if route_start:
             argv += ["--route-start", route_start]
-        if configured:
-            argv[3:3] = ["--profile", configured]
+        if selected_profile:
+            argv[3:3] = ["--profile", selected_profile]
         result = subprocess.run(argv, capture_output=True, text=True, timeout=60)
         if result.returncode == 0:
             return name

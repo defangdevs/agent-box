@@ -3058,16 +3058,20 @@ open(sys.argv[3], "w").write(header + yaml.safe_dump(data, sort_keys=True))' \
               {
                 nativeBuildInputs = [ pkgs.python3 pkgs.bash pkgs.coreutils pkgs.gnugrep pkgs.findutils pkgs.jq ];
                 cli = ./modules/src/whatsapp-cli.py;
+                envstore = ./modules/src/lib/envstore.py;
                 supervisor = ./modules/src/supervisor.sh;
+                agentsLib = ./modules/src/lib/agents.sh;
                 tests = ./tests/test-whatsapp-cli.py;
                 supervisorTests = ./tests/test-whatsapp-supervisor.sh;
                 slackSupervisorTests = ./tests/test-slack-supervisor.sh;
                 sessionTmpTests = ./tests/test-session-tmp.sh;
                 codexResumeTests = ./tests/test-codex-registered-thread.sh;
+                geminiSupervisorTests = ./tests/test-gemini-supervisor.sh;
                 sessionStartHook = ./modules/src/claude-session-start-hook.sh;
               } ''
-              install -d repo/modules/src repo/tests
+              install -d repo/modules/src/lib repo/tests
               cp "$cli" repo/modules/src/whatsapp-cli.py
+              cp "$envstore" repo/modules/src/lib/envstore.py
               cp "$tests" repo/tests/test-whatsapp-cli.py
               python3 repo/tests/test-whatsapp-cli.py > log 2>&1 || {
                 cat log
@@ -3089,6 +3093,10 @@ open(sys.argv[3], "w").write(header + yaml.safe_dump(data, sort_keys=True))' \
                 cat log
                 exit 1
               }
+              bash "$geminiSupervisorTests" "$supervisor" "$agentsLib" >> log 2>&1 || {
+                cat log
+                exit 1
+              }
               cat log
               cp log "$out"
             '';
@@ -3099,11 +3107,13 @@ open(sys.argv[3], "w").write(header + yaml.safe_dump(data, sort_keys=True))' \
                 nativeBuildInputs = [ pkgs.python3 pkgs.bash pkgs.jq pkgs.util-linux ];
                 cli = ./tests/golden/vm/payloads/agent-box-session/bin/agent-box-session;
                 router = ./modules/src/whatsapp-cli.py;
+                envstore = ./modules/src/lib/envstore.py;
                 tests = ./tests/test-whatsapp-session.py;
               } ''
-              install -d repo/tests/golden/vm/payloads/agent-box-session/bin repo/tests repo/modules/src
+              install -d repo/tests/golden/vm/payloads/agent-box-session/bin repo/tests repo/modules/src/lib
               cp "$cli" repo/tests/golden/vm/payloads/agent-box-session/bin/agent-box-session
               cp "$router" repo/modules/src/whatsapp-cli.py
+              cp "$envstore" repo/modules/src/lib/envstore.py
               cp "$tests" repo/tests/test-whatsapp-session.py
               python3 repo/tests/test-whatsapp-session.py > log 2>&1 || {
                 cat log

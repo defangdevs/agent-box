@@ -1987,7 +1987,8 @@ case "$cmd" in
       echo "WhatsApp cannot target a Claude daemon's app-created conversations" >&2
       exit 2
     fi
-    if [ "$whatsapp" = true ] && [ "$harness" != claude ] && [ "$harness" != codex ]; then
+    if { [ "$whatsapp" = true ] || [ -n "$route_start" ]; } \
+         && [ "$harness" != claude ] && [ "$harness" != codex ]; then
       echo "WhatsApp delivery to '$harness' sessions is not supported" >&2
       exit 2
     fi
