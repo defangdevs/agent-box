@@ -122,4 +122,7 @@ async function runRecovery() {
   listeners.focus();
   assert.equal(fetched.length, 2);
 }
-runRecovery().then(() => console.log('sk-ui recovery ok'));
+runRecovery().then(
+  () => console.log('sk-ui recovery ok'),
+  (error) => { console.error(error); process.exitCode = 1; },
+);
