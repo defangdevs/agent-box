@@ -1819,7 +1819,7 @@
     function b64u(buf) {
       var bytes = new Uint8Array(buf), text = "";
       for (var i = 0; i < bytes.length; i++) { text += String.fromCharCode(bytes[i]); }
-      return btoa(text).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+      return btoa(text).replace(/\+/g, "-").replace(/\//g, "_").replace(/={1,2}$/, "");
     }
     function unb64u(text) {
       var pad = text.replace(/-/g, "+").replace(/_/g, "/");
@@ -1942,9 +1942,11 @@
       fetch(el.getAttribute("data-sk-base") + "/pending", { credentials: "same-origin" })
         .then(function (r) { return r.json(); })
         .then(function (reply) {
-          var fresh = (reply.pending || []).filter(function (item) { return !answered[item.id]; });
-          if (fresh.length && !active) { prompt(fresh[0]); }
-        }).catch(function () {}).then(function () { polling = false; });
+          try {
+            var fresh = (reply.pending || []).filter(function (item) { return !answered[item.id]; });
+            if (fresh.length && !active) { prompt(fresh[0]); }
+          } finally { polling = false; }
+        }, function () { polling = false; });
     }
     function init() {
       var el = section();
