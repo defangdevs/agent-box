@@ -27,7 +27,8 @@ extract_fn() {
 for fn in session_state_file session_gemini_id record_gemini_session \
           session_gemini_import_pre record_gemini_import_pre \
           gemini_transcript_state gemini_imported_session_ids \
-          gemini_find_imported_id gemini_mint_uuid gemini_prepare_cmd; do
+          gemini_sibling_session_ids gemini_find_imported_id \
+          gemini_mint_uuid gemini_prepare_cmd; do
   extract_fn "$SUPERVISOR" "$fn" "$TEST_ROOT/fn_${fn}.sh"
   # shellcheck source=/dev/null
   . "$TEST_ROOT/fn_${fn}.sh"
@@ -301,31 +302,60 @@ assert_argv "respawn 2 resumes rotated id instead of original --session-id=" \
 # 3h. Creation selector --session-file consumed on first launch, replaced with --resume <imported-id> on respawn
 import_path="/tmp/export-chat.json"
 pre_imp_id="bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
-new_imp_id="cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+imp_a_id="cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+imp_b_id="dddddddd-dddd-4ddd-8ddd-dddddddddddd"
 # Pre-existing import of the same file from an older session must be ignored
 cat > "$chats/session-1700000020-bbbbbbbb.jsonl" <<EOF
-{"sessionId":"$pre_imp_id","projectHash":"abc"}
+{"sessionId":"$pre_imp_id","projectHash":"abc","startTime":"2026-01-01T00:00:20Z"}
 {"id":"import-1","type":"info","content":"Imported session from $import_path"}
 {"id":"m1","type":"user","content":"old import"}
 EOF
-SNAME=gem-sfile BID="$id_miss" LAUNCHED=false RESUMING=false PROMPT="" \
+# Session A launches with --session-file PATH
+SNAME=gem-sfile-a BID="$id_miss" LAUNCHED=false RESUMING=false PROMPT="" \
   run_prepare "{\"extraArgs\":[\"--session-file\",\"$import_path\",\"-m\",\"gemini-2.5-pro\"]}"
 assert_argv "first launch keeps --session-file" \
   /bin/gemini --approval-mode yolo --skip-trust --session-file "$import_path" -m gemini-2.5-pro
 assert_eq "pre-import snapshot captures older import" "[\"$pre_imp_id\"]" "$gemini_record_import_pre"
-record_gemini_import_pre gem-sfile "$gemini_record_import_pre"
+record_gemini_import_pre gem-sfile-a "$gemini_record_import_pre"
 
-# Simulate Gemini importing $import_path into a brand-new conversation id
+# Gemini creates A's imported conversation
 cat > "$chats/session-1700000021-cccccccc.jsonl" <<EOF
-{"sessionId":"$new_imp_id","projectHash":"abc"}
+{"sessionId":"$imp_a_id","projectHash":"abc","startTime":"2026-01-01T00:00:21Z"}
 {"id":"import-2","type":"info","content":"Imported session from $import_path"}
-{"id":"m1","type":"user","content":"imported turn"}
+{"id":"m1","type":"user","content":"session A turn"}
 EOF
-SNAME=gem-sfile BID="$id_miss" LAUNCHED=true RESUMING=true PROMPT="" \
+
+# Session B later imports the SAME file under the SAME Gemini home using --session-file=PATH
+SNAME=gem-sfile-b BID="$id_miss" LAUNCHED=false RESUMING=false PROMPT="" \
+  run_prepare "{\"extraArgs\":[\"--session-file=$import_path\",\"-m\",\"gemini-2.5-pro\"]}"
+assert_argv "first launch keeps --session-file=PATH" \
+  /bin/gemini --approval-mode yolo --skip-trust "--session-file=$import_path" -m gemini-2.5-pro
+record_gemini_import_pre gem-sfile-b "$gemini_record_import_pre"
+
+cat > "$chats/session-1700000022-dddddddd.jsonl" <<EOF
+{"sessionId":"$imp_b_id","projectHash":"abc","startTime":"2026-01-01T00:00:22Z"}
+{"id":"import-3","type":"info","content":"Imported session from $import_path"}
+{"id":"m1","type":"user","content":"session B turn"}
+EOF
+
+# Simulate A receiving another turn AFTER B started (advancing A's file mtime)
+printf '{"id":"m2","type":"user","content":"later turn in A"}\n' >> "$chats/session-1700000021-cccccccc.jsonl"
+
+# Restarting A after both imports must resume A's ID (not B's!)
+SNAME=gem-sfile-a BID="$id_miss" LAUNCHED=true RESUMING=true PROMPT="" \
   run_prepare "{\"extraArgs\":[\"--session-file\",\"$import_path\",\"-m\",\"gemini-2.5-pro\"]}"
-assert_argv "respawn strips --session-file and resumes imported id" \
-  /bin/gemini --approval-mode yolo --skip-trust --resume "$new_imp_id" -m gemini-2.5-pro
-assert_eq "respawn records imported id" "$new_imp_id" "$gemini_record_id"
+assert_argv "respawn A strips --session-file and resumes A's imported id" \
+  /bin/gemini --approval-mode yolo --skip-trust --resume "$imp_a_id" -m gemini-2.5-pro
+assert_eq "respawn A records A's imported id" "$imp_a_id" "$gemini_record_id"
+record_gemini_session gem-sfile-a "$gemini_record_id"
+
+# Restarting B must strip --session-file=PATH and resume B's ID
+SNAME=gem-sfile-b BID="$id_miss" LAUNCHED=true RESUMING=true PROMPT="" \
+  run_prepare "{\"extraArgs\":[\"--session-file=$import_path\",\"-m\",\"gemini-2.5-pro\"]}"
+assert_argv "respawn B strips --session-file=PATH and resumes B's imported id" \
+  /bin/gemini --approval-mode yolo --skip-trust --resume "$imp_b_id" -m gemini-2.5-pro
+assert_eq "respawn B records B's imported id" "$imp_b_id" "$gemini_record_id"
+record_gemini_session gem-sfile-b "$gemini_record_id"
 
 # --- 4. Wiring checks in supervisor.sh --------------------------------------
 grep -qF 'gemhome="$(resolve_gemini_home "$sprofile")"' "$SUPERVISOR"

@@ -842,15 +842,32 @@ class WhatsAppRouteTest(unittest.TestCase):
                     {"action": "NEW", "session": None, "links": [], "topic": "Greece", "reason": "llm"}))
         self.assertEqual([c for c in self.calls("agent-box-session") if c["argv"][0] == "add"], [])
 
-        # Box default agent in generated wrapper script: also rejected.
+        # Box default agent in generated wrapper script: also rejected, even if
+        # inherited AGENT_BOX_DEFAULT_AGENT says claude (wrapper wins).
         wrapper = self.root / "bin" / "wrapped-session"
         wrapper.write_text("#!/bin/sh\nexport AGENT_BOX_DEFAULT_AGENT='gemini'\nexit 0\n")
         wrapper.chmod(0o700)
         self.cli.SESSION_BIN = str(wrapper)
-        with mock.patch.dict(self.cli.os.environ, {"AGENT_BOX_DEFAULT_AGENT": ""}):
+        with mock.patch.dict(self.cli.os.environ, {"AGENT_BOX_DEFAULT_AGENT": "claude"}):
             with self.assertRaisesRegex(self.cli.RouteError, "box default harness.*gemini"):
                 self.cli.route_request(self.REQUEST, FakeRouter(
                     {"action": "NEW", "session": None, "links": [], "topic": "Greece", "reason": "llm"}))
+
+        # Conversely, when the wrapper exports claude/codex, an inherited
+        # AGENT_BOX_DEFAULT_AGENT=gemini must NOT block routing.
+        ok_wrapper = self.root / "bin" / "wrapped-session-claude"
+        ok_wrapper.write_text(
+            "#!/bin/sh\n"
+            "export AGENT_BOX_DEFAULT_AGENT='claude'\n"
+            "exec %s \"$@\"\n" % (self.root / "bin" / "agent-box-session"))
+        ok_wrapper.chmod(0o700)
+        self.cli.SESSION_BIN = str(ok_wrapper)
+        with mock.patch.dict(self.cli.os.environ, {"AGENT_BOX_DEFAULT_AGENT": "gemini"}):
+            out = self.cli.route_request(
+                dict(self.REQUEST, message=dict(self.REQUEST["message"], id="M-wrapper-wins")),
+                FakeRouter({"action": "NEW", "session": None, "links": [],
+                            "topic": "Wrapper Wins", "reason": "llm"}))
+            self.assertEqual(out["session"], "wa-wrapper-wins")
 
         # Claude / Codex fallback without any profile continues to route.
         self.cli.SESSION_BIN = str(self.root / "bin" / "agent-box-session")

@@ -2319,34 +2319,60 @@ gemini_imported_session_ids() {
   printf '%s' "$_gis_ids" | $JQ -Rsc 'split("\n") | map(select(length > 0)) | unique'
 }
 
+gemini_sibling_session_ids() {
+  # JSON array of geminiSessionId values already claimed by OTHER sessions'
+  # sidecars, so a respawned --session-file session cannot steal a sibling's
+  # already-adopted conversation.
+  _gss_self="${1:-}"
+  [ -d "${SESSION_STATE_DIR:-}" ] || { printf '[]'; return 0; }
+  _gss_ids=""
+  for _gss_f in "$SESSION_STATE_DIR"/*.json; do
+    [ -r "$_gss_f" ] || continue
+    _gss_name="${_gss_f##*/}"
+    _gss_name="${_gss_name%.json}"
+    [ "$_gss_name" != "$_gss_self" ] || continue
+    _gss_id="$($JQ -r '.geminiSessionId // empty' "$_gss_f" 2>/dev/null)" || _gss_id=""
+    [ -n "$_gss_id" ] && _gss_ids="${_gss_ids}${_gss_id}"$'\n'
+  done
+  printf '%s' "$_gss_ids" | $JQ -Rsc 'split("\n") | map(select(length > 0)) | unique'
+}
+
 gemini_find_imported_id() {
-  # Newest Gemini sessionId imported from file $1 under effective Gemini home
-  # ${2:-$HOME} that was not in the pre-launch JSON array ${3:-[]}.
+  # Earliest Gemini sessionId imported from file $1 under effective Gemini home
+  # ${2:-$HOME} that was neither present before launch (${3:-[]}) nor already
+  # claimed by a sibling session (${4:-}). Sorting ascending by immutable
+  # creation metadata (`startTime`, then the `session-<ms>-...` filename)
+  # ensures session A still resumes A's own import even if session B later
+  # imports the same file or A receives later turns that advance its mtime.
   _gfi_root="${2:-$HOME}/.gemini/tmp"
   _gfi_pre="${3:-[]}"
+  _gfi_self="${4:-}"
   [ -n "${1:-}" ] && [ -d "$_gfi_root" ] || return 0
+  _gfi_siblings="$(gemini_sibling_session_ids "$_gfi_self")"
+  _gfi_exclude="$($JQ -cn --argjson a "$_gfi_pre" --argjson b "$_gfi_siblings" '$a + $b | unique')"
   _gfi_rows=""
   while IFS= read -r _gfi_file; do
     [ -n "$_gfi_file" ] || continue
-    _gfi_id="$($JQ -Rrs --arg sf "$1" --argjson pre "$_gfi_pre" '
+    _gfi_pair="$($JQ -Rrs --arg sf "$1" --argjson excl "$_gfi_exclude" '
       [ split("\n")[] | select(length > 0) | fromjson? | select(type == "object") ]
       | if length > 1
            and (.[0].sessionId | type) == "string"
            and (.[0].sessionId | length) > 0
-           and ((.[0].sessionId as $sid | $pre | index($sid)) == null)
+           and ((.[0].sessionId as $sid | $excl | index($sid)) == null)
            and (.[1:] | any(.type == "info" and .content == ("Imported session from " + $sf)))
-        then .[0].sessionId
+        then ((.[0].startTime // "~") + "\t" + .[0].sessionId)
         else empty
         end
-    ' "$_gfi_file" 2>/dev/null)" || _gfi_id=""
-    if [ -n "$_gfi_id" ]; then
-      _gfi_mt="$(stat -c %Y "$_gfi_file" 2>/dev/null)" || _gfi_mt=0
+    ' "$_gfi_file" 2>/dev/null)" || _gfi_pair=""
+    if [ -n "$_gfi_pair" ]; then
       _gfi_bn="${_gfi_file##*/}"
-      _gfi_rows="${_gfi_rows}${_gfi_mt}"$'\t'"${_gfi_bn}"$'\t'"${_gfi_id}"$'\n'
+      _gfi_st="${_gfi_pair%%$'\t'*}"
+      _gfi_id="${_gfi_pair#*$'\t'}"
+      _gfi_rows="${_gfi_rows}${_gfi_st}"$'\t'"${_gfi_bn}"$'\t'"${_gfi_id}"$'\n'
     fi
   done < <($FIND "$_gfi_root" -maxdepth 3 -path '*/chats/session-*.jsonl' 2>/dev/null)
   [ -n "$_gfi_rows" ] || return 0
-  printf '%s' "$_gfi_rows" | sort -t $'\t' -k1,1nr -k2,2r | head -n1 | cut -f3
+  printf '%s' "$_gfi_rows" | LC_ALL=C sort -t $'\t' -k1,1 -k2,2 | head -n1 | cut -f3
 }
 
 gemini_mint_uuid() {
@@ -2425,7 +2451,7 @@ gemini_prepare_cmd() {
     fi
     _gp_target="$(session_gemini_id "$sname")"
     if [ -z "$_gp_target" ] && [ "$_gp_has_sfile" = true ] && [ -n "$_gp_sfile" ]; then
-      _gp_target="$(gemini_find_imported_id "$_gp_sfile" "$_gp_home" "$(session_gemini_import_pre "$sname")")"
+      _gp_target="$(gemini_find_imported_id "$_gp_sfile" "$_gp_home" "$(session_gemini_import_pre "$sname")" "$sname")"
       [ -z "$_gp_target" ] || gemini_record_id="$_gp_target"
     fi
     if [ -z "$_gp_target" ] && [ "$_gp_has_sid" = true ] && [ -n "$_gp_sid" ]; then

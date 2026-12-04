@@ -819,15 +819,18 @@ def resolved_profile_harness(configured):
 
 
 def fallback_harness():
-    """Effective default harness when no profile is selected, or None."""
-    env_default = os.environ.get("AGENT_BOX_DEFAULT_AGENT", "").strip()
-    if env_default:
-        return env_default
+    """Effective default harness when no profile is selected, or None.
+
+    The generated `agent-box-session` wrapper unconditionally exports
+    AGENT_BOX_DEFAULT_AGENT, overriding any inherited environment value, so
+    check the wrapper first and fall back to os.environ only when the wrapper
+    does not set one.
+    """
     resolved = shutil.which(SESSION_BIN) or SESSION_BIN
     try:
         text = Path(resolved).read_text(encoding="utf-8", errors="ignore")
     except OSError:
-        return None
+        text = ""
     for line in text.splitlines():
         stripped = line.strip()
         if stripped.startswith("export AGENT_BOX_DEFAULT_AGENT="):
@@ -839,7 +842,8 @@ def fallback_harness():
                 val = parts[1].split("=", 1)[1].strip()
                 if val:
                     return val
-    return None
+    env_default = os.environ.get("AGENT_BOX_DEFAULT_AGENT", "").strip()
+    return env_default or None
 
 
 def start_session(name, prompt, before_attempt=None, route_start=None):
