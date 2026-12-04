@@ -12045,26 +12045,30 @@ def default_profile_name():
     """Default profile name matching `agent-box-profile default` semantics.
 
     Prefers `PROFILE_BIN default` when available and AGENT_BOX_PROFILES_DIR is
-    not overridden; otherwise mirrors profile-cli.sh's `default_name()` (first
-    line up to LF without stripping spaces, validated name, existing file).
+    not overridden; otherwise mirrors profile-cli.sh's `default_name()` (raw
+    bytes up to LF without universal-newline conversion or space stripping,
+    validated name, existing file).
     """
     base = profile_dir()
     if not os.environ.get("AGENT_BOX_PROFILES_DIR") and shutil.which(PROFILE_BIN):
         try:
             env = dict(os.environ, HOME=str(HOME))
             res = subprocess.run([PROFILE_BIN, "default"], capture_output=True,
-                                 text=True, timeout=10, env=env)
+                                 timeout=10, env=env)
             if res.returncode == 0:
-                raw = res.stdout.split("\n", 1)[0]
-                return raw if re.fullmatch(r"[A-Za-z0-9_-]{1,64}", raw) else None
+                raw_bytes = res.stdout.split(b"\n", 1)[0]
+                if re.fullmatch(rb"[A-Za-z0-9_-]{1,64}", raw_bytes):
+                    return raw_bytes.decode("ascii")
+                return None
         except (OSError, subprocess.SubprocessError):
             pass
     try:
-        raw = (base / ".default").read_text(encoding="utf-8").split("\n", 1)[0]
+        raw_bytes = (base / ".default").read_bytes().split(b"\n", 1)[0]
     except OSError:
         return None
-    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", raw):
+    if not re.fullmatch(rb"[A-Za-z0-9_-]{1,64}", raw_bytes):
         return None
+    raw = raw_bytes.decode("ascii")
     default_path = base / (raw + ".env")
     if default_path.is_symlink() or not default_path.is_file():
         return None
@@ -21090,13 +21094,13 @@ esac
       remoteControl = lib.mkOption {
         type = lib.types.bool;
         # codex's remote control is a different PROGRAM entirely (the
-        # app-server pairing daemon, not a TUI flag), so a seeded codex
-        # session left unset now defaults to the interactive TUI, the same
-        # default the CLI and web add-session writers use (issue #623).
-        # Every other harness keeps the old default. "codex" falls back to
-        # cfg.agent so a null (box-default) agent is judged the same way
-        # sessionsSeedFile itself resolves it.
-        default = (if config.agent != null then config.agent else cfg.agent) != "codex";
+        # app-server pairing daemon, not a TUI flag), and gemini has no
+        # remote-control mirror, so seeded codex and gemini sessions left
+        # unset default to false (the interactive TUI), matching the CLI
+        # and web add-session writers (issue #623). Claude keeps the old
+        # default. Both fall back to cfg.agent so a null (box-default)
+        # agent is judged the same way sessionsSeedFile itself resolves it.
+        default = !builtins.elem (if config.agent != null then config.agent else cfg.agent) [ "codex" "gemini" ];
         description = "Mirror a Claude interactive session in the Claude apps (see users.<name>.remoteControl).";
       };
       remoteControlDaemon = lib.mkOption {
@@ -21254,10 +21258,11 @@ esac
       remoteControl = lib.mkOption {
         type = lib.types.bool;
         # See sessionOpts.remoteControl (issue #623): codex's remote control
-        # is the app-server pairing daemon, not a TUI flag, so a "main"
-        # session seeded for codex now defaults to false (the TUI) unless
-        # this is set explicitly. Every other harness keeps `true`.
-        default = (if config.agent != null then config.agent else cfg.agent) != "codex";
+        # is the app-server pairing daemon, not a TUI flag, and gemini has no
+        # remote-control mirror, so a "main" session seeded for codex or
+        # gemini defaults to false (the TUI) unless this is set explicitly.
+        # Claude keeps `true`.
+        default = !builtins.elem (if config.agent != null then config.agent else cfg.agent) [ "codex" "gemini" ];
         description = ''
           Mirror Claude's ordinary interactive TUI in the Claude desktop and
           mobile apps. This corresponds to Claude's `--remote-control` flag

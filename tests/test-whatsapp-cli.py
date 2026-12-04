@@ -281,7 +281,9 @@ class WhatsAppRouteTest(unittest.TestCase):
         self.cli.PROFILE_BIN = str(bins / "missing-profile")
         self.env = mock.patch.dict(self.cli.os.environ, {
             "STUB_LOG": str(self.log), "STUB_ANSWERS": str(self.answers), "USER": "agent",
-            "STUB_SOURCES": str(self.root / ".local/state/local-webhook/sources.json")})
+            "STUB_SOURCES": str(self.root / ".local/state/local-webhook/sources.json"),
+            "AGENT_BOX_DEFAULT_AGENT": "claude",
+            "AGENT_BOX_PROFILES_DIR": str(self.root / ".config/agent-box/profiles")})
         self.env.start()
         self.addCleanup(self.env.stop)
         self.cli.os.environ.pop("AGENT_BOX_ROUTER_BACKEND", None)
@@ -923,7 +925,18 @@ class WhatsAppRouteTest(unittest.TestCase):
         self.assertEqual(len(adds), 1)
         self.assertNotIn("--profile", adds[0]["argv"])
 
-        # Same check through an explicit PROFILE_BIN matching profile-cli.sh.
+        # CRLF line ending in .default is also rejected by `agent-box-profile
+        # default` (bash read keeps the CR), so the fallback must not strip \r
+        # via universal-newline decoding and reject a Claude-default route.
+        (profiles / ".default").write_bytes(b"worker\r\n")
+        with mock.patch.dict(self.cli.os.environ, {"AGENT_BOX_DEFAULT_AGENT": "claude"}):
+            out_crlf = self.cli.route_request(
+                dict(self.REQUEST, message=dict(self.REQUEST["message"], id="M-crlf")),
+                FakeRouter({"action": "NEW", "session": None, "links": [], "topic": "Paris", "reason": "llm"}))
+        self.assertEqual(out_crlf["session"], "wa-paris")
+
+        # Same check through an explicit PROFILE_BIN matching profile-cli.sh
+        # (with AGENT_BOX_PROFILES_DIR unset so PROFILE_BIN is invoked).
         prof_bin = self.root / "bin" / "agent-box-profile"
         prof_bin.write_text(
             "#!/bin/sh\n"
@@ -935,15 +948,20 @@ class WhatsAppRouteTest(unittest.TestCase):
         )
         prof_bin.chmod(0o700)
         self.cli.PROFILE_BIN = str(prof_bin)
-        with mock.patch.dict(self.cli.os.environ, {"AGENT_BOX_DEFAULT_AGENT": "claude"}):
+        env_no_dir = dict(self.cli.os.environ)
+        env_no_dir.pop("AGENT_BOX_PROFILES_DIR", None)
+        env_no_dir["AGENT_BOX_DEFAULT_AGENT"] = "claude"
+        (profiles / ".default").write_text("worker \n")
+        with mock.patch.dict(self.cli.os.environ, env_no_dir, clear=True):
             out2 = self.cli.route_request(
                 dict(self.REQUEST, message=dict(self.REQUEST["message"], id="M-trail")),
                 FakeRouter({"action": "NEW", "session": None, "links": [], "topic": "Spain", "reason": "llm"}))
         self.assertEqual(out2["session"], "wa-spain")
 
-        # A valid pointer (no trailing space) still rejects Gemini.
+        # Valid pointer still rejects Gemini even through PROFILE_BIN without
+        # AGENT_BOX_PROFILES_DIR set.
         (profiles / ".default").write_text("worker\n")
-        with mock.patch.dict(self.cli.os.environ, {"AGENT_BOX_DEFAULT_AGENT": "claude"}):
+        with mock.patch.dict(self.cli.os.environ, env_no_dir, clear=True):
             with self.assertRaisesRegex(self.cli.RouteError, "default profile 'worker'.*gemini"):
                 self.cli.route_request(
                     dict(self.REQUEST, message=dict(self.REQUEST["message"], id="M-valid")),

@@ -1462,13 +1462,13 @@ GH_BIN = "${pkgs.gh}/bin/gh"
       remoteControl = lib.mkOption {
         type = lib.types.bool;
         # codex's remote control is a different PROGRAM entirely (the
-        # app-server pairing daemon, not a TUI flag), so a seeded codex
-        # session left unset now defaults to the interactive TUI, the same
-        # default the CLI and web add-session writers use (issue #623).
-        # Every other harness keeps the old default. "codex" falls back to
-        # cfg.agent so a null (box-default) agent is judged the same way
-        # sessionsSeedFile itself resolves it.
-        default = (if config.agent != null then config.agent else cfg.agent) != "codex";
+        # app-server pairing daemon, not a TUI flag), and gemini has no
+        # remote-control mirror, so seeded codex and gemini sessions left
+        # unset default to false (the interactive TUI), matching the CLI
+        # and web add-session writers (issue #623). Claude keeps the old
+        # default. Both fall back to cfg.agent so a null (box-default)
+        # agent is judged the same way sessionsSeedFile itself resolves it.
+        default = !builtins.elem (if config.agent != null then config.agent else cfg.agent) [ "codex" "gemini" ];
         description = "Mirror a Claude interactive session in the Claude apps (see users.<name>.remoteControl).";
       };
       remoteControlDaemon = lib.mkOption {
@@ -1626,10 +1626,11 @@ GH_BIN = "${pkgs.gh}/bin/gh"
       remoteControl = lib.mkOption {
         type = lib.types.bool;
         # See sessionOpts.remoteControl (issue #623): codex's remote control
-        # is the app-server pairing daemon, not a TUI flag, so a "main"
-        # session seeded for codex now defaults to false (the TUI) unless
-        # this is set explicitly. Every other harness keeps `true`.
-        default = (if config.agent != null then config.agent else cfg.agent) != "codex";
+        # is the app-server pairing daemon, not a TUI flag, and gemini has no
+        # remote-control mirror, so a "main" session seeded for codex or
+        # gemini defaults to false (the TUI) unless this is set explicitly.
+        # Claude keeps `true`.
+        default = !builtins.elem (if config.agent != null then config.agent else cfg.agent) [ "codex" "gemini" ];
         description = ''
           Mirror Claude's ordinary interactive TUI in the Claude desktop and
           mobile apps. This corresponds to Claude's `--remote-control` flag
