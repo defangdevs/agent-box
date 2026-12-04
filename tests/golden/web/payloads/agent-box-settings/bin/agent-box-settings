@@ -9111,8 +9111,10 @@ var Idiomorph=function(){"use strict";const e=()=>{};const n={morphStyle:"outerH
       bar.style.cssText = "position:fixed;left:16px;right:16px;bottom:16px;z-index:1000;padding:12px 16px;border:1px solid #30363d;border-radius:8px;background:#161b22;color:#e6edf3";
       var text = document.createElement("span");
       text.id = "sk-prompt-text";
+      // The host key is whatever the ssh client reported; the agent cannot
+      // verify it, so it is labelled and never presented as the destination.
       text.textContent = "Touch your security key to SSH as " + request.user +
-        (request.host_fingerprint ? " to host " + request.host_fingerprint : "") + ". ";
+        (request.host_fingerprint ? " (host key reported by the client: " + request.host_fingerprint + ")" : "") + ". ";
       var deny = document.createElement("button");
       deny.type = "button"; deny.className = "btn"; deny.textContent = "Deny";
       bar.appendChild(text); bar.appendChild(deny);
@@ -9238,8 +9240,30 @@ var Idiomorph=function(){"use strict";const e=()=>{};const n={morphStyle:"outerH
             item.appendChild(cell); item.appendChild(remove);
             rows.appendChild(item);
           });
-        }, function () { hasKeys = false; });
+        }, function () { hasKeys = false; retryRefresh(); });
     }
+    // Key discovery must recover without a reload: the first lookup can fail,
+    // and a key can be added in another tab. A failed lookup is retried a few
+    // times with growing delays; after that, and for a no-key user, the list
+    // is read again when this tab regains focus (never on a timer, because
+    // each read starts the agent). Pending-request polling stays off until a
+    // key is known.
+    var retries = 0;
+    function retryRefresh() {
+      if (retries >= 3) { return; }
+      var delay = [5000, 15000, 45000][retries++];
+      setTimeout(function () { void refresh(); }, delay);
+    }
+    var lastFocusRefresh = 0;
+    function refreshOnFocus() {
+      if (hasKeys || !base() || document.visibilityState === "hidden") { return; }
+      var now = Date.now();
+      if (now - lastFocusRefresh < 10000) { return; }
+      lastFocusRefresh = now;
+      void refresh();
+    }
+    window.addEventListener("focus", refreshOnFocus);
+    document.addEventListener("visibilitychange", refreshOnFocus);
     function init() {
       var el = section();
       if (el) {

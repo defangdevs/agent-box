@@ -21,6 +21,7 @@ import subprocess
 import tempfile
 import threading
 import unittest
+from unittest import mock
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 DAEMON = (REPO / "tests" / "golden" / "web" / "payloads"
@@ -187,20 +188,36 @@ class SkDaemonTest(unittest.TestCase):
         self.assertEqual(conn.getresponse().status, 400)
         conn.close()
 
+    def post_restart(self, length):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        conn.putrequest("POST", "/alice/settings/restart")
+        conn.putheader("Sec-Fetch-Site", "same-origin")
+        if length is not None:
+            conn.putheader("Content-Length", length)
+        conn.endheaders()
+        status = conn.getresponse().status
+        conn.close()
+        return status
+
     def test_malformed_length_never_reaches_an_action(self):
-        # /restart would stop every session if it ran with an empty form.
-        for value in ("invalid", "-5", "1e3", ""):
-            conn = http.client.HTTPConnection("127.0.0.1", self.port,
-                                              timeout=10)
-            conn.putrequest("POST", "/alice/settings/restart")
-            conn.putheader("Sec-Fetch-Site", "same-origin")
-            if value:
-                conn.putheader("Content-Length", value)
-            conn.endheaders()
-            status = conn.getresponse().status
-            conn.close()
-            if value:
-                self.assertEqual(status, 400, value)
+        # /restart would stop every session if it ran. restart_all is
+        # replaced by a recorder: it signals the REAL supervisors of this
+        # uid, so a regression must fail the test, not stop a live box.
+        calls = []
+        with mock.patch.object(daemon, "restart_all",
+                               lambda *a, **k: calls.append(1)):
+            for value in ("invalid", "-5", "1e3"):
+                self.assertEqual(self.post_restart(value), 400, value)
+        self.assertEqual(calls, [])
+
+    def test_absent_length_is_a_valid_empty_form(self):
+        # Framing is judged only when the header is present; an empty form
+        # is a normal request, so the action runs - on a stub.
+        calls = []
+        with mock.patch.object(daemon, "restart_all",
+                               lambda *a, **k: calls.append(1) or True):
+            self.post_restart(None)
+        self.assertEqual(calls, [1])
 
     def test_partial_render_skips_the_key_section(self):
         # A region-limited render must not wait on the agent's socket.

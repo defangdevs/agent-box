@@ -396,8 +396,10 @@ command target.
 
 ## SSH with a hardware key
 
-`SSH_AUTH_SOCK` already points at a per-user agent that signs outbound SSH
-with the operator's security key, touched in the browser. The agent holds no
+By default `SSH_AUTH_SOCK` points at a per-user agent that signs outbound SSH
+with the operator's security key, touched in the browser. An operator who sets
+their own `SSH_AUTH_SOCK` for the user replaces it; check `echo $SSH_AUTH_SOCK`
+(the default path is under `/run/agent-box-sk/`) before relying on the key. The agent holds no
 private key and signs only SSH logins. A user with no key enrolled runs no
 extra process: the agent starts on the first `ssh` and exits at once.
 

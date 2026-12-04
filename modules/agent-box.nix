@@ -1856,8 +1856,10 @@ let
 
     ## SSH with a hardware key
 
-    `SSH_AUTH_SOCK` already points at a per-user agent that signs outbound SSH
-    with the operator's security key, touched in the browser. The agent holds no
+    By default `SSH_AUTH_SOCK` points at a per-user agent that signs outbound SSH
+    with the operator's security key, touched in the browser. An operator who sets
+    their own `SSH_AUTH_SOCK` for the user replaces it; check `echo $SSH_AUTH_SOCK`
+    (the default path is under `/run/agent-box-sk/`) before relying on the key. The agent holds no
     private key and signs only SSH logins. A user with no key enrolled runs no
     extra process: the agent starts on the first `ssh` and exits at once.
 
@@ -5699,8 +5701,12 @@ def valid_entry(item):
         cred = b64u_decode(item["id"])
     except ValueError:
         return False
+    # The label is checked against the enrollment contract: a lone surrogate
+    # would pass every other check and then fail to encode, which would
+    # close the connection before any key was listed.
     return (len(point) == 65 and point[0] == 4 and 1 <= len(cred) <= 1023
-            and bool(RPID_RE.match(item["rp_id"])))
+            and bool(RPID_RE.match(item["rp_id"]))
+            and bool(LABEL_RE.match(item["label"])))
 
 
 class StoreError(Exception):
@@ -5774,14 +5780,23 @@ class Store:
         return out
 
     def save(self, items):
-        os.makedirs(os.path.dirname(self.path), mode=0o700, exist_ok=True)
+        """Replace the file atomically. A failure leaves the old file."""
         tmp = "%s.%d.tmp" % (self.path, os.getpid())
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump({"keys": items}, handle)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp, self.path)
+        try:
+            os.makedirs(os.path.dirname(self.path), mode=0o700,
+                        exist_ok=True)
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump({"keys": items}, handle)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp, self.path)
+        except OSError as exc:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise StoreError("key store not writable") from exc
 
     def enroll(self, doc):
         """Validate and store one key. Returns (entry, error)."""
@@ -5822,7 +5837,10 @@ class Store:
             entry = {"id": cred, "point": b64u_encode(der[-65:]),
                      "rp_id": rp_id, "label": label}
             items.append(entry)
-            self.save(items)
+            try:
+                self.save(items)
+            except StoreError:
+                return None, "key store not writable"
         return entry, ""
 
     def delete(self, cred):
@@ -5869,7 +5887,7 @@ class Broker:
         with self.cond:
             now = time.monotonic()
             return [dict(e["request"],
-                         expires_in=max(0, int(e["deadline"] - now)))
+                         expires_in=max(1, int(e["deadline"] - now)))
                     for e in self.pending.values()
                     if not e["done"] and e["deadline"] > now]
 
@@ -5906,7 +5924,10 @@ def control_request(broker, store, message):
             entry["label"])}
     if op == "delete":
         cred = message.get("id")
-        return {"ok": isinstance(cred, str) and store.delete(cred)}
+        try:
+            return {"ok": isinstance(cred, str) and store.delete(cred)}
+        except StoreError:
+            return {"ok": False, "reason": "key store not writable"}
     if op == "answer":
         rid = message.get("id")
         if message.get("deny"):
@@ -5937,7 +5958,12 @@ def peer_allowed(conn, allowed_uid):
     return uid == allowed_uid
 
 
+READ_ONLY_OPS = ("pending", "list")
+
+
 def control_connection(broker, store, conn, allowed_uid):
+    """Serve one control request. Returns False for a read-only one, so the
+    idle timer does not count it as use of the agent."""
     try:
         if not peer_allowed(conn, allowed_uid):
             return
@@ -5947,12 +5973,18 @@ def control_connection(broker, store, conn, allowed_uid):
             if not chunk:
                 break
             data += chunk
+        counts = True
         try:
             message = json.loads(data.split(b"\n")[0])
             reply = control_request(broker, store, message)
+            # A poll that only reads state must not keep the agent alive:
+            # a browser asks every couple of seconds, and the agent would
+            # never reach its idle exit while a tab is open.
+            counts = message.get("op") not in READ_ONLY_OPS
         except (ValueError, AttributeError):
             reply = {"ok": False}
         conn.sendall(json.dumps(reply).encode() + b"\n")
+        return counts
     finally:
         conn.close()
 
@@ -6014,10 +6046,11 @@ class Activity:
         self.open = 0
         self.last = time.monotonic()
 
-    def leave(self):
+    def leave(self, counts=True):
         with self.lock:
             self.open -= 1
-            self.last = time.monotonic()
+            if counts:
+                self.last = time.monotonic()
 
     def accept(self, listener):
         """Accept one connection and register it, or None if none waits."""
@@ -6093,10 +6126,11 @@ def main():
                 conn.close()
 
     def tracked_run(handler, conn):
+        counts = True
         try:
-            handler(conn)
+            counts = handler(conn) is not False
         finally:
-            activity.leave()
+            activity.leave(counts)
 
     # Under socket activation systemd restarts the agent on demand, so it
     # may leave when idle; run by hand it stays until stopped.
@@ -37081,8 +37115,10 @@ var Idiomorph=function(){"use strict";const e=()=>{};const n={morphStyle:"outerH
       bar.style.cssText = "position:fixed;left:16px;right:16px;bottom:16px;z-index:1000;padding:12px 16px;border:1px solid #30363d;border-radius:8px;background:#161b22;color:#e6edf3";
       var text = document.createElement("span");
       text.id = "sk-prompt-text";
+      // The host key is whatever the ssh client reported; the agent cannot
+      // verify it, so it is labelled and never presented as the destination.
       text.textContent = "Touch your security key to SSH as " + request.user +
-        (request.host_fingerprint ? " to host " + request.host_fingerprint : "") + ". ";
+        (request.host_fingerprint ? " (host key reported by the client: " + request.host_fingerprint + ")" : "") + ". ";
       var deny = document.createElement("button");
       deny.type = "button"; deny.className = "btn"; deny.textContent = "Deny";
       bar.appendChild(text); bar.appendChild(deny);
@@ -37208,8 +37244,30 @@ var Idiomorph=function(){"use strict";const e=()=>{};const n={morphStyle:"outerH
             item.appendChild(cell); item.appendChild(remove);
             rows.appendChild(item);
           });
-        }, function () { hasKeys = false; });
+        }, function () { hasKeys = false; retryRefresh(); });
     }
+    // Key discovery must recover without a reload: the first lookup can fail,
+    // and a key can be added in another tab. A failed lookup is retried a few
+    // times with growing delays; after that, and for a no-key user, the list
+    // is read again when this tab regains focus (never on a timer, because
+    // each read starts the agent). Pending-request polling stays off until a
+    // key is known.
+    var retries = 0;
+    function retryRefresh() {
+      if (retries >= 3) { return; }
+      var delay = [5000, 15000, 45000][retries++];
+      setTimeout(function () { void refresh(); }, delay);
+    }
+    var lastFocusRefresh = 0;
+    function refreshOnFocus() {
+      if (hasKeys || !base() || document.visibilityState === "hidden") { return; }
+      var now = Date.now();
+      if (now - lastFocusRefresh < 10000) { return; }
+      lastFocusRefresh = now;
+      void refresh();
+    }
+    window.addEventListener("focus", refreshOnFocus);
+    document.addEventListener("visibilitychange", refreshOnFocus);
     function init() {
       var el = section();
       if (el) {

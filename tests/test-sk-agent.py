@@ -25,6 +25,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 
@@ -426,9 +427,17 @@ class StoreAndMain(unittest.TestCase):
         self.assertIsNotNone(conn)
         self.assertEqual(activity.open, 1)
         # An open connection prevents exit, however long it has been idle.
+        # os._exit is replaced so a regression fails this test instead of
+        # ending the whole test process.
         activity.last -= 1000
-        activity.exit_if_idle(1)
-        activity.leave()
+        with mock.patch.object(sk.os, "_exit") as leave_process:
+            activity.exit_if_idle(1)
+        leave_process.assert_not_called()
+        # Once closed and idle for long enough, it does leave.
+        activity.leave(counts=False)
+        with mock.patch.object(sk.os, "_exit") as leave_process:
+            activity.exit_if_idle(1)
+        leave_process.assert_called_once_with(0)
         self.assertEqual(activity.open, 0)
         conn.close()
 
@@ -442,8 +451,74 @@ class StoreAndMain(unittest.TestCase):
             time.sleep(0.01)
         item = broker.list()[0]
         self.assertTrue(1 <= item["expires_in"] <= 30)
+        # A controlled clock: 10 seconds into a 30-second wait leaves 20,
+        # and the last fraction of a second is reported as 1, never 0 (the
+        # browser reads 0 as "use the default minute").
+        real = sk.time.monotonic
+        start = real()
+        with mock.patch.object(sk.time, "monotonic") as clock:
+            deadline = broker.pending[item["id"]]["deadline"]
+            clock.return_value = deadline - 20
+            self.assertEqual(broker.list()[0]["expires_in"], 20)
+            clock.return_value = deadline - 0.2
+            self.assertEqual(broker.list()[0]["expires_in"], 1)
+        self.assertGreaterEqual(real(), start)
         broker.answer(item["id"], None)
         worker.join(5)
+
+    def test_surrogate_label_is_skipped_not_fatal(self):
+        store = sk.Store(os.path.join(self.work, "keys.json"))
+        self.assertIsNotNone(store.enroll(self.enroll_doc())[0])
+        doc = json.loads(pathlib.Path(store.path).read_text())
+        bad = dict(doc["keys"][0], id=sk.b64u_encode(b"other-cred"),
+                   label="\ud800")
+        doc["keys"].append(bad)
+        pathlib.Path(store.path).write_text(json.dumps(doc))
+        self.assertEqual(len(store.keys()), 1)
+        agent = sk.Agent(store.keys, lambda request: None)
+        self.assertEqual(sk.Reader(agent.identities()[1:]).u32(), 1)
+        # Strict mutations refuse a store holding an entry like that.
+        self.assertEqual(store.enroll(self.enroll_doc(
+            credential_id=sk.b64u_encode(b"third")))[1],
+            "key store unreadable")
+
+    def test_write_failure_is_a_structured_error(self):
+        store = sk.Store(os.path.join(self.work, "keys.json"))
+        self.assertIsNotNone(store.enroll(self.enroll_doc())[0])
+        before = pathlib.Path(store.path).read_text()
+        with mock.patch.object(sk.os, "replace", side_effect=OSError("full")):
+            entry, error = store.enroll(self.enroll_doc(
+                credential_id=sk.b64u_encode(b"second-cred")))
+            self.assertIsNone(entry)
+            self.assertEqual(error, "key store not writable")
+            reply = sk.control_request(
+                sk.Broker(), store, {"op": "delete", "id": store.listing()[0]["id"]})
+            self.assertEqual(reply, {"ok": False,
+                                     "reason": "key store not writable"})
+        self.assertEqual(pathlib.Path(store.path).read_text(), before)
+        self.assertEqual([p for p in os.listdir(self.work)
+                          if p.endswith(".tmp")], [])
+
+    def test_read_only_polls_do_not_reset_the_idle_timer(self):
+        activity = sk.Activity()
+        activity.last -= 1000
+        old = activity.last
+        # What accept_loop's tracked_run does with a handler's return value.
+        activity.open += 1
+        activity.leave(counts=False)
+        self.assertEqual(activity.last, old)
+        activity.open += 1
+        activity.leave()
+        self.assertGreater(activity.last, old)
+        # And the control handler reports which requests are read-only.
+        for op, counts in (("pending", False), ("list", False),
+                           ("enroll", True), ("answer", True)):
+            a, b = socket.socketpair()
+            b.sendall(json.dumps({"op": op}).encode() + b"\n")
+            result = sk.control_connection(sk.Broker(), sk.Store(
+                os.path.join(self.work, "k2.json")), a, None)
+            b.close()
+            self.assertIs(result is not False, counts, op)
 
     def test_peer_check(self):
         a, b = socket.socketpair(socket.AF_UNIX)

@@ -21,7 +21,7 @@ function run({ hostname, webauthn }) {
     querySelector: (sel) => (sel === '[data-sk-enroll]' ? addButton : null),
   };
   const sandbox = {
-    window: webauthn ? { PublicKeyCredential: function () {} } : {},
+    window: webauthn ? { PublicKeyCredential: function () {}, addEventListener() {} } : { addEventListener() {} },
     navigator: webauthn ? { credentials: {} } : {},
     location: { hostname },
     document: {
@@ -30,7 +30,7 @@ function run({ hostname, webauthn }) {
       querySelector: (sel) => (sel === 'meta[name="agent-box-sk"]'
         ? { getAttribute: () => '/alice/settings/sk' } : null),
     },
-    setInterval() {},
+    setInterval() {}, setTimeout() {},
     fetch: () => Promise.reject(new Error('no network')),
     crypto: {}, btoa: () => '', atob: () => '',
   };
@@ -65,15 +65,16 @@ console.log('sk-ui ok');
 function runWorkspace() {
   const fetched = [];
   const sandbox = {
-    window: { PublicKeyCredential: function () {} },
+    window: { PublicKeyCredential: function () {}, addEventListener() {} },
     navigator: { credentials: {} },
     location: { hostname: 'box.example.test' },
     document: {
+      visibilityState: 'visible',
       getElementById: () => null,
       addEventListener() {},
       querySelector: () => ({ getAttribute: () => '/alice/settings/sk' }),
     },
-    setInterval() {},
+    setInterval() {}, setTimeout() {},
     fetch: (url) => { fetched.push(url); return Promise.reject(new Error('no network')); },
     crypto: {}, btoa: () => '', atob: () => '',
   };
@@ -82,3 +83,43 @@ function runWorkspace() {
 }
 assert.deepEqual(runWorkspace(), ['/alice/settings/sk/keys']);
 console.log('sk-ui workspace ok');
+
+// Key discovery recovers without a reload (CodeRabbit on PR #1118): a failed
+// first lookup is retried a bounded number of times with growing delays, and a
+// tab regaining focus reads the list again while no key is known.
+async function runRecovery() {
+  const delays = [];
+  const fetched = [];
+  const listeners = {};
+  const sandbox = {
+    window: {
+      PublicKeyCredential: function () {},
+      addEventListener: (name, fn) => { listeners[name] = fn; },
+    },
+    navigator: { credentials: {} },
+    location: { hostname: 'box.example.test' },
+    document: {
+      visibilityState: 'visible',
+      getElementById: () => null,
+      addEventListener() {},
+      querySelector: () => ({ getAttribute: () => '/alice/settings/sk' }),
+    },
+    setInterval() {},
+    setTimeout: (fn, ms) => { delays.push(ms); return fn; },
+    fetch: (url) => { fetched.push(url); return Promise.reject(new Error('down')); },
+    crypto: {}, btoa: () => '', atob: () => '',
+    Date: { now: () => 1e9 },
+  };
+  vm.runInNewContext(block, sandbox); // NOSONAR
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(delays, [5000]);
+  assert.equal(fetched.length, 1);
+  // Regaining focus with no key known reads the list again.
+  listeners.focus();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(fetched.length, 2);
+  // ...but not twice within ten seconds.
+  listeners.focus();
+  assert.equal(fetched.length, 2);
+}
+runRecovery().then(() => console.log('sk-ui recovery ok'));
