@@ -249,6 +249,50 @@ class StoreAndMain(unittest.TestCase):
         self.assertEqual(body.u32(), 1)
         self.assertEqual(oct(os.stat(agent_sock).st_mode & 0o777), "0o600")
 
+    def test_unreadable_store_is_never_replaced(self):
+        store = sk.Store(os.path.join(self.work, "keys.json"))
+        for text in ("{not json", '{"keys": null}', '{"keys": 5}', "[]"):
+            with open(store.path, "w") as handle:
+                handle.write(text)
+            self.assertEqual(store.enroll(self.enroll_doc())[1],
+                             "key store unreadable")
+            self.assertFalse(store.delete("x"))
+            self.assertEqual(pathlib.Path(store.path).read_text(), text)
+            self.assertEqual(store.keys(), [])
+            self.assertFalse(sk.control_request(
+                sk.Broker(), store, {"op": "list"})["ok"])
+
+    def test_enroll_rejects_fake_spki_and_bad_credential_ids(self):
+        store = sk.Store(os.path.join(self.work, "keys.json"))
+        fake = b"\0" * 26 + b"\x04" + b"\0" * 64
+        self.assertEqual(store.enroll(self.enroll_doc(
+            spki=sk.b64u_encode(fake)))[1], "not a P-256 key")
+        for cred in ("A", sk.b64u_encode(b"x" * 1024)):
+            self.assertIsNone(store.enroll(
+                self.enroll_doc(credential_id=cred))[0])
+        self.assertEqual(store.raw(), [])
+
+    def test_broker_ids_deadline_and_types(self):
+        first, second = sk.Broker(), sk.Broker()
+        self.assertNotEqual(first.prefix, second.prefix)
+        for bad in (["x"], {"a": 1}, None, 5):
+            self.assertFalse(first.answer(bad, None))
+        late = sk.Broker(timeout=0.2)
+        seen = []
+        worker = threading.Thread(target=lambda: seen.append(
+            late.ask({"user": "u"})))
+        worker.start()
+        for _ in range(100):
+            if late.list():
+                break
+            time.sleep(0.01)
+        rid = late.list()[0]["id"]
+        time.sleep(0.4)
+        self.assertEqual(late.list(), [])
+        self.assertFalse(late.answer(rid, None))
+        worker.join(5)
+        self.assertEqual(seen, [None])
+
     def test_peer_check(self):
         a, b = socket.socketpair(socket.AF_UNIX)
         self.addCleanup(a.close)

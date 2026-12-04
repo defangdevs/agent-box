@@ -6,7 +6,9 @@
 # as the box user, can only ask it to list, enroll or delete keys.
 
 SK_CONTROL_SOCK = os.environ.get("AGENT_BOX_SK_CONTROL") or (
-    "/run/agent-box-sk/%s/control.sock" % USER)
+    os.path.join(os.environ["AGENT_BOX_SK_DIR"], "control.sock")
+    if os.environ.get("AGENT_BOX_SK_DIR")
+    else "/run/agent-box-sk/%s/control.sock" % USER)
 
 
 def sk_control(message):

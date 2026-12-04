@@ -5356,6 +5356,7 @@ import json
 import os
 import pwd
 import re
+import secrets
 import socket
 import struct
 import sys
@@ -5661,6 +5662,12 @@ B64U_RE = re.compile(r"^[A-Za-z0-9_-]{1,2048}\Z")
 RPID_RE = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?\Z")
 LABEL_RE = re.compile(r"^[A-Za-z0-9 ._@-]{1,64}\Z")
 MAX_KEYS = 16
+P256_SPKI_HEADER = bytes.fromhex(
+    "3059301306072a8648ce3d020106082a8648ce3d030107034200")
+
+
+class StoreError(Exception):
+    pass
 
 
 class Store:
@@ -5676,18 +5683,31 @@ class Store:
         self.lock = threading.Lock()
 
     def raw(self):
+        """The stored items; [] only when there is no file yet.
+
+        Raises StoreError when a file exists but cannot be read or parsed,
+        so a mutation never replaces an unreadable store with a new list.
+        """
         try:
             with open(self.path, "r", encoding="utf-8") as handle:
-                items = json.load(handle).get("keys", [])
-        except (OSError, ValueError, AttributeError):
+                items = json.load(handle)["keys"]
+        except FileNotFoundError:
             return []
+        except (OSError, ValueError, KeyError, TypeError):
+            raise StoreError("key store unreadable")
+        if not isinstance(items, list):
+            raise StoreError("key store unreadable")
         return [i for i in items if isinstance(i, dict)
                 and all(isinstance(i.get(f), str)
                         for f in ("id", "point", "rp_id", "label"))]
 
     def keys(self):
         out = []
-        for item in self.raw():
+        try:
+            items = self.raw()
+        except StoreError:
+            return []
+        for item in items:
             try:
                 out.append({
                     "point": b64u_decode(item["point"]),
@@ -5700,6 +5720,7 @@ class Store:
         return out
 
     def listing(self):
+        """Display list; raises StoreError when the store is unreadable."""
         out = []
         for item in self.raw():
             out.append({
@@ -5736,11 +5757,23 @@ class Store:
             der = b64u_decode(spki)
         except ValueError:
             return None, "bad request"
-        # A P-256 SubjectPublicKeyInfo is 91 bytes and ends in the point.
-        if len(der) != 91 or der[-65] != 4:
+        # The only SubjectPublicKeyInfo accepted: the fixed P-256 header
+        # (id-ecPublicKey, prime256v1, BIT STRING of 66 bytes) and then an
+        # uncompressed point. A credential id must decode and be a WebAuthn
+        # length, or the agent could not offer the key.
+        if len(der) != 91 or der[:26] != P256_SPKI_HEADER or der[26] != 4:
             return None, "not a P-256 key"
+        try:
+            cred_len = len(b64u_decode(cred))
+        except ValueError:
+            return None, "bad request"
+        if not 1 <= cred_len <= 1023:
+            return None, "bad request"
         with self.lock:
-            items = self.raw()
+            try:
+                items = self.raw()
+            except StoreError:
+                return None, "key store unreadable"
             if any(i["id"] == cred for i in items):
                 return None, "already enrolled"
             if len(items) >= MAX_KEYS:
@@ -5753,7 +5786,10 @@ class Store:
 
     def delete(self, cred):
         with self.lock:
-            items = self.raw()
+            try:
+                items = self.raw()
+            except StoreError:
+                return False
             rest = [i for i in items if i["id"] != cred]
             if len(rest) == len(items):
                 return False
@@ -5769,15 +5805,17 @@ class Broker:
         self.cond = threading.Condition()
         self.pending = {}
         self.counter = 0
+        # A restarted agent must not reuse an id a browser tab still holds.
+        self.prefix = secrets.token_hex(6)
 
     def ask(self, request):
         with self.cond:
             self.counter += 1
-            rid = "r%d" % self.counter
-            entry = {"request": dict(request, id=rid), "answer": None,
-                     "done": False}
-            self.pending[rid] = entry
+            rid = "%s-%d" % (self.prefix, self.counter)
             deadline = time.monotonic() + self.timeout
+            entry = {"request": dict(request, id=rid), "answer": None,
+                     "done": False, "deadline": deadline}
+            self.pending[rid] = entry
             while not entry["done"]:
                 left = deadline - time.monotonic()
                 if left <= 0:
@@ -5787,15 +5825,19 @@ class Broker:
             return entry["answer"]
 
     def list(self):
+        now = time.monotonic()
         with self.cond:
             return [e["request"] for e in self.pending.values()
-                    if not e["done"]]
+                    if not e["done"] and e["deadline"] > now]
 
     def answer(self, rid, assertion):
-        """assertion None is a denial. Returns False for an unknown id."""
+        """assertion None is a denial. False for an unknown or late id."""
+        if not isinstance(rid, str):
+            return False
         with self.cond:
             entry = self.pending.get(rid)
-            if entry is None or entry["done"]:
+            if (entry is None or entry["done"]
+                    or entry["deadline"] <= time.monotonic()):
                 return False
             entry["answer"] = assertion
             entry["done"] = True
@@ -5808,7 +5850,10 @@ def control_request(broker, store, message):
     if op == "pending":
         return {"ok": True, "pending": broker.list()}
     if op == "list":
-        return {"ok": True, "keys": store.listing()}
+        try:
+            return {"ok": True, "keys": store.listing()}
+        except StoreError:
+            return {"ok": False, "reason": "key store unreadable"}
     if op == "enroll":
         entry, error = store.enroll(message)
         if entry is None:
@@ -29215,7 +29260,9 @@ def receive_publish(partial, wanted, slot):
 # as the box user, can only ask it to list, enroll or delete keys.
 
 SK_CONTROL_SOCK = os.environ.get("AGENT_BOX_SK_CONTROL") or (
-    "/run/agent-box-sk/%s/control.sock" % USER)
+    os.path.join(os.environ["AGENT_BOX_SK_DIR"], "control.sock")
+    if os.environ.get("AGENT_BOX_SK_DIR")
+    else "/run/agent-box-sk/%s/control.sock" % USER)
 
 
 def sk_control(message):
