@@ -36312,7 +36312,9 @@ var Idiomorph=function(){"use strict";const e=()=>{};const n={morphStyle:"outerH
       if (!el) { return; }
       var add = el.querySelector("[data-sk-enroll]");
       if (add && supported && !hostIsIp()) { add.hidden = false; }
-      if (add && supported && hostIsIp()) {
+      // Said whether or not WebAuthn is available: on plain HTTP at an IP
+      // address it is not, and the reason is still the address.
+      if (add && hostIsIp()) {
         say("Adding a security key needs this box to be opened by a DNS name, not an IP address.");
       }
     }

@@ -2166,6 +2166,22 @@ open(sys.argv[3], "w").write(header + yaml.safe_dump(data, sort_keys=True))' \
               touch "$out"
             '';
 
+          # The security-key enrollment gating in settings.js (issue #1117),
+          # run in a stub browser.
+          sk-ui =
+            pkgs.runCommand "agent-box-sk-ui"
+              {
+                nativeBuildInputs = [ pkgs.nodejs ];
+                test = ./tests/test-sk-ui.cjs;
+                script = ./modules/src/settings.js;
+              } ''
+              mkdir -p repo/tests repo/modules/src
+              cp "$test" repo/tests/test-sk-ui.cjs
+              cp "$script" repo/modules/src/settings.js
+              node repo/tests/test-sk-ui.cjs
+              touch "$out"
+            '';
+
           assemble-module-escaping =
             pkgs.runCommand "agent-box-assemble-module-escaping"
               {
