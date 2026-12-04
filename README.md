@@ -126,7 +126,7 @@ manifest. Run the latest `agentbox` once as `root` to jump past it:
 ```bash
 export PATH="/nix/var/nix/profiles/agent-box/bin:/nix/var/nix/profiles/default/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 new_rt=$(nix --extra-experimental-features 'nix-command flakes' build --no-link --print-out-paths github:defangdevs/agent-box/master#runtime | tail -n1)
-"$new_rt/bin/agentbox" update --config /etc/agent-box/config.yaml --profile /nix/var/nix/profiles/agent-box
+"$new_rt/bin/agentbox" update --config /etc/agent-box/config.yaml --profile /nix/var/nix/profiles/agent-box 2>&1 | tee /var/log/agent-box-update.log
 ```
 
 Once that completes, the profile moves onto `/var/lib/agent-box/src` and the

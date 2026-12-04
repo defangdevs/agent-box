@@ -5290,6 +5290,8 @@ def verify_units(units, advisory, act, skip=()):
         if load != "loaded":
             act.failed(unit, f"is not loaded by systemd (LoadState="
                              f"{load or 'unknown'})", required)
+            if required:
+                log_unit_journal(unit)
             continue
         if state in UNIT_LIVE_STATES:
             continue
@@ -5682,6 +5684,23 @@ def apply_args(config, profile):
         first_boot=False, settle_delay=0)
 
 
+def resolve_source_cli(profile):
+    """Return the path to `agent-box-source`.
+
+    Prefer the target profile's copy so normal updates keep using the
+    installed helper. When a newer `agentbox` is invoked manually against an
+    older profile that predates #242 and lacks `agent-box-source`, fall back
+    to the sibling binary beside this `agentbox`.
+    """
+    candidate = profile / "bin" / SOURCE_CLI
+    if candidate.is_file():
+        return candidate
+    sibling = Path(sys.argv[0]).resolve().parent / SOURCE_CLI
+    if sibling.is_file():
+        return sibling
+    return candidate
+
+
 def source_tree(profile, verb, *rest, src=SRC_DIR, url=None, rev=None,
                 branch=None, ref=None, force=False):
     """Run agent-box-source and return its stdout, stripped.
@@ -5703,7 +5722,7 @@ def source_tree(profile, verb, *rest, src=SRC_DIR, url=None, rev=None,
         env["AGENT_BOX_SRC_REF"] = ref
     if force:
         env["AGENT_BOX_SRC_FORCE"] = "1"
-    cmd = [str(profile / "bin" / SOURCE_CLI), verb, *rest]
+    cmd = [str(resolve_source_cli(profile)), verb, *rest]
     try:
         out = subprocess.run(cmd, capture_output=True, text=True, env=env,
                              timeout=SOURCE_TIMEOUT)
@@ -5900,7 +5919,7 @@ def recover_handover(args, profile, generation, target, rc):
     elif reapply_rc:
         status = (f"rolled back, but re-applying the previous release "
                   f"exited {reapply_rc}; host config may need attention "
-                  f"(see {UPDATE_LOG}).")
+                  f"(see update output or {UPDATE_LOG}).")
     else:
         status = "rolled back to the previous release."
     wall(f"update to {target[:12]} FAILED before the new release could run "
@@ -6194,7 +6213,7 @@ def post_switch(args, profile):
         elif reapply_rc:
             status = (f"rolled back, but re-applying the previous release "
                       f"exited {reapply_rc}; host config may need attention "
-                      f"(see {UPDATE_LOG}).")
+                      f"(see update output or {UPDATE_LOG}).")
         else:
             status = "rolled back to the previous release."
         wall(f"update FAILED ({e}) - profile {status}")

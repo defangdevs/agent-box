@@ -4571,6 +4571,47 @@ class ApplyActivationTest(unittest.TestCase):
         self.assertFailed(rc, out, err, "start caddy.service")
         self.assertNotIn("Traceback", err)
 
+    def test_unloaded_required_unit_logs_recent_journal(self):
+        """LoadState failures on required units also dump recent journal."""
+        self.unit_show["agent-box-settings@agent.socket"] = (
+            "LoadState=not-found\nActiveState=inactive\nSubState=dead\n")
+        orig_run = self.mod.run
+
+        def run_with_journal(cmd, check=True, capture=False):
+            if cmd and str(cmd[0]) == "journalctl":
+                self.calls.append([str(c) for c in cmd])
+                return subprocess.CompletedProcess(
+                    cmd, 0, "2026-12-03T21:03:06Z systemd[1]: unit not found\n", "")
+            return orig_run(cmd, check=check, capture=capture)
+
+        self.mod.run = run_with_journal
+        rc, out, err = self.apply()
+        self.assertFailed(rc, out, err, "agent-box-settings@agent.socket",
+                          "not loaded",
+                          "recent journal for agent-box-settings@agent.socket",
+                          "unit not found")
+
+    def test_resolve_source_cli_falls_back_to_sibling_for_old_profiles(self):
+        """A pre-#242 profile without agent-box-source falls back to our sibling."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            old_prof = root / "old-profile"
+            (old_prof / "bin").mkdir(parents=True)
+            new_bin = root / "new-runtime" / "bin"
+            new_bin.mkdir(parents=True)
+            new_agentbox = new_bin / "agentbox"
+            new_agentbox.write_text("#!/bin/sh\n")
+            new_source = new_bin / self.mod.SOURCE_CLI
+            new_source.write_text("#!/bin/sh\n")
+            with mock.patch.object(sys, "argv", [str(new_agentbox)]):
+                self.assertEqual(
+                    self.mod.resolve_source_cli(old_prof), new_source.resolve())
+                # Once the profile itself ships agent-box-source, prefer it.
+                prof_source = old_prof / "bin" / self.mod.SOURCE_CLI
+                prof_source.write_text("#!/bin/sh\n")
+                self.assertEqual(
+                    self.mod.resolve_source_cli(old_prof), prof_source)
+
     def test_a_unit_systemd_never_loaded_fails_apply(self):
         self.unit_show["agent-box-settings@agent.socket"] = (
             "LoadState=not-found\nActiveState=inactive\nSubState=dead\n")
