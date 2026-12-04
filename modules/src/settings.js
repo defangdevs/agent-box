@@ -1870,7 +1870,7 @@
           rp_id: location.hostname, label: label
         });
       }).then(function (reply) {
-        if (reply.ok) { refresh(); say("Security key added."); } else { say("Could not add the key: " + (reply.reason || "failed")); }
+        if (reply.ok) { void refresh(); say("Security key added."); } else { say("Could not add the key: " + (reply.reason || "failed")); }
       }, function () { say("The key was not added."); });
     }
     document.addEventListener("click", function (event) {
@@ -1879,7 +1879,7 @@
       if (target.hasAttribute("data-sk-enroll")) { enroll(); return; }
       if (window.confirm("Remove this security key?")) {
         post("/delete", { id: target.getAttribute("data-sk-delete") }).then(function (reply) {
-          if (reply.ok) { refresh(); } else { say("Could not remove the key."); }
+          if (reply.ok) { void refresh(); } else { say("Could not remove the key."); }
         }, function () { say("Could not remove the key."); });
       }
     });
@@ -2041,7 +2041,7 @@
           say("Adding a security key needs this box to be opened by a DNS name, not an IP address.");
         }
       }
-      if (base() && !loaded) { loaded = true; refresh(); }
+      if (base() && !loaded) { loaded = true; void refresh(); }
     }
     var loaded = false;
     init();
