@@ -323,11 +323,14 @@ class StoreAndMain(unittest.TestCase):
         worker = threading.Thread(target=lambda: seen.append(
             late.ask({"user": "u"})))
         worker.start()
+        polled = []
         for _ in range(100):
-            if late.list():
+            polled = late.list()
+            if polled:
                 break
             time.sleep(0.01)
-        rid = late.list()[0]["id"]
+        self.assertTrue(polled, "the request never appeared")
+        rid = polled[0]["id"]
         time.sleep(0.4)
         self.assertEqual(late.list(), [])
         self.assertFalse(late.answer(rid, None))
@@ -380,6 +383,67 @@ class StoreAndMain(unittest.TestCase):
         started = time.monotonic()
         self.assertEqual(proc.wait(timeout=15), 0)
         self.assertGreater(time.monotonic() - started, 2)
+
+    def test_non_object_client_data_is_a_signing_failure(self):
+        for client in (b"[]", b"5", b'"x"', b"null"):
+            agent = sk.Agent([self.key.entry()], lambda request, c=client: {
+                "authenticator_data": b"\0" * 37, "client_data_json": c,
+                "signature": b"\x30\x06\x02\x01\x01\x02\x01\x01"})
+            blob = sk.public_blob(self.key.point, RP)
+            reply = agent.handle(sign_msg(blob, userauth(blob)), {})
+            self.assertEqual(reply, bytes([sk.AGENT_FAILURE]))
+
+    def test_undecodable_stored_key_is_skipped_not_fatal(self):
+        store = sk.Store(os.path.join(self.work, "keys.json"))
+        self.assertIsNotNone(store.enroll(self.enroll_doc())[0])
+        doc = json.loads(pathlib.Path(store.path).read_text())
+        doc["keys"].append({"id": sk.b64u_encode(b"x"), "point": "AA",
+                            "rp_id": "box.example.test", "label": "bad"})
+        text = json.dumps(doc)
+        pathlib.Path(store.path).write_text(text)
+        self.assertEqual(len(store.keys()), 1)
+        self.assertEqual(len(store.listing()), 1)
+        agent = sk.Agent(store.keys, lambda request: None)
+        self.assertEqual(sk.Reader(agent.identities()[1:]).u32(), 1)
+        self.assertEqual(store.enroll(self.enroll_doc(
+            credential_id=sk.b64u_encode(b"other")))[1],
+            "key store unreadable")
+        self.assertEqual(pathlib.Path(store.path).read_text(), text)
+
+    def test_exit_decision_and_accept_share_a_lock(self):
+        activity = sk.Activity()
+        listener = socket.socket(socket.AF_UNIX)
+        path = os.path.join(self.work, "act.sock")
+        listener.bind(path)
+        listener.listen(4)
+        listener.setblocking(False)
+        self.addCleanup(listener.close)
+        self.assertIsNone(activity.accept(listener))
+        client = socket.socket(socket.AF_UNIX)
+        client.connect(path)
+        self.addCleanup(client.close)
+        conn = activity.accept(listener)
+        self.assertIsNotNone(conn)
+        self.assertEqual(activity.open, 1)
+        # An open connection prevents exit, however long it has been idle.
+        activity.last -= 1000
+        activity.exit_if_idle(1)
+        activity.leave()
+        self.assertEqual(activity.open, 0)
+        conn.close()
+
+    def test_broker_list_reports_time_left(self):
+        broker = sk.Broker(timeout=30)
+        worker = threading.Thread(target=lambda: broker.ask({"user": "u"}))
+        worker.start()
+        for _ in range(200):
+            if broker.list():
+                break
+            time.sleep(0.01)
+        item = broker.list()[0]
+        self.assertTrue(1 <= item["expires_in"] <= 30)
+        broker.answer(item["id"], None)
+        worker.join(5)
 
     def test_peer_check(self):
         a, b = socket.socketpair(socket.AF_UNIX)

@@ -4008,6 +4008,19 @@ in
     systemd.targets.sockets.wants =
       map (name: "agent-box-secret-broker@${name}.socket") (lib.attrNames cfg.users);
   }) {
+    # Browser-signed SSH agent (issue #1117): bind each user's instance of
+    # the packaged unit to the packaged binary. A per-INSTANCE drop-in,
+    # because a drop-in on the bare template does not reach an instance.
+    # Nothing starts these instances yet; this only makes an explicit start
+    # find the executable instead of a bare name nothing puts on a path.
+    systemd.services = lib.listToAttrs (map (name:
+      lib.nameValuePair "agent-box-sk-agent@${name}" {
+        overrideStrategy = "asDropin";
+        # Socket-activated, like the secret broker: the two-step restart
+        # would let the socket re-activate a stale survivor.
+        stopIfChanged = false;
+        serviceConfig.ExecStart = [ "" "${skAgentBin}/bin/agent-box-sk-agent" ];
+      }) (lib.attrNames cfg.users));
     # Advisory-only, deliberately NOT an mkIf on secretsEnabled (issue
     # #922): the hint is most useful BEFORE a box owner has even turned
     # secrets.enable on, so they can see what they would be moving over.

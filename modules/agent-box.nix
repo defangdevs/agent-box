@@ -5360,6 +5360,7 @@ import os
 import pwd
 import re
 import secrets
+import select
 import socket
 import struct
 import threading
@@ -5527,8 +5528,11 @@ def build_signature(assertion):
     flags = auth[32]
     counter = auth[33:37]
     try:
-        origin = json.loads(client)["origin"].encode()
-    except (ValueError, KeyError, AttributeError):
+        data = json.loads(client)
+        if not isinstance(data, dict):
+            raise ValueError("clientDataJSON is not an object")
+        origin = data["origin"].encode()
+    except (ValueError, KeyError, AttributeError, TypeError):
         raise ValueError("clientDataJSON has no origin")
     extensions = b""
     if flags & 0x80:
@@ -5668,6 +5672,22 @@ P256_SPKI_HEADER = bytes.fromhex(
     "3059301306072a8648ce3d020106082a8648ce3d030107034200")
 
 
+def valid_entry(item):
+    """A stored key the agent can offer: every field decodes and has shape."""
+    if not isinstance(item, dict):
+        return False
+    if not all(isinstance(item.get(f), str)
+               for f in ("id", "point", "rp_id", "label")):
+        return False
+    try:
+        point = b64u_decode(item["point"])
+        cred = b64u_decode(item["id"])
+    except ValueError:
+        return False
+    return (len(point) == 65 and point[0] == 4 and 1 <= len(cred) <= 1023
+            and bool(RPID_RE.match(item["rp_id"])))
+
+
 class StoreError(Exception):
     pass
 
@@ -5702,9 +5722,7 @@ class Store:
             raise StoreError("key store unreadable")
         if not isinstance(items, list):
             raise StoreError("key store unreadable")
-        good = [i for i in items if isinstance(i, dict)
-                and all(isinstance(i.get(f), str)
-                        for f in ("id", "point", "rp_id", "label"))]
+        good = [i for i in items if valid_entry(i)]
         if strict and len(good) != len(items):
             raise StoreError("key store unreadable")
         return good
@@ -5835,7 +5853,9 @@ class Broker:
     def list(self):
         with self.cond:
             now = time.monotonic()
-            return [e["request"] for e in self.pending.values()
+            return [dict(e["request"],
+                         expires_in=max(0, int(e["deadline"] - now)))
+                    for e in self.pending.values()
                     if not e["done"] and e["deadline"] > now]
 
     def answer(self, rid, assertion):
@@ -5967,25 +5987,38 @@ def allowed_uid_from_env():
 
 
 class Activity:
-    """Open connections and the time of the last one, for idle exit."""
+    """Open connections and the time of the last one, for idle exit.
+
+    Accepting a connection and deciding to exit take the same lock, so a
+    connection is either registered before the exit decision or still
+    waiting in the kernel queue, where systemd starts the agent again.
+    """
 
     def __init__(self):
         self.lock = threading.Lock()
         self.open = 0
         self.last = time.monotonic()
 
-    def enter(self):
-        with self.lock:
-            self.open += 1
-
     def leave(self):
         with self.lock:
             self.open -= 1
             self.last = time.monotonic()
 
-    def idle_for(self):
+    def accept(self, listener):
+        """Accept one connection and register it, or None if none waits."""
         with self.lock:
-            return 0.0 if self.open else time.monotonic() - self.last
+            try:
+                conn, _ = listener.accept()
+            except (BlockingIOError, InterruptedError):
+                return None
+            conn.setblocking(True)
+            self.open += 1
+            return conn
+
+    def exit_if_idle(self, limit):
+        with self.lock:
+            if self.open == 0 and time.monotonic() - self.last >= limit:
+                os._exit(0)
 
 
 def idle_watch(activity, broker, store, idle_seconds, empty_seconds):
@@ -6000,9 +6033,7 @@ def idle_watch(activity, broker, store, idle_seconds, empty_seconds):
         time.sleep(0.5)
         if broker.list():
             continue
-        limit = idle_seconds if store.keys() else empty_seconds
-        if activity.idle_for() >= limit:
-            os._exit(0)
+        activity.exit_if_idle(idle_seconds if store.keys() else empty_seconds)
 
 
 def env_seconds(name, default):
@@ -6031,15 +6062,22 @@ def main():
     activity = Activity()
 
     def accept_loop(listener, handler):
+        listener.setblocking(False)
         while True:
-            conn, _ = listener.accept()
-            activity.enter()
-            threading.Thread(target=tracked_run, args=(handler, conn),
-                             daemon=True).start()
+            select.select([listener], [], [], 1.0)
+            conn = activity.accept(listener)
+            if conn is None:
+                continue
+            try:
+                threading.Thread(target=tracked_run, args=(handler, conn),
+                                 daemon=True).start()
+            except RuntimeError:
+                # No thread to spare (TasksMax): drop this connection, keep
+                # accepting, and do not leave the open count raised.
+                activity.leave()
+                conn.close()
 
     def tracked_run(handler, conn):
-        # enter() ran on the accept thread, so a connection that is accepted
-        # but not yet scheduled still counts as activity.
         try:
             handler(conn)
         finally:
@@ -27826,6 +27864,19 @@ in
     systemd.targets.sockets.wants =
       map (name: "agent-box-secret-broker@${name}.socket") (lib.attrNames cfg.users);
   }) {
+    # Browser-signed SSH agent (issue #1117): bind each user's instance of
+    # the packaged unit to the packaged binary. A per-INSTANCE drop-in,
+    # because a drop-in on the bare template does not reach an instance.
+    # Nothing starts these instances yet; this only makes an explicit start
+    # find the executable instead of a bare name nothing puts on a path.
+    systemd.services = lib.listToAttrs (map (name:
+      lib.nameValuePair "agent-box-sk-agent@${name}" {
+        overrideStrategy = "asDropin";
+        # Socket-activated, like the secret broker: the two-step restart
+        # would let the socket re-activate a stale survivor.
+        stopIfChanged = false;
+        serviceConfig.ExecStart = [ "" "${skAgentBin}/bin/agent-box-sk-agent" ];
+      }) (lib.attrNames cfg.users));
     # Advisory-only, deliberately NOT an mkIf on secretsEnabled (issue
     # #922): the hint is most useful BEFORE a box owner has even turned
     # secrets.enable on, so they can see what they would be moving over.
@@ -37002,49 +37053,62 @@ var Idiomorph=function(){"use strict";const e=()=>{};const n={morphStyle:"outerH
       deny.type = "button"; deny.className = "btn"; deny.textContent = "Deny";
       bar.appendChild(text); bar.appendChild(deny);
       document.body.appendChild(bar);
-      var done = function () {
-        answered[request.id] = true;
+      var release = function () {
+        clearTimeout(timer);
         bar.remove();
         if (active === me) { active = null; }
       };
+      // Handled for good: the agent gave a definitive answer, or its
+      // deadline passed. The request is never shown again.
+      var done = function () {
+        answered[request.id] = true;
+        release();
+      };
+      // Delivery is uncertain (the daemon could not reach the agent, or
+      // its reply could not be read): drop the prompt but leave the request
+      // eligible, so the next poll shows it again while the agent waits.
+      var undelivered = function () {
+        say("Could not reach the agent; check the settings service.");
+        release();
+      };
+      // One path for every answer, so a denial that fails to arrive is
+      // treated like an assertion that fails to arrive.
+      var deliver = function (body) {
+        return post("/answer", body).then(function (reply) {
+          if (!reply.ok && (reply.reason === "agent unavailable" || reply.reason === "unreadable response")) {
+            undelivered();
+            return;
+          }
+          if (!reply.ok) { say("The agent did not accept the answer; the request may have expired."); }
+          done();
+        }, undelivered);
+      };
+      // The agent stops waiting at its own deadline, and the ceremony would
+      // otherwise stay open and block every later prompt.
+      var timer = setTimeout(function () {
+        me.abort.abort();
+        done();
+      }, Math.max(1, request.expires_in || 60) * 1000);
       deny.addEventListener("click", function () {
         me.abort.abort();
-        post("/answer", { id: request.id, deny: true }).then(done, done);
+        void deliver({ id: request.id, deny: true });
       });
       navigator.credentials.get({ signal: me.abort.signal, publicKey: {
         challenge: unb64u(request.challenge), rpId: request.rp_id,
         allowCredentials: [{ type: "public-key", id: unb64u(request.credential_id) }],
         userVerification: "discouraged"
       } }).then(function (assertion) {
-        return post("/answer", {
+        return deliver({
           id: request.id,
           authenticator_data: b64u(assertion.response.authenticatorData),
           client_data_json: b64u(assertion.response.clientDataJSON),
           signature: b64u(assertion.response.signature)
-        }).then(function (reply) {
-          if (!reply.ok && (reply.reason === "agent unavailable" || reply.reason === "unreadable response")) {
-            // Not a refusal: the answer may never have reached the agent
-            // (or its reply could not be read). Leave the request eligible,
-            // so the next poll shows it again.
-            say("Could not reach the agent; check the settings service.");
-            bar.remove();
-            if (active === me) { active = null; }
-            return;
-          }
-          if (!reply.ok) { say("The agent did not accept the answer; the request may have expired."); }
-          done();
-        }, function () {
-          // The touch happened but delivery is uncertain: do not deny.
-          // Drop the prompt without marking the request answered, so the
-          // next poll shows it again if the agent is still waiting.
-          say("Could not reach the agent; check the settings service.");
-          bar.remove();
-          if (active === me) { active = null; }
         });
       }, function () {
-        // The ceremony itself failed or was cancelled.
+        // The ceremony itself failed or was cancelled (a Deny or the
+        // deadline already aborted it and handled the request).
         if (me.abort.signal.aborted) { return; }
-        post("/answer", { id: request.id, deny: true }).then(done, done);
+        return deliver({ id: request.id, deny: true });
       });
     }
     function poll() {
@@ -39162,7 +39226,7 @@ def render_page(message="", kind="ok", prefer_connect_feedback=False,
             password_section=(
                 PASSWORD_SECTION.format(base=html.escape(BASE))
                 if PASSWORD_CMD else ""
-            ) + render_sk_section(),
+            ) + (render_sk_section() if want("sk-section") else ""),
             # Neither row is a region a partial render can keep, and each
             # asks systemd for its unit's state.
             update_row=(
@@ -42202,6 +42266,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         """Validate and apply a settings-page form submission."""
         self._note_sections()
+        # Malformed framing never reaches an action: a bad Content-Length
+        # used to raise here, and quietly treating it as an empty body would
+        # let an authenticated POST to /restart run with no form at all.
+        try:
+            framed = int(self.headers.get("Content-Length", "0") or "0") >= 0
+        except ValueError:
+            framed = False
+        if not framed:
+            self.close_connection = True
+            self._send_json({"ok": False, "reason": "bad request"},
+                            status=400)
+            return
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path.rstrip("/")
         receive_match = RECEIVE_CREATE_RE.fullmatch(parsed.path)

@@ -1899,49 +1899,62 @@
       deny.type = "button"; deny.className = "btn"; deny.textContent = "Deny";
       bar.appendChild(text); bar.appendChild(deny);
       document.body.appendChild(bar);
-      var done = function () {
-        answered[request.id] = true;
+      var release = function () {
+        clearTimeout(timer);
         bar.remove();
         if (active === me) { active = null; }
       };
+      // Handled for good: the agent gave a definitive answer, or its
+      // deadline passed. The request is never shown again.
+      var done = function () {
+        answered[request.id] = true;
+        release();
+      };
+      // Delivery is uncertain (the daemon could not reach the agent, or
+      // its reply could not be read): drop the prompt but leave the request
+      // eligible, so the next poll shows it again while the agent waits.
+      var undelivered = function () {
+        say("Could not reach the agent; check the settings service.");
+        release();
+      };
+      // One path for every answer, so a denial that fails to arrive is
+      // treated like an assertion that fails to arrive.
+      var deliver = function (body) {
+        return post("/answer", body).then(function (reply) {
+          if (!reply.ok && (reply.reason === "agent unavailable" || reply.reason === "unreadable response")) {
+            undelivered();
+            return;
+          }
+          if (!reply.ok) { say("The agent did not accept the answer; the request may have expired."); }
+          done();
+        }, undelivered);
+      };
+      // The agent stops waiting at its own deadline, and the ceremony would
+      // otherwise stay open and block every later prompt.
+      var timer = setTimeout(function () {
+        me.abort.abort();
+        done();
+      }, Math.max(1, request.expires_in || 60) * 1000);
       deny.addEventListener("click", function () {
         me.abort.abort();
-        post("/answer", { id: request.id, deny: true }).then(done, done);
+        void deliver({ id: request.id, deny: true });
       });
       navigator.credentials.get({ signal: me.abort.signal, publicKey: {
         challenge: unb64u(request.challenge), rpId: request.rp_id,
         allowCredentials: [{ type: "public-key", id: unb64u(request.credential_id) }],
         userVerification: "discouraged"
       } }).then(function (assertion) {
-        return post("/answer", {
+        return deliver({
           id: request.id,
           authenticator_data: b64u(assertion.response.authenticatorData),
           client_data_json: b64u(assertion.response.clientDataJSON),
           signature: b64u(assertion.response.signature)
-        }).then(function (reply) {
-          if (!reply.ok && (reply.reason === "agent unavailable" || reply.reason === "unreadable response")) {
-            // Not a refusal: the answer may never have reached the agent
-            // (or its reply could not be read). Leave the request eligible,
-            // so the next poll shows it again.
-            say("Could not reach the agent; check the settings service.");
-            bar.remove();
-            if (active === me) { active = null; }
-            return;
-          }
-          if (!reply.ok) { say("The agent did not accept the answer; the request may have expired."); }
-          done();
-        }, function () {
-          // The touch happened but delivery is uncertain: do not deny.
-          // Drop the prompt without marking the request answered, so the
-          // next poll shows it again if the agent is still waiting.
-          say("Could not reach the agent; check the settings service.");
-          bar.remove();
-          if (active === me) { active = null; }
         });
       }, function () {
-        // The ceremony itself failed or was cancelled.
+        // The ceremony itself failed or was cancelled (a Deny or the
+        // deadline already aborted it and handled the request).
         if (me.abort.signal.aborted) { return; }
-        post("/answer", { id: request.id, deny: true }).then(done, done);
+        return deliver({ id: request.id, deny: true });
       });
     }
     function poll() {

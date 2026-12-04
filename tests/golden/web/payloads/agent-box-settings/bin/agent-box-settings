@@ -9124,49 +9124,62 @@ var Idiomorph=function(){"use strict";const e=()=>{};const n={morphStyle:"outerH
       deny.type = "button"; deny.className = "btn"; deny.textContent = "Deny";
       bar.appendChild(text); bar.appendChild(deny);
       document.body.appendChild(bar);
-      var done = function () {
-        answered[request.id] = true;
+      var release = function () {
+        clearTimeout(timer);
         bar.remove();
         if (active === me) { active = null; }
       };
+      // Handled for good: the agent gave a definitive answer, or its
+      // deadline passed. The request is never shown again.
+      var done = function () {
+        answered[request.id] = true;
+        release();
+      };
+      // Delivery is uncertain (the daemon could not reach the agent, or
+      // its reply could not be read): drop the prompt but leave the request
+      // eligible, so the next poll shows it again while the agent waits.
+      var undelivered = function () {
+        say("Could not reach the agent; check the settings service.");
+        release();
+      };
+      // One path for every answer, so a denial that fails to arrive is
+      // treated like an assertion that fails to arrive.
+      var deliver = function (body) {
+        return post("/answer", body).then(function (reply) {
+          if (!reply.ok && (reply.reason === "agent unavailable" || reply.reason === "unreadable response")) {
+            undelivered();
+            return;
+          }
+          if (!reply.ok) { say("The agent did not accept the answer; the request may have expired."); }
+          done();
+        }, undelivered);
+      };
+      // The agent stops waiting at its own deadline, and the ceremony would
+      // otherwise stay open and block every later prompt.
+      var timer = setTimeout(function () {
+        me.abort.abort();
+        done();
+      }, Math.max(1, request.expires_in || 60) * 1000);
       deny.addEventListener("click", function () {
         me.abort.abort();
-        post("/answer", { id: request.id, deny: true }).then(done, done);
+        void deliver({ id: request.id, deny: true });
       });
       navigator.credentials.get({ signal: me.abort.signal, publicKey: {
         challenge: unb64u(request.challenge), rpId: request.rp_id,
         allowCredentials: [{ type: "public-key", id: unb64u(request.credential_id) }],
         userVerification: "discouraged"
       } }).then(function (assertion) {
-        return post("/answer", {
+        return deliver({
           id: request.id,
           authenticator_data: b64u(assertion.response.authenticatorData),
           client_data_json: b64u(assertion.response.clientDataJSON),
           signature: b64u(assertion.response.signature)
-        }).then(function (reply) {
-          if (!reply.ok && (reply.reason === "agent unavailable" || reply.reason === "unreadable response")) {
-            // Not a refusal: the answer may never have reached the agent
-            // (or its reply could not be read). Leave the request eligible,
-            // so the next poll shows it again.
-            say("Could not reach the agent; check the settings service.");
-            bar.remove();
-            if (active === me) { active = null; }
-            return;
-          }
-          if (!reply.ok) { say("The agent did not accept the answer; the request may have expired."); }
-          done();
-        }, function () {
-          // The touch happened but delivery is uncertain: do not deny.
-          // Drop the prompt without marking the request answered, so the
-          // next poll shows it again if the agent is still waiting.
-          say("Could not reach the agent; check the settings service.");
-          bar.remove();
-          if (active === me) { active = null; }
         });
       }, function () {
-        // The ceremony itself failed or was cancelled.
+        // The ceremony itself failed or was cancelled (a Deny or the
+        // deadline already aborted it and handled the request).
         if (me.abort.signal.aborted) { return; }
-        post("/answer", { id: request.id, deny: true }).then(done, done);
+        return deliver({ id: request.id, deny: true });
       });
     }
     function poll() {
@@ -11284,7 +11297,7 @@ def render_page(message="", kind="ok", prefer_connect_feedback=False,
             password_section=(
                 PASSWORD_SECTION.format(base=html.escape(BASE))
                 if PASSWORD_CMD else ""
-            ) + render_sk_section(),
+            ) + (render_sk_section() if want("sk-section") else ""),
             # Neither row is a region a partial render can keep, and each
             # asks systemd for its unit's state.
             update_row=(
@@ -14324,6 +14337,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         """Validate and apply a settings-page form submission."""
         self._note_sections()
+        # Malformed framing never reaches an action: a bad Content-Length
+        # used to raise here, and quietly treating it as an empty body would
+        # let an authenticated POST to /restart run with no form at all.
+        try:
+            framed = int(self.headers.get("Content-Length", "0") or "0") >= 0
+        except ValueError:
+            framed = False
+        if not framed:
+            self.close_connection = True
+            self._send_json({"ok": False, "reason": "bad request"},
+                            status=400)
+            return
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path.rstrip("/")
         receive_match = RECEIVE_CREATE_RE.fullmatch(parsed.path)

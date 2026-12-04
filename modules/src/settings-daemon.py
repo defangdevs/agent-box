@@ -7660,7 +7660,7 @@ def render_page(message="", kind="ok", prefer_connect_feedback=False,
             password_section=(
                 PASSWORD_SECTION.format(base=html.escape(BASE))
                 if PASSWORD_CMD else ""
-            ) + render_sk_section(),
+            ) + (render_sk_section() if want("sk-section") else ""),
             # Neither row is a region a partial render can keep, and each
             # asks systemd for its unit's state.
             update_row=(
@@ -10700,6 +10700,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         """Validate and apply a settings-page form submission."""
         self._note_sections()
+        # Malformed framing never reaches an action: a bad Content-Length
+        # used to raise here, and quietly treating it as an empty body would
+        # let an authenticated POST to /restart run with no form at all.
+        try:
+            framed = int(self.headers.get("Content-Length", "0") or "0") >= 0
+        except ValueError:
+            framed = False
+        if not framed:
+            self.close_connection = True
+            self._send_json({"ok": False, "reason": "bad request"},
+                            status=400)
+            return
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path.rstrip("/")
         receive_match = RECEIVE_CREATE_RE.fullmatch(parsed.path)

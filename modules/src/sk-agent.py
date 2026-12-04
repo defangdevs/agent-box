@@ -19,6 +19,7 @@ import os
 import pwd
 import re
 import secrets
+import select
 import socket
 import struct
 import threading
@@ -186,8 +187,11 @@ def build_signature(assertion):
     flags = auth[32]
     counter = auth[33:37]
     try:
-        origin = json.loads(client)["origin"].encode()
-    except (ValueError, KeyError, AttributeError):
+        data = json.loads(client)
+        if not isinstance(data, dict):
+            raise ValueError("clientDataJSON is not an object")
+        origin = data["origin"].encode()
+    except (ValueError, KeyError, AttributeError, TypeError):
         raise ValueError("clientDataJSON has no origin")
     extensions = b""
     if flags & 0x80:
@@ -327,6 +331,22 @@ P256_SPKI_HEADER = bytes.fromhex(
     "3059301306072a8648ce3d020106082a8648ce3d030107034200")
 
 
+def valid_entry(item):
+    """A stored key the agent can offer: every field decodes and has shape."""
+    if not isinstance(item, dict):
+        return False
+    if not all(isinstance(item.get(f), str)
+               for f in ("id", "point", "rp_id", "label")):
+        return False
+    try:
+        point = b64u_decode(item["point"])
+        cred = b64u_decode(item["id"])
+    except ValueError:
+        return False
+    return (len(point) == 65 and point[0] == 4 and 1 <= len(cred) <= 1023
+            and bool(RPID_RE.match(item["rp_id"])))
+
+
 class StoreError(Exception):
     pass
 
@@ -361,9 +381,7 @@ class Store:
             raise StoreError("key store unreadable")
         if not isinstance(items, list):
             raise StoreError("key store unreadable")
-        good = [i for i in items if isinstance(i, dict)
-                and all(isinstance(i.get(f), str)
-                        for f in ("id", "point", "rp_id", "label"))]
+        good = [i for i in items if valid_entry(i)]
         if strict and len(good) != len(items):
             raise StoreError("key store unreadable")
         return good
@@ -494,7 +512,9 @@ class Broker:
     def list(self):
         with self.cond:
             now = time.monotonic()
-            return [e["request"] for e in self.pending.values()
+            return [dict(e["request"],
+                         expires_in=max(0, int(e["deadline"] - now)))
+                    for e in self.pending.values()
                     if not e["done"] and e["deadline"] > now]
 
     def answer(self, rid, assertion):
@@ -626,25 +646,38 @@ def allowed_uid_from_env():
 
 
 class Activity:
-    """Open connections and the time of the last one, for idle exit."""
+    """Open connections and the time of the last one, for idle exit.
+
+    Accepting a connection and deciding to exit take the same lock, so a
+    connection is either registered before the exit decision or still
+    waiting in the kernel queue, where systemd starts the agent again.
+    """
 
     def __init__(self):
         self.lock = threading.Lock()
         self.open = 0
         self.last = time.monotonic()
 
-    def enter(self):
-        with self.lock:
-            self.open += 1
-
     def leave(self):
         with self.lock:
             self.open -= 1
             self.last = time.monotonic()
 
-    def idle_for(self):
+    def accept(self, listener):
+        """Accept one connection and register it, or None if none waits."""
         with self.lock:
-            return 0.0 if self.open else time.monotonic() - self.last
+            try:
+                conn, _ = listener.accept()
+            except (BlockingIOError, InterruptedError):
+                return None
+            conn.setblocking(True)
+            self.open += 1
+            return conn
+
+    def exit_if_idle(self, limit):
+        with self.lock:
+            if self.open == 0 and time.monotonic() - self.last >= limit:
+                os._exit(0)
 
 
 def idle_watch(activity, broker, store, idle_seconds, empty_seconds):
@@ -659,9 +692,7 @@ def idle_watch(activity, broker, store, idle_seconds, empty_seconds):
         time.sleep(0.5)
         if broker.list():
             continue
-        limit = idle_seconds if store.keys() else empty_seconds
-        if activity.idle_for() >= limit:
-            os._exit(0)
+        activity.exit_if_idle(idle_seconds if store.keys() else empty_seconds)
 
 
 def env_seconds(name, default):
@@ -690,15 +721,22 @@ def main():
     activity = Activity()
 
     def accept_loop(listener, handler):
+        listener.setblocking(False)
         while True:
-            conn, _ = listener.accept()
-            activity.enter()
-            threading.Thread(target=tracked_run, args=(handler, conn),
-                             daemon=True).start()
+            select.select([listener], [], [], 1.0)
+            conn = activity.accept(listener)
+            if conn is None:
+                continue
+            try:
+                threading.Thread(target=tracked_run, args=(handler, conn),
+                                 daemon=True).start()
+            except RuntimeError:
+                # No thread to spare (TasksMax): drop this connection, keep
+                # accepting, and do not leave the open count raised.
+                activity.leave()
+                conn.close()
 
     def tracked_run(handler, conn):
-        # enter() ran on the accept thread, so a connection that is accepted
-        # but not yet scheduled still counts as activity.
         try:
             handler(conn)
         finally:

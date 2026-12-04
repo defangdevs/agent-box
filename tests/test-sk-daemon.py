@@ -181,8 +181,32 @@ class SkDaemonTest(unittest.TestCase):
         conn.putheader("Sec-Fetch-Site", "cross-site")
         conn.putheader("Content-Length", "-1")
         conn.endheaders()
-        self.assertEqual(conn.getresponse().status, 403)
+        self.assertEqual(conn.getresponse().status, 400)
         conn.close()
+
+    def test_malformed_length_never_reaches_an_action(self):
+        # /restart would stop every session if it ran with an empty form.
+        for value in ("invalid", "-5", "1e3", ""):
+            conn = http.client.HTTPConnection("127.0.0.1", self.port,
+                                              timeout=10)
+            conn.putrequest("POST", "/alice/settings/restart")
+            conn.putheader("Sec-Fetch-Site", "same-origin")
+            if value:
+                conn.putheader("Content-Length", value)
+            conn.endheaders()
+            status = conn.getresponse().status
+            conn.close()
+            if value:
+                self.assertEqual(status, 400, value)
+
+    def test_partial_render_skips_the_key_section(self):
+        # A region-limited render must not wait on the agent's socket.
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        conn.request("GET", "/alice/settings",
+                     headers={daemon.SECTIONS_HEADER: "secrets-list"})
+        page = conn.getresponse().read()
+        conn.close()
+        self.assertNotIn(b'id="sk-section"', page)
 
     def test_cross_site_post_refused(self):
         status, _ = self.call("POST", "/sk/enroll", {}, site="cross-site")
