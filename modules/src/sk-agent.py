@@ -343,11 +343,14 @@ class Store:
         self.path = path
         self.lock = threading.Lock()
 
-    def raw(self):
+    def raw(self, strict=False):
         """The stored items; [] only when there is no file yet.
 
         Raises StoreError when a file exists but cannot be read or parsed,
         so a mutation never replaces an unreadable store with a new list.
+        With strict set (every mutation) an entry that is not a well-formed
+        key is an error too, so a save cannot drop it; display and the agent
+        itself just skip such entries.
         """
         try:
             with open(self.path, "r", encoding="utf-8") as handle:
@@ -358,9 +361,12 @@ class Store:
             raise StoreError("key store unreadable")
         if not isinstance(items, list):
             raise StoreError("key store unreadable")
-        return [i for i in items if isinstance(i, dict)
+        good = [i for i in items if isinstance(i, dict)
                 and all(isinstance(i.get(f), str)
                         for f in ("id", "point", "rp_id", "label"))]
+        if strict and len(good) != len(items):
+            raise StoreError("key store unreadable")
+        return good
 
     def keys(self):
         out = []
@@ -432,7 +438,7 @@ class Store:
             return None, "bad request"
         with self.lock:
             try:
-                items = self.raw()
+                items = self.raw(strict=True)
             except StoreError:
                 return None, "key store unreadable"
             if any(i["id"] == cred for i in items):
@@ -448,7 +454,7 @@ class Store:
     def delete(self, cred):
         with self.lock:
             try:
-                items = self.raw()
+                items = self.raw(strict=True)
             except StoreError:
                 return False
             rest = [i for i in items if i["id"] != cred]
@@ -486,8 +492,8 @@ class Broker:
             return entry["answer"]
 
     def list(self):
-        now = time.monotonic()
         with self.cond:
+            now = time.monotonic()
             return [e["request"] for e in self.pending.values()
                     if not e["done"] and e["deadline"] > now]
 
@@ -679,7 +685,8 @@ def main():
     agent_listener = socks.get("agent") or bind_unix(
         os.path.join(state, "agent.sock"))
     control_listener = socks.get("control") or bind_unix(
-        os.path.join(state, "control.sock"))
+        os.environ.get("AGENT_BOX_SK_CONTROL")
+        or os.path.join(state, "control.sock"))
     activity = Activity()
 
     def accept_loop(listener, handler):

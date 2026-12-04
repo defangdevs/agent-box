@@ -262,6 +262,47 @@ class StoreAndMain(unittest.TestCase):
             self.assertFalse(sk.control_request(
                 sk.Broker(), store, {"op": "list"})["ok"])
 
+    def test_mutation_never_drops_a_malformed_entry(self):
+        store = sk.Store(os.path.join(self.work, "keys.json"))
+        self.assertIsNotNone(store.enroll(self.enroll_doc())[0])
+        doc = json.loads(pathlib.Path(store.path).read_text())
+        doc["keys"].append({"id": 5})
+        text = json.dumps(doc)
+        pathlib.Path(store.path).write_text(text)
+        self.assertEqual(store.enroll(self.enroll_doc(
+            credential_id=sk.b64u_encode(b"other")))[1],
+            "key store unreadable")
+        self.assertFalse(store.delete(sk.b64u_encode(self.key.cred)))
+        self.assertEqual(pathlib.Path(store.path).read_text(), text)
+        # Display and the agent still see the good entry.
+        self.assertEqual(len(store.keys()), 1)
+        self.assertEqual(len(store.listing()), 1)
+
+    def test_broker_list_reads_the_clock_under_the_lock(self):
+        broker = sk.Broker(timeout=5)
+        worker = threading.Thread(target=lambda: broker.ask({"user": "u"}))
+        worker.start()
+        for _ in range(200):
+            if broker.list():
+                break
+            time.sleep(0.01)
+        rid = broker.list()[0]["id"]
+        # A lister blocked on the lock must judge expiry after getting it.
+        results = []
+        with broker.cond:
+            lister = threading.Thread(
+                target=lambda: results.append(broker.list()))
+            lister.start()
+            time.sleep(0.2)
+            broker.pending[rid]["deadline"] = time.monotonic() - 1
+        lister.join(5)
+        self.assertEqual(results, [[]])
+        broker.answer(rid, None)
+        with broker.cond:
+            broker.pending[rid]["deadline"] = time.monotonic() + 5
+        self.assertTrue(broker.answer(rid, None))
+        worker.join(5)
+
     def test_enroll_rejects_fake_spki_and_bad_credential_ids(self):
         store = sk.Store(os.path.join(self.work, "keys.json"))
         fake = b"\0" * 26 + b"\x04" + b"\0" * 64
