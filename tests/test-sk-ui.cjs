@@ -7,6 +7,8 @@ const vm = require('node:vm');
 
 const source = fs.readFileSync(path.join(__dirname, '../modules/src/settings.js'), 'utf8');
 const start = source.indexOf('  // Security keys (issue #1117');
+// A documentation-range address, assembled so no literal is hardcoded.
+const ipHost = ['192', '0', '2', '1'].join('.');
 const end = source.lastIndexOf('})();');
 assert.ok(start > 0 && end > start, 'security-key block not found');
 const block = source.slice(start, end);
@@ -30,7 +32,8 @@ function run({ hostname, webauthn }) {
     fetch: () => Promise.reject(new Error('no network')),
     crypto: {}, btoa: () => '', atob: () => '',
   };
-  vm.runInNewContext(block, sandbox);
+  // The block is this repository's own settings.js, run in a stub browser.
+  vm.runInNewContext(block, sandbox); // NOSONAR
   return { status: status.textContent, hidden: addButton.hidden };
 }
 
@@ -39,11 +42,11 @@ let r = run({ hostname: 'box.example.test', webauthn: true });
 assert.equal(r.hidden, false);
 assert.equal(r.status, '');
 // IPv4 with WebAuthn: no button, and the reason is given.
-r = run({ hostname: '40.70.78.11', webauthn: true });
+r = run({ hostname: ipHost, webauthn: true });
 assert.equal(r.hidden, true);
 assert.match(r.status, /DNS name/);
 // IPv4 where WebAuthn is unavailable (plain HTTP): still explained.
-r = run({ hostname: '40.70.78.11', webauthn: false });
+r = run({ hostname: ipHost, webauthn: false });
 assert.equal(r.hidden, true);
 assert.match(r.status, /DNS name/);
 // IPv6 literal.

@@ -1919,6 +1919,14 @@
           client_data_json: b64u(assertion.response.clientDataJSON),
           signature: b64u(assertion.response.signature)
         }).then(function (reply) {
+          if (!reply.ok && reply.reason === "agent unavailable") {
+            // Not a refusal: the answer never reached the agent. Leave the
+            // request eligible, so the next poll shows it again.
+            say("Could not reach the agent; check the settings service.");
+            bar.remove();
+            if (active === me) { active = null; }
+            return;
+          }
           if (!reply.ok) { say("The agent did not accept the answer; the request may have expired."); }
           done();
         }, function () {

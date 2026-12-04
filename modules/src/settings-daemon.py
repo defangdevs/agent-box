@@ -10620,11 +10620,25 @@ class Handler(http.server.BaseHTTPRequestHandler):
                               "signature"):
                     message[field] = doc.get(field)
             reply = sk_control(message)
-            ok = bool(reply and reply.get("ok"))
+            if reply is None:
+                # Not a refusal: the answer never reached the agent, so the
+                # browser must not treat the request as handled.
+                self._send_json({"ok": False, "reason": "agent unavailable"},
+                                status=503)
+                return
+            ok = bool(reply.get("ok"))
             self._send_json({"ok": ok}, status=200 if ok else 404)
 
     def _read_form(self):
-        length = int(self.headers.get("Content-Length", "0") or "0")
+        try:
+            length = int(self.headers.get("Content-Length", "0") or "0")
+        except ValueError:
+            length = -1
+        if length < 0:
+            # Unframed: read nothing (a negative length would wait for EOF)
+            # and close, so the response still goes out.
+            self.close_connection = True
+            return urllib.parse.parse_qs("")
         raw = self.rfile.read(length).decode("utf-8") if length else ""
         return urllib.parse.parse_qs(raw)
 

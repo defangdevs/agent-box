@@ -163,6 +163,15 @@ class SkDaemonTest(unittest.TestCase):
         self.assertEqual(conn.getresponse().status, 400)
         conn.close()
 
+    def test_cross_site_negative_length_does_not_hang(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        conn.putrequest("POST", "/alice/settings/sk/enroll")
+        conn.putheader("Sec-Fetch-Site", "cross-site")
+        conn.putheader("Content-Length", "-1")
+        conn.endheaders()
+        self.assertEqual(conn.getresponse().status, 403)
+        conn.close()
+
     def test_cross_site_post_refused(self):
         status, _ = self.call("POST", "/sk/enroll", {}, site="cross-site")
         self.assertEqual(status, 403)
@@ -176,6 +185,10 @@ class SkDaemonTest(unittest.TestCase):
         status, raw = self.call("GET", "/sk/pending")
         self.assertEqual(status, 200)
         reply = json.loads(raw)
+        # An answer that cannot reach the agent is not a refusal.
+        status, raw = self.call("POST", "/sk/answer", {"id": "r1", "deny": True})
+        self.assertEqual(status, 503)
+        self.assertEqual(json.loads(raw)["reason"], "agent unavailable")
         self.assertEqual(reply["pending"], [])
         self.assertFalse(reply["agent"])
 
