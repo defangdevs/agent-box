@@ -497,6 +497,20 @@ assert_eq "record_gemini_kickoff_id atomically persists geminiSessionId too" "$r
   "$(session_gemini_id gem-empty-imp)"
 assert_eq "record_gemini_kickoff_id persists geminiKickoffId" "$rot_emp_id" \
   "$(session_gemini_kickoff_id gem-empty-imp)"
+# Retry after failed tmux spawn (replacement transcript missing, bid still old): publishes reserved ID in bid!
+SNAME=gem-empty-imp BID="$bid_emp" LAUNCHED=true RESUMING=true PROMPT="" \
+  IP="Kickoff after empty import" run_prepare "{\"extraArgs\":[\"--session-file\",\"$empty_exp_path\"]}"
+assert_eq "failed-spawn retry updates bid to reserved replacement id" "$rot_emp_id" "$bid"
+assert_eq "failed-spawn retry sets gemini_record_id to reserved replacement id" "$rot_emp_id" "$gemini_record_id"
+assert_argv "failed-spawn retry launches reserved --session-id with -i" \
+  /bin/gemini --approval-mode yolo --skip-trust --session-id "$rot_emp_id" -i "Kickoff after empty import"
+# Malformed JSON sidecar is quarantined and rebuilt atomically by record_gemini_kickoff_id:
+printf '{not valid json' > "$(session_state_file gem-corrupt-sc)"
+record_gemini_kickoff_id gem-corrupt-sc "$rot_emp_id"
+assert_eq "malformed sidecar rebuilt with geminiSessionId" "$rot_emp_id" \
+  "$(session_gemini_id gem-corrupt-sc)"
+assert_eq "malformed sidecar rebuilt with geminiKickoffId" "$rot_emp_id" \
+  "$(session_gemini_kickoff_id gem-corrupt-sc)"
 # Replacement conversation starts fresh (no import marker) and accepts the kickoff turn:
 cat > "$chats/session-1700000028-${rot_emp_id:0:8}.jsonl" <<EOF
 {"sessionId":"$rot_emp_id","projectHash":"abc","startTime":"2026-01-01T00:00:28Z"}

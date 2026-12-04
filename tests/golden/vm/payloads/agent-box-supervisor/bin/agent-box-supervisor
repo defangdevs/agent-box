@@ -2275,9 +2275,21 @@ record_gemini_kickoff_id() {
   fi
   _t="$(mktemp "$_f.XXXXXX" 2>/dev/null)" || return 1
   if [ -r "$_f" ]; then
-    $JQ --arg k "$2" \
-      '(if type == "object" then . else {} end) | .geminiSessionId = $k | .geminiKickoffId = $k' \
-      "$_f" > "$_t" 2>/dev/null || { rm -f "$_t"; return 1; }
+    if ! $JQ --arg k "$2" \
+         '(if type == "object" then . else {} end) | .geminiSessionId = $k | .geminiKickoffId = $k' \
+         "$_f" > "$_t" 2>/dev/null; then
+      _jq_rc=0
+      $JQ empty "$_f" >/dev/null 2>&1 || _jq_rc=$?
+      if [ "$_jq_rc" -eq 4 ] || [ "$_jq_rc" -eq 5 ]; then
+        [ -f "$_f" ] && [ ! -L "$_f" ] || { rm -f "$_t"; return 1; }
+        mv -f "$_f" "${_f}.corrupt.$$" 2>/dev/null || { rm -f "$_t"; return 1; }
+        $JQ -n --arg k "$2" '{geminiSessionId: $k, geminiKickoffId: $k}' \
+          > "$_t" 2>/dev/null || { rm -f "$_t"; return 1; }
+      else
+        rm -f "$_t"
+        return 1
+      fi
+    fi
   else
     $JQ -n --arg k "$2" '{geminiSessionId: $k, geminiKickoffId: $k}' \
       > "$_t" 2>/dev/null || { rm -f "$_t"; return 1; }
@@ -3168,6 +3180,8 @@ gemini_prepare_cmd() {
         gemini_clear_kickoff_id=true
         rm -f "$_gp_alias" 2>/dev/null || :
       fi
+      bid="$_gp_kickoff_id"
+      gemini_record_id="$_gp_kickoff_id"
       if [ "$_gp_state" = resumable ]; then
         cmd="$cmd --resume $(printf '%q' "$_gp_kickoff_id")"
       elif [ "$_gp_state" = empty ]; then
