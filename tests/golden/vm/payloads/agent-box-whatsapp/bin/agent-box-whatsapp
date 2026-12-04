@@ -450,12 +450,60 @@ def new_session_name(topic, taken):
     return name
 
 
+WHATSAPP_HARNESSES = ("claude", "codex")
+
+
+def profile_dir():
+    raw = os.environ.get("AGENT_BOX_PROFILES_DIR", "").strip()
+    return Path(raw) if raw else HOME / ".config/agent-box/profiles"
+
+
+def resolved_profile_harness(configured):
+    """(profile_name, harness) for the WhatsApp profile or box default.
+
+    Returns (name, None) when no profile or harness is readable so the normal
+    `add` path keeps owning missing/broken-profile errors.
+    """
+    base = profile_dir()
+    name = configured
+    if not name:
+        try:
+            raw = (base / ".default").read_text(encoding="utf-8").strip()
+            name = raw if re.fullmatch(r"[A-Za-z0-9_-]{1,64}", raw) else None
+        except OSError:
+            return None, None
+    if not name:
+        return None, None
+    path = base / (name + ".env")
+    if path.is_symlink():
+        return name, None
+    try:
+        for line in path.read_text(encoding="utf-8").splitlines():
+            stripped = line.strip()
+            if stripped.startswith("HARNESS="):
+                val = stripped[len("HARNESS="):].strip().strip("\"'")
+                return name, val or None
+    except OSError:
+        return name, None
+    return name, None
+
+
 def start_session(name, prompt, before_attempt=None, route_start=None):
     """Start the session; returns the name it got. A name taken by a session
     the candidate list does not show (a shell, say) moves to the next suffix.
     before_attempt(name) runs before each `add`, so the caller can save it."""
     base, n, hibernated = checked_name(name), 2, False
     configured = profile()
+    selected_profile, harness = resolved_profile_harness(configured)
+    if harness and harness not in WHATSAPP_HARNESSES:
+        source = ("WhatsApp profile '%s'" % selected_profile
+                  if configured else "default profile '%s'" % selected_profile)
+        raise RouteError(
+            2,
+            "WhatsApp cannot route to %s (harness '%s' is not supported; "
+            "select a Claude or Codex profile with '/profile NAME' or in Settings)"
+            % (source, harness),
+        )
     for _ in range(12):
         if before_attempt:
             before_attempt(name)

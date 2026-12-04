@@ -774,6 +774,37 @@ class WhatsAppRouteTest(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 self.cli.route_request(bad, FakeRouter({}))
 
+    def test_unsupported_default_profile_is_rejected_before_spawn(self):
+        profiles = self.root / ".config/agent-box/profiles"
+        profiles.mkdir(parents=True)
+        (profiles / ".default").write_text("gem\n")
+        (profiles / "gem.env").write_text("HARNESS=gemini\nMODEL=gemini-2.5-pro\n")
+        with self.assertRaisesRegex(self.cli.RouteError, "gemini.*Claude or Codex"):
+            self.cli.route_request(self.REQUEST, FakeRouter(
+                {"action": "NEW", "session": None, "links": [], "topic": "Greece", "reason": "llm"}))
+        self.assertEqual([c for c in self.calls("agent-box-session") if c["argv"][0] == "add"], [])
+        self.assertNotIn("wa-greece", self.state()["sessions"])
+
+    def test_unsupported_explicit_whatsapp_profile_is_rejected_before_spawn(self):
+        profiles = self.root / ".config/agent-box/profiles"
+        profiles.mkdir(parents=True)
+        (profiles / "gem.env").write_text("HARNESS=gemini\n")
+        self.cli.profile("gem")
+        with self.assertRaisesRegex(self.cli.RouteError, "WhatsApp profile 'gem'.*gemini"):
+            self.cli.route_request(self.REQUEST, FakeRouter(
+                {"action": "NEW", "session": None, "links": [], "topic": "Greece", "reason": "llm"}))
+        self.assertEqual([c for c in self.calls("agent-box-session") if c["argv"][0] == "add"], [])
+
+    def test_supported_default_profile_still_routes(self):
+        profiles = self.root / ".config/agent-box/profiles"
+        profiles.mkdir(parents=True)
+        (profiles / ".default").write_text("work\n")
+        (profiles / "work.env").write_text("HARNESS=claude\n")
+        out = self.cli.route_request(self.REQUEST, FakeRouter(
+            {"action": "NEW", "session": None, "links": [], "topic": "Greece", "reason": "llm"}))
+        self.assertEqual(out["session"], "wa-greece")
+        self.assertEqual(len([c for c in self.calls("agent-box-session") if c["argv"][0] == "add"]), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

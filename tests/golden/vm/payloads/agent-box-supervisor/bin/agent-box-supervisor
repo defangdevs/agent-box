@@ -1442,7 +1442,7 @@ agent_names() {
   # a list: agent-box-harness needs to ITERATE it (an `upgrade` with no
   # argument means all of them), and a second hand-written list somewhere
   # else is a list that drifts.
-  printf '%s\n' claude codex
+  printf '%s\n' claude codex gemini
 }
 
 agent_attr() {
@@ -1453,6 +1453,7 @@ agent_attr() {
   case "$1" in
     (claude) printf 'claude-code\n' ;;
     (codex)  printf 'codex\n' ;;
+    (gemini) printf 'gemini-cli\n' ;;
     (*) return 1 ;;
   esac
 }
@@ -2128,6 +2129,26 @@ claude_has_transcript() {
   [ -n "$1" ] || return 1
   $FIND "$HOME"/.claude/projects -maxdepth 3 -name "$1.jsonl" 2>/dev/null \
     | $GREP -q .
+}
+
+gemini_has_transcript() {
+  # True when Gemini CLI has a saved conversation for this session id, so we
+  # can safely --resume "$bid" without grabbing a sibling session's
+  # conversation in a shared working directory (which `--resume latest` would
+  # select). Else the caller starts fresh with `--session-id "$bid"`.
+  # Gemini CLI writes ~/.gemini/tmp/<project>/chats/session-<ts>-<short8>.json[l]
+  # carrying a top-level "sessionId" field.
+  [ -n "$1" ] || return 1
+  g_short="${1:0:8}"
+  while IFS= read -r g_file; do
+    [ -n "$g_file" ] || continue
+    if $GREP -Fq "\"sessionId\":\"$1\"" "$g_file" 2>/dev/null \
+        || $GREP -Fq "\"sessionId\": \"$1\"" "$g_file" 2>/dev/null; then
+      return 0
+    fi
+  done < <($FIND "$HOME"/.gemini/tmp -maxdepth 3 -path '*/chats/session-*' \
+             \( -name "*-${g_short}.json" -o -name "*-${g_short}.jsonl" \) 2>/dev/null)
+  return 1
 }
 
 claude_transcript_has_work() {
@@ -2873,6 +2894,47 @@ start_session() {
         cmd="$(printf '%q' "$BASH") -c $(printf '%q' 'export AGENT_BOX_CODEX_PID=$$; exec "$@"') agent-box-codex $cmd"
       fi
       ;;
+    gemini)
+      # Gemini CLI. -i runs the kickoff prompt and then stays interactive
+      # (plain `gemini PROMPT` also does, but -i cannot be mistaken for the
+      # headless -p). --session-id stamps the box id as the conversation id,
+      # which lets a respawn resume THIS exact conversation (--resume "$bid")
+      # instead of grabbing a sibling session in a shared cwd. When no saved
+      # transcript exists for $bid yet, reuse $bid via --session-id rather than
+      # failing on an unknown --resume target. Gemini rejects --session-id
+      # combined with --resume/-r or --session-file, so omit our default
+      # selector whenever extraArgs already supplies one. skipPermissions maps
+      # to the documented yolo approval mode, the same trade the claude and
+      # codex arms make: the box is the sandbox.
+      [ "$skip" = true ] && cmd="$cmd --approval-mode yolo"
+      cmd="$cmd --skip-trust"
+      if [ -n "$bid" ] && ! $JQ -e '
+        (.extraArgs // [])
+        | reduce .[] as $a (
+            {seen_dd: false, found: false};
+            if .seen_dd then .
+            elif $a == "--" then .seen_dd = true
+            elif ($a == "--resume" or $a == "-r"
+                  or ($a | startswith("--resume="))
+                  or ($a | startswith("-r="))
+                  or $a == "--session-id"
+                  or ($a | startswith("--session-id="))
+                  or $a == "--session-file"
+                  or ($a | startswith("--session-file=")))
+              then .found = true
+            else .
+            end
+          ) | .found
+      ' <<<"$sjson" >/dev/null; then
+        if [ "$resuming" = true ] && gemini_has_transcript "$bid"; then
+          cmd="$cmd --resume $(printf '%q' "$bid")"
+        else
+          cmd="$cmd --session-id $(printf '%q' "$bid")"
+        fi
+      fi
+      append_extra
+      [ -n "$prompt" ] && cmd="$cmd -i $(printf '%q' "$prompt")"
+      ;;
     shell)
       append_extra
       ;;
@@ -2943,6 +3005,22 @@ start_session() {
     if [ ! -e "$cxhome/AGENTS.md" ]; then
       mkdir -p "$cxhome"
       ln -s "$AGENT_BOX_GUIDE_TARGET" "$cxhome/AGENTS.md"
+    fi
+  fi
+  # gemini reads GEMINI.md (never AGENTS.md) from the project root down,
+  # plus one global file at ~/.gemini/GEMINI.md: the same two scopes as
+  # claude's CLAUDE.md, handled the same way - a project-scope symlink to
+  # the seeded AGENTS.md and a user-scope one to the canonical guide, both
+  # IFF absent so a repo's own GEMINI.md and hand edits survive.
+  if [ "$agent" = gemini ]; then
+    if [ -n "${AGENT_BOX_AGENTS_POINTER:-}" ] \
+         && [ -e "$wd/AGENTS.md" ] && [ ! -e "$wd/GEMINI.md" ]; then
+      ln -s AGENTS.md "$wd/GEMINI.md"
+    fi
+    if [ -n "${AGENT_BOX_GUIDE_TARGET:-}" ] \
+         && [ ! -e "$HOME/.gemini/GEMINI.md" ]; then
+      mkdir -p "$HOME"/.gemini
+      ln -s "$AGENT_BOX_GUIDE_TARGET" "$HOME"/.gemini/GEMINI.md
     fi
   fi
   # The env-exec wrapper loads ~/.config/agent-box/env NOW — at spawn
