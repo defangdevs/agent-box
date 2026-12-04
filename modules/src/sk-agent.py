@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """agent-box-sk-agent: an ssh-agent whose signatures come from a browser.
 
 Issue #1117. The agent holds no private key. It lists enrolled WebAuthn
@@ -22,7 +21,6 @@ import re
 import secrets
 import socket
 import struct
-import sys
 import threading
 import time
 
@@ -621,6 +619,52 @@ def allowed_uid_from_env():
     return pwd.getpwnam(user).pw_uid
 
 
+class Activity:
+    """Open connections and the time of the last one, for idle exit."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.open = 0
+        self.last = time.monotonic()
+
+    def enter(self):
+        with self.lock:
+            self.open += 1
+
+    def leave(self):
+        with self.lock:
+            self.open -= 1
+            self.last = time.monotonic()
+
+    def idle_for(self):
+        with self.lock:
+            return 0.0 if self.open else time.monotonic() - self.last
+
+
+def idle_watch(activity, broker, store, idle_seconds, empty_seconds):
+    """Exit when nothing has used the agent for a while.
+
+    Only meaningful under socket activation, where systemd keeps the sockets
+    and starts the agent again on the next connection. With no enrolled key
+    the wait is short, so a user who never enrolls pays for the process only
+    for the moments an ssh client asks it for its (empty) identity list.
+    """
+    while True:
+        time.sleep(0.5)
+        if broker.list():
+            continue
+        limit = idle_seconds if store.keys() else empty_seconds
+        if activity.idle_for() >= limit:
+            os._exit(0)
+
+
+def env_seconds(name, default):
+    try:
+        return float(os.environ.get(name, default))
+    except ValueError:
+        return float(default)
+
+
 def main():
     state = os.environ.get("STATE_DIRECTORY") or os.environ.get(
         "AGENT_BOX_SK_DIR") or os.path.join(
@@ -636,13 +680,31 @@ def main():
         os.path.join(state, "agent.sock"))
     control_listener = socks.get("control") or bind_unix(
         os.path.join(state, "control.sock"))
+    activity = Activity()
 
     def accept_loop(listener, handler):
         while True:
             conn, _ = listener.accept()
-            threading.Thread(target=handler, args=(conn,),
+            activity.enter()
+            threading.Thread(target=tracked_run, args=(handler, conn),
                              daemon=True).start()
 
+    def tracked_run(handler, conn):
+        # enter() ran on the accept thread, so a connection that is accepted
+        # but not yet scheduled still counts as activity.
+        try:
+            handler(conn)
+        finally:
+            activity.leave()
+
+    # Under socket activation systemd restarts the agent on demand, so it
+    # may leave when idle; run by hand it stays until stopped.
+    if socks:
+        threading.Thread(
+            target=idle_watch, daemon=True,
+            args=(activity, broker, store,
+                  env_seconds("AGENT_BOX_SK_IDLE_SECONDS", 60),
+                  env_seconds("AGENT_BOX_SK_EMPTY_IDLE_SECONDS", 2))).start()
     threading.Thread(
         target=accept_loop, daemon=True,
         args=(control_listener, lambda c: control_connection(

@@ -13,7 +13,11 @@ Requires=agent-box-sk-agent@%i.socket agent-box-sk-control@%i.socket
 # The sockets come from the .socket unit (0600, owned by %i), and the agent
 # re-checks each peer's uid with SO_PEERCRED against AGENT_BOX_SK_USER.
 DynamicUser=yes
-Restart=always
+# Socket-activated and short-lived: the agent exits when idle (at once when
+# no key is enrolled), and systemd starts it again on the next connection, so
+# a user with no keys pays for no resident process. A clean exit must not be
+# restarted, hence on-failure.
+Restart=on-failure
 RestartSec=5s
 StateDirectory=agent-box-sk/%i
 StateDirectoryMode=0700

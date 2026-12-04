@@ -540,7 +540,7 @@ let
   # Browser-signed SSH agent (issue #1117): runs as a dynamic user behind
   # agent-box-sk-agent@.socket; no unit instance starts it yet.
   skAgentBin = pkgs.writers.writePython3Bin "agent-box-sk-agent" {
-    flakeIgnore = [ "E501" "E302" "E305" ];
+    flakeIgnore = [ "E501" "E302" "E305" "W503" "W504" ];
   } ''
 @@include:src/sk-agent.py@@
   '';

@@ -293,6 +293,53 @@ class StoreAndMain(unittest.TestCase):
         worker.join(5)
         self.assertEqual(seen, [None])
 
+    def spawn_activated(self, state, **extra_env):
+        """Run the agent the way a systemd socket unit does."""
+        os.makedirs(state, exist_ok=True)
+        socks = []
+        for name in ("agent", "control"):
+            listener = socket.socket(socket.AF_UNIX)
+            listener.bind(os.path.join(state, name + ".sock"))
+            listener.listen(4)
+            socks.append(os.dup(os.dup(listener.fileno()) + 0) + 0)
+            self.addCleanup(listener.close)
+        env = dict(os.environ, AGENT_BOX_SK_DIR=state, **extra_env)
+        env.pop("AGENT_BOX_SK_USER", None)
+        env["LISTEN_FDS"] = "2"
+        env["LISTEN_FDNAMES"] = "agent:control"
+        script = (REPO / "modules" / "src" / "sk-agent.py")
+
+        def place():
+            os.dup2(socks[0], 3)
+            os.dup2(socks[1], 4)
+        # $$ is the shell's pid, which exec keeps for the agent.
+        proc = subprocess.Popen(
+            ["/bin/sh", "-c", 'LISTEN_PID=$$ exec "$0" "$1"',
+             sys.executable, str(script)],
+            env=env, preexec_fn=place, close_fds=False)
+        self.addCleanup(proc.wait)
+        self.addCleanup(proc.kill)
+        return proc
+
+    def test_idle_exit_without_keys_is_quick(self):
+        proc = self.spawn_activated(
+            os.path.join(self.work, "a"), AGENT_BOX_SK_EMPTY_IDLE_SECONDS="1",
+            AGENT_BOX_SK_IDLE_SECONDS="30")
+        started = time.monotonic()
+        self.assertEqual(proc.wait(timeout=10), 0)
+        self.assertLess(time.monotonic() - started, 6)
+
+    def test_idle_exit_with_keys_waits_then_exits(self):
+        state = os.path.join(self.work, "b")
+        proc = self.spawn_activated(
+            state, AGENT_BOX_SK_EMPTY_IDLE_SECONDS="1",
+            AGENT_BOX_SK_IDLE_SECONDS="3")
+        store = sk.Store(os.path.join(state, "keys.json"))
+        self.assertIsNotNone(store.enroll(self.enroll_doc())[0])
+        started = time.monotonic()
+        self.assertEqual(proc.wait(timeout=15), 0)
+        self.assertGreater(time.monotonic() - started, 2)
+
     def test_peer_check(self):
         a, b = socket.socketpair(socket.AF_UNIX)
         self.addCleanup(a.close)
