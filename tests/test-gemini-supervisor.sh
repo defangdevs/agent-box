@@ -36,6 +36,7 @@ for fn in session_state_file session_gemini_id record_gemini_session \
           gemini_find_imported_id gemini_export_message_count \
           gemini_import_kickoff_accepted \
           gemini_mint_uuid gemini_prepare_cmd \
+          record_gemini_pending_guide seed_pending_gemini_guides \
           sweep_session_state; do
   extract_fn "$SUPERVISOR" "$fn" "$TEST_ROOT/fn_${fn}.sh"
   # shellcheck source=/dev/null
@@ -715,11 +716,36 @@ EOF
 assert_eq "ambiguous unrecorded unnamed worktree refuses to guess" "" \
   "$(gemini_find_worktree_wd "$wt_home" "$wt_repo" id "$wt_auto_id")"
 
-# Relative GEMINI_CLI_HOME inside an UNCREATED worktree defers global guide seeding so git worktree add succeeds!
+# Relative GEMINI_CLI_HOME inside an UNCREATED worktree defers global guide seeding so git worktree add succeeds,
+# then seeds the guide on the reconcile tick once checkout (<wt>/.git) completes while the first session runs!
 AGENT_BOX_ENVSTORE_BIN="$fake_envstore_home" SPROFILE=p-rel-wt \
   WD="$wt_repo" GEMHOME="" SNAME=gem-wt-uncreated BID="89898989-7777-4777-8777-777777777777" LAUNCHED=false RESUMING=false PROMPT="" \
   run_prepare '{"extraArgs":["--worktree","review-new"]}'
 assert_eq "uncreated worktree with internal relative GEMINI_CLI_HOME defers global guide" "true" "$gemini_defer_global_guide"
+assert_eq "deferred worktree path recorded for post-checkout seeding" \
+  "$wt_repo/.gemini/worktrees/review-new" "$gemini_defer_worktree_path"
+pg_guide_src="$TEST_ROOT/canonical-guide.md"
+printf '# Guide\n' > "$pg_guide_src"
+pg_reg="$TEST_ROOT/pg-sessions.json"
+cat > "$pg_reg" <<'EOF'
+{"version":1,"sessions":{"gem-wt-uncreated":{"boxSessionId":"89898989-7777-4777-8777-777777777777"}}}
+EOF
+record_gemini_pending_guide gem-wt-uncreated "$gemini_defer_worktree_path" "$gemhome"
+record_gemini_pending_guide delisted-wt "$wt_repo/.gemini/worktrees/delisted" "$wt_repo/.gemini/worktrees/delisted/gem-state"
+# Tick 1 (before checkout): must NOT create the worktree directory, and cleans up delisted session marker.
+REGISTRY_FILE="$pg_reg" AGENT_BOX_GUIDE_TARGET="$pg_guide_src" seed_pending_gemini_guides
+[ ! -e "$gemini_defer_worktree_path" ] \
+  || { echo "FAIL: seed_pending_gemini_guides created worktree dir before checkout" >&2; exit 1; }
+[ ! -e "$SESSION_STATE_DIR/pending-guides/delisted-wt.json" ] \
+  || { echo "FAIL: seed_pending_gemini_guides kept pending marker for delisted session" >&2; exit 1; }
+# Tick 2 (after git worktree add writes <wt>/.git): seeds global GEMINI.md and removes pending-guides dir!
+mkdir -p "$gemini_defer_worktree_path"
+printf 'gitdir: %s/.git/worktrees/review-new\n' "$wt_repo" > "$gemini_defer_worktree_path/.git"
+REGISTRY_FILE="$pg_reg" AGENT_BOX_GUIDE_TARGET="$pg_guide_src" seed_pending_gemini_guides
+assert_eq "post-checkout reconcile tick seeds global GEMINI.md symlink" "$pg_guide_src" \
+  "$(readlink "$gemhome/.gemini/GEMINI.md")"
+[ ! -d "$SESSION_STATE_DIR/pending-guides" ] \
+  || { echo "FAIL: pending-guides dir not cleaned up after last guide seeded" >&2; exit 1; }
 
 # Relative GEMINI_CLI_HOME with --worktree resolves from the worktree directory (not base checkout) once created!
 wt_rel="$wt_repo/.gemini/worktrees/feat-rel"
@@ -776,6 +802,8 @@ assert_eq "empty imports/ runs only 1 jq (registry keys) and 0 sidecar jq calls"
 # --- 5. Wiring checks in supervisor.sh --------------------------------------
 grep -qF 'ln -s "$AGENT_BOX_GUIDE_TARGET" "$gemhome/.gemini/GEMINI.md"' "$SUPERVISOR"
 grep -qF 'gemini_defer_global_guide' "$SUPERVISOR"
+grep -qF 'record_gemini_pending_guide "$sname" "$gemini_defer_worktree_path" "$gemhome"' "$SUPERVISOR"
+grep -qF 'seed_pending_gemini_guides' "$SUPERVISOR"
 grep -qF 'gemini_stmp_ok' "$SUPERVISOR"
 grep -qF 'record_gemini_session "$sname" "$gemini_record_id"' "$SUPERVISOR"
 grep -qF 'record_gemini_import_alias "$sname" "$gemini_record_import_alias"' "$SUPERVISOR"

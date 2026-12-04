@@ -24581,6 +24581,7 @@ esac
       gemini_record_worktree_path=""
       gemini_pane_wd=""
       gemini_defer_global_guide=false
+      gemini_defer_worktree_path=""
       gemini_import_pending=false
       gemini_kickoff_pending=false
       gemini_import_confirmed=false
@@ -24961,6 +24962,9 @@ esac
         case "$_gp_gh_real" in
           ("$_gp_wt_real"|"$_gp_wt_real"/*) gemini_defer_global_guide=true ;;
         esac
+        if [ "$gemini_defer_global_guide" = true ]; then
+          gemini_defer_worktree_path="$_gp_lookup_wd"
+        fi
       fi
 
       # Assemble extraArgs (stripping consumed creation selectors / reused
@@ -25910,6 +25914,7 @@ esac
             mkdir -p "$gemhome/.gemini"
             ln -s "$AGENT_BOX_GUIDE_TARGET" "$gemhome/.gemini/GEMINI.md"
           fi
+          rm -f "$SESSION_STATE_DIR/pending-guides/$sname.json" 2>/dev/null || :
         fi
       fi
       # The env-exec wrapper loads ~/.config/agent-box/env NOW — at spawn
@@ -26102,6 +26107,12 @@ esac
             record_gemini_kickoff_id "$sname" "$gemini_record_kickoff_id"
           fi
           [ -z "''${gemini_record_worktree_path:-}" ] || record_gemini_worktree_path "$sname" "$gemini_record_worktree_path"
+          if [ "''${gemini_defer_global_guide:-false}" = true ] \
+               && [ -n "''${AGENT_BOX_GUIDE_TARGET:-}" ] \
+               && [ -n "''${gemini_defer_worktree_path:-}" ] \
+               && [ -n "''${gemhome:-}" ]; then
+            record_gemini_pending_guide "$sname" "$gemini_defer_worktree_path" "$gemhome"
+          fi
         fi
         if [ "$agent" = gemini ] \
              && { [ "''${gemini_import_pending:-false}" = true ] || [ "''${gemini_kickoff_pending:-false}" = true ]; }; then
@@ -26452,6 +26463,63 @@ esac
       fi
     }
 
+    record_gemini_pending_guide() {
+      [ -n "''${1:-}" ] && [ -n "''${2:-}" ] && [ -n "''${3:-}" ] || return 0
+      _pgdir="$SESSION_STATE_DIR/pending-guides"
+      [ ! -L "$_pgdir" ] || return 0
+      mkdir -p "$_pgdir" 2>/dev/null || return 0
+      _f="$_pgdir/$1.json"
+      _t="$(mktemp "$_f.XXXXXX" 2>/dev/null)" || return 0
+      $JQ -n --arg wt "$2" --arg gh "$3" '{wt: $wt, gemhome: $gh}' \
+        > "$_t" 2>/dev/null || { rm -f "$_t"; return 0; }
+      if [ -s "$_t" ]; then
+        mv -f "$_t" "$_f" 2>/dev/null || rm -f "$_t"
+      else
+        rm -f "$_t"
+      fi
+    }
+
+    # Seed deferred global GEMINI.md symlinks once Gemini's `git worktree add` has
+    # completed checkout (<wt>/.git exists), so the first session receives the
+    # shipped global instructions while running without blocking worktree creation.
+    seed_pending_gemini_guides() {
+      _pgdir="$SESSION_STATE_DIR/pending-guides"
+      [ -d "$_pgdir" ] && [ ! -L "$_pgdir" ] || return 0
+      _pg_listed="$($JQ -r '.sessions | keys[]' "$REGISTRY_FILE" 2>/dev/null)" || return 0
+      for _pf in "$_pgdir"/*.json; do
+        [ -r "$_pf" ] && [ ! -L "$_pf" ] || continue
+        _pn="''${_pf##*/}"; _pn="''${_pn%.json}"
+        case "$_pn" in (*[!A-Za-z0-9_-]*|"") continue ;; esac
+        case "$NL$_pg_listed$NL" in
+          (*"$NL$_pn$NL"*) ;;
+          (*) rm -f "$_pf" 2>/dev/null || :; continue ;;
+        esac
+        if [ -z "''${AGENT_BOX_GUIDE_TARGET:-}" ]; then
+          rm -f "$_pf" 2>/dev/null || :
+          continue
+        fi
+        _pwt="$($JQ -j '.wt // ""' "$_pf" 2>/dev/null && printf x)" || _pwt=""
+        _pwt="''${_pwt%x}"
+        _pgh="$($JQ -j '.gemhome // ""' "$_pf" 2>/dev/null && printf x)" || _pgh=""
+        _pgh="''${_pgh%x}"
+        if [ -z "$_pwt" ] || [ -z "$_pgh" ]; then
+          rm -f "$_pf" 2>/dev/null || :
+          continue
+        fi
+        if [ -d "$_pwt" ] && [ -e "$_pwt/.git" ]; then
+          if [ ! -e "$_pgh/.gemini/GEMINI.md" ]; then
+            if mkdir -p "$_pgh/.gemini" 2>/dev/null \
+                 && ln -s "$AGENT_BOX_GUIDE_TARGET" "$_pgh/.gemini/GEMINI.md" 2>/dev/null; then
+              rm -f "$_pf" 2>/dev/null || :
+            fi
+          else
+            rm -f "$_pf" 2>/dev/null || :
+          fi
+        fi
+      done
+      rmdir "$_pgdir" 2>/dev/null || :
+    }
+
     # Park Claude sessions whose Remote Control conversation was archived in the
     # app (#940): the TUI keeps running after the server closes the bridge, so
     # nothing else ever frees the pane. Parked, not removed: `restart` resumes it.
@@ -26487,6 +26555,7 @@ esac
       sweep_session_state
       sweep_session_tmp
       sweep_lease_state
+      seed_pending_gemini_guides
       while IFS= read -r sname; do
         case "$sname" in
           (*[!A-Za-z0-9_-]*|"") continue ;;
