@@ -242,6 +242,16 @@ let
     install -m444 ${pkgs.writeText "agent-box-secret-broker@.socket" ''
       @@include:src/units/agent-box-secret-broker@.socket@@
     ''} $out/etc/systemd/system/agent-box-secret-broker@.socket
+  '' + ''
+    install -m444 ${pkgs.writeText "agent-box-sk-agent@.service" ''
+      @@include:src/units/agent-box-sk-agent@.service@@
+    ''} $out/etc/systemd/system/agent-box-sk-agent@.service
+    install -m444 ${pkgs.writeText "agent-box-sk-agent@.socket" ''
+      @@include:src/units/agent-box-sk-agent@.socket@@
+    ''} $out/etc/systemd/system/agent-box-sk-agent@.socket
+    install -m444 ${pkgs.writeText "agent-box-sk-control@.socket" ''
+      @@include:src/units/agent-box-sk-control@.socket@@
+    ''} $out/etc/systemd/system/agent-box-sk-control@.socket
   '');
   # Shared by the "agent-box@" host-level ExecSearchPath (below) and the
   # per-user "agent-box@<name>" instance drop-in's environment.PATH — they
@@ -527,6 +537,13 @@ let
 
 @@include:src/secret-broker.py@@
   '');
+  # Browser-signed SSH agent (issue #1117): runs as a dynamic user behind
+  # agent-box-sk-agent@.socket, instantiated per configured user.
+  skAgentBin = pkgs.writers.writePython3Bin "agent-box-sk-agent" {
+    flakeIgnore = [ "E501" "E302" "E305" "W503" "W504" ];
+  } ''
+@@include:src/sk-agent.py@@
+  '';
   # Root reboot helper (issue #1054): a reboot that needs nothing from the
   # disk when the settings page's normal `sudo systemctl reboot` cannot exec.
   rebootHelperBin = pkgs.writers.writePython3Bin "agent-box-reboot-helper" {
@@ -1262,6 +1279,11 @@ GH_BIN = "${pkgs.gh}/bin/gh"
   secretBrokerContract = builtins.fromJSON ''
 @@include:src/contract/agent-box-secret-broker.json@@
   '';
+  # modules/src/contract/agent-box-sk-agent.json (issue #1117): the
+  # browser-signed SSH agent's unit, resolved the same way.
+  skAgentContract = builtins.fromJSON ''
+@@include:src/contract/agent-box-sk-agent.json@@
+  '';
   # modules/src/contract/agent-box.json — the same treatment for the
   # per-session agent-box@ unit's fixed-program bindings (issue #451, PR 2's
   # second unit family). The per-instance URL/path/username values on this
@@ -1371,6 +1393,7 @@ GH_BIN = "${pkgs.gh}/bin/gh"
     python3 = webhookPython;
     "agent-box-secret" = "${secretCli}/bin/agent-box-secret";
     "agent-box-secret-broker" = "${secretBrokerBin}/bin/agent-box-secret-broker";
+    "agent-box-sk-agent" = "${skAgentBin}/bin/agent-box-sk-agent";
     "agent-box-secret-worker" = "${secretWorkerBin}/bin/agent-box-secret-worker";
   };
   # Resolve one manifest entry to the value this backend binds it to. An
@@ -3544,7 +3567,14 @@ in
         # broker at all) - absent entirely when secrets.enable is false, so
         # both already-no-op by construction.
         + lib.optionalString secretsEnabled
-            "AGENT_BOX_SECRET_SOCKET=/run/agent-box-secrets/${name}.sock\n";
+            "AGENT_BOX_SECRET_SOCKET=/run/agent-box-secrets/${name}.sock\n"
+        # Browser-signed SSH (issue #1117). The socket is always listening
+        # and the agent behind it starts on the first connection, so ssh in
+        # any session finds it with no setup; with no key enrolled it
+        # answers an empty list and exits. An operator's own SSH_AUTH_SOCK
+        # (the module's `environment`) is left alone.
+        + lib.optionalString (!(u.environment ? SSH_AUTH_SOCK))
+            "SSH_AUTH_SOCK=/run/agent-box-sk/${name}/agent.sock\n";
     }) cfg.users
     # Codex autonomy for the WHOLE box (issue 234, see codexFullAccess).
     # codex reads /etc/codex/config.toml as its system layer, below the
@@ -3990,6 +4020,26 @@ in
     systemd.targets.sockets.wants =
       map (name: "agent-box-secret-broker@${name}.socket") (lib.attrNames cfg.users);
   }) {
+    # Browser-signed SSH agent (issue #1117): bind each user's instance of
+    # the packaged unit to the packaged binary. A per-INSTANCE drop-in,
+    # because a drop-in on the bare template does not reach an instance.
+    # It points the unit's bare executable name at the packaged binary.
+    systemd.services = lib.listToAttrs (map (name:
+      lib.nameValuePair "agent-box-sk-agent@${name}" {
+        overrideStrategy = "asDropin";
+        # Socket-activated, like the secret broker: the two-step restart
+        # would let the socket re-activate a stale survivor.
+        stopIfChanged = false;
+        serviceConfig.ExecStart = [ "" (contractBin (lib.elemAt skAgentContract.execStart 0)) ];
+      }) (lib.attrNames cfg.users));
+    # Instantiated for every configured user, sockets only: the service is
+    # socket-activated and exits when idle, so a user with no enrolled key
+    # holds no process. A template's own wantedBy instantiates nothing, so
+    # the target names each instance, as for the secret broker above.
+    systemd.targets.sockets.wants = lib.concatMap (name: [
+      "agent-box-sk-agent@${name}.socket"
+      "agent-box-sk-control@${name}.socket"
+    ]) (lib.attrNames cfg.users);
     # Advisory-only, deliberately NOT an mkIf on secretsEnabled (issue
     # #922): the hint is most useful BEFORE a box owner has even turned
     # secrets.enable on, so they can see what they would be moving over.

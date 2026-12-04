@@ -1,0 +1,13 @@
+[Unit]
+Description=Browser-signed SSH agent socket for %i (issue #1117)
+
+[Socket]
+# What SSH_AUTH_SOCK names. %i's alone, 0600; the parent directory is
+# traversable so %i can reach it, and holds nothing else. The control socket
+# (agent-box-sk-control@.socket) hands the same service its second fd.
+ListenStream=/run/agent-box-sk/%i/agent.sock
+FileDescriptorName=agent
+SocketUser=%i
+SocketMode=0600
+DirectoryMode=0755
+Service=agent-box-sk-agent@%i.service

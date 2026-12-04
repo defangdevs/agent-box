@@ -415,6 +415,11 @@ let
       libraries = [ pkgs.python3Packages.cryptography ];
       flakeIgnore = [ "E402" "F811" "E501" "E302" "E305" "W503" "W504" ];
     } (secretProtocolLib + "\n\n" + secretJobsLib + "\n\n" + readSrc "secret-broker.py"))
+    # Browser-signed SSH agent (issue #1117). Shipped ahead of the unit
+    # instances that start it, like the secret broker above.
+    (pkgs.writers.writePython3Bin "agent-box-sk-agent" {
+      flakeIgnore = [ "E501" "E302" "E305" "W503" "W504" ];
+    } (readSrc "sk-agent.py"))
     # Root reboot helper (issue #1054), started at boot by a unit the
     # renderer writes when the settings page has a Reboot button.
     (pkgs.writers.writePython3Bin "agent-box-reboot-helper" {

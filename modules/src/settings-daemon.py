@@ -470,6 +470,9 @@ HOME_DIR = os.path.realpath(
 # is the one host-provided value the shared library deliberately consumes.
 @@include-verbatim:lib/receive.py@@
 
+# Security keys for browser-signed SSH (issue #1117).
+@@include-verbatim:lib/sk-keys.py@@
+
 
 def session_url(name):
     """Where one session's terminal lives. SESSION_RE names are URL-safe
@@ -4916,6 +4919,7 @@ HEAD_TPL = """<!doctype html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex">
 <meta name="agent-box-events" content="{events}" data-fp="{fp}">
+<meta name="agent-box-sk" content="{sk}">
 <link rel="icon" href="{favicon}">
 <title>{title}</title>
 """
@@ -5317,6 +5321,28 @@ BODY = """<main>
 </main>
 </html>
 """
+
+# Drawn hidden for every user and filled in by the browser (settings.js
+# refresh()), so rendering the page never reaches the agent: the first
+# connection to its socket is what starts it, and a person with no keys
+# should not start one by opening Settings.
+SK_SECTION = """<section id="sk-section" data-sk-base="{base}/sk" hidden>
+    <div class="sec-head">
+      <h2 id="security-keys">Security keys</h2>
+      <button type="button" class="btn" data-sk-enroll hidden>Add security key</button>
+    </div>
+    <p class="note">Sign in over SSH from this box with a hardware key,
+    touched in this browser tab. No private key is stored here. Add each
+    key's line below to the server's <code>authorized_keys</code>.</p>
+    <ul class="tbl" id="sk-rows"></ul>
+    <span class="note" id="sk-status" role="status" aria-live="polite"></span>
+  </section>
+"""
+
+
+def render_sk_section():
+    return SK_SECTION.replace("{base}", html.escape(BASE))
+
 
 PASSWORD_SECTION = """<section>
     <div class="sec-head">
@@ -7498,6 +7524,7 @@ def render_head(title):
     return HEAD_TPL.format(
         title=title,
         events=html.escape(SESS_BASE + "/sessions/events"),
+        sk=html.escape(BASE + "/sk", quote=True),
         fp=session_fingerprint(),
         favicon=html.escape(FAVICON, quote=True),
     )
@@ -7619,7 +7646,7 @@ def render_page(message="", kind="ok", prefer_connect_feedback=False,
             password_section=(
                 PASSWORD_SECTION.format(base=html.escape(BASE))
                 if PASSWORD_CMD else ""
-            ),
+            ) + (render_sk_section() if want("sk-section") else ""),
             # Neither row is a region a partial render can keep, and each
             # asks systemd for its unit's state.
             update_row=(
@@ -10445,6 +10472,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
         # headers, so the browser withholds the body even with the
         # operator's credentials attached. no-store comes from
         # _send_json, so it is never written to the browser's cache.
+        if parsed.path.rstrip("/") == BASE + "/sk/keys":
+            keys = sk_list()
+            self._send_json({"ok": keys is not None, "keys": keys or []})
+            return
+        if parsed.path.rstrip("/") == BASE + "/sk/pending":
+            reply = sk_control({"op": "pending"})
+            if reply is None:
+                reply = {"ok": True, "pending": [], "agent": False}
+            else:
+                reply["agent"] = True
+            self._send_json(reply)
+            return
         if parsed.path.rstrip("/") == BASE + "/webhooks/secret" and WEBHOOKS:
             source = (params.get("source", [""])[0]).strip()
             secret = webhook_secret(source) if SOURCE_RE.match(source or "") else ""
@@ -10530,8 +10569,72 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         self.send_error(501, "Unsupported method (HEAD)")
 
+    def _sk_post(self, path):
+        """JSON routes for security keys (issue #1117). Same-origin only."""
+        try:
+            declared = int(self.headers.get("Content-Length", "0") or "0")
+        except ValueError:
+            declared = -1
+        if declared < 0 or declared > TOKEN_MAX_BYTES:
+            # Unframed or oversized: answer without reading and close, so a
+            # negative length cannot make the read wait for EOF.
+            self.close_connection = True
+            self._send_json({"ok": False, "reason": "too large"},
+                            status=400 if declared < 0 else 413)
+            return
+        try:
+            doc = json.loads(self.rfile.read(declared) if declared else b"")
+        except ValueError:
+            doc = None
+        if not isinstance(doc, dict):
+            self._send_json({"ok": False, "reason": "bad request"}, status=400)
+            return
+        if path.endswith("/enroll"):
+            message = {"op": "enroll"}
+            for field in ("credential_id", "spki", "rp_id", "label"):
+                message[field] = doc.get(field)
+            reply = sk_control(message)
+            if reply is None:
+                self._send_json({"ok": False, "reason": "agent unavailable"},
+                                status=503)
+            elif not reply.get("ok"):
+                self._send_json({"ok": False, "reason": str(
+                    reply.get("reason") or "failed")}, status=400)
+            else:
+                self._send_json({"ok": True, "authorized_key": reply.get(
+                    "authorized_key", "")})
+        elif path.endswith("/delete"):
+            reply = sk_control({"op": "delete", "id": doc.get("id")})
+            ok = bool(reply and reply.get("ok"))
+            self._send_json({"ok": ok}, status=200 if ok else 404)
+        else:
+            message = {"op": "answer", "id": doc.get("id")}
+            if doc.get("deny"):
+                message["deny"] = True
+            else:
+                for field in ("authenticator_data", "client_data_json",
+                              "signature"):
+                    message[field] = doc.get(field)
+            reply = sk_control(message)
+            if reply is None:
+                # Not a refusal: the answer never reached the agent, so the
+                # browser must not treat the request as handled.
+                self._send_json({"ok": False, "reason": "agent unavailable"},
+                                status=503)
+                return
+            ok = bool(reply.get("ok"))
+            self._send_json({"ok": ok}, status=200 if ok else 404)
+
     def _read_form(self):
-        length = int(self.headers.get("Content-Length", "0") or "0")
+        try:
+            length = int(self.headers.get("Content-Length", "0") or "0")
+        except ValueError:
+            length = -1
+        if length < 0:
+            # Unframed: read nothing (a negative length would wait for EOF)
+            # and close, so the response still goes out.
+            self.close_connection = True
+            return urllib.parse.parse_qs("")
         raw = self.rfile.read(length).decode("utf-8") if length else ""
         return urllib.parse.parse_qs(raw)
 
@@ -10583,6 +10686,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         """Validate and apply a settings-page form submission."""
         self._note_sections()
+        # Malformed framing never reaches an action: a bad Content-Length
+        # used to raise here, and quietly treating it as an empty body would
+        # let an authenticated POST to /restart run with no form at all.
+        try:
+            framed = int(self.headers.get("Content-Length", "0") or "0") >= 0
+        except ValueError:
+            framed = False
+        if not framed:
+            self.close_connection = True
+            self._send_json({"ok": False, "reason": "bad request"},
+                            status=400)
+            return
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path.rstrip("/")
         receive_match = RECEIVE_CREATE_RE.fullmatch(parsed.path)
@@ -10635,6 +10750,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 "<h1>403</h1><p>Cross-site request blocked.</p>",
                 status=403,
             )
+            return
+        if path in (BASE + "/sk/enroll", BASE + "/sk/delete",
+                    BASE + "/sk/answer"):
+            self._sk_post(path)
             return
         form = self._read_form()
         if path == BASE + "/password" and PASSWORD_CMD:

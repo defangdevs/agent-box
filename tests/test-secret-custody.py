@@ -86,11 +86,24 @@ class Broker:
             args.append("--dev-direct-launcher")
             env["AGENT_BOX_SECRET_BROKER_ALLOW_DEV_LAUNCHER"] = "1"
         self.proc = subprocess.Popen(args, stderr=subprocess.PIPE, env=env)
-        for _ in range(100):
-            if os.path.exists(self.sock):
+        # Ready means a connection is ACCEPTED, not that the socket file
+        # exists: the broker creates the file in bind() and only starts
+        # accepting at listen(), so a request sent in between is refused
+        # (ECONNREFUSED), which made test_symlinked_record_is_not_followed
+        # flaky on a loaded runner.
+        for _ in range(200):
+            if self.proc.poll() is not None:
+                raise RuntimeError(self.proc.stderr.read().decode())
+            probe = socket.socket(socket.AF_UNIX)
+            try:
+                probe.connect(self.sock)
                 break
-            time.sleep(0.05)
+            except OSError:
+                time.sleep(0.05)
+            finally:
+                probe.close()
         else:
+            self.proc.kill()
             raise RuntimeError(self.proc.stderr.read().decode())
 
     def ask(self, req):

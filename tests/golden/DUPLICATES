@@ -39,6 +39,7 @@ web/payloads/agent-box-secret/bin/agent-box-secret -> vm/payloads/agent-box-secr
 web/payloads/agent-box-secrets-mcp/bin/agent-box-secrets-mcp -> vm/payloads/agent-box-secrets-mcp/bin/agent-box-secrets-mcp
 web/payloads/agent-box-session-capacity/bin/agent-box-session-capacity -> vm/payloads/agent-box-session-capacity/bin/agent-box-session-capacity
 web/payloads/agent-box-session/bin/agent-box-session -> vm/payloads/agent-box-session/bin/agent-box-session
+web/payloads/agent-box-sk-agent/bin/agent-box-sk-agent -> vm/payloads/agent-box-sk-agent/bin/agent-box-sk-agent
 web/payloads/agent-box-slack/bin/agent-box-slack -> vm/payloads/agent-box-slack/bin/agent-box-slack
 web/payloads/agent-box-spot-monitor -> vm/payloads/agent-box-spot-monitor
 web/payloads/agent-box-supervisor/bin/agent-box-supervisor -> vm/payloads/agent-box-supervisor/bin/agent-box-supervisor
@@ -55,6 +56,8 @@ web/units/agent-box-nixpkgs-cache.service -> vm/units/agent-box-nixpkgs-cache.se
 web/units/agent-box-nixpkgs-cache.timer -> vm/units/agent-box-nixpkgs-cache.timer
 web/units/agent-box-secret-broker@agent.service -> vm/units/agent-box-secret-broker@agent.service
 web/units/agent-box-secret-broker@robot.service -> vm/units/agent-box-secret-broker@agent.service
+web/units/agent-box-sk-agent@agent.service -> vm/units/agent-box-sk-agent@agent.service
+web/units/agent-box-sk-agent@robot.service -> vm/units/agent-box-sk-agent@agent.service
 web/units/agent-box-webhook@robot.service -> web/units/agent-box-webhook@agent.service
 web/units/earlyoom.service -> vm/units/earlyoom.service
 web/units/nix-daemon.service -> vm/units/nix-daemon.service
