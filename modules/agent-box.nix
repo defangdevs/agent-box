@@ -2515,6 +2515,89 @@ let
       SocketUser=%i
       SocketMode=0600
     ''} $out/etc/systemd/system/agent-box-secret-broker@.socket
+  '' + ''
+    install -m444 ${pkgs.writeText "agent-box-sk-agent@.service" ''
+      [Unit]
+      Description=Browser-signed SSH agent for %i (issue #1117)
+      After=agent-box-sk-agent@%i.socket agent-box-sk-control@%i.socket
+      Requires=agent-box-sk-agent@%i.socket agent-box-sk-control@%i.socket
+
+      [Service]
+      # Its own unprivileged user, not %i. The agent parses bytes written by %i's
+      # sessions - including skip-permissions agents - so a parser bug must not be
+      # able to read %i's home, secrets or sessions. A dynamic user has no files
+      # there and owns only its state directory, which is what keeps the key list
+      # out of the sessions' reach: they enroll and remove keys through the
+      # control socket, which validates every field. The agent holds NO private key.
+      # The sockets come from the .socket unit (0600, owned by %i), and the agent
+      # re-checks each peer's uid with SO_PEERCRED against AGENT_BOX_SK_USER.
+      DynamicUser=yes
+      Restart=always
+      RestartSec=5s
+      StateDirectory=agent-box-sk/%i
+      StateDirectoryMode=0700
+      Environment=AGENT_BOX_SK_USER=%i
+      ExecStart=agent-box-sk-agent
+      StandardInput=null
+      PrivateNetwork=yes
+      RestrictAddressFamilies=AF_UNIX
+      ProtectSystem=strict
+      ProtectHome=yes
+      PrivateTmp=yes
+      PrivateDevices=yes
+      PrivateUsers=no
+      ProtectKernelTunables=yes
+      ProtectKernelModules=yes
+      ProtectKernelLogs=yes
+      ProtectControlGroups=yes
+      ProtectClock=yes
+      ProtectHostname=yes
+      ProtectProc=invisible
+      ProcSubset=pid
+      CapabilityBoundingSet=
+      AmbientCapabilities=
+      NoNewPrivileges=yes
+      RestrictSUIDSGID=yes
+      RestrictRealtime=yes
+      RestrictNamespaces=yes
+      LockPersonality=yes
+      MemoryDenyWriteExecute=yes
+      SystemCallArchitectures=native
+      SystemCallFilter=@system-service
+      SystemCallFilter=~@privileged @resources
+      UMask=0077
+      MemoryMax=64M
+      TasksMax=64
+    ''} $out/etc/systemd/system/agent-box-sk-agent@.service
+    install -m444 ${pkgs.writeText "agent-box-sk-agent@.socket" ''
+      [Unit]
+      Description=Browser-signed SSH agent socket for %i (issue #1117)
+
+      [Socket]
+      # What SSH_AUTH_SOCK names. %i's alone, 0600; the parent directory is
+      # traversable so %i can reach it, and holds nothing else. The control socket
+      # (agent-box-sk-control@.socket) hands the same service its second fd.
+      ListenStream=/run/agent-box-sk/%i/agent.sock
+      FileDescriptorName=agent
+      SocketUser=%i
+      SocketMode=0600
+      DirectoryMode=0755
+      Service=agent-box-sk-agent@%i.service
+    ''} $out/etc/systemd/system/agent-box-sk-agent@.socket
+    install -m444 ${pkgs.writeText "agent-box-sk-control@.socket" ''
+      [Unit]
+      Description=Browser-signed SSH agent control socket for %i (issue #1117)
+
+      [Socket]
+      # For the settings daemon: list, enroll and delete keys, and carry the
+      # browser's answer to a sign request. Same ownership as the agent socket.
+      ListenStream=/run/agent-box-sk/%i/control.sock
+      FileDescriptorName=control
+      SocketUser=%i
+      SocketMode=0600
+      DirectoryMode=0755
+      Service=agent-box-sk-agent@%i.service
+    ''} $out/etc/systemd/system/agent-box-sk-control@.socket
   '');
   # Shared by the "agent-box@" host-level ExecSearchPath (below) and the
   # per-user "agent-box@<name>" instance drop-in's environment.PATH — they
@@ -5247,6 +5330,621 @@ def main():
 if __name__ == "__main__":
     main()
   '');
+  # Browser-signed SSH agent (issue #1117): runs as a dynamic user behind
+  # agent-box-sk-agent@.socket; no unit instance starts it yet.
+  skAgentBin = pkgs.writers.writePython3Bin "agent-box-sk-agent" {
+    flakeIgnore = [ "E501" "E302" "E305" ];
+  } ''
+#!/usr/bin/env python3
+"""agent-box-sk-agent: an ssh-agent whose signatures come from a browser.
+
+Issue #1117. The agent holds no private key. It lists enrolled WebAuthn
+P-256 credentials as sk-ecdsa-sha2-nistp256@openssh.com identities and, for a
+SSH userauth sign request, hands the payload to a browser as a WebAuthn
+challenge. The browser's assertion is turned into OpenSSH's
+webauthn-sk-ecdsa-sha2-nistp256@openssh.com signature (PROTOCOL.u2f), which
+stock sshd verifies.
+
+This file is the protocol core: wire parsing, the userauth gate, signature
+conversion, and a small socket server with a pluggable "asker". The browser
+transport lives in the settings daemon.
+"""
+
+import base64
+import hashlib
+import json
+import os
+import pwd
+import re
+import socket
+import struct
+import sys
+import threading
+import time
+
+SK_TYPE = b"sk-ecdsa-sha2-nistp256@openssh.com"
+WEBAUTHN_SIG = b"webauthn-sk-ecdsa-sha2-nistp256@openssh.com"
+
+AGENT_FAILURE = 5
+AGENT_SUCCESS = 6
+REQUEST_IDENTITIES = 11
+IDENTITIES_ANSWER = 12
+SIGN_REQUEST = 13
+SIGN_RESPONSE = 14
+EXTENSION = 27
+USERAUTH_REQUEST = 50
+MAX_MESSAGE = 262144
+MAX_STRING = 65536
+
+SESSION_BIND = b"session-bind@openssh.com"
+
+
+class ProtocolError(Exception):
+    pass
+
+
+def pack_string(data):
+    return struct.pack(">I", len(data)) + data
+
+
+def pack_mpint(value):
+    raw = value.to_bytes((value.bit_length() + 7) // 8, "big")
+    if raw and raw[0] & 0x80:
+        raw = b"\0" + raw
+    return pack_string(raw)
+
+
+class Reader:
+    def __init__(self, data):
+        self.data = data
+        self.pos = 0
+
+    def take(self, count):
+        if count < 0 or self.pos + count > len(self.data):
+            raise ProtocolError("truncated message")
+        out = self.data[self.pos:self.pos + count]
+        self.pos += count
+        return out
+
+    def byte(self):
+        return self.take(1)[0]
+
+    def u32(self):
+        return struct.unpack(">I", self.take(4))[0]
+
+    def string(self):
+        size = self.u32()
+        if size > MAX_STRING:
+            raise ProtocolError("string too long")
+        return self.take(size)
+
+    def done(self):
+        return self.pos == len(self.data)
+
+
+def public_blob(point, application):
+    """The authorized_keys blob of an sk-ecdsa key (point is 65 bytes)."""
+    if len(point) != 65 or point[0] != 4:
+        raise ValueError("expected an uncompressed P-256 point")
+    return (pack_string(SK_TYPE) + pack_string(b"nistp256")
+            + pack_string(point) + pack_string(application))
+
+
+def authorized_keys_line(point, application, label):
+    blob = public_blob(point, application)
+    return "%s %s %s" % (SK_TYPE.decode(), base64.b64encode(blob).decode(),
+                         label)
+
+
+def spki_point(spki):
+    """The uncompressed point from a P-256 SubjectPublicKeyInfo DER."""
+    point = spki[-65:]
+    if len(spki) < 65 or point[0] != 4:
+        raise ValueError("not a P-256 SubjectPublicKeyInfo")
+    return point
+
+
+def der_ecdsa_to_rs(der):
+    """(r, s) integers from a DER ECDSA-Sig-Value."""
+    def length(buf, pos):
+        if pos >= len(buf):
+            raise ValueError("truncated DER")
+        first = buf[pos]
+        if first < 0x80:
+            return first, pos + 1
+        count = first & 0x7F
+        if count == 0 or count > 2:
+            raise ValueError("bad DER length")
+        return int.from_bytes(buf[pos + 1:pos + 1 + count], "big"), \
+            pos + 1 + count
+
+    if not der or der[0] != 0x30:
+        raise ValueError("not a DER sequence")
+    total, pos = length(der, 1)
+    if pos + total != len(der):
+        raise ValueError("bad DER sequence length")
+    values = []
+    for _ in range(2):
+        if pos >= len(der) or der[pos] != 0x02:
+            raise ValueError("expected a DER integer")
+        size, pos = length(der, pos + 1)
+        if pos + size > len(der):
+            raise ValueError("truncated DER integer")
+        values.append(int.from_bytes(der[pos:pos + size], "big"))
+        pos += size
+    if pos != len(der):
+        raise ValueError("trailing DER bytes")
+    return tuple(values)
+
+
+def parse_userauth(payload):
+    """Parse the data ssh asks an agent to sign, or raise ProtocolError.
+
+    Only an SSH userauth request for the publickey method passes. That keeps
+    the agent from signing arbitrary data (for example ssh-keygen -Y sign).
+    """
+    rd = Reader(payload)
+    session_id = rd.string()
+    if rd.byte() != USERAUTH_REQUEST:
+        raise ProtocolError("not a userauth request")
+    user = rd.string()
+    service = rd.string()
+    method = rd.string()
+    if method != b"publickey" and method != b"publickey-hostbound-v00@openssh.com":
+        raise ProtocolError("not publickey authentication")
+    if rd.byte() != 1:
+        raise ProtocolError("not a signed publickey request")
+    rd.string()  # algorithm name
+    key_blob = rd.string()
+    host_key = b""
+    if method != b"publickey":
+        host_key = rd.string()
+    if not rd.done():
+        raise ProtocolError("trailing userauth bytes")
+    if service != b"ssh-connection":
+        raise ProtocolError("unexpected service")
+    # SHA-256, SHA-384 or SHA-512 exchange hash
+    if len(session_id) not in (32, 48, 64):
+        raise ProtocolError("unexpected session id length")
+    return {"session_id": session_id, "user": user.decode("utf-8", "replace"),
+            "key_blob": key_blob, "host_key": host_key}
+
+
+def build_signature(assertion):
+    """The webauthn sk-ecdsa signature blob from a browser assertion.
+
+    assertion: authenticator_data, client_data_json, signature (DER), all
+    bytes. The origin is taken from clientDataJSON exactly as written.
+    """
+    auth = assertion["authenticator_data"]
+    client = assertion["client_data_json"]
+    if len(auth) < 37:
+        raise ValueError("authenticator data too short")
+    r, s = der_ecdsa_to_rs(assertion["signature"])
+    flags = auth[32]
+    counter = auth[33:37]
+    try:
+        origin = json.loads(client)["origin"].encode()
+    except (ValueError, KeyError, AttributeError):
+        raise ValueError("clientDataJSON has no origin")
+    extensions = b""
+    if flags & 0x80:
+        extensions = auth[37:]
+    inner = pack_mpint(r) + pack_mpint(s)
+    body = (pack_string(WEBAUTHN_SIG) + pack_string(inner)
+            + bytes([flags]) + counter + pack_string(origin)
+            + pack_string(client) + pack_string(extensions))
+    return body
+
+
+def sign_response(signature_body):
+    # sk signatures are flat: type string, then the fields, all inside the
+    # single string of the agent's SIGN_RESPONSE.
+    return bytes([SIGN_RESPONSE]) + pack_string(signature_body)
+
+
+def challenge_b64url(payload):
+    return base64.urlsafe_b64encode(payload).rstrip(b"=").decode()
+
+
+class Agent:
+    """Protocol handler. asker(request) -> assertion dict or None."""
+
+    def __init__(self, keys, asker):
+        # keys: list of {"point": bytes, "application": bytes, "label": str,
+        #                "credential_id": bytes}
+        self.keys = keys
+        self.asker = asker
+
+    def current_keys(self):
+        return self.keys() if callable(self.keys) else self.keys
+
+    def identities(self):
+        keys = self.current_keys()
+        out = bytes([IDENTITIES_ANSWER]) + struct.pack(">I", len(keys))
+        for key in keys:
+            out += pack_string(public_blob(key["point"], key["application"]))
+            out += pack_string(key["label"].encode())
+        return out
+
+    def find(self, blob):
+        for key in self.current_keys():
+            if public_blob(key["point"], key["application"]) == blob:
+                return key
+        return None
+
+    def handle(self, message, state):
+        rd = Reader(message)
+        kind = rd.byte()
+        if kind == REQUEST_IDENTITIES:
+            return self.identities()
+        if kind == EXTENSION:
+            name = rd.string()
+            if name == SESSION_BIND:
+                # Record the server host key for the prompt. The signature
+                # proof is not checked: the agent only displays the key.
+                state["host_key"] = rd.string()
+                return bytes([AGENT_SUCCESS])
+            return bytes([AGENT_FAILURE])
+        if kind != SIGN_REQUEST:
+            return bytes([AGENT_FAILURE])
+        blob = rd.string()
+        payload = rd.string()
+        rd.u32()  # flags
+        key = self.find(blob)
+        if key is None:
+            return bytes([AGENT_FAILURE])
+        try:
+            info = parse_userauth(payload)
+        except ProtocolError:
+            return bytes([AGENT_FAILURE])
+        if info["key_blob"] != blob:
+            return bytes([AGENT_FAILURE])
+        host_key = info["host_key"] or state.get("host_key", b"")
+        fingerprint = ""
+        if host_key:
+            fingerprint = "SHA256:" + base64.b64encode(
+                hashlib.sha256(host_key).digest()).decode().rstrip("=")
+        assertion = self.asker({
+            "challenge": challenge_b64url(payload),
+            "credential_id": base64.urlsafe_b64encode(
+                key["credential_id"]).rstrip(b"=").decode(),
+            "rp_id": key["application"].decode(),
+            "user": info["user"],
+            "host_fingerprint": fingerprint,
+        })
+        if not assertion:
+            return bytes([AGENT_FAILURE])
+        try:
+            return sign_response(build_signature(assertion))
+        except ValueError:
+            return bytes([AGENT_FAILURE])
+
+
+def serve_connection(agent, conn):
+    state = {}
+    try:
+        while True:
+            head = b""
+            while len(head) < 4:
+                chunk = conn.recv(4 - len(head))
+                if not chunk:
+                    return
+                head += chunk
+            size = struct.unpack(">I", head)[0]
+            if size == 0 or size > MAX_MESSAGE:
+                return
+            body = b""
+            while len(body) < size:
+                chunk = conn.recv(size - len(body))
+                if not chunk:
+                    return
+                body += chunk
+            try:
+                reply = agent.handle(body, state)
+            except ProtocolError:
+                reply = bytes([AGENT_FAILURE])
+            conn.sendall(pack_string(reply))
+    finally:
+        conn.close()
+
+
+def b64u_decode(text):
+    return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+
+
+def b64u_encode(raw):
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+B64U_RE = re.compile(r"^[A-Za-z0-9_-]{1,2048}\Z")
+RPID_RE = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?\Z")
+LABEL_RE = re.compile(r"^[A-Za-z0-9 ._@-]{1,64}\Z")
+MAX_KEYS = 16
+
+
+class Store:
+    """The enrolled keys, owned by this process's (unprivileged) user.
+
+    Only public data lives here, but its integrity decides which identities
+    are offered, so the user's sessions cannot write the file: they go
+    through the control socket, which validates every field.
+    """
+
+    def __init__(self, path):
+        self.path = path
+        self.lock = threading.Lock()
+
+    def raw(self):
+        try:
+            with open(self.path, "r", encoding="utf-8") as handle:
+                items = json.load(handle).get("keys", [])
+        except (OSError, ValueError, AttributeError):
+            return []
+        return [i for i in items if isinstance(i, dict)
+                and all(isinstance(i.get(f), str)
+                        for f in ("id", "point", "rp_id", "label"))]
+
+    def keys(self):
+        out = []
+        for item in self.raw():
+            try:
+                out.append({
+                    "point": b64u_decode(item["point"]),
+                    "application": item["rp_id"].encode(),
+                    "label": item["label"] or "key",
+                    "credential_id": b64u_decode(item["id"]),
+                })
+            except ValueError:
+                continue
+        return out
+
+    def listing(self):
+        out = []
+        for item in self.raw():
+            out.append({
+                "id": item["id"], "label": item["label"],
+                "rp_id": item["rp_id"],
+                "authorized_key": authorized_keys_line(
+                    b64u_decode(item["point"]), item["rp_id"].encode(),
+                    item["label"]),
+            })
+        return out
+
+    def save(self, items):
+        os.makedirs(os.path.dirname(self.path), mode=0o700, exist_ok=True)
+        tmp = "%s.%d.tmp" % (self.path, os.getpid())
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump({"keys": items}, handle)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, self.path)
+
+    def enroll(self, doc):
+        """Validate and store one key. Returns (entry, error)."""
+        cred = doc.get("credential_id")
+        spki = doc.get("spki")
+        rp_id = doc.get("rp_id")
+        label = doc.get("label") or "security key"
+        if not all(isinstance(v, str) for v in (cred, spki, rp_id, label)):
+            return None, "bad request"
+        if not (B64U_RE.match(cred) and B64U_RE.match(spki)
+                and RPID_RE.match(rp_id) and LABEL_RE.match(label)):
+            return None, "bad request"
+        try:
+            der = b64u_decode(spki)
+        except ValueError:
+            return None, "bad request"
+        # A P-256 SubjectPublicKeyInfo is 91 bytes and ends in the point.
+        if len(der) != 91 or der[-65] != 4:
+            return None, "not a P-256 key"
+        with self.lock:
+            items = self.raw()
+            if any(i["id"] == cred for i in items):
+                return None, "already enrolled"
+            if len(items) >= MAX_KEYS:
+                return None, "too many keys"
+            entry = {"id": cred, "point": b64u_encode(der[-65:]),
+                     "rp_id": rp_id, "label": label}
+            items.append(entry)
+            self.save(items)
+        return entry, ""
+
+    def delete(self, cred):
+        with self.lock:
+            items = self.raw()
+            rest = [i for i in items if i["id"] != cred]
+            if len(rest) == len(items):
+                return False
+            self.save(rest)
+        return True
+
+
+class Broker:
+    """Holds sign requests until the browser answers or the wait runs out."""
+
+    def __init__(self, timeout=60.0):
+        self.timeout = timeout
+        self.cond = threading.Condition()
+        self.pending = {}
+        self.counter = 0
+
+    def ask(self, request):
+        with self.cond:
+            self.counter += 1
+            rid = "r%d" % self.counter
+            entry = {"request": dict(request, id=rid), "answer": None,
+                     "done": False}
+            self.pending[rid] = entry
+            deadline = time.monotonic() + self.timeout
+            while not entry["done"]:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    break
+                self.cond.wait(left)
+            self.pending.pop(rid, None)
+            return entry["answer"]
+
+    def list(self):
+        with self.cond:
+            return [e["request"] for e in self.pending.values()
+                    if not e["done"]]
+
+    def answer(self, rid, assertion):
+        """assertion None is a denial. Returns False for an unknown id."""
+        with self.cond:
+            entry = self.pending.get(rid)
+            if entry is None or entry["done"]:
+                return False
+            entry["answer"] = assertion
+            entry["done"] = True
+            self.cond.notify_all()
+            return True
+
+
+def control_request(broker, store, message):
+    op = message.get("op")
+    if op == "pending":
+        return {"ok": True, "pending": broker.list()}
+    if op == "list":
+        return {"ok": True, "keys": store.listing()}
+    if op == "enroll":
+        entry, error = store.enroll(message)
+        if entry is None:
+            return {"ok": False, "reason": error}
+        return {"ok": True, "authorized_key": authorized_keys_line(
+            b64u_decode(entry["point"]), entry["rp_id"].encode(),
+            entry["label"])}
+    if op == "delete":
+        cred = message.get("id")
+        return {"ok": isinstance(cred, str) and store.delete(cred)}
+    if op == "answer":
+        rid = message.get("id")
+        if message.get("deny"):
+            return {"ok": broker.answer(rid, None)}
+        try:
+            assertion = {
+                "authenticator_data": b64u_decode(
+                    message["authenticator_data"]),
+                "client_data_json": b64u_decode(message["client_data_json"]),
+                "signature": b64u_decode(message["signature"]),
+            }
+        except (KeyError, ValueError, TypeError):
+            return {"ok": False}
+        return {"ok": broker.answer(rid, assertion)}
+    return {"ok": False}
+
+
+def peer_allowed(conn, allowed_uid):
+    """Defense in depth behind the socket's own 0600 mode."""
+    if allowed_uid is None:
+        return True
+    try:
+        creds = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED,
+                                struct.calcsize("3i"))
+        _pid, uid, _gid = struct.unpack("3i", creds)
+    except OSError:
+        return False
+    return uid == allowed_uid
+
+
+def control_connection(broker, store, conn, allowed_uid):
+    try:
+        if not peer_allowed(conn, allowed_uid):
+            return
+        data = b""
+        while b"\n" not in data and len(data) < MAX_MESSAGE:
+            chunk = conn.recv(65536)
+            if not chunk:
+                break
+            data += chunk
+        try:
+            message = json.loads(data.split(b"\n")[0])
+            reply = control_request(broker, store, message)
+        except (ValueError, AttributeError):
+            reply = {"ok": False}
+        conn.sendall(json.dumps(reply).encode() + b"\n")
+    finally:
+        conn.close()
+
+
+def agent_connection(agent, conn, allowed_uid):
+    if not peer_allowed(conn, allowed_uid):
+        conn.close()
+        return
+    serve_connection(agent, conn)
+
+
+def bind_unix(path):
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    if os.path.exists(path):
+        os.unlink(path)
+    old = os.umask(0o177)
+    try:
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        listener.bind(path)
+    finally:
+        os.umask(old)
+    listener.listen(8)
+    return listener
+
+
+def inherited_sockets():
+    """Sockets passed by systemd socket activation, by name."""
+    try:
+        if int(os.environ.get("LISTEN_PID", "0")) != os.getpid():
+            return {}
+        count = int(os.environ.get("LISTEN_FDS", "0"))
+    except ValueError:
+        return {}
+    names = os.environ.get("LISTEN_FDNAMES", "").split(":")
+    out = {}
+    for index in range(count):
+        name = names[index] if index < len(names) else str(index)
+        out[name] = socket.socket(fileno=3 + index)
+    return out
+
+
+def allowed_uid_from_env():
+    user = os.environ.get("AGENT_BOX_SK_USER")
+    if not user:
+        return None
+    return pwd.getpwnam(user).pw_uid
+
+
+def main():
+    state = os.environ.get("STATE_DIRECTORY") or os.environ.get(
+        "AGENT_BOX_SK_DIR") or os.path.join(
+            os.path.expanduser("~"), ".local", "state", "agent-box", "sk")
+    state = state.split(":")[0]
+    store = Store(os.path.join(state, "keys.json"))
+    broker = Broker()
+    allowed = allowed_uid_from_env()
+    agent = Agent([], broker.ask)
+    agent.keys = store.keys  # re-read per request: enrollment is live
+    socks = inherited_sockets()
+    agent_listener = socks.get("agent") or bind_unix(
+        os.path.join(state, "agent.sock"))
+    control_listener = socks.get("control") or bind_unix(
+        os.path.join(state, "control.sock"))
+
+    def accept_loop(listener, handler):
+        while True:
+            conn, _ = listener.accept()
+            threading.Thread(target=handler, args=(conn,),
+                             daemon=True).start()
+
+    threading.Thread(
+        target=accept_loop, daemon=True,
+        args=(control_listener, lambda c: control_connection(
+            broker, store, c, allowed))).start()
+    accept_loop(agent_listener, lambda c: agent_connection(agent, c, allowed))
+
+
+if __name__ == "__main__":
+    main()
+  '';
   # Root reboot helper (issue #1054): a reboot that needs nothing from the
   # disk when the settings page's normal `sudo systemctl reboot` cannot exec.
   rebootHelperBin = pkgs.writers.writePython3Bin "agent-box-reboot-helper" {
@@ -20842,6 +21540,7 @@ esac
     python3 = webhookPython;
     "agent-box-secret" = "${secretCli}/bin/agent-box-secret";
     "agent-box-secret-broker" = "${secretBrokerBin}/bin/agent-box-secret-broker";
+    "agent-box-sk-agent" = "${skAgentBin}/bin/agent-box-sk-agent";
     "agent-box-secret-worker" = "${secretWorkerBin}/bin/agent-box-secret-worker";
   };
   # Resolve one manifest entry to the value this backend binds it to. An
@@ -27669,7 +28368,6 @@ import shutil
 import signal
 import socket
 import stat
-import struct
 import subprocess
 import sys
 import tempfile
@@ -28509,105 +29207,15 @@ def receive_publish(partial, wanted, slot):
     raise OSError(errno.EEXIST, "an upload already owns that name")
 
 # Security keys for browser-signed SSH (issue #1117).
-# Security-key store and agent control client (issue #1117).
+# Client for the security-key agent's control socket (issue #1117).
 #
 # Included into settings-daemon.py. Keep every name sk_-prefixed: the daemon
-# is a large stdlib-only program. The key store is read by agent-box-sk-agent
-# (modules/src/sk-agent.py, load_keys), so keep the two formats in step.
+# is a large stdlib-only program. The agent (modules/src/sk-agent.py) runs as
+# its own unprivileged user and owns the key store; this process, which runs
+# as the box user, can only ask it to list, enroll or delete keys.
 
-SK_KEYS_PATH = os.environ.get("AGENT_BOX_SK_KEYS") or os.path.join(
-    HOME_DIR, ".config", "agent-box", "sk-keys.json")
-SK_CONTROL_SOCK = os.environ.get("AGENT_BOX_SK_CONTROL") or os.path.join(
-    HOME_DIR, ".local", "state", "agent-box", "sk", "control.sock")
-SK_TYPE = "sk-ecdsa-sha2-nistp256@openssh.com"
-SK_B64U_RE = re.compile(r"^[A-Za-z0-9_-]{1,2048}\Z")
-SK_RPID_RE = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?\Z")
-SK_LABEL_RE = re.compile(r"^[A-Za-z0-9 ._@-]{1,64}\Z")
-SK_MAX_KEYS = 16
-
-
-def sk_b64u_decode(text):
-    return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
-
-
-def sk_b64u_encode(raw):
-    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
-
-
-def sk_string(raw):
-    return struct.pack(">I", len(raw)) + raw
-
-
-def sk_authorized_line(entry):
-    """The authorized_keys line for one stored key."""
-    point = sk_b64u_decode(entry["point"])
-    blob = (sk_string(SK_TYPE.encode()) + sk_string(b"nistp256")
-            + sk_string(point) + sk_string(entry["rp_id"].encode()))
-    return "%s %s %s" % (SK_TYPE, base64.b64encode(blob).decode("ascii"),
-                         entry["label"])
-
-
-def sk_load():
-    try:
-        with open(SK_KEYS_PATH, "r", encoding="utf-8") as handle:
-            keys = json.load(handle).get("keys", [])
-    except (OSError, ValueError, AttributeError):
-        return []
-    return [k for k in keys if isinstance(k, dict)
-            and all(isinstance(k.get(f), str) for f in
-                    ("id", "point", "rp_id", "label"))]
-
-
-def sk_save(keys):
-    directory = os.path.dirname(SK_KEYS_PATH)
-    os.makedirs(directory, mode=0o700, exist_ok=True)
-    tmp = "%s.%d.tmp" % (SK_KEYS_PATH, os.getpid())
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as handle:
-        json.dump({"keys": keys}, handle)
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.replace(tmp, SK_KEYS_PATH)
-
-
-def sk_enroll(doc):
-    """Validate an enrollment body and store it. Returns (entry, error)."""
-    cred = doc.get("credential_id")
-    spki = doc.get("spki")
-    rp_id = doc.get("rp_id")
-    label = (doc.get("label") or "security key")
-    if not all(isinstance(v, str) for v in (cred, spki, rp_id, label)):
-        return None, "bad request"
-    if not (SK_B64U_RE.match(cred) and SK_B64U_RE.match(spki)
-            and SK_RPID_RE.match(rp_id) and SK_LABEL_RE.match(label)):
-        return None, "bad request"
-    try:
-        der = sk_b64u_decode(spki)
-    except ValueError:
-        return None, "bad request"
-    point = der[-65:]
-    # A P-256 SubjectPublicKeyInfo is 91 bytes and ends in the point.
-    if len(der) != 91 or point[0] != 4:
-        return None, "not a P-256 key"
-    keys = sk_load()
-    if any(k["id"] == cred for k in keys):
-        return None, "already enrolled"
-    if len(keys) >= SK_MAX_KEYS:
-        return None, "too many keys"
-    entry = {"id": cred, "point": sk_b64u_encode(point), "rp_id": rp_id,
-             "label": label}
-    keys.append(entry)
-    sk_save(keys)
-    return entry, ""
-
-
-def sk_delete(cred):
-    keys = sk_load()
-    rest = [k for k in keys if k["id"] != cred]
-    if len(rest) == len(keys):
-        return False
-    sk_save(rest)
-    return True
+SK_CONTROL_SOCK = os.environ.get("AGENT_BOX_SK_CONTROL") or (
+    "/run/agent-box-sk/%s/control.sock" % USER)
 
 
 def sk_control(message):
@@ -28623,9 +29231,20 @@ def sk_control(message):
                 if not chunk:
                     break
                 data += chunk
-        return json.loads(data.split(b"\n")[0])
+        reply = json.loads(data.split(b"\n")[0])
+        return reply if isinstance(reply, dict) else None
     except (OSError, ValueError):
         return None
+
+
+def sk_list():
+    """The enrolled keys, or None when the agent is not reachable."""
+    reply = sk_control({"op": "list"})
+    if not reply or not reply.get("ok"):
+        return None
+    return [k for k in reply.get("keys", []) if isinstance(k, dict)
+            and all(isinstance(k.get(f), str) for f in
+                    ("id", "label", "rp_id", "authorized_key"))]
 
 
 def session_url(name):
@@ -34125,8 +34744,13 @@ SK_SECTION_TPL = """<section id="sk-section" data-sk-base="{base}/sk">
 
 
 def render_sk_section():
+    keys = sk_list()
+    if keys is None:
+        # No agent behind the control socket: the feature is not set up on
+        # this box, so draw nothing (the same rule as the secrets half).
+        return ""
     rows = []
-    for key in sk_load():
+    for key in keys:
         rows.append(
             '<li><span class="dz"><strong>%s</strong>'
             '<span class="note">%s</span>'
@@ -34136,7 +34760,7 @@ def render_sk_section():
             'data-sk-delete="%s">Remove</button></li>' % (
                 html.escape(key["label"]), html.escape(key["rp_id"]),
                 html.escape(key["label"], quote=True),
-                html.escape(sk_authorized_line(key)),
+                html.escape(key["authorized_key"]),
                 html.escape(key["id"], quote=True)))
     if not rows:
         rows.append('<li><span class="note">No security keys yet.</span></li>')
@@ -41245,10 +41869,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         # operator's credentials attached. no-store comes from
         # _send_json, so it is never written to the browser's cache.
         if parsed.path.rstrip("/") == BASE + "/sk/keys":
-            self._send_json({"ok": True, "keys": [
-                dict(id=k["id"], label=k["label"], rp_id=k["rp_id"],
-                     authorized_key=sk_authorized_line(k))
-                for k in sk_load()]})
+            keys = sk_list()
+            self._send_json({"ok": keys is not None, "keys": keys or []})
             return
         if parsed.path.rstrip("/") == BASE + "/sk/pending":
             reply = sk_control({"op": "pending"})
@@ -41364,15 +41986,23 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._send_json({"ok": False, "reason": "bad request"}, status=400)
             return
         if path.endswith("/enroll"):
-            entry, error = sk_enroll(doc)
-            if entry is None:
-                self._send_json({"ok": False, "reason": error}, status=400)
-                return
-            self._send_json({"ok": True, "authorized_key":
-                             sk_authorized_line(entry)})
+            message = {"op": "enroll"}
+            for field in ("credential_id", "spki", "rp_id", "label"):
+                message[field] = doc.get(field)
+            reply = sk_control(message)
+            if reply is None:
+                self._send_json({"ok": False, "reason": "agent unavailable"},
+                                status=503)
+            elif not reply.get("ok"):
+                self._send_json({"ok": False, "reason": str(
+                    reply.get("reason") or "failed")}, status=400)
+            else:
+                self._send_json({"ok": True, "authorized_key": reply.get(
+                    "authorized_key", "")})
         elif path.endswith("/delete"):
-            ok = isinstance(doc.get("id"), str) and sk_delete(doc["id"])
-            self._send_json({"ok": bool(ok)}, status=200 if ok else 404)
+            reply = sk_control({"op": "delete", "id": doc.get("id")})
+            ok = bool(reply and reply.get("ok"))
+            self._send_json({"ok": ok}, status=200 if ok else 404)
         else:
             message = {"op": "answer", "id": doc.get("id")}
             if doc.get("deny"):

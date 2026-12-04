@@ -18,7 +18,9 @@ import pathlib
 import pwd
 import shutil
 import socket
+import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -163,6 +165,97 @@ class Core(unittest.TestCase):
         msg = bytes([sk.EXTENSION]) + sk.pack_string(b"other@x")
         self.assertEqual(self.agent.handle(msg, {}),
                          bytes([sk.AGENT_FAILURE]))
+
+
+class StoreAndMain(unittest.TestCase):
+    def setUp(self):
+        self.work = tempfile.mkdtemp(prefix="skm")
+        self.addCleanup(shutil.rmtree, self.work)
+        self.key = SoftKey(self.work)
+
+    def enroll_doc(self, **patch):
+        spki = subprocess.run(["openssl", "ec", "-in", self.key.pem,
+                               "-pubout", "-outform", "DER"], check=True,
+                              capture_output=True).stdout
+        doc = {"credential_id": sk.b64u_encode(self.key.cred),
+               "spki": sk.b64u_encode(spki), "rp_id": "box.example.test",
+               "label": "yk"}
+        doc.update(patch)
+        return doc
+
+    def test_store_validates_and_persists(self):
+        store = sk.Store(os.path.join(self.work, "s", "keys.json"))
+        entry, error = store.enroll(self.enroll_doc())
+        self.assertEqual(error, "")
+        self.assertEqual(store.keys()[0]["point"], self.key.point)
+        self.assertEqual(oct(os.stat(store.path).st_mode & 0o777), "0o600")
+        self.assertEqual(store.enroll(self.enroll_doc())[1],
+                         "already enrolled")
+        for patch in ({"spki": sk.b64u_encode(b"x" * 91)},
+                      {"rp_id": "bad host"}, {"label": "a\"b"},
+                      {"credential_id": 7}):
+            doc = self.enroll_doc(credential_id=sk.b64u_encode(b"other"))
+            doc.update(patch)
+            self.assertIsNone(store.enroll(doc)[0])
+        self.assertTrue(store.delete(entry["id"]))
+        self.assertFalse(store.delete(entry["id"]))
+
+    def test_store_limit(self):
+        store = sk.Store(os.path.join(self.work, "keys.json"))
+        for index in range(sk.MAX_KEYS):
+            doc = self.enroll_doc(credential_id=sk.b64u_encode(
+                b"c%d" % index))
+            self.assertIsNotNone(store.enroll(doc)[0])
+        self.assertEqual(store.enroll(self.enroll_doc(
+            credential_id=sk.b64u_encode(b"more")))[1], "too many keys")
+
+    def test_main_process_enroll_then_identities(self):
+        state = os.path.join(self.work, "st")
+        env = dict(os.environ, AGENT_BOX_SK_DIR=state,
+                   AGENT_BOX_SK_USER=pwd.getpwuid(os.getuid()).pw_name)
+        proc = subprocess.Popen(
+            [sys.executable, str(REPO / "modules" / "src" / "sk-agent.py")],
+            env=env)
+        self.addCleanup(proc.wait)
+        self.addCleanup(proc.terminate)
+        control = os.path.join(state, "control.sock")
+        agent_sock = os.path.join(state, "agent.sock")
+        for _ in range(100):
+            if os.path.exists(control) and os.path.exists(agent_sock):
+                break
+            time.sleep(0.05)
+
+        def ask(path, payload, raw=False):
+            with socket.socket(socket.AF_UNIX) as conn:
+                conn.connect(path)
+                conn.sendall(payload)
+                data = b""
+                while True:
+                    chunk = conn.recv(65536)
+                    if not chunk or (not raw and data.endswith(b"\n")):
+                        break
+                    data += chunk
+                    if raw and len(data) >= 4 and len(data) >= 4 + \
+                            struct.unpack(">I", data[:4])[0]:
+                        break
+                return data
+        reply = json.loads(ask(control, json.dumps(
+            dict(self.enroll_doc(), op="enroll")).encode() + b"\n"))
+        self.assertTrue(reply["ok"], reply)
+        data = ask(agent_sock, sk.pack_string(
+            bytes([sk.REQUEST_IDENTITIES])), raw=True)
+        body = sk.Reader(data[4:])
+        self.assertEqual(body.byte(), sk.IDENTITIES_ANSWER)
+        self.assertEqual(body.u32(), 1)
+        self.assertEqual(oct(os.stat(agent_sock).st_mode & 0o777), "0o600")
+
+    def test_peer_check(self):
+        a, b = socket.socketpair(socket.AF_UNIX)
+        self.addCleanup(a.close)
+        self.addCleanup(b.close)
+        self.assertTrue(sk.peer_allowed(a, os.getuid()))
+        self.assertFalse(sk.peer_allowed(a, os.getuid() + 1))
+        self.assertTrue(sk.peer_allowed(a, None))
 
 
 # sshd refuses a user whose shell does not exist, as in the Nix build sandbox.

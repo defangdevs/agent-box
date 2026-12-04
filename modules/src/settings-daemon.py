@@ -110,7 +110,6 @@ import shutil
 import signal
 import socket
 import stat
-import struct
 import subprocess
 import sys
 import tempfile
@@ -5337,8 +5336,13 @@ SK_SECTION_TPL = """<section id="sk-section" data-sk-base="{base}/sk">
 
 
 def render_sk_section():
+    keys = sk_list()
+    if keys is None:
+        # No agent behind the control socket: the feature is not set up on
+        # this box, so draw nothing (the same rule as the secrets half).
+        return ""
     rows = []
-    for key in sk_load():
+    for key in keys:
         rows.append(
             '<li><span class="dz"><strong>%s</strong>'
             '<span class="note">%s</span>'
@@ -5348,7 +5352,7 @@ def render_sk_section():
             'data-sk-delete="%s">Remove</button></li>' % (
                 html.escape(key["label"]), html.escape(key["rp_id"]),
                 html.escape(key["label"], quote=True),
-                html.escape(sk_authorized_line(key)),
+                html.escape(key["authorized_key"]),
                 html.escape(key["id"], quote=True)))
     if not rows:
         rows.append('<li><span class="note">No security keys yet.</span></li>')
@@ -10483,10 +10487,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         # operator's credentials attached. no-store comes from
         # _send_json, so it is never written to the browser's cache.
         if parsed.path.rstrip("/") == BASE + "/sk/keys":
-            self._send_json({"ok": True, "keys": [
-                dict(id=k["id"], label=k["label"], rp_id=k["rp_id"],
-                     authorized_key=sk_authorized_line(k))
-                for k in sk_load()]})
+            keys = sk_list()
+            self._send_json({"ok": keys is not None, "keys": keys or []})
             return
         if parsed.path.rstrip("/") == BASE + "/sk/pending":
             reply = sk_control({"op": "pending"})
@@ -10602,15 +10604,23 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._send_json({"ok": False, "reason": "bad request"}, status=400)
             return
         if path.endswith("/enroll"):
-            entry, error = sk_enroll(doc)
-            if entry is None:
-                self._send_json({"ok": False, "reason": error}, status=400)
-                return
-            self._send_json({"ok": True, "authorized_key":
-                             sk_authorized_line(entry)})
+            message = {"op": "enroll"}
+            for field in ("credential_id", "spki", "rp_id", "label"):
+                message[field] = doc.get(field)
+            reply = sk_control(message)
+            if reply is None:
+                self._send_json({"ok": False, "reason": "agent unavailable"},
+                                status=503)
+            elif not reply.get("ok"):
+                self._send_json({"ok": False, "reason": str(
+                    reply.get("reason") or "failed")}, status=400)
+            else:
+                self._send_json({"ok": True, "authorized_key": reply.get(
+                    "authorized_key", "")})
         elif path.endswith("/delete"):
-            ok = isinstance(doc.get("id"), str) and sk_delete(doc["id"])
-            self._send_json({"ok": bool(ok)}, status=200 if ok else 404)
+            reply = sk_control({"op": "delete", "id": doc.get("id")})
+            ok = bool(reply and reply.get("ok"))
+            self._send_json({"ok": ok}, status=200 if ok else 404)
         else:
             message = {"op": "answer", "id": doc.get("id")}
             if doc.get("deny"):

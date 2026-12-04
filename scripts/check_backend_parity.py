@@ -324,6 +324,14 @@ UNITS_BY_DESIGN = {
         "with tests/native/expected holding the bytes. Give the manifest a "
         "way to read systemd.packages and this entry goes away - along with "
         "the same blind spot over the other four templates"),
+    "agent-box-sk-agent@.service": (
+        "native",
+        "native only IN THE FIXTURES, and the same bytes on both boxes "
+        "(issue #1117): a shared template with no per-instance module "
+        "drop-in, so it is the same blind spot as agent-box-docker@.service "
+        "above. The text is locked by the assembler (the module embeds the "
+        "one source file) and by tests/native/expected. No instance of it "
+        "starts on either backend yet"),
 }
 UNITS_KNOWN_GAPS = {
     "agent-box-defang-cli.service": (

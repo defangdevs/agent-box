@@ -17,6 +17,8 @@ import base64
 import hashlib
 import json
 import os
+import pwd
+import re
 import socket
 import struct
 import sys
@@ -217,15 +219,19 @@ class Agent:
         self.keys = keys
         self.asker = asker
 
+    def current_keys(self):
+        return self.keys() if callable(self.keys) else self.keys
+
     def identities(self):
-        out = bytes([IDENTITIES_ANSWER]) + struct.pack(">I", len(self.keys))
-        for key in self.keys:
+        keys = self.current_keys()
+        out = bytes([IDENTITIES_ANSWER]) + struct.pack(">I", len(keys))
+        for key in keys:
             out += pack_string(public_blob(key["point"], key["application"]))
             out += pack_string(key["label"].encode())
         return out
 
     def find(self, blob):
-        for key in self.keys:
+        for key in self.current_keys():
             if public_blob(key["point"], key["application"]) == blob:
                 return key
         return None
@@ -310,22 +316,112 @@ def b64u_decode(text):
     return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
 
 
-def load_keys(path):
-    """Enrolled keys from the 0600 JSON store the settings daemon writes."""
-    try:
-        with open(path, "r", encoding="utf-8") as handle:
-            doc = json.load(handle)
+def b64u_encode(raw):
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+
+B64U_RE = re.compile(r"^[A-Za-z0-9_-]{1,2048}\Z")
+RPID_RE = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?\Z")
+LABEL_RE = re.compile(r"^[A-Za-z0-9 ._@-]{1,64}\Z")
+MAX_KEYS = 16
+
+
+class Store:
+    """The enrolled keys, owned by this process's (unprivileged) user.
+
+    Only public data lives here, but its integrity decides which identities
+    are offered, so the user's sessions cannot write the file: they go
+    through the control socket, which validates every field.
+    """
+
+    def __init__(self, path):
+        self.path = path
+        self.lock = threading.Lock()
+
+    def raw(self):
+        try:
+            with open(self.path, "r", encoding="utf-8") as handle:
+                items = json.load(handle).get("keys", [])
+        except (OSError, ValueError, AttributeError):
+            return []
+        return [i for i in items if isinstance(i, dict)
+                and all(isinstance(i.get(f), str)
+                        for f in ("id", "point", "rp_id", "label"))]
+
+    def keys(self):
         out = []
-        for item in doc.get("keys", []):
+        for item in self.raw():
+            try:
+                out.append({
+                    "point": b64u_decode(item["point"]),
+                    "application": item["rp_id"].encode(),
+                    "label": item["label"] or "key",
+                    "credential_id": b64u_decode(item["id"]),
+                })
+            except ValueError:
+                continue
+        return out
+
+    def listing(self):
+        out = []
+        for item in self.raw():
             out.append({
-                "point": b64u_decode(item["point"]),
-                "application": item["rp_id"].encode(),
-                "label": item.get("label", "") or "key",
-                "credential_id": b64u_decode(item["id"]),
+                "id": item["id"], "label": item["label"],
+                "rp_id": item["rp_id"],
+                "authorized_key": authorized_keys_line(
+                    b64u_decode(item["point"]), item["rp_id"].encode(),
+                    item["label"]),
             })
         return out
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        return []
+
+    def save(self, items):
+        os.makedirs(os.path.dirname(self.path), mode=0o700, exist_ok=True)
+        tmp = "%s.%d.tmp" % (self.path, os.getpid())
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump({"keys": items}, handle)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, self.path)
+
+    def enroll(self, doc):
+        """Validate and store one key. Returns (entry, error)."""
+        cred = doc.get("credential_id")
+        spki = doc.get("spki")
+        rp_id = doc.get("rp_id")
+        label = doc.get("label") or "security key"
+        if not all(isinstance(v, str) for v in (cred, spki, rp_id, label)):
+            return None, "bad request"
+        if not (B64U_RE.match(cred) and B64U_RE.match(spki)
+                and RPID_RE.match(rp_id) and LABEL_RE.match(label)):
+            return None, "bad request"
+        try:
+            der = b64u_decode(spki)
+        except ValueError:
+            return None, "bad request"
+        # A P-256 SubjectPublicKeyInfo is 91 bytes and ends in the point.
+        if len(der) != 91 or der[-65] != 4:
+            return None, "not a P-256 key"
+        with self.lock:
+            items = self.raw()
+            if any(i["id"] == cred for i in items):
+                return None, "already enrolled"
+            if len(items) >= MAX_KEYS:
+                return None, "too many keys"
+            entry = {"id": cred, "point": b64u_encode(der[-65:]),
+                     "rp_id": rp_id, "label": label}
+            items.append(entry)
+            self.save(items)
+        return entry, ""
+
+    def delete(self, cred):
+        with self.lock:
+            items = self.raw()
+            rest = [i for i in items if i["id"] != cred]
+            if len(rest) == len(items):
+                return False
+            self.save(rest)
+        return True
 
 
 class Broker:
@@ -370,10 +466,22 @@ class Broker:
             return True
 
 
-def control_request(broker, message):
+def control_request(broker, store, message):
     op = message.get("op")
     if op == "pending":
         return {"ok": True, "pending": broker.list()}
+    if op == "list":
+        return {"ok": True, "keys": store.listing()}
+    if op == "enroll":
+        entry, error = store.enroll(message)
+        if entry is None:
+            return {"ok": False, "reason": error}
+        return {"ok": True, "authorized_key": authorized_keys_line(
+            b64u_decode(entry["point"]), entry["rp_id"].encode(),
+            entry["label"])}
+    if op == "delete":
+        cred = message.get("id")
+        return {"ok": isinstance(cred, str) and store.delete(cred)}
     if op == "answer":
         rid = message.get("id")
         if message.get("deny"):
@@ -391,17 +499,23 @@ def control_request(broker, message):
     return {"ok": False}
 
 
-def serve_control(path, broker):
-    """One JSON object per line in, one per line out."""
-    listener = bind_unix(path)
-    while True:
-        conn, _ = listener.accept()
-        threading.Thread(target=control_connection, args=(broker, conn),
-                         daemon=True).start()
-
-
-def control_connection(broker, conn):
+def peer_allowed(conn, allowed_uid):
+    """Defense in depth behind the socket's own 0600 mode."""
+    if allowed_uid is None:
+        return True
     try:
+        creds = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED,
+                                struct.calcsize("3i"))
+        _pid, uid, _gid = struct.unpack("3i", creds)
+    except OSError:
+        return False
+    return uid == allowed_uid
+
+
+def control_connection(broker, store, conn, allowed_uid):
+    try:
+        if not peer_allowed(conn, allowed_uid):
+            return
         data = b""
         while b"\n" not in data and len(data) < MAX_MESSAGE:
             chunk = conn.recv(65536)
@@ -409,12 +523,20 @@ def control_connection(broker, conn):
                 break
             data += chunk
         try:
-            reply = control_request(broker, json.loads(data.split(b"\n")[0]))
+            message = json.loads(data.split(b"\n")[0])
+            reply = control_request(broker, store, message)
         except (ValueError, AttributeError):
             reply = {"ok": False}
         conn.sendall(json.dumps(reply).encode() + b"\n")
     finally:
         conn.close()
+
+
+def agent_connection(agent, conn, allowed_uid):
+    if not peer_allowed(conn, allowed_uid):
+        conn.close()
+        return
+    serve_connection(agent, conn)
 
 
 def bind_unix(path):
@@ -431,32 +553,56 @@ def bind_unix(path):
     return listener
 
 
+def inherited_sockets():
+    """Sockets passed by systemd socket activation, by name."""
+    try:
+        if int(os.environ.get("LISTEN_PID", "0")) != os.getpid():
+            return {}
+        count = int(os.environ.get("LISTEN_FDS", "0"))
+    except ValueError:
+        return {}
+    names = os.environ.get("LISTEN_FDNAMES", "").split(":")
+    out = {}
+    for index in range(count):
+        name = names[index] if index < len(names) else str(index)
+        out[name] = socket.socket(fileno=3 + index)
+    return out
+
+
+def allowed_uid_from_env():
+    user = os.environ.get("AGENT_BOX_SK_USER")
+    if not user:
+        return None
+    return pwd.getpwnam(user).pw_uid
+
+
 def main():
-    state = os.environ.get("AGENT_BOX_SK_DIR") or os.path.join(
-        os.path.expanduser("~"), ".local", "state", "agent-box", "sk")
-    keys_path = os.environ.get("AGENT_BOX_SK_KEYS") or os.path.join(
-        os.path.expanduser("~"), ".config", "agent-box", "sk-keys.json")
+    state = os.environ.get("STATE_DIRECTORY") or os.environ.get(
+        "AGENT_BOX_SK_DIR") or os.path.join(
+            os.path.expanduser("~"), ".local", "state", "agent-box", "sk")
+    state = state.split(":")[0]
+    store = Store(os.path.join(state, "keys.json"))
     broker = Broker()
+    allowed = allowed_uid_from_env()
+    agent = Agent([], broker.ask)
+    agent.keys = store.keys  # re-read per request: enrollment is live
+    socks = inherited_sockets()
+    agent_listener = socks.get("agent") or bind_unix(
+        os.path.join(state, "agent.sock"))
+    control_listener = socks.get("control") or bind_unix(
+        os.path.join(state, "control.sock"))
 
-    class Live(Agent):
-        # Enrollment changes the store while the agent runs.
-        @property
-        def keys(self):
-            return load_keys(keys_path)
+    def accept_loop(listener, handler):
+        while True:
+            conn, _ = listener.accept()
+            threading.Thread(target=handler, args=(conn,),
+                             daemon=True).start()
 
-        @keys.setter
-        def keys(self, value):
-            pass
-
-    agent = Live([], broker.ask)
-    threading.Thread(target=serve_control,
-                     args=(os.path.join(state, "control.sock"), broker),
-                     daemon=True).start()
-    listener = bind_unix(os.path.join(state, "agent.sock"))
-    while True:
-        conn, _ = listener.accept()
-        threading.Thread(target=serve_connection, args=(agent, conn),
-                         daemon=True).start()
+    threading.Thread(
+        target=accept_loop, daemon=True,
+        args=(control_listener, lambda c: control_connection(
+            broker, store, c, allowed))).start()
+    accept_loop(agent_listener, lambda c: agent_connection(agent, c, allowed))
 
 
 if __name__ == "__main__":

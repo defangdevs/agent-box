@@ -55,7 +55,6 @@ def setUpModule():
         "AGENT_BOX_SETTINGS_ENV_FILE": os.path.join(WORK, "env"),
         "AGENT_BOX_SESSIONS_FILE": os.path.join(WORK, "sessions.json"),
         "AGENT_BOX_SETTINGS_BASE": "/alice/settings",
-        "AGENT_BOX_SK_KEYS": os.path.join(WORK, "sk-keys.json"),
         "AGENT_BOX_SK_CONTROL": os.path.join(WORK, "sk", "control.sock"),
     })
     try:
@@ -83,6 +82,21 @@ class SkDaemonTest(unittest.TestCase):
         subprocess.run(["openssl", "ecparam", "-name", "prime256v1",
                         "-genkey", "-noout", "-out", pem], check=True,
                        capture_output=True)
+        cls.store = sk.Store(os.path.join(WORK, "agent-state", "keys.json"))
+        cls.broker = sk.Broker(timeout=20)
+        cls.listener = sk.bind_unix(daemon.SK_CONTROL_SOCK)
+        cls.control_up = True
+
+        def accept():
+            while True:
+                try:
+                    conn, _ = cls.listener.accept()
+                except OSError:
+                    return
+                threading.Thread(target=sk.control_connection, args=(
+                    cls.broker, cls.store, conn, os.getuid()),
+                    daemon=True).start()
+        threading.Thread(target=accept, daemon=True).start()
         cls.pem = pem
         cls.spki = subprocess.run(
             ["openssl", "ec", "-in", pem, "-pubout", "-outform", "DER"],
@@ -92,13 +106,10 @@ class SkDaemonTest(unittest.TestCase):
     def tearDownClass(cls):
         cls.server.shutdown()
         cls.server.server_close()
+        cls.listener.close()
 
     def setUp(self):
-        for name in ("sk-keys.json",):
-            try:
-                os.unlink(os.path.join(WORK, name))
-            except OSError:
-                pass
+        self.store.save([])
 
     def call(self, method, path, body=None, site="same-origin"):
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
@@ -129,11 +140,12 @@ class SkDaemonTest(unittest.TestCase):
         point = self.spki[-65:]
         self.assertEqual(line, sk.authorized_keys_line(
             point, b"box.example.test", "yubikey"))
-        self.assertEqual(oct(os.stat(daemon.SK_KEYS_PATH).st_mode & 0o777),
+        self.assertEqual(oct(os.stat(self.store.path).st_mode & 0o777),
                          "0o600")
         self.assertEqual(self.enroll()[0], 400)  # duplicate
         status, raw = self.call("GET", "/sk/keys")
         self.assertEqual(len(json.loads(raw)["keys"]), 1)
+        self.assertEqual(json.loads(raw)["keys"][0]["authorized_key"], line)
         status, page = self.call("GET", "")
         self.assertIn(b'id="sk-section"', page)
         self.assertIn(b"yubikey", page)
@@ -152,7 +164,7 @@ class SkDaemonTest(unittest.TestCase):
                       {"label": 5}):
             self.assertEqual(
                 self.call("POST", "/sk/enroll", dict(base, **patch))[0], 400)
-        self.assertEqual(daemon.sk_load(), [])
+        self.assertEqual(self.store.raw(), [])
 
     def test_bad_content_length_refused(self):
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
@@ -175,33 +187,49 @@ class SkDaemonTest(unittest.TestCase):
     def test_cross_site_post_refused(self):
         status, _ = self.call("POST", "/sk/enroll", {}, site="cross-site")
         self.assertEqual(status, 403)
-        self.assertEqual(daemon.sk_load(), [])
+        self.assertEqual(self.store.raw(), [])
 
-    def test_pending_without_agent(self):
+    def test_without_agent(self):
+        probe = socket_path = daemon.SK_CONTROL_SOCK
+        moved = probe + ".away"
+        os.rename(socket_path, moved)
         try:
-            os.unlink(daemon.SK_CONTROL_SOCK)  # a test above may have bound it
-        except OSError:
-            pass
-        status, raw = self.call("GET", "/sk/pending")
-        self.assertEqual(status, 200)
-        reply = json.loads(raw)
-        # An answer that cannot reach the agent is not a refusal.
-        status, raw = self.call("POST", "/sk/answer", {"id": "r1", "deny": True})
-        self.assertEqual(status, 503)
-        self.assertEqual(json.loads(raw)["reason"], "agent unavailable")
-        self.assertEqual(reply["pending"], [])
-        self.assertFalse(reply["agent"])
+            status, raw = self.call("GET", "/sk/pending")
+            self.assertEqual(status, 200)
+            self.assertFalse(json.loads(raw)["agent"])
+            # An answer that cannot reach the agent is not a refusal.
+            status, raw = self.call("POST", "/sk/answer",
+                                    {"id": "r1", "deny": True})
+            self.assertEqual(status, 503)
+            self.assertEqual(json.loads(raw)["reason"], "agent unavailable")
+            self.assertEqual(self.enroll()[0], 503)
+            status, page = self.call("GET", "")
+            self.assertNotIn(b'id="sk-section"', page)
+        finally:
+            os.rename(moved, socket_path)
+
+    def test_peer_uid_refused(self):
+        # An agent configured for another uid answers nothing.
+        other = os.path.join(WORK, "other.sock")
+        listener = sk.bind_unix(other)
+
+        def accept():
+            conn, _ = listener.accept()
+            sk.control_connection(self.broker, self.store, conn,
+                                  os.getuid() + 1)
+        threading.Thread(target=accept, daemon=True).start()
+        saved = daemon.SK_CONTROL_SOCK
+        daemon.SK_CONTROL_SOCK = other
+        try:
+            self.assertIsNone(daemon.sk_control({"op": "list"}))
+        finally:
+            daemon.SK_CONTROL_SOCK = saved
+            listener.close()
 
     def test_answer_flow_through_agent_control_socket(self):
         self.assertEqual(self.enroll()[0], 200)
-        broker = sk.Broker(timeout=20)
-        threading.Thread(target=sk.serve_control, args=(
-            daemon.SK_CONTROL_SOCK, broker), daemon=True).start()
-        for _ in range(100):
-            if os.path.exists(daemon.SK_CONTROL_SOCK):
-                break
-            threading.Event().wait(0.05)
-        keys = sk.load_keys(daemon.SK_KEYS_PATH)
+        broker = self.broker
+        keys = self.store.keys()
         self.assertEqual(len(keys), 1)
         agent = sk.Agent(keys, broker.ask)
         blob = sk.public_blob(keys[0]["point"], keys[0]["application"])
@@ -263,7 +291,7 @@ class SkDaemonTest(unittest.TestCase):
 
     def test_deny(self):
         self.assertEqual(self.enroll()[0], 200)
-        broker = sk.Broker(timeout=20)
+        broker = self.broker
         outcome = []
         threading.Thread(target=lambda: outcome.append(
             broker.ask({"user": "u"}))).start()
@@ -272,7 +300,7 @@ class SkDaemonTest(unittest.TestCase):
                 break
             threading.Event().wait(0.05)
         rid = broker.list()[0]["id"]
-        self.assertTrue(sk.control_request(broker, {
+        self.assertTrue(sk.control_request(broker, self.store, {
             "op": "answer", "id": rid, "deny": True})["ok"])
         for _ in range(100):
             if outcome:

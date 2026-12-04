@@ -242,6 +242,16 @@ let
     install -m444 ${pkgs.writeText "agent-box-secret-broker@.socket" ''
       @@include:src/units/agent-box-secret-broker@.socket@@
     ''} $out/etc/systemd/system/agent-box-secret-broker@.socket
+  '' + ''
+    install -m444 ${pkgs.writeText "agent-box-sk-agent@.service" ''
+      @@include:src/units/agent-box-sk-agent@.service@@
+    ''} $out/etc/systemd/system/agent-box-sk-agent@.service
+    install -m444 ${pkgs.writeText "agent-box-sk-agent@.socket" ''
+      @@include:src/units/agent-box-sk-agent@.socket@@
+    ''} $out/etc/systemd/system/agent-box-sk-agent@.socket
+    install -m444 ${pkgs.writeText "agent-box-sk-control@.socket" ''
+      @@include:src/units/agent-box-sk-control@.socket@@
+    ''} $out/etc/systemd/system/agent-box-sk-control@.socket
   '');
   # Shared by the "agent-box@" host-level ExecSearchPath (below) and the
   # per-user "agent-box@<name>" instance drop-in's environment.PATH — they
@@ -527,6 +537,13 @@ let
 
 @@include:src/secret-broker.py@@
   '');
+  # Browser-signed SSH agent (issue #1117): runs as a dynamic user behind
+  # agent-box-sk-agent@.socket; no unit instance starts it yet.
+  skAgentBin = pkgs.writers.writePython3Bin "agent-box-sk-agent" {
+    flakeIgnore = [ "E501" "E302" "E305" ];
+  } ''
+@@include:src/sk-agent.py@@
+  '';
   # Root reboot helper (issue #1054): a reboot that needs nothing from the
   # disk when the settings page's normal `sudo systemctl reboot` cannot exec.
   rebootHelperBin = pkgs.writers.writePython3Bin "agent-box-reboot-helper" {
@@ -1371,6 +1388,7 @@ GH_BIN = "${pkgs.gh}/bin/gh"
     python3 = webhookPython;
     "agent-box-secret" = "${secretCli}/bin/agent-box-secret";
     "agent-box-secret-broker" = "${secretBrokerBin}/bin/agent-box-secret-broker";
+    "agent-box-sk-agent" = "${skAgentBin}/bin/agent-box-sk-agent";
     "agent-box-secret-worker" = "${secretWorkerBin}/bin/agent-box-secret-worker";
   };
   # Resolve one manifest entry to the value this backend binds it to. An
