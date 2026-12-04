@@ -1854,6 +1854,21 @@ let
     box and are cleaned up with their retained messages. The bridge has no shell
     command target.
 
+    ## SSH with a hardware key
+
+    `SSH_AUTH_SOCK` already points at a per-user agent that signs outbound SSH
+    with the operator's security key, touched in the browser. The agent holds no
+    private key and signs only SSH logins. A user with no key enrolled runs no
+    extra process: the agent starts on the first `ssh` and exits at once.
+
+    The operator adds a key in the settings page, under Security keys, from a
+    browser opened by a DNS name (an IP address cannot be a WebAuthn relying
+    party). The card then shows an `authorized_keys` line to install on the
+    server. When `ssh` needs a signature, the touch prompt appears in the open
+    workspace or settings tab; if no tab is open the request waits about a minute
+    and then fails. You cannot press the key yourself, so ask the operator to
+    keep a tab open before you start a long `ssh` or `git push` over SSH.
+
     ## Slash commands: type them into your own pane
 
     Slash commands are client-side: they never reach you as a tool call, so you
@@ -5335,7 +5350,7 @@ if __name__ == "__main__":
     main()
   '');
   # Browser-signed SSH agent (issue #1117): runs as a dynamic user behind
-  # agent-box-sk-agent@.socket; no unit instance starts it yet.
+  # agent-box-sk-agent@.socket, instantiated per configured user.
   skAgentBin = pkgs.writers.writePython3Bin "agent-box-sk-agent" {
     flakeIgnore = [ "E501" "E302" "E305" "W503" "W504" ];
   } ''
@@ -21310,6 +21325,18 @@ esac
   ]
 }
   '';
+  # modules/src/contract/agent-box-sk-agent.json (issue #1117): the
+  # browser-signed SSH agent's unit, resolved the same way.
+  skAgentContract = builtins.fromJSON ''
+{
+  "unit": "agent-box-sk-agent@",
+  "condition": "always",
+  "env": [],
+  "execStart": [
+    { "kind": "bin", "program": "agent-box-sk-agent" }
+  ]
+}
+  '';
   # modules/src/contract/agent-box.json — the same treatment for the
   # per-session agent-box@ unit's fixed-program bindings (issue #451, PR 2's
   # second unit family). The per-instance URL/path/username values on this
@@ -27418,7 +27445,14 @@ in
         # broker at all) - absent entirely when secrets.enable is false, so
         # both already-no-op by construction.
         + lib.optionalString secretsEnabled
-            "AGENT_BOX_SECRET_SOCKET=/run/agent-box-secrets/${name}.sock\n";
+            "AGENT_BOX_SECRET_SOCKET=/run/agent-box-secrets/${name}.sock\n"
+        # Browser-signed SSH (issue #1117). The socket is always listening
+        # and the agent behind it starts on the first connection, so ssh in
+        # any session finds it with no setup; with no key enrolled it
+        # answers an empty list and exits. An operator's own SSH_AUTH_SOCK
+        # (the module's `environment`) is left alone.
+        + lib.optionalString (!(u.environment ? SSH_AUTH_SOCK))
+            "SSH_AUTH_SOCK=/run/agent-box-sk/${name}/agent.sock\n";
     }) cfg.users
     # Codex autonomy for the WHOLE box (issue 234, see codexFullAccess).
     # codex reads /etc/codex/config.toml as its system layer, below the
@@ -27867,16 +27901,23 @@ in
     # Browser-signed SSH agent (issue #1117): bind each user's instance of
     # the packaged unit to the packaged binary. A per-INSTANCE drop-in,
     # because a drop-in on the bare template does not reach an instance.
-    # Nothing starts these instances yet; this only makes an explicit start
-    # find the executable instead of a bare name nothing puts on a path.
+    # It points the unit's bare executable name at the packaged binary.
     systemd.services = lib.listToAttrs (map (name:
       lib.nameValuePair "agent-box-sk-agent@${name}" {
         overrideStrategy = "asDropin";
         # Socket-activated, like the secret broker: the two-step restart
         # would let the socket re-activate a stale survivor.
         stopIfChanged = false;
-        serviceConfig.ExecStart = [ "" "${skAgentBin}/bin/agent-box-sk-agent" ];
+        serviceConfig.ExecStart = [ "" (contractBin (lib.elemAt skAgentContract.execStart 0)) ];
       }) (lib.attrNames cfg.users));
+    # Instantiated for every configured user, sockets only: the service is
+    # socket-activated and exits when idle, so a user with no enrolled key
+    # holds no process. A template's own wantedBy instantiates nothing, so
+    # the target names each instance, as for the secret broker above.
+    systemd.targets.sockets.wants = lib.concatMap (name: [
+      "agent-box-sk-agent@${name}.socket"
+      "agent-box-sk-control@${name}.socket"
+    ]) (lib.attrNames cfg.users);
     # Advisory-only, deliberately NOT an mkIf on secretsEnabled (issue
     # #922): the hint is most useful BEFORE a box owner has even turned
     # secrets.enable on, so they can see what they would be moving over.
@@ -33983,6 +34024,7 @@ HEAD_TPL = """<!doctype html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex">
 <meta name="agent-box-events" content="{events}" data-fp="{fp}">
+<meta name="agent-box-sk" content="{sk}">
 <link rel="icon" href="{favicon}">
 <title>{title}</title>
 """
@@ -34900,7 +34942,11 @@ BODY = """<main>
 </html>
 """
 
-SK_SECTION_TPL = """<section id="sk-section" data-sk-base="{base}/sk">
+# Drawn hidden for every user and filled in by the browser (settings.js
+# refresh()), so rendering the page never reaches the agent: the first
+# connection to its socket is what starts it, and a person with no keys
+# should not start one by opening Settings.
+SK_SECTION = """<section id="sk-section" data-sk-base="{base}/sk" hidden>
     <div class="sec-head">
       <h2 id="security-keys">Security keys</h2>
       <button type="button" class="btn" data-sk-enroll hidden>Add security key</button>
@@ -34908,34 +34954,14 @@ SK_SECTION_TPL = """<section id="sk-section" data-sk-base="{base}/sk">
     <p class="note">Sign in over SSH from this box with a hardware key,
     touched in this browser tab. No private key is stored here. Add each
     key's line below to the server's <code>authorized_keys</code>.</p>
-    <ul class="tbl">{rows}</ul>
+    <ul class="tbl" id="sk-rows"></ul>
     <span class="note" id="sk-status" role="status" aria-live="polite"></span>
   </section>
 """
 
 
 def render_sk_section():
-    keys = sk_list()
-    if keys is None:
-        # No agent behind the control socket: the feature is not set up on
-        # this box, so draw nothing (the same rule as the secrets half).
-        return ""
-    rows = []
-    for key in keys:
-        rows.append(
-            '<li><span class="dz"><strong>%s</strong>'
-            '<span class="note">%s</span>'
-            '<textarea readonly rows="2" class="sk-line" '
-            'aria-label="authorized_keys line for %s">%s</textarea></span>'
-            '<button type="button" class="btn danger-btn" '
-            'data-sk-delete="%s">Remove</button></li>' % (
-                html.escape(key["label"]), html.escape(key["rp_id"]),
-                html.escape(key["label"], quote=True),
-                html.escape(key["authorized_key"]),
-                html.escape(key["id"], quote=True)))
-    if not rows:
-        rows.append('<li><span class="note">No security keys yet.</span></li>')
-    return SK_SECTION_TPL.format(base=html.escape(BASE), rows="".join(rows))
+    return SK_SECTION.replace("{base}", html.escape(BASE))
 
 
 PASSWORD_SECTION = """<section>
@@ -36982,8 +37008,16 @@ var Idiomorph=function(){"use strict";const e=()=>{};const n={morphStyle:"outerH
       for (var i = 0; i < raw.length; i++) { out[i] = raw.charCodeAt(i); }
       return out;
     }
+    // The agent's address comes from the page head, not from the settings
+    // card, so the touch prompt also works on the workspace page, where the
+    // person is when an SSH session asks for it.
+    function base() {
+      var meta = document.querySelector('meta[name="agent-box-sk"]');
+      return meta ? meta.getAttribute("content") : "";
+    }
+    var hasKeys = false;
     function post(path, body) {
-      return fetch(section().getAttribute("data-sk-base") + path, {
+      return fetch(base() + path, {
         method: "POST", credentials: "same-origin",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body)
@@ -37016,7 +37050,7 @@ var Idiomorph=function(){"use strict";const e=()=>{};const n={morphStyle:"outerH
           rp_id: location.hostname, label: label
         });
       }).then(function (reply) {
-        if (reply.ok) { location.reload(); } else { say("Could not add the key: " + (reply.reason || "failed")); }
+        if (reply.ok) { refresh(); say("Security key added."); } else { say("Could not add the key: " + (reply.reason || "failed")); }
       }, function () { say("The key was not added."); });
     }
     document.addEventListener("click", function (event) {
@@ -37025,7 +37059,7 @@ var Idiomorph=function(){"use strict";const e=()=>{};const n={morphStyle:"outerH
       if (target.hasAttribute("data-sk-enroll")) { enroll(); return; }
       if (window.confirm("Remove this security key?")) {
         post("/delete", { id: target.getAttribute("data-sk-delete") }).then(function (reply) {
-          if (reply.ok) { location.reload(); } else { say("Could not remove the key."); }
+          if (reply.ok) { refresh(); } else { say("Could not remove the key."); }
         }, function () { say("Could not remove the key."); });
       }
     });
@@ -37112,10 +37146,11 @@ var Idiomorph=function(){"use strict";const e=()=>{};const n={morphStyle:"outerH
       });
     }
     function poll() {
-      var el = section();
-      if (!supported || !el || active || polling) { return; }
+      // Only a person with an enrolled key can be asked for a touch, and
+      // each request reaches the agent, so nobody else polls it at all.
+      if (!supported || !hasKeys || active || polling) { return; }
       polling = true;
-      fetch(el.getAttribute("data-sk-base") + "/pending", { credentials: "same-origin" })
+      fetch(base() + "/pending", { credentials: "same-origin" })
         .then(function (r) { return r.json(); })
         .then(function (reply) {
           try {
@@ -37124,17 +37159,71 @@ var Idiomorph=function(){"use strict";const e=()=>{};const n={morphStyle:"outerH
           } finally { polling = false; }
         }, function () { polling = false; });
     }
+    // One read of the key list, after the page loads and after every change.
+    // The card is drawn hidden for everyone; it appears only when the agent
+    // answers, so a box without the feature shows nothing. Reading from the
+    // browser (and not while rendering the page) keeps the settings page from
+    // starting the agent each time it is drawn.
+    function refresh() {
+      return fetch(base() + "/keys", { credentials: "same-origin" })
+        .then(function (r) { return r.json(); })
+        .then(function (reply) {
+          var el = section();
+          var keys = reply.ok ? reply.keys || [] : [];
+          hasKeys = keys.length > 0;
+          if (!el) { return; }
+          el.hidden = !reply.ok;
+          var rows = document.getElementById("sk-rows");
+          if (!rows) { return; }
+          while (rows.firstChild) { rows.removeChild(rows.firstChild); }
+          if (!keys.length) {
+            var none = document.createElement("li");
+            var note = document.createElement("span");
+            note.className = "note";
+            note.textContent = "No security keys yet.";
+            none.appendChild(note);
+            rows.appendChild(none);
+          }
+          keys.forEach(function (key) {
+            var item = document.createElement("li");
+            var cell = document.createElement("span");
+            cell.className = "dz";
+            var name = document.createElement("strong");
+            name.textContent = key.label;
+            var host = document.createElement("span");
+            host.className = "note";
+            host.textContent = key.rp_id;
+            var line = document.createElement("textarea");
+            line.readOnly = true;
+            line.rows = 2;
+            line.className = "sk-line";
+            line.setAttribute("aria-label", "authorized_keys line for " + key.label);
+            line.value = key.authorized_key;
+            cell.appendChild(name); cell.appendChild(host); cell.appendChild(line);
+            var remove = document.createElement("button");
+            remove.type = "button";
+            remove.className = "btn danger-btn";
+            remove.setAttribute("data-sk-delete", key.id);
+            remove.textContent = "Remove";
+            item.appendChild(cell); item.appendChild(remove);
+            rows.appendChild(item);
+          });
+        }, function () { hasKeys = false; });
+    }
     function init() {
       var el = section();
-      if (!el) { return; }
-      var add = el.querySelector("[data-sk-enroll]");
-      if (add && supported && !hostIsIp()) { add.hidden = false; }
-      // Said whether or not WebAuthn is available: on plain HTTP at an IP
-      // address it is not, and the reason is still the address.
-      if (add && hostIsIp()) {
-        say("Adding a security key needs this box to be opened by a DNS name, not an IP address.");
+      if (el) {
+        var add = el.querySelector("[data-sk-enroll]");
+        if (add && supported && !hostIsIp()) { add.hidden = false; }
+        // Said whether or not WebAuthn is available: on plain HTTP at an IP
+        // address it is not, and the reason is still the address.
+        if (add && hostIsIp()) {
+          say("Adding a security key needs this box to be opened by a DNS name, not an IP address.");
+        }
       }
+      if (base() && !loaded) { loaded = true; refresh(); }
     }
+    var loaded = false;
     init();
     document.addEventListener("DOMContentLoaded", init);
     setInterval(poll, 2000);
@@ -39105,6 +39194,7 @@ def render_head(title):
     return HEAD_TPL.format(
         title=title,
         events=html.escape(SESS_BASE + "/sessions/events"),
+        sk=html.escape(BASE + "/sk", quote=True),
         fp=session_fingerprint(),
         favicon=html.escape(FAVICON, quote=True),
     )

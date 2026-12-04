@@ -1828,8 +1828,16 @@
       for (var i = 0; i < raw.length; i++) { out[i] = raw.charCodeAt(i); }
       return out;
     }
+    // The agent's address comes from the page head, not from the settings
+    // card, so the touch prompt also works on the workspace page, where the
+    // person is when an SSH session asks for it.
+    function base() {
+      var meta = document.querySelector('meta[name="agent-box-sk"]');
+      return meta ? meta.getAttribute("content") : "";
+    }
+    var hasKeys = false;
     function post(path, body) {
-      return fetch(section().getAttribute("data-sk-base") + path, {
+      return fetch(base() + path, {
         method: "POST", credentials: "same-origin",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body)
@@ -1862,7 +1870,7 @@
           rp_id: location.hostname, label: label
         });
       }).then(function (reply) {
-        if (reply.ok) { location.reload(); } else { say("Could not add the key: " + (reply.reason || "failed")); }
+        if (reply.ok) { refresh(); say("Security key added."); } else { say("Could not add the key: " + (reply.reason || "failed")); }
       }, function () { say("The key was not added."); });
     }
     document.addEventListener("click", function (event) {
@@ -1871,7 +1879,7 @@
       if (target.hasAttribute("data-sk-enroll")) { enroll(); return; }
       if (window.confirm("Remove this security key?")) {
         post("/delete", { id: target.getAttribute("data-sk-delete") }).then(function (reply) {
-          if (reply.ok) { location.reload(); } else { say("Could not remove the key."); }
+          if (reply.ok) { refresh(); } else { say("Could not remove the key."); }
         }, function () { say("Could not remove the key."); });
       }
     });
@@ -1958,10 +1966,11 @@
       });
     }
     function poll() {
-      var el = section();
-      if (!supported || !el || active || polling) { return; }
+      // Only a person with an enrolled key can be asked for a touch, and
+      // each request reaches the agent, so nobody else polls it at all.
+      if (!supported || !hasKeys || active || polling) { return; }
       polling = true;
-      fetch(el.getAttribute("data-sk-base") + "/pending", { credentials: "same-origin" })
+      fetch(base() + "/pending", { credentials: "same-origin" })
         .then(function (r) { return r.json(); })
         .then(function (reply) {
           try {
@@ -1970,17 +1979,71 @@
           } finally { polling = false; }
         }, function () { polling = false; });
     }
+    // One read of the key list, after the page loads and after every change.
+    // The card is drawn hidden for everyone; it appears only when the agent
+    // answers, so a box without the feature shows nothing. Reading from the
+    // browser (and not while rendering the page) keeps the settings page from
+    // starting the agent each time it is drawn.
+    function refresh() {
+      return fetch(base() + "/keys", { credentials: "same-origin" })
+        .then(function (r) { return r.json(); })
+        .then(function (reply) {
+          var el = section();
+          var keys = reply.ok ? reply.keys || [] : [];
+          hasKeys = keys.length > 0;
+          if (!el) { return; }
+          el.hidden = !reply.ok;
+          var rows = document.getElementById("sk-rows");
+          if (!rows) { return; }
+          while (rows.firstChild) { rows.removeChild(rows.firstChild); }
+          if (!keys.length) {
+            var none = document.createElement("li");
+            var note = document.createElement("span");
+            note.className = "note";
+            note.textContent = "No security keys yet.";
+            none.appendChild(note);
+            rows.appendChild(none);
+          }
+          keys.forEach(function (key) {
+            var item = document.createElement("li");
+            var cell = document.createElement("span");
+            cell.className = "dz";
+            var name = document.createElement("strong");
+            name.textContent = key.label;
+            var host = document.createElement("span");
+            host.className = "note";
+            host.textContent = key.rp_id;
+            var line = document.createElement("textarea");
+            line.readOnly = true;
+            line.rows = 2;
+            line.className = "sk-line";
+            line.setAttribute("aria-label", "authorized_keys line for " + key.label);
+            line.value = key.authorized_key;
+            cell.appendChild(name); cell.appendChild(host); cell.appendChild(line);
+            var remove = document.createElement("button");
+            remove.type = "button";
+            remove.className = "btn danger-btn";
+            remove.setAttribute("data-sk-delete", key.id);
+            remove.textContent = "Remove";
+            item.appendChild(cell); item.appendChild(remove);
+            rows.appendChild(item);
+          });
+        }, function () { hasKeys = false; });
+    }
     function init() {
       var el = section();
-      if (!el) { return; }
-      var add = el.querySelector("[data-sk-enroll]");
-      if (add && supported && !hostIsIp()) { add.hidden = false; }
-      // Said whether or not WebAuthn is available: on plain HTTP at an IP
-      // address it is not, and the reason is still the address.
-      if (add && hostIsIp()) {
-        say("Adding a security key needs this box to be opened by a DNS name, not an IP address.");
+      if (el) {
+        var add = el.querySelector("[data-sk-enroll]");
+        if (add && supported && !hostIsIp()) { add.hidden = false; }
+        // Said whether or not WebAuthn is available: on plain HTTP at an IP
+        // address it is not, and the reason is still the address.
+        if (add && hostIsIp()) {
+          say("Adding a security key needs this box to be opened by a DNS name, not an IP address.");
+        }
       }
+      if (base() && !loaded) { loaded = true; refresh(); }
     }
+    var loaded = false;
     init();
     document.addEventListener("DOMContentLoaded", init);
     setInterval(poll, 2000);

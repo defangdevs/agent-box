@@ -27,6 +27,8 @@ function run({ hostname, webauthn }) {
     document: {
       getElementById: (id) => (id === 'sk-section' ? section : id === 'sk-status' ? status : null),
       addEventListener() {},
+      querySelector: (sel) => (sel === 'meta[name="agent-box-sk"]'
+        ? { getAttribute: () => '/alice/settings/sk' } : null),
     },
     setInterval() {},
     fetch: () => Promise.reject(new Error('no network')),
@@ -57,3 +59,26 @@ r = run({ hostname: 'box.example.test', webauthn: false });
 assert.equal(r.hidden, true);
 assert.equal(r.status, '');
 console.log('sk-ui ok');
+
+// The workspace page has no card, only the meta tag: the prompt's poll must
+// still be armed from it, and nothing may throw without the card.
+function runWorkspace() {
+  const fetched = [];
+  const sandbox = {
+    window: { PublicKeyCredential: function () {} },
+    navigator: { credentials: {} },
+    location: { hostname: 'box.example.test' },
+    document: {
+      getElementById: () => null,
+      addEventListener() {},
+      querySelector: () => ({ getAttribute: () => '/alice/settings/sk' }),
+    },
+    setInterval() {},
+    fetch: (url) => { fetched.push(url); return Promise.reject(new Error('no network')); },
+    crypto: {}, btoa: () => '', atob: () => '',
+  };
+  vm.runInNewContext(block, sandbox); // NOSONAR
+  return fetched;
+}
+assert.deepEqual(runWorkspace(), ['/alice/settings/sk/keys']);
+console.log('sk-ui workspace ok');

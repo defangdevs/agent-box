@@ -147,8 +147,11 @@ class SkDaemonTest(unittest.TestCase):
         self.assertEqual(len(json.loads(raw)["keys"]), 1)
         self.assertEqual(json.loads(raw)["keys"][0]["authorized_key"], line)
         status, page = self.call("GET", "")
+        # The card is a hidden shell the browser fills from /sk/keys: the
+        # key itself is never in the rendered page.
         self.assertIn(b'id="sk-section"', page)
-        self.assertIn(b"yubikey", page)
+        self.assertIn(b'meta name="agent-box-sk"', page)
+        self.assertNotIn(b"yubikey", page)
         status, _ = self.call("POST", "/sk/delete",
                               {"id": b64u(b"cred-id-0123456789")})
         self.assertEqual(status, 200)
@@ -227,10 +230,36 @@ class SkDaemonTest(unittest.TestCase):
             self.assertEqual(status, 503)
             self.assertEqual(json.loads(raw)["reason"], "agent unavailable")
             self.assertEqual(self.enroll()[0], 503)
+            status, raw = self.call("GET", "/sk/keys")
+            self.assertEqual(status, 200)
+            self.assertFalse(json.loads(raw)["ok"])
+            # The page still renders, with the card hidden for the browser
+            # to reveal only when the agent answers.
             status, page = self.call("GET", "")
-            self.assertNotIn(b'id="sk-section"', page)
+            self.assertEqual(status, 200)
+            self.assertRegex(page.decode(),
+                             r'<section id="sk-section"[^>]* hidden>')
         finally:
             os.rename(moved, socket_path)
+
+    def test_rendering_the_page_never_reaches_the_agent(self):
+        # A person with no keys must not start the agent by opening
+        # Settings: the control socket sees no connection for a render.
+        before = self.broker.list()
+        accepted = []
+        original = sk.control_connection
+
+        def spy(*args, **kwargs):
+            accepted.append(1)
+            return original(*args, **kwargs)
+        sk.control_connection = spy
+        try:
+            self.call("GET", "")
+            self.call("GET", "", )
+        finally:
+            sk.control_connection = original
+        self.assertEqual(accepted, [])
+        self.assertEqual(before, self.broker.list())
 
     def test_peer_uid_refused(self):
         # An agent configured for another uid answers nothing.

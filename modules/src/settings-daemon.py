@@ -4919,6 +4919,7 @@ HEAD_TPL = """<!doctype html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex">
 <meta name="agent-box-events" content="{events}" data-fp="{fp}">
+<meta name="agent-box-sk" content="{sk}">
 <link rel="icon" href="{favicon}">
 <title>{title}</title>
 """
@@ -5321,7 +5322,11 @@ BODY = """<main>
 </html>
 """
 
-SK_SECTION_TPL = """<section id="sk-section" data-sk-base="{base}/sk">
+# Drawn hidden for every user and filled in by the browser (settings.js
+# refresh()), so rendering the page never reaches the agent: the first
+# connection to its socket is what starts it, and a person with no keys
+# should not start one by opening Settings.
+SK_SECTION = """<section id="sk-section" data-sk-base="{base}/sk" hidden>
     <div class="sec-head">
       <h2 id="security-keys">Security keys</h2>
       <button type="button" class="btn" data-sk-enroll hidden>Add security key</button>
@@ -5329,34 +5334,14 @@ SK_SECTION_TPL = """<section id="sk-section" data-sk-base="{base}/sk">
     <p class="note">Sign in over SSH from this box with a hardware key,
     touched in this browser tab. No private key is stored here. Add each
     key's line below to the server's <code>authorized_keys</code>.</p>
-    <ul class="tbl">{rows}</ul>
+    <ul class="tbl" id="sk-rows"></ul>
     <span class="note" id="sk-status" role="status" aria-live="polite"></span>
   </section>
 """
 
 
 def render_sk_section():
-    keys = sk_list()
-    if keys is None:
-        # No agent behind the control socket: the feature is not set up on
-        # this box, so draw nothing (the same rule as the secrets half).
-        return ""
-    rows = []
-    for key in keys:
-        rows.append(
-            '<li><span class="dz"><strong>%s</strong>'
-            '<span class="note">%s</span>'
-            '<textarea readonly rows="2" class="sk-line" '
-            'aria-label="authorized_keys line for %s">%s</textarea></span>'
-            '<button type="button" class="btn danger-btn" '
-            'data-sk-delete="%s">Remove</button></li>' % (
-                html.escape(key["label"]), html.escape(key["rp_id"]),
-                html.escape(key["label"], quote=True),
-                html.escape(key["authorized_key"]),
-                html.escape(key["id"], quote=True)))
-    if not rows:
-        rows.append('<li><span class="note">No security keys yet.</span></li>')
-    return SK_SECTION_TPL.format(base=html.escape(BASE), rows="".join(rows))
+    return SK_SECTION.replace("{base}", html.escape(BASE))
 
 
 PASSWORD_SECTION = """<section>
@@ -7539,6 +7524,7 @@ def render_head(title):
     return HEAD_TPL.format(
         title=title,
         events=html.escape(SESS_BASE + "/sessions/events"),
+        sk=html.escape(BASE + "/sk", quote=True),
         fp=session_fingerprint(),
         favicon=html.escape(FAVICON, quote=True),
     )

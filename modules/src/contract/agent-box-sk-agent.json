@@ -1,0 +1,8 @@
+{
+  "unit": "agent-box-sk-agent@",
+  "condition": "always",
+  "env": [],
+  "execStart": [
+    { "kind": "bin", "program": "agent-box-sk-agent" }
+  ]
+}

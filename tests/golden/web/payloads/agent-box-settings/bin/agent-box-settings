@@ -6054,6 +6054,7 @@ HEAD_TPL = """<!doctype html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex">
 <meta name="agent-box-events" content="{events}" data-fp="{fp}">
+<meta name="agent-box-sk" content="{sk}">
 <link rel="icon" href="{favicon}">
 <title>{title}</title>
 """
@@ -6971,7 +6972,11 @@ BODY = """<main>
 </html>
 """
 
-SK_SECTION_TPL = """<section id="sk-section" data-sk-base="{base}/sk">
+# Drawn hidden for every user and filled in by the browser (settings.js
+# refresh()), so rendering the page never reaches the agent: the first
+# connection to its socket is what starts it, and a person with no keys
+# should not start one by opening Settings.
+SK_SECTION = """<section id="sk-section" data-sk-base="{base}/sk" hidden>
     <div class="sec-head">
       <h2 id="security-keys">Security keys</h2>
       <button type="button" class="btn" data-sk-enroll hidden>Add security key</button>
@@ -6979,34 +6984,14 @@ SK_SECTION_TPL = """<section id="sk-section" data-sk-base="{base}/sk">
     <p class="note">Sign in over SSH from this box with a hardware key,
     touched in this browser tab. No private key is stored here. Add each
     key's line below to the server's <code>authorized_keys</code>.</p>
-    <ul class="tbl">{rows}</ul>
+    <ul class="tbl" id="sk-rows"></ul>
     <span class="note" id="sk-status" role="status" aria-live="polite"></span>
   </section>
 """
 
 
 def render_sk_section():
-    keys = sk_list()
-    if keys is None:
-        # No agent behind the control socket: the feature is not set up on
-        # this box, so draw nothing (the same rule as the secrets half).
-        return ""
-    rows = []
-    for key in keys:
-        rows.append(
-            '<li><span class="dz"><strong>%s</strong>'
-            '<span class="note">%s</span>'
-            '<textarea readonly rows="2" class="sk-line" '
-            'aria-label="authorized_keys line for %s">%s</textarea></span>'
-            '<button type="button" class="btn danger-btn" '
-            'data-sk-delete="%s">Remove</button></li>' % (
-                html.escape(key["label"]), html.escape(key["rp_id"]),
-                html.escape(key["label"], quote=True),
-                html.escape(key["authorized_key"]),
-                html.escape(key["id"], quote=True)))
-    if not rows:
-        rows.append('<li><span class="note">No security keys yet.</span></li>')
-    return SK_SECTION_TPL.format(base=html.escape(BASE), rows="".join(rows))
+    return SK_SECTION.replace("{base}", html.escape(BASE))
 
 
 PASSWORD_SECTION = """<section>
@@ -9053,8 +9038,16 @@ var Idiomorph=function(){"use strict";const e=()=>{};const n={morphStyle:"outerH
       for (var i = 0; i < raw.length; i++) { out[i] = raw.charCodeAt(i); }
       return out;
     }
+    // The agent's address comes from the page head, not from the settings
+    // card, so the touch prompt also works on the workspace page, where the
+    // person is when an SSH session asks for it.
+    function base() {
+      var meta = document.querySelector('meta[name="agent-box-sk"]');
+      return meta ? meta.getAttribute("content") : "";
+    }
+    var hasKeys = false;
     function post(path, body) {
-      return fetch(section().getAttribute("data-sk-base") + path, {
+      return fetch(base() + path, {
         method: "POST", credentials: "same-origin",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body)
@@ -9087,7 +9080,7 @@ var Idiomorph=function(){"use strict";const e=()=>{};const n={morphStyle:"outerH
           rp_id: location.hostname, label: label
         });
       }).then(function (reply) {
-        if (reply.ok) { location.reload(); } else { say("Could not add the key: " + (reply.reason || "failed")); }
+        if (reply.ok) { refresh(); say("Security key added."); } else { say("Could not add the key: " + (reply.reason || "failed")); }
       }, function () { say("The key was not added."); });
     }
     document.addEventListener("click", function (event) {
@@ -9096,7 +9089,7 @@ var Idiomorph=function(){"use strict";const e=()=>{};const n={morphStyle:"outerH
       if (target.hasAttribute("data-sk-enroll")) { enroll(); return; }
       if (window.confirm("Remove this security key?")) {
         post("/delete", { id: target.getAttribute("data-sk-delete") }).then(function (reply) {
-          if (reply.ok) { location.reload(); } else { say("Could not remove the key."); }
+          if (reply.ok) { refresh(); } else { say("Could not remove the key."); }
         }, function () { say("Could not remove the key."); });
       }
     });
@@ -9183,10 +9176,11 @@ var Idiomorph=function(){"use strict";const e=()=>{};const n={morphStyle:"outerH
       });
     }
     function poll() {
-      var el = section();
-      if (!supported || !el || active || polling) { return; }
+      // Only a person with an enrolled key can be asked for a touch, and
+      // each request reaches the agent, so nobody else polls it at all.
+      if (!supported || !hasKeys || active || polling) { return; }
       polling = true;
-      fetch(el.getAttribute("data-sk-base") + "/pending", { credentials: "same-origin" })
+      fetch(base() + "/pending", { credentials: "same-origin" })
         .then(function (r) { return r.json(); })
         .then(function (reply) {
           try {
@@ -9195,17 +9189,71 @@ var Idiomorph=function(){"use strict";const e=()=>{};const n={morphStyle:"outerH
           } finally { polling = false; }
         }, function () { polling = false; });
     }
+    // One read of the key list, after the page loads and after every change.
+    // The card is drawn hidden for everyone; it appears only when the agent
+    // answers, so a box without the feature shows nothing. Reading from the
+    // browser (and not while rendering the page) keeps the settings page from
+    // starting the agent each time it is drawn.
+    function refresh() {
+      return fetch(base() + "/keys", { credentials: "same-origin" })
+        .then(function (r) { return r.json(); })
+        .then(function (reply) {
+          var el = section();
+          var keys = reply.ok ? reply.keys || [] : [];
+          hasKeys = keys.length > 0;
+          if (!el) { return; }
+          el.hidden = !reply.ok;
+          var rows = document.getElementById("sk-rows");
+          if (!rows) { return; }
+          while (rows.firstChild) { rows.removeChild(rows.firstChild); }
+          if (!keys.length) {
+            var none = document.createElement("li");
+            var note = document.createElement("span");
+            note.className = "note";
+            note.textContent = "No security keys yet.";
+            none.appendChild(note);
+            rows.appendChild(none);
+          }
+          keys.forEach(function (key) {
+            var item = document.createElement("li");
+            var cell = document.createElement("span");
+            cell.className = "dz";
+            var name = document.createElement("strong");
+            name.textContent = key.label;
+            var host = document.createElement("span");
+            host.className = "note";
+            host.textContent = key.rp_id;
+            var line = document.createElement("textarea");
+            line.readOnly = true;
+            line.rows = 2;
+            line.className = "sk-line";
+            line.setAttribute("aria-label", "authorized_keys line for " + key.label);
+            line.value = key.authorized_key;
+            cell.appendChild(name); cell.appendChild(host); cell.appendChild(line);
+            var remove = document.createElement("button");
+            remove.type = "button";
+            remove.className = "btn danger-btn";
+            remove.setAttribute("data-sk-delete", key.id);
+            remove.textContent = "Remove";
+            item.appendChild(cell); item.appendChild(remove);
+            rows.appendChild(item);
+          });
+        }, function () { hasKeys = false; });
+    }
     function init() {
       var el = section();
-      if (!el) { return; }
-      var add = el.querySelector("[data-sk-enroll]");
-      if (add && supported && !hostIsIp()) { add.hidden = false; }
-      // Said whether or not WebAuthn is available: on plain HTTP at an IP
-      // address it is not, and the reason is still the address.
-      if (add && hostIsIp()) {
-        say("Adding a security key needs this box to be opened by a DNS name, not an IP address.");
+      if (el) {
+        var add = el.querySelector("[data-sk-enroll]");
+        if (add && supported && !hostIsIp()) { add.hidden = false; }
+        // Said whether or not WebAuthn is available: on plain HTTP at an IP
+        // address it is not, and the reason is still the address.
+        if (add && hostIsIp()) {
+          say("Adding a security key needs this box to be opened by a DNS name, not an IP address.");
+        }
       }
+      if (base() && !loaded) { loaded = true; refresh(); }
     }
+    var loaded = false;
     init();
     document.addEventListener("DOMContentLoaded", init);
     setInterval(poll, 2000);
@@ -11176,6 +11224,7 @@ def render_head(title):
     return HEAD_TPL.format(
         title=title,
         events=html.escape(SESS_BASE + "/sessions/events"),
+        sk=html.escape(BASE + "/sk", quote=True),
         fp=session_fingerprint(),
         favicon=html.escape(FAVICON, quote=True),
     )

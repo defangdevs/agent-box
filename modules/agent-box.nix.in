@@ -538,7 +538,7 @@ let
 @@include:src/secret-broker.py@@
   '');
   # Browser-signed SSH agent (issue #1117): runs as a dynamic user behind
-  # agent-box-sk-agent@.socket; no unit instance starts it yet.
+  # agent-box-sk-agent@.socket, instantiated per configured user.
   skAgentBin = pkgs.writers.writePython3Bin "agent-box-sk-agent" {
     flakeIgnore = [ "E501" "E302" "E305" "W503" "W504" ];
   } ''
@@ -1278,6 +1278,11 @@ GH_BIN = "${pkgs.gh}/bin/gh"
   # secret-custody broker's unit, resolved the same way webhookContract is.
   secretBrokerContract = builtins.fromJSON ''
 @@include:src/contract/agent-box-secret-broker.json@@
+  '';
+  # modules/src/contract/agent-box-sk-agent.json (issue #1117): the
+  # browser-signed SSH agent's unit, resolved the same way.
+  skAgentContract = builtins.fromJSON ''
+@@include:src/contract/agent-box-sk-agent.json@@
   '';
   # modules/src/contract/agent-box.json — the same treatment for the
   # per-session agent-box@ unit's fixed-program bindings (issue #451, PR 2's
@@ -3562,7 +3567,14 @@ in
         # broker at all) - absent entirely when secrets.enable is false, so
         # both already-no-op by construction.
         + lib.optionalString secretsEnabled
-            "AGENT_BOX_SECRET_SOCKET=/run/agent-box-secrets/${name}.sock\n";
+            "AGENT_BOX_SECRET_SOCKET=/run/agent-box-secrets/${name}.sock\n"
+        # Browser-signed SSH (issue #1117). The socket is always listening
+        # and the agent behind it starts on the first connection, so ssh in
+        # any session finds it with no setup; with no key enrolled it
+        # answers an empty list and exits. An operator's own SSH_AUTH_SOCK
+        # (the module's `environment`) is left alone.
+        + lib.optionalString (!(u.environment ? SSH_AUTH_SOCK))
+            "SSH_AUTH_SOCK=/run/agent-box-sk/${name}/agent.sock\n";
     }) cfg.users
     # Codex autonomy for the WHOLE box (issue 234, see codexFullAccess).
     # codex reads /etc/codex/config.toml as its system layer, below the
@@ -4011,16 +4023,23 @@ in
     # Browser-signed SSH agent (issue #1117): bind each user's instance of
     # the packaged unit to the packaged binary. A per-INSTANCE drop-in,
     # because a drop-in on the bare template does not reach an instance.
-    # Nothing starts these instances yet; this only makes an explicit start
-    # find the executable instead of a bare name nothing puts on a path.
+    # It points the unit's bare executable name at the packaged binary.
     systemd.services = lib.listToAttrs (map (name:
       lib.nameValuePair "agent-box-sk-agent@${name}" {
         overrideStrategy = "asDropin";
         # Socket-activated, like the secret broker: the two-step restart
         # would let the socket re-activate a stale survivor.
         stopIfChanged = false;
-        serviceConfig.ExecStart = [ "" "${skAgentBin}/bin/agent-box-sk-agent" ];
+        serviceConfig.ExecStart = [ "" (contractBin (lib.elemAt skAgentContract.execStart 0)) ];
       }) (lib.attrNames cfg.users));
+    # Instantiated for every configured user, sockets only: the service is
+    # socket-activated and exits when idle, so a user with no enrolled key
+    # holds no process. A template's own wantedBy instantiates nothing, so
+    # the target names each instance, as for the secret broker above.
+    systemd.targets.sockets.wants = lib.concatMap (name: [
+      "agent-box-sk-agent@${name}.socket"
+      "agent-box-sk-control@${name}.socket"
+    ]) (lib.attrNames cfg.users);
     # Advisory-only, deliberately NOT an mkIf on secretsEnabled (issue
     # #922): the hint is most useful BEFORE a box owner has even turned
     # secrets.enable on, so they can see what they would be moving over.
