@@ -586,11 +586,15 @@ _mcs_swap() {
 # neither sets falls back to $HOME/.codex, never an error.
 resolve_codex_home() {
   _rch_home="${CODEX_HOME:-}"
-  _rch_v="$("${AGENT_BOX_ENVSTORE_BIN:?}" get CODEX_HOME 2>/dev/null)" \
-    && [ -n "$_rch_v" ] && _rch_home="$_rch_v"
+  if _rch_v="$("${AGENT_BOX_ENVSTORE_BIN:?}" get CODEX_HOME 2>/dev/null && printf x)"; then
+    _rch_v="${_rch_v%x}"
+    [ -n "$_rch_v" ] && _rch_home="$_rch_v"
+  fi
   if [ -n "${1:-}" ]; then
-    _rch_v="$("$AGENT_BOX_ENVSTORE_BIN" get CODEX_HOME --profile "$1" 2>/dev/null)" \
-      && [ -n "$_rch_v" ] && _rch_home="$_rch_v"
+    if _rch_v="$("$AGENT_BOX_ENVSTORE_BIN" get CODEX_HOME --profile "$1" 2>/dev/null && printf x)"; then
+      _rch_v="${_rch_v%x}"
+      [ -n "$_rch_v" ] && _rch_home="$_rch_v"
+    fi
   fi
   printf '%s' "${_rch_home:-$HOME/.codex}"
 }
@@ -611,27 +615,37 @@ resolve_gemini_home() {
   _rgh_tmp="${TMP:-}"
   _rgh_temp="${TEMP:-}"
   if [ -n "${AGENT_BOX_ENVSTORE_BIN:-}" ]; then
-    _rgh_v="$("$AGENT_BOX_ENVSTORE_BIN" get GEMINI_CLI_HOME 2>/dev/null)" \
-      && _rgh_home="$_rgh_v"
-    _rgh_v="$("$AGENT_BOX_ENVSTORE_BIN" get HOME 2>/dev/null)" \
-      && _rgh_pane_home="$_rgh_v"
-    _rgh_v="$("$AGENT_BOX_ENVSTORE_BIN" get TMPDIR 2>/dev/null)" \
-      && _rgh_tmpdir="$_rgh_v"
-    _rgh_v="$("$AGENT_BOX_ENVSTORE_BIN" get TMP 2>/dev/null)" \
-      && _rgh_tmp="$_rgh_v"
-    _rgh_v="$("$AGENT_BOX_ENVSTORE_BIN" get TEMP 2>/dev/null)" \
-      && _rgh_temp="$_rgh_v"
+    if _rgh_v="$("$AGENT_BOX_ENVSTORE_BIN" get GEMINI_CLI_HOME 2>/dev/null && printf x)"; then
+      _rgh_home="${_rgh_v%x}"
+    fi
+    if _rgh_v="$("$AGENT_BOX_ENVSTORE_BIN" get HOME 2>/dev/null && printf x)"; then
+      _rgh_pane_home="${_rgh_v%x}"
+    fi
+    if _rgh_v="$("$AGENT_BOX_ENVSTORE_BIN" get TMPDIR 2>/dev/null && printf x)"; then
+      _rgh_tmpdir="${_rgh_v%x}"
+    fi
+    if _rgh_v="$("$AGENT_BOX_ENVSTORE_BIN" get TMP 2>/dev/null && printf x)"; then
+      _rgh_tmp="${_rgh_v%x}"
+    fi
+    if _rgh_v="$("$AGENT_BOX_ENVSTORE_BIN" get TEMP 2>/dev/null && printf x)"; then
+      _rgh_temp="${_rgh_v%x}"
+    fi
     if [ -n "${1:-}" ]; then
-      _rgh_v="$("$AGENT_BOX_ENVSTORE_BIN" get GEMINI_CLI_HOME --profile "$1" 2>/dev/null)" \
-        && _rgh_home="$_rgh_v"
-      _rgh_v="$("$AGENT_BOX_ENVSTORE_BIN" get HOME --profile "$1" 2>/dev/null)" \
-        && _rgh_pane_home="$_rgh_v"
-      _rgh_v="$("$AGENT_BOX_ENVSTORE_BIN" get TMPDIR --profile "$1" 2>/dev/null)" \
-        && _rgh_tmpdir="$_rgh_v"
-      _rgh_v="$("$AGENT_BOX_ENVSTORE_BIN" get TMP --profile "$1" 2>/dev/null)" \
-        && _rgh_tmp="$_rgh_v"
-      _rgh_v="$("$AGENT_BOX_ENVSTORE_BIN" get TEMP --profile "$1" 2>/dev/null)" \
-        && _rgh_temp="$_rgh_v"
+      if _rgh_v="$("$AGENT_BOX_ENVSTORE_BIN" get GEMINI_CLI_HOME --profile "$1" 2>/dev/null && printf x)"; then
+        _rgh_home="${_rgh_v%x}"
+      fi
+      if _rgh_v="$("$AGENT_BOX_ENVSTORE_BIN" get HOME --profile "$1" 2>/dev/null && printf x)"; then
+        _rgh_pane_home="${_rgh_v%x}"
+      fi
+      if _rgh_v="$("$AGENT_BOX_ENVSTORE_BIN" get TMPDIR --profile "$1" 2>/dev/null && printf x)"; then
+        _rgh_tmpdir="${_rgh_v%x}"
+      fi
+      if _rgh_v="$("$AGENT_BOX_ENVSTORE_BIN" get TMP --profile "$1" 2>/dev/null && printf x)"; then
+        _rgh_tmp="${_rgh_v%x}"
+      fi
+      if _rgh_v="$("$AGENT_BOX_ENVSTORE_BIN" get TEMP --profile "$1" 2>/dev/null && printf x)"; then
+        _rgh_temp="${_rgh_v%x}"
+      fi
     fi
   fi
   if [ -n "$_rgh_home" ]; then
