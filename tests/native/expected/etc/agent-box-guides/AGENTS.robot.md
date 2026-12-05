@@ -1054,7 +1054,10 @@ exposed; nothing else in your home is reachable over the web - a symlink out
 of the directory included, since a link is followed only where it stays
 inside the drop, so `ln -s ~/build/big.tar ~/downloads/` reads as a missing
 file. For unauthenticated sharing, run your own service and expose it via
-~/sites.
+~/sites. To password-protect a ~/sites/*.caddy preview with your box's web
+password (HTTP Basic Auth), add `import agent_box_auth_<you>` inside the site
+block (`~/sites` snippets already run in Caddy with the box's `WEB_*` env, so
+this snippet is a convenience wrapper that adds no new access).
 
 Every file there is handed to the browser as a DOWNLOAD, never rendered:
 this directory shares an origin with the terminal and the settings page, so

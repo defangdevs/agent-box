@@ -17,9 +17,14 @@
 # only against a path outside /home (e.g. /var/lib/agent-box-sites/<you>/public):
 #
 #     foo.example.com {
-#       import acme_alpn_only    # Let's Encrypt via TLS-ALPN-01
+#       import acme_alpn_only         # Let's Encrypt via TLS-ALPN-01
+#       import agent_box_auth_<you>   # optional: gate with your web password (Basic Auth)
 #       reverse_proxy 127.0.0.1:3000
 #     }
+#
+# `(agent_box_auth_<user>)` enforces HTTP Basic Auth using that user's box web
+# password (snippets imported from ~/sites already share Caddy's WEB_* env, so
+# this convenience snippet adds no new access).
 #
 # New hosts get a Let's Encrypt cert on first request as long as DNS
 # for that hostname points at this box.
@@ -82,7 +87,7 @@
 (internal_ca) {
   tls internal
 }
-
+@USER_AUTH_SNIPPETS@
 # Preserve HTTP-to-HTTPS redirects for every hostname, including imported
 # sites, while stripping implementation identifiers before writing responses.
 http:// {
