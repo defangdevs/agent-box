@@ -2,24 +2,26 @@
 """Optional WhatsApp runtime upgrades preserve the working installation."""
 
 import hashlib
-import importlib.util
 import io
 import json
 from pathlib import Path
 import shutil
 import sys
 import tempfile
+import types
 import unittest
 from unittest import mock
 
 
+ENVSTORE = Path(__file__).resolve().parent.parent / "modules/src/lib/envstore.py"
 SOURCE = Path(__file__).resolve().parent.parent / "modules/src/whatsapp-cli.py"
 
 
 def load_cli():
-    spec = importlib.util.spec_from_file_location("whatsapp_cli_under_test", SOURCE)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    module = types.ModuleType("whatsapp_cli_under_test")
+    module.__file__ = str(SOURCE)
+    code = ENVSTORE.read_text() + "\n\n" + SOURCE.read_text()
+    exec(compile(code, str(SOURCE), "exec"), module.__dict__)
     return module
 
 
@@ -276,9 +278,12 @@ class WhatsAppRouteTest(unittest.TestCase):
             (bins / name).chmod(0o700)
         self.cli.SESSION_BIN = str(bins / "agent-box-session")
         self.cli.WEBHOOK_BIN = str(bins / "agent-box-webhook")
+        self.cli.PROFILE_BIN = str(bins / "missing-profile")
         self.env = mock.patch.dict(self.cli.os.environ, {
             "STUB_LOG": str(self.log), "STUB_ANSWERS": str(self.answers), "USER": "agent",
-            "STUB_SOURCES": str(self.root / ".local/state/local-webhook/sources.json")})
+            "STUB_SOURCES": str(self.root / ".local/state/local-webhook/sources.json"),
+            "AGENT_BOX_DEFAULT_AGENT": "claude",
+            "AGENT_BOX_PROFILES_DIR": str(self.root / ".config/agent-box/profiles")})
         self.env.start()
         self.addCleanup(self.env.stop)
         self.cli.os.environ.pop("AGENT_BOX_ROUTER_BACKEND", None)
@@ -773,6 +778,194 @@ class WhatsAppRouteTest(unittest.TestCase):
         for bad in ({}, {"message": {"id": "../x"}}, {"message": "hi"}):
             with self.assertRaises(RuntimeError):
                 self.cli.route_request(bad, FakeRouter({}))
+
+    def test_unsupported_default_profile_is_rejected_before_spawn(self):
+        profiles = self.root / ".config/agent-box/profiles"
+        profiles.mkdir(parents=True)
+        (profiles / ".default").write_text("gem\n")
+        (profiles / "gem.env").write_text("HARNESS=gemini\nMODEL=gemini-2.5-pro\n")
+        with self.assertRaisesRegex(self.cli.RouteError, "gemini.*Claude or Codex"):
+            self.cli.route_request(self.REQUEST, FakeRouter(
+                {"action": "NEW", "session": None, "links": [], "topic": "Greece", "reason": "llm"}))
+        self.assertEqual([c for c in self.calls("agent-box-session") if c["argv"][0] == "add"], [])
+        self.assertNotIn("wa-greece", self.state()["sessions"])
+
+    def test_unsupported_explicit_whatsapp_profile_is_rejected_before_spawn(self):
+        profiles = self.root / ".config/agent-box/profiles"
+        profiles.mkdir(parents=True)
+        (profiles / "gem.env").write_text("HARNESS=gemini\n")
+        self.cli.profile("gem")
+        with self.assertRaisesRegex(self.cli.RouteError, "WhatsApp profile 'gem'.*gemini"):
+            self.cli.route_request(self.REQUEST, FakeRouter(
+                {"action": "NEW", "session": None, "links": [], "topic": "Greece", "reason": "llm"}))
+        self.assertEqual([c for c in self.calls("agent-box-session") if c["argv"][0] == "add"], [])
+
+    def test_supported_default_profile_still_routes(self):
+        profiles = self.root / ".config/agent-box/profiles"
+        profiles.mkdir(parents=True)
+        (profiles / ".default").write_text("work\n")
+        (profiles / "work.env").write_text("HARNESS=claude\n")
+        out = self.cli.route_request(self.REQUEST, FakeRouter(
+            {"action": "NEW", "session": None, "links": [], "topic": "Greece", "reason": "llm"}))
+        self.assertEqual(out["session"], "wa-greece")
+        adds = [c for c in self.calls("agent-box-session") if c["argv"][0] == "add"]
+        self.assertEqual(len(adds), 1)
+        # Pin the resolved default profile so retries cannot drift if .default changes.
+        self.assertEqual(adds[0]["argv"][2:4], ["--profile", "work"])
+
+    def test_profile_harness_uses_shared_envstore_parser(self):
+        profiles = self.root / ".config/agent-box/profiles"
+        profiles.mkdir(parents=True)
+        # Last HARNESS wins (envstore.py semantics), and multiline quoted values
+        # containing HARNESS=gemini must not shadow the real HARNESS=claude.
+        (profiles / ".default").write_text("work\n")
+        (profiles / "work.env").write_text(
+            'HARNESS=gemini\n'
+            'SYSTEM_PROMPT="line one\n'
+            'HARNESS=gemini\n'
+            'line three"\n'
+            'HARNESS=claude\n'
+        )
+        out = self.cli.route_request(self.REQUEST, FakeRouter(
+            {"action": "NEW", "session": None, "links": [], "topic": "Greece", "reason": "llm"}))
+        self.assertEqual(out["session"], "wa-greece")
+
+        # Conversely, HARNESS=claude followed by HARNESS=gemini resolves to gemini.
+        (profiles / "gem.env").write_text("HARNESS=claude\nHARNESS=gemini\n")
+        self.cli.profile("gem")
+        with self.assertRaisesRegex(self.cli.RouteError, "WhatsApp profile 'gem'.*gemini"):
+            self.cli.route_request(self.REQUEST, FakeRouter(
+                {"action": "NEW", "session": None, "links": [], "topic": "Italy", "reason": "llm"}))
+
+    def test_no_profile_fallback_validates_box_default_harness(self):
+        # Box default agent in env: gemini is rejected before spawning.
+        with mock.patch.dict(self.cli.os.environ, {"AGENT_BOX_DEFAULT_AGENT": "gemini"}):
+            with self.assertRaisesRegex(self.cli.RouteError, "box default harness.*gemini"):
+                self.cli.route_request(self.REQUEST, FakeRouter(
+                    {"action": "NEW", "session": None, "links": [], "topic": "Greece", "reason": "llm"}))
+        self.assertEqual([c for c in self.calls("agent-box-session") if c["argv"][0] == "add"], [])
+
+        # Box default agent in generated wrapper script: also rejected, even if
+        # inherited AGENT_BOX_DEFAULT_AGENT says claude (wrapper wins).
+        wrapper = self.root / "bin" / "wrapped-session"
+        wrapper.write_text("#!/bin/sh\nexport AGENT_BOX_DEFAULT_AGENT='gemini'\nexit 0\n")
+        wrapper.chmod(0o700)
+        self.cli.SESSION_BIN = str(wrapper)
+        with mock.patch.dict(self.cli.os.environ, {"AGENT_BOX_DEFAULT_AGENT": "claude"}):
+            with self.assertRaisesRegex(self.cli.RouteError, "box default harness.*gemini"):
+                self.cli.route_request(self.REQUEST, FakeRouter(
+                    {"action": "NEW", "session": None, "links": [], "topic": "Greece", "reason": "llm"}))
+
+        # Conversely, when the wrapper exports claude/codex, an inherited
+        # AGENT_BOX_DEFAULT_AGENT=gemini must NOT block routing.
+        ok_wrapper = self.root / "bin" / "wrapped-session-claude"
+        ok_wrapper.write_text(
+            "#!/bin/sh\n"
+            "export AGENT_BOX_DEFAULT_AGENT='claude'\n"
+            "exec %s \"$@\"\n" % (self.root / "bin" / "agent-box-session"))
+        ok_wrapper.chmod(0o700)
+        self.cli.SESSION_BIN = str(ok_wrapper)
+        with mock.patch.dict(self.cli.os.environ, {"AGENT_BOX_DEFAULT_AGENT": "gemini"}):
+            out = self.cli.route_request(
+                dict(self.REQUEST, message=dict(self.REQUEST["message"], id="M-wrapper-wins")),
+                FakeRouter({"action": "NEW", "session": None, "links": [],
+                            "topic": "Wrapper Wins", "reason": "llm"}))
+            self.assertEqual(out["session"], "wa-wrapper-wins")
+
+        # Claude / Codex fallback without any profile continues to route.
+        self.cli.SESSION_BIN = str(self.root / "bin" / "agent-box-session")
+        for ok_harness in ("claude", "codex"):
+            with self.subTest(harness=ok_harness):
+                with mock.patch.dict(self.cli.os.environ, {"AGENT_BOX_DEFAULT_AGENT": ok_harness}):
+                    out = self.cli.route_request(
+                        dict(self.REQUEST, message=dict(self.REQUEST["message"], id="M-" + ok_harness)),
+                        FakeRouter({"action": "NEW", "session": None, "links": [],
+                                    "topic": "Trip " + ok_harness, "reason": "llm"}))
+                    self.assertTrue(out["session"].startswith("wa-trip-"))
+
+    def test_default_profile_is_pinned_across_retries(self):
+        profiles = self.root / ".config/agent-box/profiles"
+        profiles.mkdir(parents=True)
+        (profiles / ".default").write_text("work\n")
+        (profiles / "work.env").write_text("HARNESS=claude\n")
+        (profiles / "gem.env").write_text("HARNESS=gemini\n")
+        seen = []
+
+        def fake_run(argv, **kwargs):
+            if argv[0] == self.cli.SESSION_BIN and argv[1] == "add":
+                seen.append(list(argv))
+                if len(seen) == 1:
+                    # Flip default profile concurrently before retry.
+                    (profiles / ".default").write_text("gem\n")
+                    return self.cli.subprocess.CompletedProcess(
+                        argv, 2, "", "session 'wa-greece' already exists\n")
+                return self.cli.subprocess.CompletedProcess(argv, 0, "", "")
+            return self.cli.subprocess.CompletedProcess(argv, 0, "", "")
+
+        with mock.patch.object(self.cli.subprocess, "run", side_effect=fake_run):
+            got = self.cli.start_session("wa-greece", "hello")
+        self.assertEqual(got, "wa-greece-2")
+        self.assertEqual(len(seen), 2)
+        self.assertEqual(seen[0][3:5], ["--profile", "work"])
+        self.assertEqual(seen[1][3:5], ["--profile", "work"])
+
+    def test_trailing_space_in_default_pointer_matches_profile_cli(self):
+        profiles = self.root / ".config/agent-box/profiles"
+        profiles.mkdir(parents=True)
+        (profiles / "worker.env").write_text("HARNESS=gemini\n")
+        # Trailing space is rejected by `agent-box-profile default`, so on a
+        # Claude-default box routing must fall back to Claude instead of
+        # selecting the Gemini `worker` profile.
+        (profiles / ".default").write_text("worker \n")
+        with mock.patch.dict(self.cli.os.environ, {"AGENT_BOX_DEFAULT_AGENT": "claude"}):
+            out = self.cli.route_request(self.REQUEST, FakeRouter(
+                {"action": "NEW", "session": None, "links": [], "topic": "Greece", "reason": "llm"}))
+        self.assertEqual(out["session"], "wa-greece")
+        adds = [c for c in self.calls("agent-box-session") if c["argv"][0] == "add"]
+        self.assertEqual(len(adds), 1)
+        self.assertNotIn("--profile", adds[0]["argv"])
+
+        # CRLF line ending in .default is also rejected by `agent-box-profile
+        # default` (bash read keeps the CR), so the fallback must not strip \r
+        # via universal-newline decoding and reject a Claude-default route.
+        (profiles / ".default").write_bytes(b"worker\r\n")
+        with mock.patch.dict(self.cli.os.environ, {"AGENT_BOX_DEFAULT_AGENT": "claude"}):
+            out_crlf = self.cli.route_request(
+                dict(self.REQUEST, message=dict(self.REQUEST["message"], id="M-crlf")),
+                FakeRouter({"action": "NEW", "session": None, "links": [], "topic": "Paris", "reason": "llm"}))
+        self.assertEqual(out_crlf["session"], "wa-paris")
+
+        # Same check through an explicit PROFILE_BIN matching profile-cli.sh
+        # (with AGENT_BOX_PROFILES_DIR unset so PROFILE_BIN is invoked).
+        prof_bin = self.root / "bin" / "agent-box-profile"
+        prof_bin.write_text(
+            "#!/bin/sh\n"
+            "if [ \"$1\" = default ]; then\n"
+            "  IFS= read -r d < \"$HOME/.config/agent-box/profiles/.default\" 2>/dev/null || exit 0\n"
+            "  case \"$d\" in (*[!A-Za-z0-9_-]*|'') exit 0 ;; esac\n"
+            "  printf '%s\\n' \"$d\"\n"
+            "fi\n"
+        )
+        prof_bin.chmod(0o700)
+        self.cli.PROFILE_BIN = str(prof_bin)
+        env_no_dir = dict(self.cli.os.environ)
+        env_no_dir.pop("AGENT_BOX_PROFILES_DIR", None)
+        env_no_dir["AGENT_BOX_DEFAULT_AGENT"] = "claude"
+        (profiles / ".default").write_text("worker \n")
+        with mock.patch.dict(self.cli.os.environ, env_no_dir, clear=True):
+            out2 = self.cli.route_request(
+                dict(self.REQUEST, message=dict(self.REQUEST["message"], id="M-trail")),
+                FakeRouter({"action": "NEW", "session": None, "links": [], "topic": "Spain", "reason": "llm"}))
+        self.assertEqual(out2["session"], "wa-spain")
+
+        # Valid pointer still rejects Gemini even through PROFILE_BIN without
+        # AGENT_BOX_PROFILES_DIR set.
+        (profiles / ".default").write_text("worker\n")
+        with mock.patch.dict(self.cli.os.environ, env_no_dir, clear=True):
+            with self.assertRaisesRegex(self.cli.RouteError, "default profile 'worker'.*gemini"):
+                self.cli.route_request(
+                    dict(self.REQUEST, message=dict(self.REQUEST["message"], id="M-valid")),
+                    FakeRouter({"action": "NEW", "session": None, "links": [], "topic": "Rome", "reason": "llm"}))
 
 
 if __name__ == "__main__":

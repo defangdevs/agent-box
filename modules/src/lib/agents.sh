@@ -112,7 +112,7 @@ agent_names() {
   # a list: agent-box-harness needs to ITERATE it (an `upgrade` with no
   # argument means all of them), and a second hand-written list somewhere
   # else is a list that drifts.
-  printf '%s\n' claude codex
+  printf '%s\n' claude codex gemini
 }
 
 agent_attr() {
@@ -123,6 +123,7 @@ agent_attr() {
   case "$1" in
     (claude) printf 'claude-code\n' ;;
     (codex)  printf 'codex\n' ;;
+    (gemini) printf 'gemini-cli\n' ;;
     (*) return 1 ;;
   esac
 }
@@ -585,11 +586,83 @@ _mcs_swap() {
 # neither sets falls back to $HOME/.codex, never an error.
 resolve_codex_home() {
   _rch_home="${CODEX_HOME:-}"
-  _rch_v="$("${AGENT_BOX_ENVSTORE_BIN:?}" get CODEX_HOME 2>/dev/null)" \
-    && [ -n "$_rch_v" ] && _rch_home="$_rch_v"
+  if _rch_v="$("${AGENT_BOX_ENVSTORE_BIN:?}" get CODEX_HOME 2>/dev/null && printf x)"; then
+    _rch_v="${_rch_v%x}"
+    [ -n "$_rch_v" ] && _rch_home="$_rch_v"
+  fi
   if [ -n "${1:-}" ]; then
-    _rch_v="$("$AGENT_BOX_ENVSTORE_BIN" get CODEX_HOME --profile "$1" 2>/dev/null)" \
-      && [ -n "$_rch_v" ] && _rch_home="$_rch_v"
+    if _rch_v="$("$AGENT_BOX_ENVSTORE_BIN" get CODEX_HOME --profile "$1" 2>/dev/null && printf x)"; then
+      _rch_v="${_rch_v%x}"
+      [ -n "$_rch_v" ] && _rch_home="$_rch_v"
+    fi
   fi
   printf '%s' "${_rch_home:-$HOME/.codex}"
+}
+
+# The effective Gemini storage root a session's own gemini process will see
+# once AGENT_BOX_ENV_EXEC applies its environment inside the tmux pane:
+#   1. Nonempty GEMINI_CLI_HOME (profile > box env store > process env)
+#   2. Otherwise nonempty HOME (profile > box env store > supervisor $HOME)
+#   3. If HOME is explicitly empty (""), Gemini's os.tmpdir() fallback
+#      (TMPDIR > TMP > TEMP > /tmp, applying profile > box store > pane TMPDIR)
+# Empty GEMINI_CLI_HOME is treated as unset (matching Gemini CLI), and relative
+# paths are resolved against Gemini's storage working directory ($2), so both
+# transcript discovery and the global GEMINI.md symlink follow the same root.
+resolve_gemini_home() {
+  _rgh_home="${GEMINI_CLI_HOME:-}"
+  _rgh_pane_home="$HOME"
+  _rgh_tmpdir="${3:-${TMPDIR:-}}"
+  _rgh_tmp="${TMP:-}"
+  _rgh_temp="${TEMP:-}"
+  if [ -n "${AGENT_BOX_ENVSTORE_BIN:-}" ]; then
+    if _rgh_v="$("$AGENT_BOX_ENVSTORE_BIN" get GEMINI_CLI_HOME 2>/dev/null && printf x)"; then
+      _rgh_home="${_rgh_v%x}"
+    fi
+    if _rgh_v="$("$AGENT_BOX_ENVSTORE_BIN" get HOME 2>/dev/null && printf x)"; then
+      _rgh_pane_home="${_rgh_v%x}"
+    fi
+    if _rgh_v="$("$AGENT_BOX_ENVSTORE_BIN" get TMPDIR 2>/dev/null && printf x)"; then
+      _rgh_tmpdir="${_rgh_v%x}"
+    fi
+    if _rgh_v="$("$AGENT_BOX_ENVSTORE_BIN" get TMP 2>/dev/null && printf x)"; then
+      _rgh_tmp="${_rgh_v%x}"
+    fi
+    if _rgh_v="$("$AGENT_BOX_ENVSTORE_BIN" get TEMP 2>/dev/null && printf x)"; then
+      _rgh_temp="${_rgh_v%x}"
+    fi
+    if [ -n "${1:-}" ]; then
+      if _rgh_v="$("$AGENT_BOX_ENVSTORE_BIN" get GEMINI_CLI_HOME --profile "$1" 2>/dev/null && printf x)"; then
+        _rgh_home="${_rgh_v%x}"
+      fi
+      if _rgh_v="$("$AGENT_BOX_ENVSTORE_BIN" get HOME --profile "$1" 2>/dev/null && printf x)"; then
+        _rgh_pane_home="${_rgh_v%x}"
+      fi
+      if _rgh_v="$("$AGENT_BOX_ENVSTORE_BIN" get TMPDIR --profile "$1" 2>/dev/null && printf x)"; then
+        _rgh_tmpdir="${_rgh_v%x}"
+      fi
+      if _rgh_v="$("$AGENT_BOX_ENVSTORE_BIN" get TMP --profile "$1" 2>/dev/null && printf x)"; then
+        _rgh_tmp="${_rgh_v%x}"
+      fi
+      if _rgh_v="$("$AGENT_BOX_ENVSTORE_BIN" get TEMP --profile "$1" 2>/dev/null && printf x)"; then
+        _rgh_temp="${_rgh_v%x}"
+      fi
+    fi
+  fi
+  if [ -n "$_rgh_home" ]; then
+    _rgh_res="$_rgh_home"
+  elif [ -n "$_rgh_pane_home" ]; then
+    _rgh_res="$_rgh_pane_home"
+  else
+    _rgh_res="${_rgh_tmpdir:-${_rgh_tmp:-${_rgh_temp:-/tmp}}}"
+    [ -n "$_rgh_res" ] || _rgh_res="/tmp"
+  fi
+  case "$_rgh_res" in
+    (/*) ;;
+    (*)
+      if [ -n "${2:-}" ]; then
+        _rgh_res="${2%/}/$_rgh_res"
+      fi
+      ;;
+  esac
+  printf '%s' "$_rgh_res"
 }
