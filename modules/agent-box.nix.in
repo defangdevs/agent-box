@@ -2431,6 +2431,23 @@ in
         '';
       };
 
+      tlsMode = lib.mkOption {
+        type = lib.types.enum [ "auto" "internal" ];
+        default = "auto";
+        description = ''
+          How Caddy obtains TLS certificates for web.domain:
+          - "auto" (default): ACME for public domains and public IPv4 literals,
+            and Caddy's internal CA (`tls internal`) for private IPv4 literals.
+          - "internal": always use Caddy's internal CA (`tls internal`), even
+            for DNS hostnames (such as Tailscale MagicDNS `*.ts.net`, Headscale
+            domains, or `.lan` names).
+
+          When internal TLS is active, the Settings page exposes an authenticated
+          one-click download of Caddy's public root CA certificate (`root.crt`,
+          never the private key).
+        '';
+      };
+
       alias = lib.mkOption {
         type = lib.types.str;
         default = "";
@@ -4330,6 +4347,31 @@ in
         || (a == 172 && b >= 16 && b < 32)
         || (a == 192 && b == 168);
       webDomainIsPrivateIpv4 = webDomainIsIpv4 && privateIpv4 cfg.web.domain;
+      webUseInternalTls = cfg.web.tlsMode == "internal" || webDomainIsPrivateIpv4;
+      # Copies ONLY Caddy's public root CA certificate (never root.key) into
+      # /run/caddy/root.crt (0644) so the unprivileged per-user settings daemon
+      # can serve an authenticated one-click download while /var/lib/caddy/pki
+      # stays 0700 caddy:caddy (issue #1128).
+      caddyPublishRootCa = pkgs.writeShellScript "agent-box-caddy-publish-root-ca" ''
+        set -eu
+        src="''${XDG_DATA_HOME:-$HOME/.local/share}/caddy/pki/authorities/local/root.crt"
+        out="/run/caddy/root.crt"
+        i=0
+        while [ "$i" -lt 20 ]; do
+          if [ -f "$src" ] && [ ! -L "$src" ] && [ -s "$src" ]; then
+            if ${pkgs.gnugrep}/bin/grep -q -- "-----BEGIN CERTIFICATE-----" "$src" \
+               && ! ${pkgs.gnugrep}/bin/grep -qi -- "PRIVATE KEY" "$src"; then
+              tmp="''${out}.tmp.$$"
+              ${pkgs.coreutils}/bin/install -m 0644 "$src" "$tmp"
+              ${pkgs.coreutils}/bin/mv -f "$tmp" "$out"
+              exit 0
+            fi
+          fi
+          i=$((i + 1))
+          ${pkgs.coreutils}/bin/sleep 0.5
+        done
+        exit 0
+      '';
       # Preserve a configured destination; only an unset one uses the
       # issuer's origin. Neither HTML nor Caddy may interpret URL syntax.
       portalHint =
@@ -4442,7 +4484,7 @@ in
       lib.replaceStrings [ "@DOMAIN@" "@MANAGED_BY@" "@APPLY_CMD@" "@RELOAD_CMD@" "@TLS_POLICY@" "@DEFAULT_SNI@" "@PORTAL_HINT@" ]
         [ cfg.web.domain "services.agent-box" "nixos-rebuild switch"
           caddyReloadCmd
-          (if webDomainIsPrivateIpv4 then "internal_ca"
+          (if webUseInternalTls then "internal_ca"
            else if webDomainIsIpv4 then "acme_ip_shortlived" else "acme_alpn_only")
           (if webDomainIsIpv4 then "  default_sni ${cfg.web.domain}" else "")
           portalHint ] ''
@@ -4606,7 +4648,7 @@ in
     {
       assertions = [
         {
-          assertion = !webDomainIsIpv4 || webDomainIsPrivateIpv4 || lib.versionAtLeast pkgs.caddy.version "2.11.4";
+          assertion = !webDomainIsIpv4 || webUseInternalTls || lib.versionAtLeast pkgs.caddy.version "2.11.4";
           message = "services.agent-box.web.domain is an IPv4 address, which requires Caddy 2.11.4 or newer for ACME IP certificates.";
         }
         {
@@ -4749,6 +4791,8 @@ in
             # what needs to know where the tree is. The same dir the
             # tmpfiles rule creates and ~/downloads points at.
             + "AGENT_BOX_DOWNLOADS_DIR=${downloadsDirOf name}\n"
+            + lib.optionalString webUseInternalTls
+                "AGENT_BOX_INTERNAL_CA_CERT=/run/caddy/root.crt\n"
             + lib.optionalString (name == rootUser) (
                 # This daemon also serves the vhost root: GET / picks a
                 # user (with one terminal user, the norm, it redirects
@@ -4855,6 +4899,8 @@ in
           # as it is, and is what keeps `always` from hot-looping on a
           # configuration caddy cannot load.
           Restart = lib.mkForce "always";
+          ExecStartPost = lib.mkIf webUseInternalTls [ "-${caddyPublishRootCa}" ];
+          ExecReload = lib.mkIf webUseInternalTls (lib.mkAfter [ "-${caddyPublishRootCa}" ]);
         };
       }
       // lib.optionalAttrs rebootButton {
