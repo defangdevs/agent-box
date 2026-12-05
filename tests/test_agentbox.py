@@ -296,6 +296,32 @@ class RenderTest(unittest.TestCase):
             self.assertIn("import internal_ca", site)
             self.assertNotIn("import acme_", site)
 
+    def test_reusable_per_user_auth_snippets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "config.json"
+            cfg.write_text(json.dumps({
+                "domain": "box.example.com",
+                "web": {"enable": True},
+                "users": {"agent": {"root": True}, "robot-1": {}},
+            }))
+            caddyfile = (render(tmp, cfg) / "etc/agent-box/Caddyfile").read_text()
+            self.assertIn(
+                "(agent_box_auth_agent) {\n"
+                "  basic_auth {$WEB_PASSWORD_ALGORITHM_AGENT} agent {\n"
+                "    agent {$WEB_PASSWORD_HASH_AGENT}\n"
+                "  }\n"
+                "}\n",
+                caddyfile,
+            )
+            self.assertIn(
+                "(agent_box_auth_robot-1) {\n"
+                "  basic_auth {$WEB_PASSWORD_ALGORITHM_ROBOT_1} robot-1 {\n"
+                "    robot-1 {$WEB_PASSWORD_HASH_ROBOT_1}\n"
+                "  }\n"
+                "}\n",
+                caddyfile,
+            )
+
     def test_ip_certificate_and_optional_dns_alias(self):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = Path(tmp) / "config.json"
