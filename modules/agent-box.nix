@@ -1153,12 +1153,15 @@ let
 
         NAME.example.com {
           import acme_alpn_only
+          import agent_box_auth_<you>   # optional: gate with your web password (Basic Auth)
           reverse_proxy 127.0.0.1:3000
         }
 
     Caddy gets a certificate on the first request if DNS for that name points at
     this box. Reverse-proxy to your process; do not `file_server` from $HOME
-    (caddy cannot read it).
+    (caddy cannot read it). `~/sites` snippets already run in Caddy with the box's
+    `WEB_*` env, so `agent_box_auth_<you>` is a convenience wrapper that adds no
+    new access.
 
     @UPDATE_SECTION@## This platform has its own upstream repo
 
@@ -47356,13 +47359,21 @@ if __name__ == "__main__":
       # serve files from $HOME — caddy.service runs with ProtectHome=true and
       # can't read /home. See the comment block at the top of the rendered
       # file below (agents will read that from the running box).
+      userAuthSnippets = lib.concatMapStrings (name:
+        "\n(agent_box_auth_${name}) {\n"
+        + "  basic_auth {$WEB_PASSWORD_ALGORITHM_${envName name}} ${name} {\n"
+        + "    ${name} {$WEB_PASSWORD_HASH_${envName name}}\n"
+        + "  }\n"
+        + "}\n"
+      ) terminalUsers;
       managedCaddyfile = pkgs.writeText "agent-box-caddyfile" (
-      lib.replaceStrings [ "@DOMAIN@" "@MANAGED_BY@" "@APPLY_CMD@" "@RELOAD_CMD@" "@TLS_POLICY@" "@DEFAULT_SNI@" "@PORTAL_HINT@" ]
+      lib.replaceStrings [ "@DOMAIN@" "@MANAGED_BY@" "@APPLY_CMD@" "@RELOAD_CMD@" "@TLS_POLICY@" "@DEFAULT_SNI@" "@USER_AUTH_SNIPPETS@" "@PORTAL_HINT@" ]
         [ cfg.web.domain "services.agent-box" "nixos-rebuild switch"
           caddyReloadCmd
           (if webDomainIsPrivateIpv4 then "internal_ca"
            else if webDomainIsIpv4 then "acme_ip_shortlived" else "acme_alpn_only")
           (if webDomainIsIpv4 then "  default_sni ${cfg.web.domain}" else "")
+          userAuthSnippets
           portalHint ] ''
         # This file is managed by @MANAGED_BY@ — edits here get OVERWRITTEN on
         # the next @APPLY_CMD@. To add your own virtual host,
@@ -47383,9 +47394,14 @@ if __name__ == "__main__":
         # only against a path outside /home (e.g. /var/lib/agent-box-sites/<you>/public):
         #
         #     foo.example.com {
-        #       import acme_alpn_only    # Let's Encrypt via TLS-ALPN-01
+        #       import acme_alpn_only         # Let's Encrypt via TLS-ALPN-01
+        #       import agent_box_auth_<you>   # optional: gate with your web password (Basic Auth)
         #       reverse_proxy 127.0.0.1:3000
         #     }
+        #
+        # `(agent_box_auth_<user>)` enforces HTTP Basic Auth using that user's box web
+        # password (snippets imported from ~/sites already share Caddy's WEB_* env, so
+        # this convenience snippet adds no new access).
         #
         # New hosts get a Let's Encrypt cert on first request as long as DNS
         # for that hostname points at this box.
@@ -47448,7 +47464,7 @@ if __name__ == "__main__":
         (internal_ca) {
           tls internal
         }
-
+        @USER_AUTH_SNIPPETS@
         # Preserve HTTP-to-HTTPS redirects for every hostname, including imported
         # sites, while stripping implementation identifiers before writing responses.
         http:// {

@@ -4229,6 +4229,18 @@ class Renderer:
                     "@DEFAULT_SNI@",
                     f"  default_sni {self.spec.domain}"
                     if isinstance(ip, ipaddress.IPv4Address) else "")
+            if "@USER_AUTH_SNIPPETS@" in text:
+                text = text.replace(
+                    "@USER_AUTH_SNIPPETS@",
+                    "".join(
+                        f"\n(agent_box_auth_{u.name}) {{\n"
+                        f"  basic_auth {{$WEB_PASSWORD_ALGORITHM_{u.env_key}}} {u.name} {{\n"
+                        f"    {u.name} {{$WEB_PASSWORD_HASH_{u.env_key}}}\n"
+                        f"  }}\n"
+                        f"}}\n"
+                        for u in self.spec.users
+                    ),
+                )
             text = text.replace("@MANAGED_BY@", "agentbox apply")
             text = text.replace("@APPLY_CMD@", "agentbox apply")
             text = text.replace("@RELOAD_CMD@", CADDY_RELOAD_CMD)
