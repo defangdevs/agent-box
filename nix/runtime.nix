@@ -474,10 +474,13 @@ GH_BIN = "${pkgs.gh}/bin/gh"
   # distro packages; shipping them anyway keeps a session's PATH identical
   # on both backends, which is what the golden/spec convergence in Phase 5
   # will compare.
+  # openssh_gssapi, not openssh: Ubuntu's /etc/ssh/ssh_config ends with an
+  # unconditional `GSSAPIAuthentication yes`, which a client built without
+  # GSSAPI reports as 'Unsupported option' on every ssh/scp/git push (#1141).
   baseTools = with pkgs; [
     gawk diffutils gnupatch less file jq ripgrep
     gnutar gzip bzip2 xz zip unzip
-    curl wget openssh rsync iputils iproute2 dnsutils netcat-gnu openssl gnupg
+    curl wget openssh_gssapi rsync iputils iproute2 dnsutils netcat-gnu openssl gnupg
     procps psmisc util-linux
     python3 nano
     coreutils findutils gnugrep gnused bash
