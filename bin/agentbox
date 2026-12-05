@@ -2213,15 +2213,25 @@ class Renderer:
             # caddy.service and agent-web-auth-secrets.service are rendered
             # from methods on this class, so their text is reproducible; the
             # fail2ban unit carries the header and needs no witness.
-            verbatim = {
-                "caddy.service": self.caddy_unit,
-                "agent-web-auth-secrets.service": self.auth_secrets_unit,
-            }.get(unit)
-            verbatim = verbatim() if verbatim else None
-            t.gone(path, verbatim)
-            if generated_by_us(path) or (
-                    verbatim is not None and self.same_text(path, verbatim)):
+            # Accept both internal_tls variants of caddy.service so upgrading
+            # an existing box while setting web.enable=false still disables
+            # and removes the unit we installed.
+            verbatims = {
+                "caddy.service": (
+                    self.caddy_unit(internal_tls=False),
+                    self.caddy_unit(internal_tls=True),
+                ),
+                "agent-web-auth-secrets.service": (self.auth_secrets_unit(),),
+            }.get(unit, ())
+            if verbatims:
+                for v in verbatims:
+                    t.gone(path, v)
+            else:
+                t.gone(path, None)
+            if generated_by_us(path) or any(
+                    self.same_text(path, v) for v in verbatims):
                 t.disable.append(unit)
+        t.gone(self.p("/etc/agent-box/bin/caddy-publish-root-ca"))
         # The %i templates for the two web families, installed byte-for-byte
         # from the profile (shared_units) — so the profile's own copy is the
         # witness that they are still ours.
@@ -3029,7 +3039,7 @@ class Renderer:
             "RequiredBy=caddy.service\n"
         )
 
-    def caddy_unit(self):
+    def caddy_unit(self, internal_tls=None):
         """The web front door.
 
         Native-only: on NixOS this is services.caddy. It keeps the name
@@ -3040,6 +3050,8 @@ class Renderer:
         writes and the helper rewrites on a password change (the job
         agent-web-auth-secrets.service does on the NixOS side).
         """
+        if internal_tls is None:
+            internal_tls = self.spec.internal_tls
         return (
             "[Unit]\n"
             "Description=Caddy (agent-box web front door)\n"
@@ -3056,11 +3068,11 @@ class Renderer:
             f"ExecStart={self.bin}/caddy run "
             f"--config {CADDYFILE} --adapter caddyfile\n"
             + ("ExecStartPost=-/etc/agent-box/bin/caddy-publish-root-ca\n"
-               if self.spec.internal_tls else "")
+               if internal_tls else "")
             + f"ExecReload={self.bin}/caddy reload "
             f"--config {CADDYFILE} --adapter caddyfile --force\n"
             + ("ExecReload=-/etc/agent-box/bin/caddy-publish-root-ca\n"
-               if self.spec.internal_tls else "")
+               if internal_tls else "")
             + "EnvironmentFile=/run/agent-box-web/env\n"
             # Caddy puts its ACME certificates under $XDG_DATA_HOME/caddy,
             # defaulting to $HOME/.local/share — and systemd takes HOME from

@@ -355,6 +355,27 @@ class RenderTest(unittest.TestCase):
                     "users": {"agent": {"root": True}},
                 }, Path(tmp2) / "profile")
 
+        # Disabling web on an upgraded internal-TLS box must still disable and
+        # remove a previously installed caddy.service without publisher lines.
+        with tempfile.TemporaryDirectory() as tmp3:
+            prof3 = build_fake_profile(tmp3)
+            root3 = Path(tmp3) / "root"
+            spec_off = mod.Spec({
+                "domain": "10.0.0.5",
+                "web": {"enable": False},
+                "users": {"agent": {"root": True}},
+            }, prof3, root=str(root3))
+            rend_off = mod.Renderer(spec_off, prof3, root=str(root3))
+            caddy_path = root3 / "etc/systemd/system/caddy.service"
+            caddy_path.parent.mkdir(parents=True, exist_ok=True)
+            caddy_path.write_text(rend_off.caddy_unit(internal_tls=False))
+            tree_off = rend_off.render()
+            self.assertIn("caddy.service", tree_off.disable)
+            self.assertIn(
+                (str(caddy_path), rend_off.caddy_unit(internal_tls=False)),
+                tree_off.remove,
+            )
+
     def test_ip_certificate_and_optional_dns_alias(self):
         with tempfile.TemporaryDirectory() as tmp:
             cfg = Path(tmp) / "config.json"
