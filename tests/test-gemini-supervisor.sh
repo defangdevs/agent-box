@@ -854,6 +854,26 @@ JQ="$counting_jq" SESSION_STATE_DIR="$sweep_dir" sweep_session_state
 assert_eq "empty imports/ runs only 1 jq (registry keys) and 0 sidecar jq calls" "1" \
   "$(wc -l < "$jq_count_file" | tr -d ' ')"
 
+# 4h. record_gemini_kickoff_id recovers from zero-byte and whitespace-only
+# regular sidecar files (while still refusing symlinks).
+empty_sidecar_dir="$TEST_ROOT/empty-sidecar-state"
+mkdir -p "$empty_sidecar_dir"
+: > "$empty_sidecar_dir/empty-sess.json"
+SESSION_STATE_DIR="$empty_sidecar_dir" record_gemini_kickoff_id "empty-sess" "$id_res" \
+  || { echo "FAIL: record_gemini_kickoff_id failed on zero-byte sidecar" >&2; exit 1; }
+assert_eq "zero-byte sidecar records geminiSessionId" "$id_res" \
+  "$($JQ -r '.geminiSessionId // empty' "$empty_sidecar_dir/empty-sess.json")"
+assert_eq "zero-byte sidecar records geminiKickoffId" "$id_res" \
+  "$($JQ -r '.geminiKickoffId // empty' "$empty_sidecar_dir/empty-sess.json")"
+
+printf '   \n\t\n' > "$empty_sidecar_dir/ws-sess.json"
+SESSION_STATE_DIR="$empty_sidecar_dir" record_gemini_kickoff_id "ws-sess" "$id_res" \
+  || { echo "FAIL: record_gemini_kickoff_id failed on whitespace-only sidecar" >&2; exit 1; }
+assert_eq "whitespace sidecar records geminiSessionId" "$id_res" \
+  "$($JQ -r '.geminiSessionId // empty' "$empty_sidecar_dir/ws-sess.json")"
+assert_eq "whitespace sidecar records geminiKickoffId" "$id_res" \
+  "$($JQ -r '.geminiKickoffId // empty' "$empty_sidecar_dir/ws-sess.json")"
+
 # --- 5. Wiring checks in supervisor.sh --------------------------------------
 grep -qF 'ln -s "$AGENT_BOX_GUIDE_TARGET" "$gemhome/.gemini/GEMINI.md"' "$SUPERVISOR"
 grep -qF 'gemini_defer_global_guide' "$SUPERVISOR"

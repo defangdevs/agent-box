@@ -935,9 +935,15 @@ record_gemini_kickoff_id() {
   fi
   _t="$(mktemp "$_f.XXXXXX" 2>/dev/null)" || return 1
   if [ -r "$_f" ]; then
-    if ! $JQ --arg k "$2" \
+    if $JQ --arg k "$2" \
          '(if type == "object" then . else {} end) | .geminiSessionId = $k | .geminiKickoffId = $k' \
          "$_f" > "$_t" 2>/dev/null; then
+      if [ ! -s "$_t" ]; then
+        [ -f "$_f" ] && [ ! -L "$_f" ] || { rm -f "$_t"; return 1; }
+        $JQ -n --arg k "$2" '{geminiSessionId: $k, geminiKickoffId: $k}' \
+          > "$_t" 2>/dev/null || { rm -f "$_t"; return 1; }
+      fi
+    else
       _jq_rc=0
       $JQ empty "$_f" >/dev/null 2>&1 || _jq_rc=$?
       if [ "$_jq_rc" -eq 4 ] || [ "$_jq_rc" -eq 5 ]; then
