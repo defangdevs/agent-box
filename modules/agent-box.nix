@@ -840,7 +840,7 @@ let
     users = builtins.attrNames emailUsers;
     inherit (cfg.email) certificateFile keyFile maxMessageBytes;
   };
-  supportedAgents = [ "claude" "codex" ];
+  supportedAgents = [ "claude" "codex" "gemini" ];
   # Everything a session's `agent` field may name: the agent CLIs plus the
   # pseudo-agent "shell" (issue #113) — a plain login shell in a supervised
   # tmux session, for manual investigation/clean-up. "shell" is always
@@ -1613,7 +1613,7 @@ let
       memory guarantee.
     - Manage your own sessions without a rebuild:
       `agent-box-session ls|peers|add|rm|stop|restart`. `add` takes an optional name
-      plus `--harness claude|codex|shell`, `--cwd DIR` and `--prompt "TASK"` -
+      plus `--harness claude|codex|gemini|shell`, `--cwd DIR` and `--prompt "TASK"` -
       use it to fan out work, add a reviewer agent, or open a plain shell. The
       kickoff prompt fires once: a later respawn (crash, reboot, Spot restart)
       resumes that session's transcript instead of redoing the work. An agent
@@ -1644,7 +1644,14 @@ let
       unavailable. The same is true of any other CLI: `nix profile add
       nixpkgs#<pkg>` puts it in `~/.nix-profile/bin`, which is FIRST on your
       PATH, so an install is visible to a pane that is already running.
-    - `--harness` picks the CLI PROGRAM (claude, codex, shell). An agent PROFILE
+    - The `gemini` harness (Google's Gemini CLI) has no sign-in card, because the
+      CLI has no non-interactive login command. Give it a key with
+      `agent-box-session env set GEMINI_API_KEY VALUE` (or the Vertex variables),
+      or sign in with Google from inside the session's own terminal. It has no
+      Remote Control, WhatsApp or webhook channel; a profile's MODEL maps to
+      `-m`, and EFFORT and SYSTEM_PROMPT are ignored (put instructions in
+      GEMINI.md, which is seeded as a link to the box guide).
+    - `--harness` picks the CLI PROGRAM (claude, codex, gemini, shell). An agent PROFILE
       is the worker: a harness plus a model, an effort level, an appended system
       prompt and environment. Keep the two words apart, because the harnesses
       themselves do not: `claude --agent` and `opencode --agent` both name a
@@ -9856,7 +9863,8 @@ done
   agentPackage = agent:
     if cfg.package != null then cfg.package
     else if agent == "claude" then agentPkgs.claude-code
-    else agentPkgs.codex;
+    else if agent == "codex" then agentPkgs.codex
+    else agentPkgs.gemini-cli;
   # The harnesses baked into the system closure — EMPTY by default since
   # issue #416. `installAgents` is the ALLOW-list (which agents a session may
   # name); this is the much smaller question of which of them the box pays
@@ -11824,6 +11832,12 @@ case "$cmd" in
         echo "No WhatsApp profile is selected and this box has no default profile." >&2
         exit 2
       fi
+      p_harness="$("''${AGENT_BOX_PROFILE_BIN:-agent-box-profile}" launch "$profile" 2>/dev/null \
+        | "$JQ" -r '.harness // empty')" || p_harness=""
+      if [ -n "$p_harness" ] && [ "$p_harness" != claude ] && [ "$p_harness" != codex ]; then
+        echo "WhatsApp delivery to '$p_harness' sessions is not supported (profile '$profile'); select a Claude or Codex profile." >&2
+        exit 2
+      fi
       "$0" add --profile "$profile" --whatsapp true \
         --prompt "WhatsApp is connected to this session. Reply to incoming messages with the WhatsApp reply tool." >&2
       "$JQ" -ce '[.sessions | to_entries[] |
@@ -12075,6 +12089,9 @@ case "$cmd" in
     if [ -z "$remote_control" ]; then
       remote_control=true
       [ "$harness" = codex ] && remote_control=false
+      # gemini has no Remote Control at all; record false so the registry
+      # never claims a mirror that cannot exist.
+      [ "$harness" = gemini ] && remote_control=false
     fi
     # Compatibility: before issue #915 Codex used remoteControl itself as
     # its daemon discriminator. Preserve that input while writing the new,
@@ -12114,7 +12131,8 @@ case "$cmd" in
       echo "WhatsApp cannot target a Claude daemon's app-created conversations" >&2
       exit 2
     fi
-    if [ "$whatsapp" = true ] && [ "$harness" != claude ] && [ "$harness" != codex ]; then
+    if { [ "$whatsapp" = true ] || [ -n "$route_start" ]; } \
+         && [ "$harness" != claude ] && [ "$harness" != codex ]; then
       echo "WhatsApp delivery to '$harness' sessions is not supported" >&2
       exit 2
     fi
@@ -12461,10 +12479,11 @@ esac
 
   # The WhatsApp protocol client and Node dependencies are installed only
   # when this per-user CLI pairs a device. The CLI itself is Python stdlib,
-  # so the base image gains no Node closure.
+  # so the base image gains no Node closure. envStoreLib is spliced in above
+  # it so profile HARNESS parsing matches agent-box-profile and env-exec.py.
   whatsappCli = pkgs.writers.writePython3Bin "agent-box-whatsapp" {
-    flakeIgnore = [ "E501" "E302" "E305" ];
-  } ''
+    flakeIgnore = [ "E402" "F811" "E501" "E302" "E305" "W503" "W504" ];
+  } (envStoreLib + "\n\n" + ''
 """Optional per-user WhatsApp linked-device runtime for agent-box."""
 
 import fcntl
@@ -12475,6 +12494,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shlex
 import shutil
 import socket
 import subprocess
@@ -12916,20 +12936,124 @@ def new_session_name(topic, taken):
     return name
 
 
+WHATSAPP_HARNESSES = ("claude", "codex")
+
+
+def profile_dir():
+    raw = os.environ.get("AGENT_BOX_PROFILES_DIR", "").strip()
+    return Path(raw) if raw else HOME / ".config/agent-box/profiles"
+
+
+def default_profile_name():
+    """Default profile name matching `agent-box-profile default` semantics.
+
+    Prefers `PROFILE_BIN default` when available and AGENT_BOX_PROFILES_DIR is
+    not overridden; otherwise mirrors profile-cli.sh's `default_name()` (raw
+    bytes up to LF without universal-newline conversion or space stripping,
+    validated name, existing file).
+    """
+    base = profile_dir()
+    if not os.environ.get("AGENT_BOX_PROFILES_DIR") and shutil.which(PROFILE_BIN):
+        try:
+            env = dict(os.environ, HOME=str(HOME))
+            res = subprocess.run([PROFILE_BIN, "default"], capture_output=True,
+                                 timeout=10, env=env)
+            if res.returncode == 0:
+                raw_bytes = res.stdout.split(b"\n", 1)[0]
+                if re.fullmatch(rb"[A-Za-z0-9_-]{1,64}", raw_bytes):
+                    return raw_bytes.decode("ascii")
+                return None
+        except (OSError, subprocess.SubprocessError):
+            pass
+    try:
+        raw_bytes = (base / ".default").read_bytes().split(b"\n", 1)[0]
+    except OSError:
+        return None
+    if not re.fullmatch(rb"[A-Za-z0-9_-]{1,64}", raw_bytes):
+        return None
+    raw = raw_bytes.decode("ascii")
+    default_path = base / (raw + ".env")
+    if default_path.is_symlink() or not default_path.is_file():
+        return None
+    return raw
+
+
+def resolved_profile_harness(configured):
+    """(profile_name, harness) for the WhatsApp profile or box default.
+
+    Uses the shared envstore parser (spliced above this file) so duplicate
+    HARNESS assignments (last wins) and multiline quoted values match
+    agent-box-profile and env-exec.py. Returns (name, None) when a configured
+    profile or its HARNESS is unreadable so `add` keeps owning those errors.
+    """
+    base = profile_dir()
+    name = configured if configured else default_profile_name()
+    if not name:
+        return None, None
+    path = base / (name + ".env")
+    if path.is_symlink() or not path.is_file():
+        return name, None
+    harness = as_dict(load(str(path))).get("HARNESS", "").strip()
+    return name, harness or None
+
+
+def fallback_harness():
+    """Effective default harness when no profile is selected, or None.
+
+    The generated `agent-box-session` wrapper unconditionally exports
+    AGENT_BOX_DEFAULT_AGENT, overriding any inherited environment value, so
+    check the wrapper first and fall back to os.environ only when the wrapper
+    does not set one.
+    """
+    resolved = shutil.which(SESSION_BIN) or SESSION_BIN
+    try:
+        text = Path(resolved).read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        text = ""
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("export AGENT_BOX_DEFAULT_AGENT="):
+            try:
+                parts = shlex.split(stripped)
+            except ValueError:
+                continue
+            if len(parts) >= 2 and parts[1].startswith("AGENT_BOX_DEFAULT_AGENT="):
+                val = parts[1].split("=", 1)[1].strip()
+                if val:
+                    return val
+    env_default = os.environ.get("AGENT_BOX_DEFAULT_AGENT", "").strip()
+    return env_default or None
+
+
 def start_session(name, prompt, before_attempt=None, route_start=None):
     """Start the session; returns the name it got. A name taken by a session
     the candidate list does not show (a shell, say) moves to the next suffix.
     before_attempt(name) runs before each `add`, so the caller can save it."""
     base, n, hibernated = checked_name(name), 2, False
     configured = profile()
+    selected_profile, harness = resolved_profile_harness(configured)
+    if not selected_profile and not harness:
+        harness = fallback_harness()
+    if harness and harness not in WHATSAPP_HARNESSES:
+        if selected_profile:
+            source = ("WhatsApp profile '%s'" % selected_profile
+                      if configured else "default profile '%s'" % selected_profile)
+        else:
+            source = "box default harness"
+        raise RouteError(
+            2,
+            "WhatsApp cannot route to %s (harness '%s' is not supported; "
+            "select a Claude or Codex profile with '/profile NAME' or in Settings)"
+            % (source, harness),
+        )
     for _ in range(12):
         if before_attempt:
             before_attempt(name)
         argv = [SESSION_BIN, "add", checked_name(name), "--origin", "webhook", "--prompt", prompt]
         if route_start:
             argv += ["--route-start", route_start]
-        if configured:
-            argv[3:3] = ["--profile", configured]
+        if selected_profile:
+            argv[3:3] = ["--profile", selected_profile]
         result = subprocess.run(argv, capture_output=True, text=True, timeout=60)
         if result.returncode == 0:
             return name
@@ -13201,7 +13325,7 @@ if __name__ == "__main__":
     except (OSError, RuntimeError, subprocess.SubprocessError) as error:
         print("agent-box-whatsapp: " + str(error), file=sys.stderr)
         sys.exit(1)
-  '';
+  '');
 
   # Routes a standing-watch batch to a session that already works on its
   # object (issue #1056). Called by agent-box-webhook-spawn before it starts
@@ -13964,7 +14088,7 @@ set -eu
 # exports, exactly as src/session-cli.sh does (issue #154, Phase 2).
 JQ=jq
 # An agent PROFILE (issue #321): the concrete worker, as opposed to the
-# HARNESS (claude/codex/shell) that `agent-box-session --harness` selects. A
+# HARNESS (claude/codex/gemini/shell) that `agent-box-session --harness` selects. A
 # profile names a harness plus the knobs that make two sessions on the same
 # harness different workers — model, effort, an appended system prompt, and
 # environment for the session.
@@ -14011,7 +14135,7 @@ usage() {
   echo "       agent-box-session add [NAME] --profile PROFILE"
   echo "Reserved keys (turned into harness arguments):"
   echo "  HARNESS        $PROFILE_HARNESSES  (required; 'shell' is a session kind, not a worker)"
-  echo "  MODEL          claude: --model VALUE; codex: -m VALUE"
+  echo "  MODEL          claude: --model VALUE; codex, gemini: -m VALUE"
   echo "  EFFORT         claude: --effort VALUE; codex: -c model_reasoning_effort=VALUE"
   echo "  SYSTEM_PROMPT  claude: --append-system-prompt VALUE"
   echo "Any OTHER key is HARNESS environment for sessions started with this"
@@ -14233,6 +14357,15 @@ launch_json() {
       # the key silently — a profile whose prompt never arrives is worse than
       # one that refuses to pretend.
       [ -n "$res_SYSTEM_PROMPT" ] && warn="$warn|SYSTEM_PROMPT is ignored for the codex harness (no --append-system-prompt equivalent); put the instructions in the working directory's AGENTS.md"
+      ;;
+    gemini)
+      [ -n "$res_MODEL" ] && set -- "$@" -m "$res_MODEL"
+      # gemini has neither a reasoning-effort flag nor an
+      # --append-system-prompt equivalent; its instructions come from
+      # GEMINI.md (seeded to point at the box guide). Say so rather than
+      # dropping the keys silently.
+      [ -n "$res_EFFORT" ] && warn="$warn|EFFORT is ignored for the gemini harness (no reasoning-effort flag)"
+      [ -n "$res_SYSTEM_PROMPT" ] && warn="$warn|SYSTEM_PROMPT is ignored for the gemini harness (no --append-system-prompt equivalent); put the instructions in the working directory's GEMINI.md"
       ;;
     *)
       # shell, and any harness added later: no argument mapping exists, so
@@ -14597,7 +14730,7 @@ agent_names() {
   # a list: agent-box-harness needs to ITERATE it (an `upgrade` with no
   # argument means all of them), and a second hand-written list somewhere
   # else is a list that drifts.
-  printf '%s\n' claude codex
+  printf '%s\n' claude codex gemini
 }
 
 agent_attr() {
@@ -14608,6 +14741,7 @@ agent_attr() {
   case "$1" in
     (claude) printf 'claude-code\n' ;;
     (codex)  printf 'codex\n' ;;
+    (gemini) printf 'gemini-cli\n' ;;
     (*) return 1 ;;
   esac
 }
@@ -15103,7 +15237,7 @@ usage: agent-box-harness ls
   upgrade   move those onto the pin this box carries now; no NAME means
             every harness this box installed for you
 
-A harness is the CLI PROGRAM a session runs (claude, codex) — not an agent
+A harness is the CLI PROGRAM a session runs (claude, codex, gemini) — not an agent
 profile, which is a harness plus a model and an effort level. `agent-box-
 profile` is the other one.
 
@@ -15142,7 +15276,7 @@ _hc_main() {
       shift
       # No NAME means every harness this box installs. Word splitting is
       # the point here: agent_names prints one per line and none of them
-      # can contain a space (agent_attr is a closed set of two literals).
+      # can contain a space (agent_attr is a closed set of literals).
       # shellcheck disable=SC2046
       [ $# -gt 0 ] || set -- $(agent_names)
       _hc_rc=0
@@ -21847,13 +21981,13 @@ esac
       remoteControl = lib.mkOption {
         type = lib.types.bool;
         # codex's remote control is a different PROGRAM entirely (the
-        # app-server pairing daemon, not a TUI flag), so a seeded codex
-        # session left unset now defaults to the interactive TUI, the same
-        # default the CLI and web add-session writers use (issue #623).
-        # Every other harness keeps the old default. "codex" falls back to
-        # cfg.agent so a null (box-default) agent is judged the same way
-        # sessionsSeedFile itself resolves it.
-        default = (if config.agent != null then config.agent else cfg.agent) != "codex";
+        # app-server pairing daemon, not a TUI flag), and gemini has no
+        # remote-control mirror, so seeded codex and gemini sessions left
+        # unset default to false (the interactive TUI), matching the CLI
+        # and web add-session writers (issue #623). Claude keeps the old
+        # default. Both fall back to cfg.agent so a null (box-default)
+        # agent is judged the same way sessionsSeedFile itself resolves it.
+        default = !builtins.elem (if config.agent != null then config.agent else cfg.agent) [ "codex" "gemini" ];
         description = "Mirror a Claude interactive session in the Claude apps (see users.<name>.remoteControl).";
       };
       remoteControlDaemon = lib.mkOption {
@@ -22011,10 +22145,11 @@ esac
       remoteControl = lib.mkOption {
         type = lib.types.bool;
         # See sessionOpts.remoteControl (issue #623): codex's remote control
-        # is the app-server pairing daemon, not a TUI flag, so a "main"
-        # session seeded for codex now defaults to false (the TUI) unless
-        # this is set explicitly. Every other harness keeps `true`.
-        default = (if config.agent != null then config.agent else cfg.agent) != "codex";
+        # is the app-server pairing daemon, not a TUI flag, and gemini has no
+        # remote-control mirror, so a "main" session seeded for codex or
+        # gemini defaults to false (the TUI) unless this is set explicitly.
+        # Claude keeps `true`.
+        default = !builtins.elem (if config.agent != null then config.agent else cfg.agent) [ "codex" "gemini" ];
         description = ''
           Mirror Claude's ordinary interactive TUI in the Claude desktop and
           mobile apps. This corresponds to Claude's `--remote-control` flag
@@ -23769,7 +23904,7 @@ esac
       # a list: agent-box-harness needs to ITERATE it (an `upgrade` with no
       # argument means all of them), and a second hand-written list somewhere
       # else is a list that drifts.
-      printf '%s\n' claude codex
+      printf '%s\n' claude codex gemini
     }
 
     agent_attr() {
@@ -23780,6 +23915,7 @@ esac
       case "$1" in
         (claude) printf 'claude-code\n' ;;
         (codex)  printf 'codex\n' ;;
+        (gemini) printf 'gemini-cli\n' ;;
         (*) return 1 ;;
       esac
     }
@@ -25200,6 +25336,14 @@ esac
             cmd="$(printf '%q' "$BASH") -c $(printf '%q' 'export AGENT_BOX_CODEX_PID=$$; exec "$@"') agent-box-codex $cmd"
           fi
           ;;
+        gemini)
+          # Gemini CLI. --approval-mode yolo mirrors claude's
+          # --dangerously-skip-permissions; -i runs the kickoff prompt and stays
+          # interactive (unlike headless -p).
+          [ "$skip" = true ] && cmd="$cmd --approval-mode yolo"
+          append_extra
+          [ -n "$prompt" ] && cmd="$cmd -i $(printf '%q' "$prompt")"
+          ;;
         shell)
           append_extra
           ;;
@@ -25270,6 +25414,19 @@ esac
         if [ ! -e "$cxhome/AGENTS.md" ]; then
           mkdir -p "$cxhome"
           ln -s "$AGENT_BOX_GUIDE_TARGET" "$cxhome/AGENTS.md"
+        fi
+      fi
+      # gemini reads GEMINI.md (not AGENTS.md) at both project and user scope,
+      # mirroring claude's CLAUDE.md symlinks above.
+      if [ "$agent" = gemini ]; then
+        if [ -n "''${AGENT_BOX_AGENTS_POINTER:-}" ] \
+             && [ -e "$wd/AGENTS.md" ] && [ ! -e "$wd/GEMINI.md" ]; then
+          ln -s AGENTS.md "$wd/GEMINI.md"
+        fi
+        if [ -n "''${AGENT_BOX_GUIDE_TARGET:-}" ] \
+             && [ ! -e "$HOME/.gemini/GEMINI.md" ]; then
+          mkdir -p "$HOME"/.gemini
+          ln -s "$AGENT_BOX_GUIDE_TARGET" "$HOME/.gemini/GEMINI.md"
         fi
       fi
       # The env-exec wrapper loads ~/.config/agent-box/env NOW — at spawn
@@ -25938,13 +26095,13 @@ in
     agent = lib.mkOption {
       type = lib.types.enum supportedAgents;
       default = "claude";
-      description = "Default agent CLI to run. Supported values: claude, codex.";
+      description = "Default agent CLI to run. Supported values: claude, codex, gemini.";
     };
 
     package = lib.mkOption {
       type = lib.types.nullOr lib.types.package;
       default = null;
-      defaultText = lib.literalExpression ''null (pkgs.claude-code for agent = "claude"; pkgs.codex for agent = "codex")'';
+      defaultText = lib.literalExpression ''null (pkgs.claude-code for agent = "claude"; pkgs.codex for agent = "codex"; pkgs.gemini-cli for agent = "gemini")'';
       description = ''
         Package to run for every agent user. Leave null to use the selected
         agent's default package.
@@ -43132,7 +43289,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         # real Codex profile opens its TUI; a real Claude
                         # profile preserves the older additive RC flag.
                         "remoteControl": (codex_daemon or claude_daemon
-                                          or agent != "codex"),
+                                          or agent not in ("codex", "gemini")),
                         "remoteControlDaemon": codex_daemon or claude_daemon,
                         # Compatibility for releases before issue #915.
                         "remoteControlServer": claude_daemon,

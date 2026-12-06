@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shlex
 import shutil
 import socket
 import subprocess
@@ -449,20 +450,124 @@ def new_session_name(topic, taken):
     return name
 
 
+WHATSAPP_HARNESSES = ("claude", "codex")
+
+
+def profile_dir():
+    raw = os.environ.get("AGENT_BOX_PROFILES_DIR", "").strip()
+    return Path(raw) if raw else HOME / ".config/agent-box/profiles"
+
+
+def default_profile_name():
+    """Default profile name matching `agent-box-profile default` semantics.
+
+    Prefers `PROFILE_BIN default` when available and AGENT_BOX_PROFILES_DIR is
+    not overridden; otherwise mirrors profile-cli.sh's `default_name()` (raw
+    bytes up to LF without universal-newline conversion or space stripping,
+    validated name, existing file).
+    """
+    base = profile_dir()
+    if not os.environ.get("AGENT_BOX_PROFILES_DIR") and shutil.which(PROFILE_BIN):
+        try:
+            env = dict(os.environ, HOME=str(HOME))
+            res = subprocess.run([PROFILE_BIN, "default"], capture_output=True,
+                                 timeout=10, env=env)
+            if res.returncode == 0:
+                raw_bytes = res.stdout.split(b"\n", 1)[0]
+                if re.fullmatch(rb"[A-Za-z0-9_-]{1,64}", raw_bytes):
+                    return raw_bytes.decode("ascii")
+                return None
+        except (OSError, subprocess.SubprocessError):
+            pass
+    try:
+        raw_bytes = (base / ".default").read_bytes().split(b"\n", 1)[0]
+    except OSError:
+        return None
+    if not re.fullmatch(rb"[A-Za-z0-9_-]{1,64}", raw_bytes):
+        return None
+    raw = raw_bytes.decode("ascii")
+    default_path = base / (raw + ".env")
+    if default_path.is_symlink() or not default_path.is_file():
+        return None
+    return raw
+
+
+def resolved_profile_harness(configured):
+    """(profile_name, harness) for the WhatsApp profile or box default.
+
+    Uses the shared envstore parser (spliced above this file) so duplicate
+    HARNESS assignments (last wins) and multiline quoted values match
+    agent-box-profile and env-exec.py. Returns (name, None) when a configured
+    profile or its HARNESS is unreadable so `add` keeps owning those errors.
+    """
+    base = profile_dir()
+    name = configured if configured else default_profile_name()
+    if not name:
+        return None, None
+    path = base / (name + ".env")
+    if path.is_symlink() or not path.is_file():
+        return name, None
+    harness = as_dict(load(str(path))).get("HARNESS", "").strip()
+    return name, harness or None
+
+
+def fallback_harness():
+    """Effective default harness when no profile is selected, or None.
+
+    The generated `agent-box-session` wrapper unconditionally exports
+    AGENT_BOX_DEFAULT_AGENT, overriding any inherited environment value, so
+    check the wrapper first and fall back to os.environ only when the wrapper
+    does not set one.
+    """
+    resolved = shutil.which(SESSION_BIN) or SESSION_BIN
+    try:
+        text = Path(resolved).read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        text = ""
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("export AGENT_BOX_DEFAULT_AGENT="):
+            try:
+                parts = shlex.split(stripped)
+            except ValueError:
+                continue
+            if len(parts) >= 2 and parts[1].startswith("AGENT_BOX_DEFAULT_AGENT="):
+                val = parts[1].split("=", 1)[1].strip()
+                if val:
+                    return val
+    env_default = os.environ.get("AGENT_BOX_DEFAULT_AGENT", "").strip()
+    return env_default or None
+
+
 def start_session(name, prompt, before_attempt=None, route_start=None):
     """Start the session; returns the name it got. A name taken by a session
     the candidate list does not show (a shell, say) moves to the next suffix.
     before_attempt(name) runs before each `add`, so the caller can save it."""
     base, n, hibernated = checked_name(name), 2, False
     configured = profile()
+    selected_profile, harness = resolved_profile_harness(configured)
+    if not selected_profile and not harness:
+        harness = fallback_harness()
+    if harness and harness not in WHATSAPP_HARNESSES:
+        if selected_profile:
+            source = ("WhatsApp profile '%s'" % selected_profile
+                      if configured else "default profile '%s'" % selected_profile)
+        else:
+            source = "box default harness"
+        raise RouteError(
+            2,
+            "WhatsApp cannot route to %s (harness '%s' is not supported; "
+            "select a Claude or Codex profile with '/profile NAME' or in Settings)"
+            % (source, harness),
+        )
     for _ in range(12):
         if before_attempt:
             before_attempt(name)
         argv = [SESSION_BIN, "add", checked_name(name), "--origin", "webhook", "--prompt", prompt]
         if route_start:
             argv += ["--route-start", route_start]
-        if configured:
-            argv[3:3] = ["--profile", configured]
+        if selected_profile:
+            argv[3:3] = ["--profile", selected_profile]
         result = subprocess.run(argv, capture_output=True, text=True, timeout=60)
         if result.returncode == 0:
             return name

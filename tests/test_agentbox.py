@@ -2113,6 +2113,37 @@ class RenderTest(unittest.TestCase):
                 with self.assertRaises(mod.ConfigError):
                     mod.Spec(config, prof)
 
+    def test_user_seed_remote_control_defaults_off_for_codex_and_gemini(self):
+        """Native seed defaults mirror modules/agent-box.nix.in: omitted
+        remoteControl defaults false for codex and gemini, true for claude,
+        while explicit values are preserved."""
+        mod = load_agentbox()
+        base = json.loads(CONFIG_JSON.read_text())
+        with tempfile.TemporaryDirectory() as tmp:
+            prof = build_fake_profile(tmp)
+            config = json.loads(json.dumps(base))
+            config["agents"] = ["claude", "codex", "gemini"]
+            config["users"] = {
+                "agent": {
+                    "sessions": {
+                        "c": {"agent": "claude"},
+                        "x": {"agent": "codex"},
+                        "g": {"agent": "gemini"},
+                        "g-explicit": {"agent": "gemini", "remoteControl": True},
+                    }
+                }
+            }
+            spec = mod.Spec(config, prof)
+            tree = mod.Renderer(spec, prof, root=Path(tmp) / "rc").render()
+            seed = json.loads([
+                text for path, (text, _) in tree.files.items()
+                if path.endswith("agent-sessions.json")
+            ][0])["sessions"]
+            self.assertTrue(seed["c"]["remoteControl"])
+            self.assertFalse(seed["x"]["remoteControl"])
+            self.assertFalse(seed["g"]["remoteControl"])
+            self.assertTrue(seed["g-explicit"]["remoteControl"])
+
     def test_the_jit_source_is_pinned_and_carries_no_host_store_path(self):
         """Lazy harnesses fetch from the box's OWN pinned nixpkgs, not the
         flake registry — that one follows nixpkgs-unstable and was measured

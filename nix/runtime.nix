@@ -271,6 +271,7 @@ let
   agentPackage = agent:
     if agent == "claude" then agentPkgs.claude-code
     else if agent == "codex" then agentPkgs.codex
+    else if agent == "gemini" then agentPkgs.gemini-cli
     else throw "nix/runtime.nix: unknown agent \"${agent}\" in eagerAgents";
 
   webhookEnabled = localWebhookScript != null;
@@ -373,8 +374,8 @@ let
       flakeIgnore = [ "E501" "E302" "E305" "W503" ];
     } (readSrc "email-cli.py"))
     (pkgs.writers.writePython3Bin "agent-box-whatsapp" {
-      flakeIgnore = [ "E501" "E302" "E305" ];
-    } (readSrc "whatsapp-cli.py"))
+      flakeIgnore = [ "E402" "F811" "E501" "E302" "E305" "W503" "W504" ];
+    } (envStoreLib + "\n\n" + (readSrc "whatsapp-cli.py")))
     (pkgs.writers.writePython3Bin "agent-box-slack" {
       flakeIgnore = [ "E501" "E302" "E305" ];
     } (readSrc "slack-cli.py"))

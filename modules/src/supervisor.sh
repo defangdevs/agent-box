@@ -1606,6 +1606,14 @@ start_session() {
         cmd="$(printf '%q' "$BASH") -c $(printf '%q' 'export AGENT_BOX_CODEX_PID=$$; exec "$@"') agent-box-codex $cmd"
       fi
       ;;
+    gemini)
+      # Gemini CLI. --approval-mode yolo mirrors claude's
+      # --dangerously-skip-permissions; -i runs the kickoff prompt and stays
+      # interactive (unlike headless -p).
+      [ "$skip" = true ] && cmd="$cmd --approval-mode yolo"
+      append_extra
+      [ -n "$prompt" ] && cmd="$cmd -i $(printf '%q' "$prompt")"
+      ;;
     shell)
       append_extra
       ;;
@@ -1676,6 +1684,19 @@ start_session() {
     if [ ! -e "$cxhome/AGENTS.md" ]; then
       mkdir -p "$cxhome"
       ln -s "$AGENT_BOX_GUIDE_TARGET" "$cxhome/AGENTS.md"
+    fi
+  fi
+  # gemini reads GEMINI.md (not AGENTS.md) at both project and user scope,
+  # mirroring claude's CLAUDE.md symlinks above.
+  if [ "$agent" = gemini ]; then
+    if [ -n "${AGENT_BOX_AGENTS_POINTER:-}" ] \
+         && [ -e "$wd/AGENTS.md" ] && [ ! -e "$wd/GEMINI.md" ]; then
+      ln -s AGENTS.md "$wd/GEMINI.md"
+    fi
+    if [ -n "${AGENT_BOX_GUIDE_TARGET:-}" ] \
+         && [ ! -e "$HOME/.gemini/GEMINI.md" ]; then
+      mkdir -p "$HOME"/.gemini
+      ln -s "$AGENT_BOX_GUIDE_TARGET" "$HOME/.gemini/GEMINI.md"
     fi
   fi
   # The env-exec wrapper loads ~/.config/agent-box/env NOW — at spawn
