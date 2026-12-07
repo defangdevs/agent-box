@@ -392,7 +392,7 @@ Resources:
             cat > /etc/agent-box/config.yaml <<'AGENTBOX_CONFIG'
             domain: auto
             domainSuffixes: [@SSLIPDOMAINS@]
-            agents: [claude, codex]
+            agents: [claude, codex, gemini]
             defaultAgent: @AGENT@
             web:
               enable: true
