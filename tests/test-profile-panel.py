@@ -1573,6 +1573,14 @@ class ProfileSecrets(ProfileFixture):
         self.assertEqual(status, 404)
         self.assertEqual(self.argv_log(), "")
 
+    def test_an_unknown_watch_status_is_not_shown_as_unused(self):
+        self.write_profile("triage", "HARNESS=claude\n")
+        module, _ = self.serve()
+        html = module.render_profiles(module.read_profiles(),
+                                      usage_unknown=True)
+        self.assertIn("standing-watch use unavailable", html)
+        self.assertIn("could not be checked", html)
+
     def test_a_box_without_a_broker_draws_no_secrets_half_and_refuses_one(self):
         self.write_profile("triage", "HARNESS=claude\nBASE_URL=https://x\n")
         module, base = self.serve()

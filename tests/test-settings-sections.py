@@ -446,6 +446,37 @@ class ProbeCacheTest(unittest.TestCase):
         self.assertEqual(
             self.cache.get("k", [self.file], self.compute("ok")), "ok")
 
+    def test_waiters_reuse_a_failed_probe_that_finished_under_them(self):
+        started = threading.Event()
+        release = threading.Event()
+        runs = []
+
+        def failing():
+            runs.append(1)
+            started.set()
+            release.wait(10)
+            return None
+
+        results = []
+        first = threading.Thread(target=lambda: results.append(
+            self.cache._compute("k", [self.file], failing)))
+        first.start()
+        self.assertTrue(started.wait(10))
+        waiters = [threading.Thread(target=lambda: results.append(
+            self.cache._compute("k", [self.file], failing)))
+            for _ in range(3)]
+        for thread in waiters:
+            thread.start()
+        time.sleep(0.2)
+        release.set()
+        for thread in [first] + waiters:
+            thread.join(10)
+        self.assertEqual(results, [None] * 4)
+        self.assertEqual(len(runs), 1)
+        # Nothing was kept: the next request starts a fresh probe.
+        self.assertEqual(
+            self.cache.get("k", [self.file], self.compute("ok")), "ok")
+
     def test_names_do_not_share_an_entry(self):
         self.cache.get("a", [self.file], self.compute("a"))
         self.assertEqual(

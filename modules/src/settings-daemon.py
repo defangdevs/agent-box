@@ -1918,6 +1918,7 @@ class ProbeCache:
 
     def __init__(self, workers=4):
         self._entries = {}
+        self._failed = {}
         self._locks = {}
         self._refreshing = set()
         self._guard = threading.Lock()
@@ -1952,13 +1953,25 @@ class ProbeCache:
         return entry[2], now - entry[1]
 
     def _compute(self, name, paths, compute):
+        entered = time.monotonic()
         with self._lock_for(name):
             sig = self.signature(paths)
             found = self._lookup(name, sig, time.monotonic())
             if found is not None and found[1] < self.FRESH:
                 return found[0]
+            # A request that waited on this lock reuses a failed probe that
+            # just finished for the same inputs, instead of running its own
+            # (a 10 s CLI timeout would otherwise stack per waiter). Only
+            # the in-flight window: the next request starts a fresh probe.
+            failed = self._failed.get(name)
+            if (failed is not None and failed[0] == sig
+                    and failed[1] >= entered):
+                return None
             value = compute()
-            if value is not None:
+            if value is None:
+                self._failed[name] = (sig, time.monotonic())
+            else:
+                self._failed.pop(name, None)
                 with self._guard:
                     self._entries[name] = (sig, time.monotonic(), value)
                     # Hook sessions come and go all day, each with a key.
@@ -1999,6 +2012,7 @@ class ProbeCache:
     def forget(self, name):
         with self._guard:
             self._entries.pop(name, None)
+            self._failed.pop(name, None)
 
     def prefetch(self, name, paths, compute):
         """Start a probe without waiting, so it overlaps others. The later
@@ -6175,7 +6189,7 @@ def render_model_hints(profiles):
             % (MODEL_HINTS_ID, blob))
 
 
-def render_profiles(profiles, usage=None, secrets=None):
+def render_profiles(profiles, usage=None, secrets=None, usage_unknown=False):
     """The profiles list. Each row folds open onto its launch config and its
     environment KEY NAMES — never a value, the rule `agent-box-profile show`
     and `env ls` already keep, and the one that matters most here because a
@@ -6193,7 +6207,10 @@ def render_profiles(profiles, usage=None, secrets=None):
     A profile folds open onto TWO lists that must not be confused - harness
     environment (the assistant starts with it) and secrets for tools (the
     assistant never sees them). None, or a profile missing from it, means
-    the broker is off or did not answer, and that half is not drawn."""
+    the broker is off or did not answer, and that half is not drawn.
+
+    `usage_unknown` is True when the watch probe failed: no profile is then
+    claimed unused, and the delete confirmation says the check failed."""
     usage = usage or {}
     secrets = secrets or {}
     base = html.escape(BASE)
@@ -6222,7 +6239,14 @@ def render_profiles(profiles, usage=None, secrets=None):
                 len(configured), "" if len(configured) == 1 else "s"))
         topics = usage.get(name) or []
         watch_warn = ""
-        if topics:
+        if usage_unknown:
+            bits.append("standing-watch use unavailable")
+            watch_warn = (
+                " Standing-watch usage could not be checked, so a watch "
+                "may still use it; if one does, it would start the box "
+                "default agent instead."
+            )
+        elif topics:
             plural = "" if len(topics) == 1 else "es"
             bits.append("used by %d standing watch%s" % (len(topics), plural))
             # RAW here, not html.escape()'d: this only ever reaches the
@@ -7806,7 +7830,9 @@ def render_page(message="", kind="ok", prefer_connect_feedback=False,
     # now (#582) - computed once here, from the same `watches` the webhooks
     # panel below already walks, so the profiles panel's delete warning and
     # that panel's per-row badge never disagree about what "in use" means.
-    usage = profile_usage(watches or []) if want("profiles-list") else {}
+    usage_unknown = watches is None
+    usage = (profile_usage(watches)
+             if want("profiles-list") and not usage_unknown else {})
     if unavailable:
         webhooks_section = WEBHOOK_UNAVAILABLE_TPL.format(text=unavailable)
     elif want("webhook-endpoint", "webhooks-list"):
@@ -7834,7 +7860,8 @@ def render_page(message="", kind="ok", prefer_connect_feedback=False,
                 harnesses=render_harness_options(),
                 effort=render_effort_options(),
                 profiles=render_profiles(profiles, usage,
-                                         read_profile_secrets(profiles)),
+                                         read_profile_secrets(profiles),
+                                         usage_unknown),
                 modelhints=render_model_hints(profiles),
             ) if want("profiles-list") else "",
             webhooks_section=webhooks_section,
