@@ -88,6 +88,7 @@
 #                                 All six empty = no handover route at all.
 
 import base64
+import concurrent.futures
 import contextlib
 import email.utils
 import errno
@@ -1887,6 +1888,155 @@ def prune_filter(name):
     return True
 
 
+class ProbeCache:
+    """Results of the slow CLI probes behind the full settings page.
+
+    Opening the page forked the webhook CLI once per session (a 7k-line
+    script: about 0.15s each, one after the other) and the email CLI once
+    (about 0.25s), which made 1s of a 1s render and 3-5s when the box was
+    cold. Each probe only reads a few files, so its answer is reusable for
+    as long as those files have not changed:
+
+      * the entry is tied to a SIGNATURE of the files the probe reads, so a
+        subscribe, an unsubscribe or an address change shows on the very
+        next render. Nothing here waits for a timer to see a change.
+      * what the files do not say is time: the CLI prints "5m ago" and
+        "expires in 40m". An entry younger than FRESH is served as is. An
+        older one with the same signature is served too, up to MAX_STALE,
+        while ONE background refresh replaces it. Past that, or on any
+        signature change, the caller waits for a new answer.
+      * at most one probe per name runs at a time, so a page load and a
+        live-feed refresh that arrive together share one fork.
+
+    A failed probe (None) is never kept. Values are strings: callers parse
+    them again, so none of them can mutate what the next one reads.
+    """
+
+    FRESH = 30.0
+    MAX_STALE = 300.0
+    LIMIT = 256
+
+    def __init__(self, workers=4):
+        self._entries = {}
+        self._failed = {}
+        self._locks = {}
+        self._refreshing = set()
+        self._guard = threading.Lock()
+        self._pool = concurrent.futures.ThreadPoolExecutor(
+            max_workers=workers, thread_name_prefix="probe")
+        # Background refreshes get their own workers: a render that is
+        # served from the cache must never queue behind them.
+        self._refresh_pool = concurrent.futures.ThreadPoolExecutor(
+            max_workers=workers, thread_name_prefix="refresh")
+
+    @staticmethod
+    def signature(paths):
+        out = []
+        for path in paths:
+            try:
+                info = os.stat(path)
+                out.append((info.st_mtime_ns, info.st_size, info.st_ino))
+            except OSError:
+                out.append(None)
+        return tuple(out)
+
+    def _lock_for(self, name):
+        with self._guard:
+            return self._locks.setdefault(name, threading.Lock())
+
+    def _lookup(self, name, sig, now):
+        """(value, age) of a usable entry, or None."""
+        with self._guard:
+            entry = self._entries.get(name)
+        if entry is None or entry[0] != sig:
+            return None
+        return entry[2], now - entry[1]
+
+    def _compute(self, name, paths, compute):
+        entered = time.monotonic()
+        with self._lock_for(name):
+            sig = self.signature(paths)
+            found = self._lookup(name, sig, time.monotonic())
+            if found is not None and found[1] < self.FRESH:
+                return found[0]
+            # A request that waited on this lock reuses a failed probe that
+            # just finished for the same inputs, instead of running its own
+            # (a 10 s CLI timeout would otherwise stack per waiter). Only
+            # the in-flight window: the next request starts a fresh probe.
+            failed = self._failed.get(name)
+            if (failed is not None and failed[0] == sig
+                    and failed[1] >= entered):
+                return None
+            value = compute()
+            if value is None:
+                with self._guard:
+                    self._failed[name] = (sig, time.monotonic())
+                    # Same bound as _entries: short-lived sessions that fail
+                    # must not leave a record behind forever.
+                    while len(self._failed) > self.LIMIT:
+                        del self._failed[min(
+                            self._failed, key=lambda k: self._failed[k][1])]
+            else:
+                with self._guard:
+                    self._failed.pop(name, None)
+                    self._entries[name] = (sig, time.monotonic(), value)
+                    # Hook sessions come and go all day, each with a key.
+                    while len(self._entries) > self.LIMIT:
+                        del self._entries[min(
+                            self._entries, key=lambda k: self._entries[k][1])]
+            return value
+
+    def _refresh(self, name, paths, compute):
+        try:
+            self._compute(name, paths, compute)
+        finally:
+            with self._guard:
+                self._refreshing.discard(name)
+
+    def get(self, name, paths, compute):
+        sig = self.signature(paths)
+        found = self._lookup(name, sig, time.monotonic())
+        if found is not None:
+            value, age = found
+            if age < self.FRESH:
+                return value
+            if age < self.MAX_STALE:
+                with self._guard:
+                    start = name not in self._refreshing
+                    if start:
+                        self._refreshing.add(name)
+                if start:
+                    try:
+                        self._refresh_pool.submit(
+                            self._refresh, name, paths, compute)
+                    except RuntimeError:
+                        with self._guard:
+                            self._refreshing.discard(name)
+                return value
+        return self._compute(name, paths, compute)
+
+    def forget(self, name):
+        with self._guard:
+            self._entries.pop(name, None)
+            self._failed.pop(name, None)
+
+    def prefetch(self, name, paths, compute):
+        """Start a probe without waiting, so it overlaps others. The later
+        get() for the same name joins it instead of forking again."""
+        try:
+            self._pool.submit(self.get, name, paths, compute)
+        except RuntimeError:
+            pass
+
+    def map(self, function, items):
+        """function over items, in order, concurrently."""
+        futures = [self._pool.submit(function, item) for item in items]
+        return [future.result() for future in futures]
+
+
+PROBES = ProbeCache()
+
+
 def webhook_cli(key, args):
     """Run the pinned webhook.py CLI scoped to one session key.
 
@@ -1925,14 +2075,50 @@ def webhook_subscriptions(key):
     entry already rendered with its note and expiry, plus filterState:
     why the topic list looks the way it does (local-webhook 0.13.0).
     """
+    shared = key == webhook_key("")
+    text = PROBES.get("webhook:" + key, webhook_state_files(key, shared),
+                      lambda: webhook_subscriptions_text(key))
+    if text is None:
+        return {}
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    if not shared:
+        # This entry is not tied to the dispatch file, so the list it
+        # carries may be out of date. The user key's entry is the one that
+        # is, and the only one anything reads the standing watches from.
+        data.pop("dispatch", None)
+    return data
+
+
+def webhook_state_files(key, shared=False):
+    """The files a `subscriptions` view is a function of: the session's own
+    filter and the two small files that say which sources and which default
+    branch a topic is read against, plus, for the one probe that reports the
+    standing watches (`shared`), the dispatch list they live in. Keeping that
+    file out of the others means a change to a watch costs one fork, not one
+    per session."""
+    base = webhook_state_dir()
+    names = ["filter.%s.json" % key, "sources.json", "default-branch.json"]
+    if shared:
+        names.append("filter.dispatch.json")
+    return [os.path.join(base, name) for name in names]
+
+
+def webhook_subscriptions_text(key):
+    """The CLI's `subscriptions` JSON for one key, or None when it did not
+    answer with something that parses to an object."""
     proc = webhook_cli(key, ["subscriptions"])
     if proc is None or proc.returncode != 0:
-        return {}
+        return None
     try:
         data = json.loads(proc.stdout)
     except ValueError:
-        return {}
-    return data if isinstance(data, dict) else {}
+        return None
+    return proc.stdout if isinstance(data, dict) else None
 
 
 def webhook_unsubscribe(key, topic, dispatch, watch_name=""):
@@ -2253,13 +2439,16 @@ def webhook_view():
     """
     names = sorted(n for n in read_sessions() if SESSION_RE.match(n))
     sessions = {}
-    watches = []
-    seen_dispatch = False
-    for name in names:
-        data = webhook_subscriptions(webhook_key(name))
-        if not seen_dispatch and data:
-            watches = webhook_entries(data, dispatch=True)
-            seen_dispatch = True
+    # Each probe is a fork of its own, and only a changed or aged one is
+    # actually run: do them side by side rather than one after the other.
+    # The standing watches are shared and outlive every session, so they are
+    # read once, under the user key, whatever the sessions answer.
+    keys = [webhook_key("")] + [webhook_key(n) for n in names]
+    answers = PROBES.map(webhook_subscriptions, keys)
+    # An empty answer is a failed probe, not an empty list: say so, so the
+    # page does not claim there are no watches.
+    watches = webhook_entries(answers[0], dispatch=True) if answers[0] else None
+    for name, data in zip(names, answers[1:]):
         topics = webhook_entries(data, dispatch=False)
         if not data:
             state = "unknown"
@@ -2288,10 +2477,6 @@ def webhook_view():
             # here can be said about it either way.
             "file": state not in ("absent", "unknown"),
         }
-    if not seen_dispatch:
-        # No sessions, or none answered: the standing watches are shared
-        # and outlive every session, so read them under the user key.
-        watches = webhook_entries(webhook_subscriptions(webhook_key("")), dispatch=True)
     return sessions, watches
 
 
@@ -6010,7 +6195,7 @@ def render_model_hints(profiles):
             % (MODEL_HINTS_ID, blob))
 
 
-def render_profiles(profiles, usage=None, secrets=None):
+def render_profiles(profiles, usage=None, secrets=None, usage_unknown=False):
     """The profiles list. Each row folds open onto its launch config and its
     environment KEY NAMES — never a value, the rule `agent-box-profile show`
     and `env ls` already keep, and the one that matters most here because a
@@ -6028,7 +6213,10 @@ def render_profiles(profiles, usage=None, secrets=None):
     A profile folds open onto TWO lists that must not be confused - harness
     environment (the assistant starts with it) and secrets for tools (the
     assistant never sees them). None, or a profile missing from it, means
-    the broker is off or did not answer, and that half is not drawn."""
+    the broker is off or did not answer, and that half is not drawn.
+
+    `usage_unknown` is True when the watch probe failed: no profile is then
+    claimed unused, and the delete confirmation says the check failed."""
     usage = usage or {}
     secrets = secrets or {}
     base = html.escape(BASE)
@@ -6057,7 +6245,14 @@ def render_profiles(profiles, usage=None, secrets=None):
                 len(configured), "" if len(configured) == 1 else "s"))
         topics = usage.get(name) or []
         watch_warn = ""
-        if topics:
+        if usage_unknown:
+            bits.append("standing-watch use unavailable")
+            watch_warn = (
+                " Standing-watch usage could not be checked, so a watch "
+                "may still use it; if one does, it would start the box "
+                "default agent instead."
+            )
+        elif topics:
             plural = "" if len(topics) == 1 else "es"
             bits.append("used by %d standing watch%s" % (len(topics), plural))
             # RAW here, not html.escape()'d: this only ever reaches the
@@ -6713,7 +6908,8 @@ def render_webhooks(watches):
     that explains why that wording exists."""
     rows = []
     stamp = hook_args_stamp()
-    for entry in watches:
+    failed = watches is None   # the shared probe did not answer
+    for entry in watches or []:
         topic = str(entry.get("topic") or "")
         if topic.startswith("email:") and entry.get("name") == "email-address":
             continue  # Managed together with SMTP acceptance in the address editor.
@@ -6736,7 +6932,9 @@ def render_webhooks(watches):
             watch_name=str(entry.get("name") or ""),
             editor=render_watch_editor(entry),
         ))
-    if not rows:
+    if failed:
+        rows.append('<li class="empty">Automatic session rules could not be read.</li>')
+    elif not rows:
         rows.append('<li class="empty">No automatic session rules.</li>')
     return ('<div class="sec-head"><h3>Automatic session rules</h3>'
             '<button type="button" class="btn" data-toggle="watch-editor" aria-controls="watch-editor" aria-expanded="true">Add rule</button></div>'
@@ -6753,14 +6951,40 @@ def email_cli(args):
                           capture_output=True, text=True, timeout=40)
 
 
-def render_email_addresses():
-    if not os.path.isfile("/etc/agent-box/email.json"):
-        return ""
+EMAIL_CONFIG = "/etc/agent-box/email.json"
+EMAIL_REGISTRY_ROOT = "/var/lib/agent-box-email/addresses"
+
+
+def email_list_files():
+    """What `addresses list` is a function of: the configuration and this
+    user's registry."""
+    return [EMAIL_CONFIG,
+            os.path.join(EMAIL_REGISTRY_ROOT, USER, "addresses.json")]
+
+
+def email_list_text():
+    """The registry as the CLI prints it, or None when it would not list."""
     try:
         result = email_cli(["list"])
-        if result.returncode:
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode:
+        return None
+    try:
+        json.loads(result.stdout)
+    except ValueError:
+        return None   # malformed output is not an answer worth keeping
+    return result.stdout
+
+
+def render_email_addresses():
+    if not os.path.isfile(EMAIL_CONFIG):
+        return ""
+    try:
+        text = PROBES.get("email", email_list_files(), email_list_text)
+        if text is None:
             raise ValueError("email registry unavailable")
-        data = json.loads(result.stdout)
+        data = json.loads(text)
     except (OSError, ValueError, subprocess.SubprocessError):
         return '<h3 id="email">Email addresses</h3><p class="note">Email addresses are unavailable.</p>'
     esc = html.escape
@@ -7593,6 +7817,10 @@ def render_page(message="", kind="ok", prefer_connect_feedback=False,
     # It is also the most expensive thing on the page, so a partial render
     # that keeps none of the panels it feeds skips it entirely.
     unavailable, subs, watches = "", None, []
+    # The email listing is a fork of its own and the webhook panel renders
+    # it last: start it now so it runs beside the per-session probes.
+    if WEBHOOKS and want("webhooks-list") and os.path.isfile(EMAIL_CONFIG):
+        PROBES.prefetch("email", email_list_files(), email_list_text)
     if want("sessions-list", "profiles-list", "webhook-endpoint",
             "webhooks-list"):
         unavailable = webhook_unavailable()
@@ -7608,7 +7836,9 @@ def render_page(message="", kind="ok", prefer_connect_feedback=False,
     # now (#582) - computed once here, from the same `watches` the webhooks
     # panel below already walks, so the profiles panel's delete warning and
     # that panel's per-row badge never disagree about what "in use" means.
-    usage = profile_usage(watches) if want("profiles-list") else {}
+    usage_unknown = watches is None
+    usage = (profile_usage(watches)
+             if want("profiles-list") and not usage_unknown else {})
     if unavailable:
         webhooks_section = WEBHOOK_UNAVAILABLE_TPL.format(text=unavailable)
     elif want("webhook-endpoint", "webhooks-list"):
@@ -7636,7 +7866,8 @@ def render_page(message="", kind="ok", prefer_connect_feedback=False,
                 harnesses=render_harness_options(),
                 effort=render_effort_options(),
                 profiles=render_profiles(profiles, usage,
-                                         read_profile_secrets(profiles)),
+                                         read_profile_secrets(profiles),
+                                         usage_unknown),
                 modelhints=render_model_hints(profiles),
             ) if want("profiles-list") else "",
             webhooks_section=webhooks_section,
@@ -11637,6 +11868,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                          "--batch-seconds", form.get("batch_seconds", ["60"])[0]]
             try:
                 result = email_cli(args)
+                PROBES.forget("email")
                 if result.returncode:
                     raise ValueError("Check the address, purpose, worker profile and batching window. "
                                      "Remove any older automatic rule for the same address first. "
@@ -11785,8 +12017,24 @@ def make_server():
     return SettingsHTTPServer(("127.0.0.1", PORT), Handler)
 
 
+def warm_probes():
+    """Fill the probe cache before anyone opens the page, so the first load
+    after a restart or a box update does not pay for every fork. Best
+    effort: a failure here is only a slower first page."""
+    try:
+        if WEBHOOKS and not webhook_unavailable():
+            webhook_view()
+        if WEBHOOKS and os.path.isfile(EMAIL_CONFIG):
+            PROBES.get("email", email_list_files(), email_list_text)
+    except Exception as exc:  # noqa: BLE001 - never stop the daemon starting
+        sys.stderr.write("settings: probe warm-up failed: %s\n" % exc)
+
+
 def main():
-    make_server().serve_forever()
+    server = make_server()
+    threading.Thread(target=warm_probes, name="probe-warm",
+                     daemon=True).start()
+    server.serve_forever()
 
 
 if __name__ == "__main__":
