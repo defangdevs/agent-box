@@ -1,0 +1,12 @@
+[Unit]
+Description=Browser-signed SSH agent control socket for %i (issue #1117)
+
+[Socket]
+# For the settings daemon: list, enroll and delete keys, and carry the
+# browser's answer to a sign request. Same ownership as the agent socket.
+ListenStream=/run/agent-box-sk/%i/control.sock
+FileDescriptorName=control
+SocketUser=%i
+SocketMode=0600
+DirectoryMode=0755
+Service=agent-box-sk-agent@%i.service

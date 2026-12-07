@@ -377,6 +377,8 @@ true` and `--remote-control server` spellings remain accepted. To make a
 successful settings-page Claude sign-in create the daemon instead of a TUI,
 set `AGENT_BOX_CLAUDE_SESSION_DEFAULT=daemon` in the agent-box environment
 before signing in (`remote-control` remains accepted as a legacy value).
+The same key may instead sit in the default profile (when it runs Claude) or
+the starter profile `claude`; a profile's value wins over the env store's.
 
 **Codex first login and pairing the Codex apps:** a Codex session with
 `remoteControlDaemon = true` runs the app-server daemon, *not* a TUI - but its tab
@@ -413,7 +415,10 @@ pairing clears the previous code. Older runtimes omit this field.
 To have a finished Codex sign-in start the remote-control session instead of a
 TUI, and to stop the pane minting a second code at startup, run
 `agent-box-session env set AGENT_BOX_CODEX_SESSION_DEFAULT daemon`
-(takes effect for new sign-ins and the next session start).
+(takes effect for new sign-ins and the next session start). The key may
+instead sit in the default profile (when it runs Codex) or the starter profile
+`codex`; the settings page and the daemon pane both read the profile first,
+then the env store (issue #1111).
 
 Credentials the ChatGPT backend has invalidated (password change, revoked
 session, expired refresh token) need no keys at all: `codex login status` is a

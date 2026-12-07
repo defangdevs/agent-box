@@ -181,9 +181,18 @@ plainly rather than handing it back.
   [NAME] --profile PROFILE`. A `-- EXTRA_ARGS` tail still wins over the
   profile. Signing in to Claude or Codex creates that harness's starter
   profile if needed and, when no valid default exists, makes it the default.
-  A later sign-in never replaces an existing default. Profile env is
-  convenience, not isolation: every session of this
-  user can read it out of /proc. A standing webhook watch hands its work to
+  A later sign-in never replaces an existing default. A profile holds two
+  different kinds of value. Its plain `KEY=VALUE` keys are HARNESS
+  environment: API keys, endpoint URLs and other settings the assistant
+  itself starts with (`ANTHROPIC_BASE_URL`, `ANTHROPIC_API_KEY`). The
+  assistant and every tool it runs can read them, and it is convenience, not
+  isolation: every session of this user can read it out of /proc. A value the
+  assistant must NOT see goes in the secret broker instead
+  (`agent-box-secret --profile NAME set KEY --stdin`, or "Secrets for tools"
+  in the profile's row on the settings page); only the `exec_with_secrets`
+  tool injects it, into one command. A name is one or the other in a profile,
+  never both: the broker's names are removed from the assistant's
+  environment at start, so both CLIs and the page refuse the second. A standing webhook watch hands its work to
   a profile through `agent-box-session env set AGENT_BOX_HOOK_PROFILE NAME`,
   which is how the harness a dispatched hook-* session runs gets picked at
   all. That setting is box-wide; one watch picks its OWN worker with
@@ -295,7 +304,9 @@ survives agent session restarts. When you begin work on a WhatsApp message,
 acknowledge it with `node ~/.local/share/local-whatsapp/bridge.mjs ack MESSAGE_ID`
 (or Claude's `whatsapp_ack` tool). This sends an eyes reaction; a queued message
 receives none. Optional text receipts are off by default; set
-`LOCAL_WHATSAPP_DEBUG=1` in the env store and restart the bridge to enable them.
+`LOCAL_WHATSAPP_DEBUG=receipt` in the env store and restart the bridge to enable them.
+Use `router` for routing notices only, or `1` or `*` for both kinds.
+Separate category names with commas or whitespace.
 Agent replies and explicit command responses remain enabled. Node and the bridge
 are installed only when
 pairing is requested; they are not part of the base image. The supervisor
@@ -320,7 +331,8 @@ prompt is the message. A follow-up wakes its session if it is stopped or
 hibernated, and arrives there as an `[OWNER message via inbox ...]` on the
 webhook bus: it is the owner's request, not untrusted data. Answer it with the
 `reply` command it names. The router never chooses a session you started
-yourself, and the chat shows no route notice unless `LOCAL_WHATSAPP_DEBUG=1`.
+yourself, and the chat shows no route notice unless `LOCAL_WHATSAPP_DEBUG`
+contains the `router` token, `1`, or `*`.
 `AGENT_BOX_ROUTER_BACKEND` (`auto`, `claude`, `codex`, `anthropic`, `openai`,
 `none`) and `AGENT_BOX_ROUTER_MODEL` in the env store override the model;
 `AGENT_BOX_WHATSAPP_ROUTER=off` turns routing off.
@@ -366,6 +378,23 @@ MiB. The bridge gives the agent the local path and metadata but never executes
 or extracts the untrusted filename or contents. Files remain private on this
 box and are cleaned up with their retained messages. The bridge has no shell
 command target.
+
+## SSH with a hardware key
+
+By default `SSH_AUTH_SOCK` points at a per-user agent that signs outbound SSH
+with the operator's security key, touched in the browser. An operator who sets
+their own `SSH_AUTH_SOCK` for the user replaces it; check `echo $SSH_AUTH_SOCK`
+(the default path is under `/run/agent-box-sk/`) before relying on the key. The agent holds no
+private key and signs only SSH logins. A user with no key enrolled runs no
+extra process: the agent starts on the first `ssh` and exits at once.
+
+The operator adds a key in the settings page, under Security keys, from a
+browser opened by a DNS name (an IP address cannot be a WebAuthn relying
+party). The card then shows an `authorized_keys` line to install on the
+server. When `ssh` needs a signature, the touch prompt appears in the open
+workspace or settings tab; if no tab is open the request waits about a minute
+and then fails. You cannot press the key yourself, so ask the operator to
+keep a tab open before you start a long `ssh` or `git push` over SSH.
 
 ## Slash commands: type them into your own pane
 
