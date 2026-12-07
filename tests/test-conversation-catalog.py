@@ -276,7 +276,10 @@ class Box:
         script = self.bin / "tmux"
         script.write_text("#!/bin/sh\necho \"$TMUX_TMPDIR\" > %s\n"
                           "if [ -e %s ]; then echo 'no server running on /tmp/x' >&2; exit 1; fi\n"
-                          "cat %s\n" % (self.tmp / "tmux-tmpdir", self.tmp / "tmux-down", panes))
+                          "if [ -e %s ]; then echo 'error connecting to /tmp/x (Permission denied)' >&2; exit 1; fi\n"
+                          "if [ -e %s ]; then echo 'error connecting to /tmp/x (No such file or directory)' >&2; exit 1; fi\n"
+                          "cat %s\n" % (self.tmp / "tmux-tmpdir", self.tmp / "tmux-down",
+                                         self.tmp / "tmux-denied", self.tmp / "tmux-nosocket", panes))
         script.chmod(0o755)
 
     def pane(self, pane, name, pid=None):
@@ -1249,6 +1252,162 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(bad["status"], "identity_unresolved")
         self.box.set_self(ppid=1)
         bad = self.box.json("whoami", rc=1, env={"CODEX_THREAD_ID": T2})
+        self.assertEqual(bad["status"], "identity_unresolved")
+
+    # -- review round 6: CodeRabbit on 3a3a969e --------------------------
+    def test_resume_prompt_named_like_a_subcommand_is_still_the_tui(self):
+        b = self.box
+        b.session("work", agent="codex", remoteControl=False, boxSessionId="box-w")
+        b.state("work", launchSessionId=U1)
+        b.live_id(U1, TUI_THREAD)
+        b.process(400, 1, 4000, ["bash"])
+        # `codex resume -- THREAD exec`: the words after `--` are the resume
+        # target and its prompt, not a subcommand.
+        b.process(401, 400, 4001, ["codex", "resume", "--", TUI_THREAD, "exec"],
+                  env={"HOME": str(b.home)})
+        b.pane("%4", "work", 400)
+        item = self.by_native(b.json("list"))[TUI_THREAD]
+        self.assertEqual(item["residency"], "loaded")
+        self.assertEqual(item["runtime"]["pid"], 401)
+        # a real `codex exec` before any `--` is still not the TUI
+        b.process(401, 400, 4001, ["codex", "exec", "--", TUI_THREAD], env={"HOME": str(b.home)})
+        item = self.by_native(b.json("list"))[TUI_THREAD]
+        self.assertEqual(item["residency"], "unknown")
+
+    def test_tmux_permission_error_is_not_an_absent_server(self):
+        self.claude_daemon_box()
+        (self.box.tmp / "tmux-denied").write_text("")
+        denied = self.box.json("list")
+        tmux = [c for c in denied["coverage"] if c["source"] == "tmux"][0]
+        self.assertNotEqual(tmux["status"], "complete")
+        self.assertFalse(denied["complete"])
+        (self.box.tmp / "tmux-denied").unlink()
+        (self.box.tmp / "tmux-nosocket").write_text("")
+        absent = self.box.json("list")
+        self.assertEqual([c for c in absent["coverage"] if c["source"] == "tmux"][0]["status"], "complete")
+
+    def test_a_claude_status_that_is_not_a_string_is_partial_not_fatal(self):
+        self.claude_daemon_box()
+        path = self.box.home / ".claude" / "sessions" / "100.json"
+        record = json.loads(path.read_text())
+        record["status"] = []
+        path.write_text(json.dumps(record))
+        result = self.box.json("list")
+        self.assertEqual(len(result["items"]), 3)
+        self.assertEqual(self.by_native(result)[U1]["turnState"], "unknown")
+        self.assertFalse(result["complete"])
+        self.assertEqual([c for c in result["coverage"] if c["source"] == "claude"][0]["status"], "partial")
+
+    def test_observation_times_strictly_increase_and_the_cursor_boundary_is_strict(self):
+        self.claude_daemon_box()
+        stamps = [self.box.json("list")["observedAt"] for _ in range(4)]
+        for stamp in stamps:
+            self.assertRegex(stamp, r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}\.[0-9]{6}Z$")
+        self.assertEqual(stamps, sorted(set(stamps)))
+        self.seed_historical(5)
+        page1 = self.box.json("list", "--residency", "historical", "--limit", "1")
+        data = json.loads(base64.urlsafe_b64decode(page1["nextCursor"] + "=" * (-len(page1["nextCursor"]) % 4)))
+        mark = data["b"]
+        db = sqlite3.connect(str(self.box.catalog_path()))
+        oldest = db.execute("SELECT id FROM conversations WHERE session_name LIKE 'old-%'"
+                            " ORDER BY last_observed_at, id LIMIT 1").fetchone()[0]
+        # Stamped exactly the boundary: that is the first page's own write
+        # (or a tie in its second), not a later one.
+        db.execute("UPDATE conversations SET last_observed_at = ? WHERE id = ?", (mark, oldest))
+        db.commit()
+        ok = self.box.json("list", "--residency", "historical", "--limit", "1", "--cursor", page1["nextCursor"])
+        self.assertIn("items", ok)
+        # One microsecond later is a write after the first page.
+        later = mark[:-8] + "%06dZ" % (int(mark[-7:-1]) + 1) if int(mark[-7:-1]) < 999999 else None
+        if later:
+            db.execute("UPDATE conversations SET last_observed_at = ? WHERE id = ?", (later, oldest))
+            db.commit()
+            err = self.box.json("list", "--residency", "historical", "--limit", "1",
+                                "--cursor", page1["nextCursor"], rc=2)
+            self.assertEqual(err["error"]["code"], "cursor_stale")
+        db.close()
+
+    def test_an_older_scan_never_overwrites_a_newer_binding(self):
+        b = self.box
+        b.session("a", agent="claude", remoteControl=False, boxSessionId="box-a")
+        b.session("b", agent="claude", remoteControl=False, boxSessionId="box-b")
+        b.pane("%2", "b")
+        b.process(100, 10, 1000, ["claude"])
+        b.claude_record(100, 1000, U1, "b:@2.%2", "moved")
+        first = self.by_native(b.json("list"))[U1]
+        self.assertEqual(first["managedSession"]["name"], "b")
+        # A newer scan already wrote this row; now an older one finds the
+        # thread in session a.
+        db = sqlite3.connect(str(b.catalog_path()))
+        db.execute("UPDATE conversations SET scan_at = '2099-01-01T00:00:00.000000Z'")
+        db.commit()
+        b.unpane("%2")
+        b.pane("%1", "a")
+        b.claude_record(100, 1000, U1, "a:@1.%1", "moved")
+        def row():
+            conn = sqlite3.connect(str(b.catalog_path()))
+            try:
+                return conn.execute("SELECT session_name, revision FROM conversations").fetchone()
+            finally:
+                conn.close()
+
+        b.json("list")
+        self.assertEqual(row(), ("b", 1))
+        # The same observation from a genuinely newer scan is a move.
+        db.execute("UPDATE conversations SET scan_at = '2000-01-01T00:00:00.000000Z'")
+        db.commit()
+        db.close()
+        b.json("list")
+        self.assertEqual(row(), ("a", 2))
+
+    def test_cold_root_follows_the_verified_association_not_the_latest_observation(self):
+        b = self.box
+        root_a = b.tmp / "root-a"
+        root_b = b.tmp / "root-b"
+        root_a.mkdir()
+        root_b.mkdir()
+        b.session("work", agent="codex", remoteControl=False, boxSessionId="box-w")
+        b.state("work", launchSessionId=U1)
+        b.live_id(U1, TUI_THREAD)
+        b.codex_tui("%4", "work", 400, codex_home=root_a)
+        id_a = self.by_native(b.json("list"))[TUI_THREAD]["id"]
+        b.kill(400)
+        b.kill(401)
+        b.unpane("%4")
+        b.codex_tui("%4", "work", 500, codex_home=root_b)
+        id_b = self.by_native(b.json("list"))[TUI_THREAD]["id"]
+        self.assertNotEqual(id_a, id_b)
+        # A later observation of root A that verified nothing (a conflict or
+        # a cached cold look) moves its observation time, not the association.
+        db = sqlite3.connect(str(b.catalog_path()))
+        db.execute("UPDATE conversations SET last_observed_at = '2099-01-01T00:00:00.000000Z' WHERE id = ?",
+                   (id_a,))
+        db.commit()
+        db.close()
+        b.kill(500)
+        b.kill(501)
+        b.unpane("%4")
+        b.registry["work"]["stopped"] = True
+        b.session_file_write()
+        cold = self.by_native(b.json("list"))[TUI_THREAD]
+        self.assertEqual((cold["residency"], cold["id"]), ("cold", id_b))
+
+    def test_whoami_codex_tui_must_be_an_ancestor(self):
+        b = self.box
+        b.session("work", agent="codex", remoteControl=False, boxSessionId="box-w")
+        b.state("work", launchSessionId=U1)
+        b.live_id(U1, TUI_THREAD)
+        b.codex_tui("%4", "work", 400)
+        b.process(402, 401, 4002, ["bash"])
+        b.set_self(ppid=402)
+        me = b.json("whoami", env={"CODEX_THREAD_ID": TUI_THREAD})
+        self.assertEqual(me["status"], "resolved")
+        # A hand-run codex in another CODEX_HOME that carries the managed
+        # TUI's thread ID is not that TUI.
+        b.process(800, 1, 8000, ["codex"], env={"HOME": str(b.home)})
+        b.process(801, 800, 8001, ["bash"])
+        b.set_self(ppid=801)
+        bad = b.json("whoami", rc=1, env={"CODEX_THREAD_ID": TUI_THREAD})
         self.assertEqual(bad["status"], "identity_unresolved")
 
     # -- MCP facade ------------------------------------------------------

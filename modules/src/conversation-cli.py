@@ -26,6 +26,7 @@
 
 import argparse
 import base64
+import calendar
 import contextlib
 import hashlib
 import json
@@ -86,6 +87,27 @@ class Failure(Exception):
 
 def now_iso(ts=None):
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts if ts is not None else time.time()))
+
+
+def stamp_micros(text):
+    """Microseconds since the epoch of a catalog observation time, or 0."""
+    try:
+        whole = calendar.timegm(time.strptime(text[:19], "%Y-%m-%dT%H:%M:%S"))
+        micro = int(text[20:26]) if len(text) >= 27 and text[19] == "." else 0
+    except (TypeError, ValueError):
+        return 0
+    return whole * 1000000 + micro
+
+
+def micros_stamp(micros):
+    """A fixed-width UTC time with microseconds. The catalog's observation
+    times use it, so two writes in one second still order."""
+    return (time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(micros // 1000000))
+            + ".%06dZ" % (micros % 1000000))
+
+
+def now_stamp():
+    return micros_stamp(int(time.time() * 1000000))
 
 
 def home_dir():
@@ -217,7 +239,10 @@ def is_session_codex_tui(argv, thread):
     """Whether argv can be the registered session's interactive TUI: no
     non-TUI subcommand, and a `resume` names this thread if it names one."""
     rest = argv[1:]
-    if any(a in CODEX_NON_TUI for a in rest):
+    # Words after `--` are positionals (the resume target and the resume
+    # prompt), never subcommands: a prompt that reads `exec` is not one.
+    options = rest[:rest.index("--")] if "--" in rest else rest
+    if any(a in CODEX_NON_TUI for a in options):
         return False
     if "resume" in rest:
         after = rest[rest.index("resume") + 1:]
@@ -358,7 +383,8 @@ class Tmux:
         # The socket directory is the agent unit's RuntimeDirectory, never
         # the caller's TMUX_TMPDIR: an SSH login shell can export another
         # one (the same rule as session-cli.sh, issue #268).
-        env = dict(os.environ, TMUX_TMPDIR="/run/agent-box-" + user_name())
+        env = dict(os.environ, TMUX_TMPDIR="/run/agent-box-" + user_name(),
+                   LC_ALL="C", LANG="C")
         try:
             proc = subprocess.run(
                 [binary, "-L", "agent-box", "list-panes", "-a", "-F",
@@ -369,7 +395,10 @@ class Tmux:
             return
         if proc.returncode != 0:
             # No server is the one non-zero answer that IS an answer.
-            if "no server running" in proc.stderr or "error connecting" in proc.stderr:
+            # Only an absent socket is "no server": tmux prints the same
+            # "error connecting to" prefix for a permission error, and then
+            # the panes of a server that IS running are unknown.
+            if "no server running" in proc.stderr or "(No such file or directory)" in proc.stderr:
                 self.ok = True
                 return
             self.error = "tmux list-panes failed"
@@ -508,6 +537,12 @@ def scan_claude(cov, tmux, registry):
                  "socketPresent": bool(isinstance(sock, str) and os.path.exists(sock))}
         route.update(permission_mode(argv))
         status = record.get("status")
+        if not isinstance(status, str):
+            # A list or object is unhashable in the map below and would
+            # abort the whole discovery: unknown turn state, partial coverage.
+            if status is not None:
+                malformed += 1
+            status = None
         out.append({
             "harness": "claude",
             "stateRoot": {"kind": "claude-config", "path": root},
@@ -851,8 +886,12 @@ CATALOG_SCHEMA = (
     " last_title TEXT,"
     " last_cwd TEXT,"
     " last_runtime_kind TEXT,"
-    " last_transcript TEXT)",
+    " last_transcript TEXT,"
+    " scan_at TEXT,"
+    " bound_at TEXT)",
 )
+# Columns added after the first catalogs were created: added once, in place.
+CATALOG_COLUMNS = (("scan_at", "TEXT"), ("bound_at", "TEXT"))
 CATALOG_INDEXES = (
     ("conversations_observed", "(last_observed_at, id)"),
     # So a filtered historical page seeks instead of scanning every row,
@@ -946,6 +985,14 @@ class Catalog:
                     for stmt in CATALOG_SCHEMA:
                         self.db.execute(stmt)
                     self.db.execute("PRAGMA user_version = %d" % CATALOG_VERSION)
+        cols = {r[1] for r in self.db.execute("PRAGMA table_info(conversations)")}
+        late = [(n, t) for n, t in CATALOG_COLUMNS if n not in cols]
+        if late:
+            with self.write():
+                have_now = {r[1] for r in self.db.execute("PRAGMA table_info(conversations)")}
+                for name, kind in late:
+                    if name not in have_now:    # another writer may have won
+                        self.db.execute("ALTER TABLE conversations ADD COLUMN %s %s" % (name, kind))
         # An index added since a catalog was created is added to it once.
         have = {r[0] for r in self.db.execute(
             "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'conversations'")}
@@ -967,6 +1014,24 @@ class Catalog:
             raise
         self.db.execute("COMMIT")
 
+    def next_stamp(self, floor):
+        """An observation time for the write transaction now open: not
+        before `floor`, and after every time already stored. Taken under
+        the write lock, so a later commit always carries a later time and
+        a cursor can tell that a row was written after its first page."""
+        row = self.db.execute("SELECT MAX(last_observed_at) FROM conversations").fetchone()
+        last = stamp_micros(row[0]) if row and row[0] else 0
+        return micros_stamp(max(stamp_micros(floor), last + 1))
+
+    @contextlib.contextmanager
+    def read(self):
+        """One read snapshot: every query inside sees the same commits."""
+        self.db.execute("BEGIN")
+        try:
+            yield
+        finally:
+            self.db.execute("ROLLBACK")
+
     def close(self):
         if self.db is not None:
             self.db.close()
@@ -980,18 +1045,22 @@ class Catalog:
 
     def bound_root(self, user, harness, native_id, session_id, kind):
         """The state root this managed session's thread was last verified
-        under, or None."""
+        under, or None. Ordered by when the association itself was
+        verified (a live runtime of that session), never by a conflict or
+        a cached cold observation, which only move the observation time."""
         row = self.db.execute(
             "SELECT state_root FROM conversations WHERE native_id = ? AND harness = ? AND user = ?"
             " AND session_id = ? AND state_root_kind = ?"
-            " ORDER BY last_observed_at DESC, id DESC LIMIT 1",
+            " ORDER BY bound_at DESC, last_observed_at DESC, id DESC LIMIT 1",
             (native_id, harness, user, session_id, kind)).fetchone()
         return row["state_root"] if row else None
 
     def observed_since(self, boundary, exclude, harness, session):
-        """Whether a row not in `exclude` was observed at or after
-        `boundary` (within the filters)."""
-        sql = "SELECT 1 FROM conversations WHERE last_observed_at >= ?"
+        """Whether a row not in `exclude` was observed after `boundary`
+        (within the filters). Observation times are strictly increasing
+        commit by commit, so the first page's own writes (stamped exactly
+        `boundary`) are not later ones."""
+        sql = "SELECT 1 FROM conversations WHERE last_observed_at > ?"
         args = [boundary]
         if harness:
             sql += " AND harness = ?"
@@ -1030,12 +1099,16 @@ class Catalog:
         return self.db.execute(sql, args).fetchall()
 
 
-def bind(cat, user, obs, registry, now, conflict=False):
+def bind(cat, user, obs, registry, now, conflict=False, verified=False, scan_at=None):
     """Find or mint the conversation for one native binding, inside the
     caller's write transaction, once per binding. `obs` is the observation
     that represents it. With `conflict` (two live runtimes claim it), the
-    last verified managed-session association is kept as it was. Returns
-    the entry dict."""
+    last verified managed-session association is kept as it was. With
+    `verified` (a live runtime of that managed session was seen) the
+    association's own verification time moves. `scan_at` is when the
+    observation was made: a scan older than the one that last wrote the
+    row never overwrites it, so a slow scan that obtains the write lock
+    late cannot undo a newer binding. Returns the entry dict."""
     key = binding_key(user, obs["harness"], obs["stateRoot"]["path"], obs["nativeId"])
     container = obs.get("container")
     reg = registry.get(container) if container else None
@@ -1063,6 +1136,8 @@ def bind(cat, user, obs, registry, now, conflict=False):
         row = cat.by_key(key)
     if row is None:
         raise Failure("internal_error", "could not mint a conversation ID")
+    if scan_at and row["scan_at"] and scan_at < row["scan_at"]:
+        return entry_from(row)
     revision = row["revision"]
     sid, sname = row["session_id"], row["session_name"]
     if conflict:
@@ -1079,9 +1154,11 @@ def bind(cat, user, obs, registry, now, conflict=False):
         "UPDATE conversations SET revision = ?, session_id = ?, session_name = ?,"
         " last_observed_at = ?, last_title = COALESCE(?, last_title),"
         " last_cwd = COALESCE(?, last_cwd), last_runtime_kind = ?,"
-        " last_transcript = COALESCE(?, last_transcript) WHERE id = ?",
+        " last_transcript = COALESCE(?, last_transcript), scan_at = ?,"
+        " bound_at = CASE WHEN ? THEN ? ELSE bound_at END WHERE id = ?",
         (revision, sid, sname, now, obs.get("title"), obs.get("cwd"), obs["runtime"]["kind"],
-         obs.get("transcriptPath"), row["id"]))
+         obs.get("transcriptPath"), scan_at, 1 if (verified and not conflict and session["id"]) else 0,
+         now, row["id"]))
     return entry_from(cat.by_id(row["id"]))
 
 
@@ -1202,7 +1279,8 @@ def discover(then=None):
     observations += scan_claude(cov, tmux, registry)
     observations += scan_codex_tui(cov, tmux, registry)
     observations += scan_codex_daemon(cov, tmux, registry)
-    observed_at = now_iso()
+    scan_at = now_stamp()    # when the observations were made
+    observed_at = scan_at
     user = user_name()
     items = []
     extra = None
@@ -1228,6 +1306,10 @@ def discover(then=None):
                 key = binding_key(user, obs["harness"], obs["stateRoot"]["path"], obs["nativeId"])
                 by_key.setdefault(key, []).append(obs)
             with cat.write():
+                # The observation time is taken under the write lock, after
+                # every time already stored, so a commit that lands after a
+                # list's first page is always later than that page.
+                observed_at = cat.next_stamp(scan_at)
                 for key, group in by_key.items():
                     loaded = [o for o in group if o["residency"] == "loaded"]
                     if not loaded:
@@ -1247,7 +1329,8 @@ def discover(then=None):
                             continue
                         group = match + [o for o in group if o not in match]
                     conflict = len({o["activation"] for o in loaded}) > 1
-                    entry = bind(cat, user, (loaded or group)[0], registry, observed_at, conflict)
+                    entry = bind(cat, user, (loaded or group)[0], registry, observed_at, conflict,
+                                 verified=bool(loaded), scan_at=scan_at)
                     grouped[entry["id"]] = (entry, group, conflict)
             for cid, (entry, group, conflict) in grouped.items():
                 loaded = [o for o in group if o["residency"] == "loaded"]
@@ -1298,7 +1381,7 @@ def discover(then=None):
 # phases unseen, so the cursor is refused as cursor_stale and the caller
 # lists again from the start.
 
-CURSOR_VERSION = 2
+CURSOR_VERSION = 3
 
 
 def live_digest(items):
@@ -1380,10 +1463,19 @@ def op_list(harness=None, session=None, residency=None, historical=False, limit=
         # the first page (the boundary) that is not live now is exactly
         # that, so the cursor is refused. An index range on the newest
         # rows answers it.
-        if snap is not None and want_hist and cat.observed_since(boundary, live_ids, harness, session):
-            raise Failure("cursor_stale", "the historical conversations changed since this cursor "
-                          "was issued; list again without a cursor", retryable=True, exit_code=2)
         mark = boundary or observed_at
+        # The stale check and the page itself read one snapshot, so a
+        # commit between them can neither slip past the check nor move a
+        # row ahead of the keyset unseen.
+        with cat.read():
+            if (snap is not None and want_hist
+                    and cat.observed_since(boundary, live_ids, harness, session)):
+                raise Failure("cursor_stale", "the historical conversations changed since this "
+                              "cursor was issued; list again without a cursor",
+                              retryable=True, exit_code=2)
+            return page_body(cat, live, live_ids, digest, mark, observed_at, registry)
+
+    def page_body(cat, live, live_ids, digest, mark, observed_at, registry):
         if residency:
             live = [i for i in live if i["residency"] == residency]
         out = []
@@ -1525,8 +1617,25 @@ def resolve_self(mode):
             evidence.append("no codex process is an ancestor of this caller")
             return unresolved("a Codex thread is named in the environment but no codex "
                               "process is a process ancestor of this caller")
+        ancestors = {(pid, str(start)) for pid, start in chain}
+
+        def ours(item):
+            # A TUI's runtime is a process with a PID and a start time: it
+            # must be one of this caller's ancestors, or a thread ID copied
+            # into another CODEX_HOME could name a TUI that is not ours.
+            # A daemon thread has no runtime process of its own: its
+            # control socket is the evidence, and several threads share it.
+            rt = item.get("runtime") or {}
+            if rt.get("kind") != "codex-tui":
+                return True
+            return (rt.get("pid"), str(rt.get("procStart"))) in ancestors
+
         matches = [i for i in items if i["harness"] == "codex"
                    and i["native"]["id"].lower() == thread and i["residency"] == "loaded"]
+        if matches and not any(ours(i) for i in matches):
+            return unresolved("the Codex thread in the environment names a TUI that is not a "
+                              "process ancestor of this caller")
+        matches = [i for i in matches if ours(i)]
         if len(matches) != 1:
             return unresolved("the Codex thread in the environment is %s"
                               % ("not a loaded conversation in the catalog" if not matches
