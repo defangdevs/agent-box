@@ -333,6 +333,7 @@ class ConnectionLogoutTest(unittest.TestCase):
             "codex": ["logout"],
             "github": ["auth", "logout", "--hostname", "github.com"],
             "defang": ["logout", "--non-interactive"],
+            "antigravity": None,
             "whatsapp": ["unlink"],
         })
 
@@ -405,6 +406,194 @@ class ConnectionLogoutTest(unittest.TestCase):
             ["auth", "logout", "--hostname", "github.com", "--user", "one"],
             ["auth", "logout", "--hostname", "github.com", "--user", "two"],
         ])
+
+
+
+class AntigravityConnectTest(unittest.TestCase):
+    """The Antigravity card (agy). agy has no sign-in, status or sign-out
+    subcommand: signing in is the first screen of its TUI, and the TUI
+    stays open afterwards. So the pane answers a menu, the user pastes the
+    code Google shows, and success is a status probe that started after
+    the pane did. The screens below are agy 1.5.21's, captured on a box."""
+
+    MENU = (
+        " Welcome to the Antigravity CLI. You are currently not signed in.\n"
+        "\n"
+        " Select login method:\n"
+        "\n"
+        " > 1. Google OAuth\n"
+        "   2. Use a Google Cloud project\n"
+        "\n"
+        "   ↑/↓ Navigate · enter Select\n")
+    URL = ("https://accounts.google.com/o/oauth2/auth?access_type=offline"
+           "&client_id=x.apps.googleusercontent.com&code_challenge=abc"
+           "&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback"
+           "&response_type=code&state=xyz")
+    CODE_SCREEN = (
+        " Your browser should open automatically. If not:\n"
+        " " + URL + "\n"
+        "\n"
+        " If you aren't automatically redirected, paste the authorization "
+        "code below:\n"
+        " authorization code...\n"
+        "  shift+up/down Navigate\n")
+
+    def setUp(self):
+        self.daemon = load_daemon()
+        self.daemon._connect_status_cache.clear()
+        self.daemon._connect_probe_began.clear()
+        self.daemon._connect_probing.clear()
+        self.flow = dict(next(
+            f for f in self.daemon.CONNECT_DEFS if f["id"] == "antigravity"))
+        self.flow["bin"] = "/bin/agy"
+        self.flow["expr"] = None
+        self.sent = []
+        self.cancelled = []
+        self.screen = self.MENU
+        self.created = 1000
+
+        class Proc:
+            returncode = 0
+            stdout = ""
+
+        def tmux(*args):
+            proc = Proc()
+            if args[0] == "send-keys":
+                self.sent.append(args[-1])
+            elif args[0] == "capture-pane":
+                proc.stdout = self.screen
+            elif args[0] == "display-message":
+                proc.stdout = "%d\n" % self.created
+            return proc
+
+        self.daemon.tmux = tmux
+        self.daemon.connect_cancel = self.cancelled.append
+        self.daemon.time.time = lambda: self.created + 30
+        self.addCleanup(setattr, self.daemon.time, "time", __import__("time").time)
+
+    def probe(self, connected, began):
+        now = self.daemon.time.monotonic()
+        self.daemon._connect_status_cache["antigravity"] = (
+            now, (connected, ""))
+        self.daemon._connect_probe_began["antigravity"] = began
+
+    def state(self):
+        live = {self.daemon.connect_pane("antigravity")}
+        return self.daemon.connect_state(
+            self.flow, keys=set(), tmux_state=(True, live))
+
+    def test_status_parser(self):
+        class Proc:
+            def __init__(self, rc, out="", err=""):
+                self.returncode, self.stdout, self.stderr = rc, out, err
+        parse = self.daemon.parse_antigravity_status
+        self.assertEqual(parse(Proc(1, "Fetching available models...\n",
+                                    "Error: Please sign in to view available "
+                                    "models. Launch the CLI without arguments "
+                                    "to sign in.\n")), (False, ""))
+        self.assertEqual(parse(Proc(0, "Fetching available models...\n"
+                                       "gemini-3-pro\n")), (True, ""))
+        # A zero exit that still asks for a sign-in is not a sign-in.
+        self.assertEqual(parse(Proc(0, "Please sign in\n")), (False, ""))
+
+    def test_status_probe_writes_no_log_file(self):
+        # --log-file is global and must precede the subcommand: after it,
+        # agy rejects the flag ("flags provided but not defined").
+        self.assertEqual(self.flow["status"],
+                         ["--log-file", "/dev/null", "models"])
+
+    def test_menu_is_answered_with_enter(self):
+        got = self.state()
+        self.assertEqual(self.sent, ["C-m"])
+        self.assertEqual(got["state"], "starting")
+
+    def test_only_the_login_menu_is_answered(self):
+        # The key-hint footer is the same under every agy menu; without
+        # the login menu above it, nothing is pressed.
+        self.screen = (" Trust this folder?\n > 1. Yes\n   2. No\n"
+                       "   ↑/↓ Navigate · enter Select\n")
+        self.state()
+        self.assertEqual(self.sent, [])
+
+    def test_code_screen_shows_the_google_link_and_asks_for_a_code(self):
+        self.screen = self.CODE_SCREEN
+        got = self.state()
+        self.assertEqual(self.sent, [])
+        self.assertEqual(got["state"], "waiting")
+        self.assertEqual(got["url"], self.URL)
+        self.assertTrue(got["needs_code"])
+        self.assertIsNone(got["code"])
+
+    def test_a_link_to_another_host_is_not_offered(self):
+        self.screen = self.CODE_SCREEN.replace(
+            "accounts.google.com", "accounts.example.com")
+        self.assertIsNone(self.state()["url"])
+
+    def test_signed_in_after_the_pane_started_closes_it(self):
+        self.screen = self.CODE_SCREEN
+        self.probe(True, self.created + 5)
+        got = self.state()
+        self.assertEqual(got["state"], "connected")
+        self.assertEqual(self.cancelled, ["antigravity"])
+
+    def test_signed_in_from_before_the_pane_does_not_close_it(self):
+        self.screen = self.CODE_SCREEN
+        self.probe(True, self.created - 5)
+        self.daemon._connect_probing.add("antigravity")  # no real probe
+        got = self.state()
+        self.assertEqual(got["state"], "waiting")
+        self.assertEqual(self.cancelled, [])
+
+    def test_a_cli_that_exits_still_needs_its_exit_marker(self):
+        # The probe shortcut is only for a flow that declares it does not
+        # exit; claude's pane keeps waiting for its own exit line.
+        flow = dict(self.flow, exits=True, prompt_re=None)
+        self.screen = self.CODE_SCREEN
+        self.probe(True, self.created + 5)
+        live = {self.daemon.connect_pane("antigravity")}
+        got = self.daemon.connect_state(flow, keys=set(), tmux_state=(True, live))
+        self.assertEqual(got["state"], "waiting")
+        self.assertEqual(self.cancelled, [])
+
+    def test_a_rejected_code_fails_the_card_with_agys_words(self):
+        # agy does not exit on a bad code; it waits for a keypress.
+        self.screen = (
+            "\n Got an error: token exchange failed: oauth2: "
+            "\"invalid_grant\" \"Bad Request\"\n\n"
+            " Press any key to go back.\n\n  shift+up/down Navigate\n")
+        got = self.state()
+        self.assertEqual(got["state"], "failed")
+        self.assertIn("invalid_grant", got["error"])
+        self.assertEqual(self.sent, [])
+
+    def test_sign_in_again_after_a_rejected_code_starts_over(self):
+        self.screen = (" Got an error: token exchange failed\n"
+                       " Press any key to go back.\n")
+        self.daemon.live_sessions = lambda: {
+            self.daemon.connect_pane("antigravity")}
+        self.daemon.time.sleep = lambda _s: None
+        self.addCleanup(setattr, self.daemon.time, "sleep",
+                        __import__("time").sleep)
+        started = []
+        real_tmux = self.daemon.tmux
+
+        def tmux(*args):
+            if args[0] == "new-session":
+                started.append(args)
+            return real_tmux(*args)
+        self.daemon.tmux = tmux
+        self.daemon.connect_start(self.flow)
+        self.assertEqual(self.cancelled, ["antigravity"])
+        self.assertEqual(len(started), 1)
+
+    def test_no_sign_out_button_without_a_native_sign_out(self):
+        self.daemon._connect_status_cache["antigravity"] = (
+            self.daemon.time.monotonic(), (True, ""))
+        got = self.daemon.connect_state(
+            self.flow, keys=set(), tmux_state=(True, set()))
+        self.assertEqual(got["state"], "connected")
+        self.assertFalse(got["removable"])
+        self.assertIn("/logout", self.daemon.connect_logout(self.flow))
 
 
 class ConnectStepOrderTest(unittest.TestCase):
