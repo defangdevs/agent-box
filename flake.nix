@@ -608,7 +608,7 @@ open(sys.argv[3], "w").write(header + yaml.safe_dump(data, sort_keys=True))' \
             assert config == {
                 "domain": "auto",
                 "domainSuffixes": ["sslip.io"],
-                "agents": ["claude", "codex"],
+                "agents": ["claude", "codex", "gemini"],
                 "web": {"enable": True},
                 "users": {"workspace": {"root": True}},
             }
