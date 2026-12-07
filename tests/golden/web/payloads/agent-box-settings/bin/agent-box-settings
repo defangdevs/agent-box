@@ -2984,10 +2984,16 @@ class ProbeCache:
                 return None
             value = compute()
             if value is None:
-                self._failed[name] = (sig, time.monotonic())
-            else:
-                self._failed.pop(name, None)
                 with self._guard:
+                    self._failed[name] = (sig, time.monotonic())
+                    # Same bound as _entries: short-lived sessions that fail
+                    # must not leave a record behind forever.
+                    while len(self._failed) > self.LIMIT:
+                        del self._failed[min(
+                            self._failed, key=lambda k: self._failed[k][1])]
+            else:
+                with self._guard:
+                    self._failed.pop(name, None)
                     self._entries[name] = (sig, time.monotonic(), value)
                     # Hook sessions come and go all day, each with a key.
                     while len(self._entries) > self.LIMIT:

@@ -458,6 +458,17 @@ class ProbeCacheTest(unittest.TestCase):
             return None
 
         results = []
+        arrivals = []
+        arrived = threading.Event()
+        real_lock_for = self.cache._lock_for
+
+        def counting_lock_for(name):
+            arrivals.append(name)
+            if len(arrivals) == 4:      # first + three waiters
+                arrived.set()
+            return real_lock_for(name)
+
+        self.cache._lock_for = counting_lock_for
         first = threading.Thread(target=lambda: results.append(
             self.cache._compute("k", [self.file], failing)))
         first.start()
@@ -467,7 +478,9 @@ class ProbeCacheTest(unittest.TestCase):
             for _ in range(3)]
         for thread in waiters:
             thread.start()
-        time.sleep(0.2)
+        # Arrival handshake: each waiter has recorded `entered` once it has
+        # asked for the lock, so release only after all three have.
+        self.assertTrue(arrived.wait(10))
         release.set()
         for thread in [first] + waiters:
             thread.join(10)
