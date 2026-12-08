@@ -11,6 +11,15 @@
 vm/payloads/agent-box-cve-2026-98432.conf -> vm/etc/sysctl.d/60-agent-box-cve-2026-98432.conf
 vm/payloads/agent-box-cve-2026-98432.nft -> vm/etc/agent-box/cve-2026-98432.nft
 web/etc/agent-box-guides/AGENTS.robot.md -> web/etc/agent-box-guides/AGENTS.agent.md
+web/etc/agent-box-guides/topics/acp.md -> vm/etc/agent-box-guides/topics/acp.md
+web/etc/agent-box-guides/topics/email.md -> vm/etc/agent-box-guides/topics/email.md
+web/etc/agent-box-guides/topics/files.md -> vm/etc/agent-box-guides/topics/files.md
+web/etc/agent-box-guides/topics/sessions.md -> vm/etc/agent-box-guides/topics/sessions.md
+web/etc/agent-box-guides/topics/slash-commands.md -> vm/etc/agent-box-guides/topics/slash-commands.md
+web/etc/agent-box-guides/topics/ssh-key.md -> vm/etc/agent-box-guides/topics/ssh-key.md
+web/etc/agent-box-guides/topics/webhook-senders.md -> vm/etc/agent-box-guides/topics/webhook-senders.md
+web/etc/agent-box-guides/topics/webhooks.md -> vm/etc/agent-box-guides/topics/webhooks.md
+web/etc/agent-box-guides/topics/whatsapp.md -> vm/etc/agent-box-guides/topics/whatsapp.md
 web/etc/agent-box/cve-2026-98432.nft -> vm/etc/agent-box/cve-2026-98432.nft
 web/etc/agent-box/session-limit -> vm/etc/agent-box/session-limit
 web/etc/codex/config.toml -> vm/etc/codex/config.toml

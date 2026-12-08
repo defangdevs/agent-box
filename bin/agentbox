@@ -79,6 +79,10 @@ def ttyd_socket(user_name):
     return f"{TTYD_SOCKET_DIR}/{user_name}/ttyd.sock"
 
 DEFAULT_CONFIG = "/etc/agent-box/config.yaml"
+# Deployment notes a template writes at first boot, and the topic guides the
+# canonical guide points at (issue #1150).
+STACK_GUIDE = "/etc/agent-box-guides/AGENTS.stack.md"
+GUIDE_TOPICS_DIR = "/etc/agent-box-guides/topics"
 # Every harness this release can run, in default-agent order. A box offers
 # all of them: each one installs lazily on first use, so an unused one costs
 # nothing. Keep in step with supportedAgents in modules/agent-box.nix.in
@@ -3834,8 +3838,24 @@ class Renderer:
         t.file(self.p("/etc/agent-box/guides",
                       f"{u.name}-agents-pointer.md"), pointer)
         if guide.is_file():
-            t.file(self.p(canonical),
-                   self.render_guide(guide.read_text()), 0o444)
+            text = self.render_guide(guide.read_text())
+            # The deployment's own notes (the templates' AgentsMd parameter),
+            # written once at first boot. Appended like the module appends
+            # users.<name>.agentsMd: until now no harness loaded this file,
+            # because nothing linked or included it (issue #1150).
+            stack = self.p(STACK_GUIDE)
+            if stack.is_file():
+                extra = stack.read_text().strip()
+                if extra:
+                    text = text.rstrip("\n") + "\n\n" + extra + "\n"
+            t.file(self.p(canonical), text, 0o444)
+        # Topic guides the canonical guide names by path (issue #1150): the
+        # always-loaded file stays small enough for agy's 24 KB rules cap.
+        topics = self.share / "guides" / "topics"
+        if topics.is_dir():
+            for topic in sorted(topics.glob("*.md")):
+                t.file(self.p(GUIDE_TOPICS_DIR, topic.name),
+                       topic.read_text(), 0o444)
 
     # -- sudoers, tmpfiles, caddy -------------------------------------------
 

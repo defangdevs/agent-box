@@ -527,6 +527,8 @@ GH_BIN = "${pkgs.gh}/bin/gh"
       ${src}/default-agents-host-native.md \
       ${src}/default-agents-containers.md \
       $out/share/agent-box/guides/
+    install -d $out/share/agent-box/guides/topics
+    for t in ${src}/guide-topics/*.md; do install -m444 "$t" $out/share/agent-box/guides/topics/; done
     install -m444 ${src}/settings.css ${src}/settings.js $out/share/agent-box/web/
     # The pinned Defang CLI expression (issue #461). Shipped as a FILE, not
     # as the built closure: the card fetches it on demand, so a box that
