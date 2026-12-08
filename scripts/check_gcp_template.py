@@ -196,6 +196,9 @@ def run_boot(script, meta_ip, cap, state):
 def test_boot(h):
     import yaml
     root = Path(tempfile.mkdtemp())
+    # bwrap maps root through a user namespace; a 0700 dir owned by the runner
+    # is then unreadable to it ("boot.sh: Permission denied").
+    root.chmod(0o755)
     cap = root / "cap"; cap.mkdir()
     state = root / "state"
     md = "Use pnpm.\nAGENTBOX_CONFIG\n$(id)\n"
