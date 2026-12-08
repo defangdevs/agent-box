@@ -6708,6 +6708,14 @@ def render_sessions(subs=None):
                            f'{shown}">{shown}</span>')
             else:
                 subject = ""
+            # A stopped session has no assistant running, so there is
+            # nothing for the prompt to warn about (#1153).
+            if state == "stopped":
+                del_guard = ""
+            else:
+                del_guard = (
+                    f' onsubmit="return confirm(\'Delete session {safe}? '
+                    f'Its running assistant will stop.\');"')
             row = (
                 # The name deep-links into that session's own path. No
                 # userinfo in the href (issue 56).
@@ -6726,9 +6734,8 @@ def render_sessions(subs=None):
                 f'<input type="hidden" name="name" value="{safe}">'
                 f'<input type="hidden" name="back" value="settings">'
                 f'<button type="submit" class="btn small">{verb}</button></form>'
-                f'<form class="inline" method="post" action="{base}/sessions/delete" '
-                f'onsubmit="return confirm(\'Delete session {safe}? Its running '
-                f'assistant will stop.\');">'
+                f'<form class="inline" method="post" action="{base}/sessions/delete"'
+                f'{del_guard}>'
                 f'<input type="hidden" name="name" value="{safe}">'
                 f'<input type="hidden" name="back" value="settings">'
                 f'<button type="submit" class="icon idanger" aria-label="Delete" '
