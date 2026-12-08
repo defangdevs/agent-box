@@ -30,8 +30,11 @@ from render import render  # noqa: E402
 
 AGENT_BOX = Path(os.environ.get("AGENT_BOX", str(ROOT)))
 CADDY = os.environ.get("CADDY") or shutil.which("caddy") or "caddy"
-IP = "34.105.12.34"
-PASSWORD = "correct horse 'battery' $(staple) `x`"
+# Test fixtures only: IPs are RFC 5737 documentation addresses (TEST-NET-3)
+# and the password is a dummy with shell metacharacters, to exercise quoting.
+IP = "203.0.113.10"  # NOSONAR: placeholder documentation address
+MISMATCH_IP = "203.0.113.99"  # NOSONAR: placeholder documentation address
+PASSWORD = "PLACEHOLDER-not-a-real-password 'q' $(x) `y`"  # NOSONAR: dummy fixture
 results = []
 
 
@@ -228,7 +231,7 @@ def test_boot(h):
     check("boot: no plaintext AGENT_BOX_WEB_PASSWORD in env", (cap / "plain-seen").read_text().strip() == "0" if (cap / "plain-seen").exists() else False)
     cfg = yaml.safe_load((cap / "config.yaml").read_text()) if (cap / "config.yaml").exists() else {}
     check("boot: config domain is the IP", cfg.get("domain") == IP, str(cfg))
-    check("boot: config aliases", cfg.get("web", {}).get("aliases") == ["34-105-12-34.sslip.io", "34-105-12-34.example.dev"], str(cfg))
+    check("boot: config aliases", cfg.get("web", {}).get("aliases") == ["203-0-113-10.sslip.io", "203-0-113-10.example.dev"], str(cfg))
     check("boot: config user", list(cfg.get("users", {})) == ["workspace"], str(cfg))
     check("boot: AGENTS.md written verbatim", (cap / "AGENTS.stack.md").read_text() == md if (cap / "AGENTS.stack.md").exists() else False)
     log = (state / "var-log/agent-box-bootstrap.log").read_text()
@@ -250,7 +253,7 @@ def test_mismatch(h):
     root = Path(tempfile.mkdtemp())
     cap = root / "cap"; cap.mkdir()
     script = render(public_ip=IP, password_hash=h)
-    r = run_boot(script, "35.1.1.1", cap, root / "state")
+    r = run_boot(script, MISMATCH_IP, cap, root / "state")
     attrs = (cap / "guest-attrs").read_text().split() if (cap / "guest-attrs").exists() else []
     check("mismatch: boot fails", r.returncode != 0)
     check("mismatch: reports failed", attrs[-1:] == ["agent-box/status=failed:configuring:exit-1"], str(attrs))
@@ -270,7 +273,7 @@ def test_renderer(config_yaml):
         caddy = "\n".join(p.read_text() for p in out.rglob("*") if p.is_file() and "addy" in p.name)
         check("renderer: real `agentbox apply --root` renders the GCE config", True)
         check("renderer: Caddy config names the IP and the aliases",
-              IP in caddy and "34-105-12-34.sslip.io" in caddy, caddy[:800])
+              IP in caddy and "203-0-113-10.sslip.io" in caddy, caddy[:800])
     except AssertionError as e:
         check("renderer: real `agentbox apply --root` renders the GCE config", False, str(e)[-1500:])
 
