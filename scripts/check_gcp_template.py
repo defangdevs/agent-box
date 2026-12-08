@@ -196,6 +196,12 @@ def run_boot(script, meta_ip, cap, state):
     return subprocess.run(cmd, capture_output=True, text=True, timeout=120)
 
 
+def marker_exists(state):
+    # The bootstrap makes var-lib 0700 root-owned; the runner cannot stat in it.
+    p = state / "var-lib/.gce-bootstrapped"
+    return subprocess.run(["sudo", "test", "-e", str(p)]).returncode == 0
+
+
 def test_boot(h):
     import yaml
     root = Path(tempfile.mkdtemp())
@@ -227,7 +233,7 @@ def test_boot(h):
     check("boot: AGENTS.md written verbatim", (cap / "AGENTS.stack.md").read_text() == md if (cap / "AGENTS.stack.md").exists() else False)
     log = (state / "var-log/agent-box-bootstrap.log").read_text()
     check("boot: hash not in bootstrap log", h not in log and base64.b64encode(h.encode()).decode() not in log)
-    check("boot: done marker written", (state / "var-lib/.gce-bootstrapped").exists())
+    check("boot: done marker written", marker_exists(state))
     check("boot: fstab gained the swap line exactly once",
           (state / "fstab").read_text().count("/agent-box-swap") <= 1)
     # Second boot: the guard must make it a no-op.
@@ -248,7 +254,7 @@ def test_mismatch(h):
     check("mismatch: boot fails", r.returncode != 0)
     check("mismatch: reports failed", attrs[-1:] == ["agent-box/status=failed:configuring:exit-1"], str(attrs))
     check("mismatch: agentbox never ran", "agentbox apply" not in ((cap / "calls").read_text() if (cap / "calls").exists() else ""))
-    check("mismatch: no done marker", not (root / "state/var-lib/.gce-bootstrapped").exists())
+    check("mismatch: no done marker", not marker_exists(root / "state"))
 
 
 def test_renderer(config_yaml):
