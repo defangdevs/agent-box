@@ -7296,7 +7296,15 @@ def render_connect_card(state):
     elif state["blocked"]:
         label, confirm = None, False
     elif state["state"] == "connected":
-        label, confirm = "Sign in again", state["destructive"]
+        # A CLI that stays open after signing in (agy) with stored
+        # credentials opens its TUI with no sign-in screen, so "Sign in
+        # again" would report success without any new sign-in, and the
+        # card has no sign-out to clear the credential first. Offer
+        # nothing rather than a button that cannot do what it says.
+        if (connect_flow(state["id"]) or {}).get("exits", True):
+            label, confirm = "Sign in again", state["destructive"]
+        else:
+            label, confirm = None, False
     elif not state["installed"]:
         # The CLI is not on this box yet (issue #416). Same button, same
         # pane — it just fetches first, and the label says so rather than

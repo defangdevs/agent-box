@@ -92,6 +92,17 @@ class ConnectCardCheckingTest(unittest.TestCase):
         self.assertIn("Signed in", page)
         self.assertIn(" open", page)
 
+    def test_signed_in_non_exiting_cli_offers_no_sign_in_again(self):
+        page = self.daemon.render_connect_card(
+            base_state(id="agy", state="connected"))
+        self.assertNotIn("Sign in again", page)
+        self.assertNotIn("/connect/start", page)
+
+    def test_signed_in_exiting_cli_still_offers_sign_in_again(self):
+        page = self.daemon.render_connect_card(
+            base_state(id="claude", state="connected"))
+        self.assertIn("Sign in again", page)
+
     def test_checking_non_destructive_offers_a_working_button(self):
         html = self.daemon.render_connect_card(
             base_state(state="checking", destructive=False))
