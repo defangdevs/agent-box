@@ -237,7 +237,8 @@ def test_boot(h):
     check("boot: fstab gained the swap line exactly once",
           (state / "fstab").read_text().count("/agent-box-swap") <= 1)
     # Second boot: the guard must make it a no-op.
-    (cap / "calls").unlink(); (cap / "guest-attrs").unlink()
+    # cap is root-owned (see run_boot), so the runner cannot unlink in it.
+    subprocess.run(["sudo", "rm", "-f", str(cap / "calls"), str(cap / "guest-attrs")], check=True)
     r2 = run_boot(script, IP, cap, state)
     check("reboot: exits 0", r2.returncode == 0, r2.stderr[-800:])
     check("reboot: guard short-circuits (no calls, no reports)",
