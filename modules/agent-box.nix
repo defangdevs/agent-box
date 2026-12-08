@@ -31895,6 +31895,12 @@ CONNECT_DEFS = [
         # CONNECT_STATUS_TTL seconds while it is open. --log-file is a
         # global flag, so it has to come before the subcommand.
         "status": ["--log-file", "/dev/null", "models"],
+        # agy breaks a long line ITSELF at the pane width, with a leading
+        # space on the next line, so capture-pane -J cannot join it. Its
+        # Google sign-in URL is 704 characters (agy 1.5.21); at the default
+        # 512 columns the card took the first 510, without `scope`, and
+        # Google answered "Error 400: invalid_scope".
+        "cols": 4096,
         # No native sign-out outside the TUI (`/logout` in a session), so
         # the card offers none rather than a button that cannot work.
         "logout": None,
@@ -33642,7 +33648,8 @@ def connect_start(flow):
     with _connect_lock:
         _connect_started[flow_id] = time.time()
     tmux("new-session", "-d", "-s", connect_pane(flow_id),
-         "-x", str(CONNECT_COLS), "-y", str(CONNECT_ROWS), script)
+         "-x", str(flow.get("cols", CONNECT_COLS)), "-y", str(CONNECT_ROWS),
+         script)
     return connect_state(flow)
 
 
