@@ -18,11 +18,11 @@ import time
 from urllib.request import urlopen
 
 
-REV = "ec30f7ce7072d589aaa4a612cdf30aa6d5ff6a99"
+REV = "68e4d4fd0c7ef706bad610666faf47c5f935af00"
 FILES = {
-    "bridge.mjs": "e371df2d0d818e34813c4e409d89905f6d6edc59e3304afcdbb11a1e10f477bb",
-    "state.mjs": "58c3ecff7d35e77e520083411aba256e1497318acce7a284eb9dd26245bbfe5a",
-    "package.json": "4473ef8cb65df4faa1ebc3d425d5d1f04b4fded9abcd86375271301c1d2660f8",
+    "bridge.mjs": "b79595d2920f8a2fad5d5db19cb2f971a4a69ff6f36b3e3ea785dcc7207b0669",
+    "state.mjs": "01f0adde862c90284771ea1689a34a3fa1048d1fe2dea28b5214cc945539c799",
+    "package.json": "c2ff957d515e25b56769a1988da011e6fc14b4d72828a7c58ac3c6dde0b6d9d2",
     "package-lock.json": "90d22fc38b86ae7f3588505408e175e332145736a11b9da22c2dceb457747e21",
 }
 # local-router's single file, fetched with the bridge at the same REV. The
