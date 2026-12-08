@@ -502,7 +502,7 @@ fi
 
 cat > /etc/agent-box/config.yaml <<'AGENTBOX_CONFIG'
 domain: '@DOMAIN@'
-agents: [claude, codex]
+agents: [claude, codex, agy]
 web:
   enable: true
   aliases: @ALIASES@
