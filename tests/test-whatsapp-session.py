@@ -164,16 +164,16 @@ class WhatsAppSessionTest(unittest.TestCase):
 
     def test_route_start_rejects_unsupported_harness_including_box_default(self):
         nonce = "0123456789abcdef0123456789abcdef"
-        gem_env = dict(self.env, AGENT_BOX_AGENTS="claude codex gemini shell",
-                       AGENT_BOX_DEFAULT_AGENT="gemini")
-        # Explicit --harness gemini with --route-start is refused.
+        gem_env = dict(self.env, AGENT_BOX_AGENTS="claude codex agy shell",
+                       AGENT_BOX_DEFAULT_AGENT="agy")
+        # Explicit --harness agy with --route-start is refused.
         refused = subprocess.run(
-            ["bash", str(self.cli), "add", "wa-gem", "--harness", "gemini",
+            ["bash", str(self.cli), "add", "wa-gem", "--harness", "agy",
              "--origin", "webhook", "--route-start", nonce],
             env=gem_env, capture_output=True, text=True, timeout=10)
         self.assertEqual(2, refused.returncode, refused.stderr)
         self.assertIn("not supported", refused.stderr)
-        # No profile + box default gemini is also refused on --route-start.
+        # No profile + box default agy is also refused on --route-start.
         no_default_profile = self.home / "no-default-profile"
         no_default_profile.write_text("#!/bin/sh\nexit 0\n")
         no_default_profile.chmod(0o700)

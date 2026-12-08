@@ -2113,23 +2113,23 @@ class RenderTest(unittest.TestCase):
                 with self.assertRaises(mod.ConfigError):
                     mod.Spec(config, prof)
 
-    def test_user_seed_remote_control_defaults_off_for_codex_and_gemini(self):
+    def test_user_seed_remote_control_defaults_off_for_codex_and_agy(self):
         """Native seed defaults mirror modules/agent-box.nix.in: omitted
-        remoteControl defaults false for codex and gemini, true for claude,
+        remoteControl defaults false for codex and agy, true for claude,
         while explicit values are preserved."""
         mod = load_agentbox()
         base = json.loads(CONFIG_JSON.read_text())
         with tempfile.TemporaryDirectory() as tmp:
             prof = build_fake_profile(tmp)
             config = json.loads(json.dumps(base))
-            config["agents"] = ["claude", "codex", "gemini"]
+            config["agents"] = ["claude", "codex", "agy"]
             config["users"] = {
                 "agent": {
                     "sessions": {
                         "c": {"agent": "claude"},
                         "x": {"agent": "codex"},
-                        "g": {"agent": "gemini"},
-                        "g-explicit": {"agent": "gemini", "remoteControl": True},
+                        "g": {"agent": "agy"},
+                        "g-explicit": {"agent": "agy", "remoteControl": True},
                     }
                 }
             }

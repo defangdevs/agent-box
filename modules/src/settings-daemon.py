@@ -2725,7 +2725,7 @@ def parse_defang_status(proc):
     return (True, "%s (%s)" % (who, tier) if tier else who)
 
 
-def parse_antigravity_status(proc):
+def parse_agy_status(proc):
     """`agy models` is the nearest thing Antigravity has to a status
     command: it has no `auth status`, `login` or `logout` subcommand. Signed
     out, it prints "Please sign in to view available models" and exits 1;
@@ -2761,7 +2761,7 @@ CONNECT_PARSERS = {
     "codex": parse_codex_status,
     "gh": parse_gh_status,
     "defang": parse_defang_status,
-    "antigravity": parse_antigravity_status,
+    "agy": parse_agy_status,
     "whatsapp": parse_whatsapp_status,
 }
 
@@ -2878,12 +2878,16 @@ CONNECT_DEFS = [
         "destructive": False,
     },
     {
-        "id": "antigravity",
+        # The flow id is the harness name, as for claude and codex, so the
+        # eager-install table (AGENT_BOX_CONNECT_BINS) and the session that
+        # starts once sign-in lands (connect_signed_in) line up with it.
+        "id": "agy",
         "binary": "agy",
         "attr": "antigravity-cli",
-        "label": "Antigravity",
-        "note": "Sign in with your Google account. Follow the link, then "
-                "paste the code Google shows you here.",
+        "label": "Antigravity (agy)",
+        "note": "Google's Antigravity CLI, which runs Gemini models. Sign "
+                "in with your Google account: follow the link, then paste "
+                "the code Google shows you here.",
         # agy has no sign-in subcommand: signing in is the first screen of
         # its TUI, so the pane runs the bare CLI and answers that screen.
         "start": [],
@@ -2896,7 +2900,7 @@ CONNECT_DEFS = [
         # the card offers none rather than a button that cannot work.
         "logout": None,
         "remove": (),
-        "parse": "antigravity",
+        "parse": "agy",
         # The sign-in link is accounts.google.com. Its redirect is
         # antigravity.google's own page, which shows the code to paste
         # back, so the flow works from a box nobody's browser runs on.
@@ -3294,7 +3298,7 @@ def connect_confirmed_disconnected(flow, proc):
         return "not logged into any github hosts" in text
     if flow["id"] == "defang":
         return "missing bearer token" in text
-    if flow["id"] == "antigravity":
+    if flow["id"] == "agy":
         return "please sign in" in text
     if flow["id"] == "whatsapp":
         try:
@@ -3769,6 +3773,9 @@ def connect_signed_in(flow):
         return ensure_harness_session(
             "codex", remote_control=codex_session_default() == "daemon",
             remote_control_daemon=codex_session_default() == "daemon")
+    if flow_id == "agy":
+        # agy has no Remote Control wired up: an ordinary TUI session.
+        return ensure_harness_session("agy", remote_control=False)
     return None
 
 
@@ -11752,7 +11759,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         # real Codex profile opens its TUI; a real Claude
                         # profile preserves the older additive RC flag.
                         "remoteControl": (codex_daemon or claude_daemon
-                                          or agent not in ("codex", "gemini")),
+                                          or agent not in ("codex", "agy")),
                         "remoteControlDaemon": codex_daemon or claude_daemon,
                         # Compatibility for releases before issue #915.
                         "remoteControlServer": claude_daemon,

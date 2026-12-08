@@ -3761,9 +3761,9 @@ class Renderer:
         in a restart loop, with the seeded session showing up as one named
         "0" and never starting. Defaults mirror the module's per-session
         options (modules/agent-box.nix.in): skipPermissions defaults true;
-        remoteControl defaults true except for codex and gemini, which
+        remoteControl defaults true except for codex and agy, which
         default false (codex remote control is a different program, not a
-        TUI flag, issue #623; gemini has no remote-control mirror);
+        TUI flag, issue #623; agy's is not wired up);
         everything else null/[].
         """
         sessions = {}
@@ -3779,14 +3779,14 @@ class Renderer:
                 "skipPermissions": bool(s.get("skipPermissions", True)),
                 # codex's remote control is a different PROGRAM entirely
                 # (the app-server pairing daemon, not a TUI flag), and
-                # gemini has no remote-control mirror, so seeded codex and
-                # gemini sessions left unset default to false (the
+                # agy's remote control is not wired up, so seeded codex and
+                # agy sessions left unset default to false (the
                 # interactive TUI, issue #623), mirroring
                 # sessionOpts.remoteControl's default in agent-box.nix.in.
                 # Claude keeps the old default.
                 "remoteControl": (True if daemon else
                                   bool(s.get("remoteControl",
-                                             agent not in ("codex", "gemini")))),
+                                             agent not in ("codex", "agy")))),
                 "remoteControlDaemon": daemon,
                 # Explicit because existing Claude remoteControl=true records
                 # are ordinary TUIs mirrored to the apps. An update must not

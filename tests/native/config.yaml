@@ -4,7 +4,7 @@
 agents:
 - claude
 - codex
-- gemini
+- agy
 codexFullAccess: true
 containers:
   enable: true

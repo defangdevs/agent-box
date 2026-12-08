@@ -4,7 +4,7 @@ set -eu
 # exports, exactly as src/session-cli.sh does (issue #154, Phase 2).
 JQ=jq
 # An agent PROFILE (issue #321): the concrete worker, as opposed to the
-# HARNESS (claude/codex/gemini/shell) that `agent-box-session --harness` selects. A
+# HARNESS (claude/codex/agy/shell) that `agent-box-session --harness` selects. A
 # profile names a harness plus the knobs that make two sessions on the same
 # harness different workers — model, effort, an appended system prompt, and
 # environment for the session.
@@ -51,8 +51,8 @@ usage() {
   echo "       agent-box-session add [NAME] --profile PROFILE"
   echo "Reserved keys (turned into harness arguments):"
   echo "  HARNESS        $PROFILE_HARNESSES  (required; 'shell' is a session kind, not a worker)"
-  echo "  MODEL          claude: --model VALUE; codex, gemini: -m VALUE"
-  echo "  EFFORT         claude: --effort VALUE; codex: -c model_reasoning_effort=VALUE"
+  echo "  MODEL          claude, agy: --model VALUE; codex: -m VALUE"
+  echo "  EFFORT         claude, agy: --effort VALUE; codex: -c model_reasoning_effort=VALUE"
   echo "  SYSTEM_PROMPT  claude: --append-system-prompt VALUE"
   echo "Any OTHER key is HARNESS environment for sessions started with this"
   echo "profile, applied at spawn on top of 'agent-box-session env': API keys,"
@@ -274,14 +274,13 @@ launch_json() {
       # one that refuses to pretend.
       [ -n "$res_SYSTEM_PROMPT" ] && warn="$warn|SYSTEM_PROMPT is ignored for the codex harness (no --append-system-prompt equivalent); put the instructions in the working directory's AGENTS.md"
       ;;
-    gemini)
-      [ -n "$res_MODEL" ] && set -- "$@" -m "$res_MODEL"
-      # gemini has neither a reasoning-effort flag nor an
-      # --append-system-prompt equivalent; its instructions come from
-      # GEMINI.md (seeded to point at the box guide). Say so rather than
-      # dropping the keys silently.
-      [ -n "$res_EFFORT" ] && warn="$warn|EFFORT is ignored for the gemini harness (no reasoning-effort flag)"
-      [ -n "$res_SYSTEM_PROMPT" ] && warn="$warn|SYSTEM_PROMPT is ignored for the gemini harness (no --append-system-prompt equivalent); put the instructions in the working directory's GEMINI.md"
+    agy)
+      [ -n "$res_MODEL" ] && set -- "$@" --model "$res_MODEL"
+      [ -n "$res_EFFORT" ] && set -- "$@" --effort "$res_EFFORT"
+      # agy has no --append-system-prompt equivalent; its instructions come
+      # from AGENTS.md/GEMINI.md and ~/.gemini/GEMINI.md (seeded to point at
+      # the box guide). Say so rather than dropping the key silently.
+      [ -n "$res_SYSTEM_PROMPT" ] && warn="$warn|SYSTEM_PROMPT is ignored for the agy harness (no --append-system-prompt equivalent); put the instructions in the working directory's AGENTS.md"
       ;;
     *)
       # shell, and any harness added later: no argument mapping exists, so

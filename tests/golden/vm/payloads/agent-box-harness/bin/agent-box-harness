@@ -142,7 +142,7 @@ agent_names() {
   # a list: agent-box-harness needs to ITERATE it (an `upgrade` with no
   # argument means all of them), and a second hand-written list somewhere
   # else is a list that drifts.
-  printf '%s\n' claude codex gemini
+  printf '%s\n' claude codex agy
 }
 
 agent_attr() {
@@ -153,7 +153,7 @@ agent_attr() {
   case "$1" in
     (claude) printf 'claude-code\n' ;;
     (codex)  printf 'codex\n' ;;
-    (gemini) printf 'gemini-cli\n' ;;
+    (agy)    printf 'antigravity-cli\n' ;;
     (*) return 1 ;;
   esac
 }
@@ -649,7 +649,7 @@ usage: agent-box-harness ls
   upgrade   move those onto the pin this box carries now; no NAME means
             every harness this box installed for you
 
-A harness is the CLI PROGRAM a session runs (claude, codex, gemini) — not an agent
+A harness is the CLI PROGRAM a session runs (claude, codex, agy) — not an agent
 profile, which is a harness plus a model and an effort level. `agent-box-
 profile` is the other one.
 

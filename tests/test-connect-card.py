@@ -333,7 +333,7 @@ class ConnectionLogoutTest(unittest.TestCase):
             "codex": ["logout"],
             "github": ["auth", "logout", "--hostname", "github.com"],
             "defang": ["logout", "--non-interactive"],
-            "antigravity": None,
+            "agy": None,
             "whatsapp": ["unlink"],
         })
 
@@ -444,7 +444,7 @@ class AntigravityConnectTest(unittest.TestCase):
         self.daemon._connect_probe_began.clear()
         self.daemon._connect_probing.clear()
         self.flow = dict(next(
-            f for f in self.daemon.CONNECT_DEFS if f["id"] == "antigravity"))
+            f for f in self.daemon.CONNECT_DEFS if f["id"] == "agy"))
         self.flow["bin"] = "/bin/agy"
         self.flow["expr"] = None
         self.sent = []
@@ -476,12 +476,12 @@ class AntigravityConnectTest(unittest.TestCase):
 
     def probe(self, connected, began):
         now = self.daemon.time.monotonic()
-        self.daemon._connect_status_cache["antigravity"] = (
+        self.daemon._connect_status_cache["agy"] = (
             now, (connected, ""))
-        self.daemon._connect_probe_began["antigravity"] = began
+        self.daemon._connect_probe_began["agy"] = began
 
     def state(self):
-        live = {self.daemon.connect_pane("antigravity")}
+        live = {self.daemon.connect_pane("agy")}
         return self.daemon.connect_state(
             self.flow, keys=set(), tmux_state=(True, live))
 
@@ -489,13 +489,13 @@ class AntigravityConnectTest(unittest.TestCase):
         class Proc:
             def __init__(self, rc, out="", err=""):
                 self.returncode, self.stdout, self.stderr = rc, out, err
-        parse = self.daemon.parse_antigravity_status
+        parse = self.daemon.parse_agy_status
         self.assertEqual(parse(Proc(1, "Fetching available models...\n",
                                     "Error: Please sign in to view available "
                                     "models. Launch the CLI without arguments "
                                     "to sign in.\n")), (False, ""))
         self.assertEqual(parse(Proc(0, "Fetching available models...\n"
-                                       "gemini-3-pro\n")), (True, ""))
+                                       "gemini-3.1-pro\n")), (True, ""))
         # A zero exit that still asks for a sign-in is not a sign-in.
         self.assertEqual(parse(Proc(0, "Please sign in\n")), (False, ""))
 
@@ -537,12 +537,12 @@ class AntigravityConnectTest(unittest.TestCase):
         self.probe(True, self.created + 5)
         got = self.state()
         self.assertEqual(got["state"], "connected")
-        self.assertEqual(self.cancelled, ["antigravity"])
+        self.assertEqual(self.cancelled, ["agy"])
 
     def test_signed_in_from_before_the_pane_does_not_close_it(self):
         self.screen = self.CODE_SCREEN
         self.probe(True, self.created - 5)
-        self.daemon._connect_probing.add("antigravity")  # no real probe
+        self.daemon._connect_probing.add("agy")  # no real probe
         got = self.state()
         self.assertEqual(got["state"], "waiting")
         self.assertEqual(self.cancelled, [])
@@ -551,9 +551,9 @@ class AntigravityConnectTest(unittest.TestCase):
         # tmux says the pane was created at 1000; it really started at
         # 1000.8. A probe that began at 1000.2 predates it.
         self.screen = self.CODE_SCREEN
-        self.daemon._connect_started["antigravity"] = self.created + 0.8
+        self.daemon._connect_started["agy"] = self.created + 0.8
         self.probe(True, self.created + 0.2)
-        self.daemon._connect_probing.add("antigravity")  # no real probe
+        self.daemon._connect_probing.add("agy")  # no real probe
         self.assertEqual(self.state()["state"], "waiting")
         self.assertEqual(self.cancelled, [])
         # Without connect_start's record (a daemon restarted mid-flow),
@@ -568,7 +568,7 @@ class AntigravityConnectTest(unittest.TestCase):
         # signed in.
         self.screen = self.CODE_SCREEN
         self.probe(False, self.created + 5)
-        self.daemon._connect_probing.add("antigravity")  # no real probe
+        self.daemon._connect_probing.add("agy")  # no real probe
         with mock.patch.object(self.daemon, "connect_status",
                                lambda _flow: (True, "")):
             got = self.state()
@@ -582,7 +582,7 @@ class AntigravityConnectTest(unittest.TestCase):
         self.assertEqual(self.state()["state"], "failed")
         self.now = self.created + self.daemon.CONNECT_TTL + 1
         self.assertEqual(self.state()["state"], "expired")
-        self.assertEqual(self.cancelled, ["antigravity"])
+        self.assertEqual(self.cancelled, ["agy"])
 
     def test_a_cli_that_exits_still_needs_its_exit_marker(self):
         # The probe shortcut is only for a flow that declares it does not
@@ -590,7 +590,7 @@ class AntigravityConnectTest(unittest.TestCase):
         flow = dict(self.flow, exits=True, prompt_re=None)
         self.screen = self.CODE_SCREEN
         self.probe(True, self.created + 5)
-        live = {self.daemon.connect_pane("antigravity")}
+        live = {self.daemon.connect_pane("agy")}
         got = self.daemon.connect_state(flow, keys=set(), tmux_state=(True, live))
         self.assertEqual(got["state"], "waiting")
         self.assertEqual(self.cancelled, [])
@@ -610,7 +610,7 @@ class AntigravityConnectTest(unittest.TestCase):
         self.screen = (" Got an error: token exchange failed\n"
                        " Press any key to go back.\n")
         self.daemon.live_sessions = lambda: {
-            self.daemon.connect_pane("antigravity")}
+            self.daemon.connect_pane("agy")}
         nap = mock.patch.object(self.daemon.time, "sleep", lambda _s: None)
         nap.start()
         self.addCleanup(nap.stop)
@@ -623,11 +623,11 @@ class AntigravityConnectTest(unittest.TestCase):
             return real_tmux(*args)
         self.daemon.tmux = tmux
         self.daemon.connect_start(self.flow)
-        self.assertEqual(self.cancelled, ["antigravity"])
+        self.assertEqual(self.cancelled, ["agy"])
         self.assertEqual(len(started), 1)
 
     def test_no_sign_out_button_without_a_native_sign_out(self):
-        self.daemon._connect_status_cache["antigravity"] = (
+        self.daemon._connect_status_cache["agy"] = (
             self.daemon.time.monotonic(), (True, ""))
         got = self.daemon.connect_state(
             self.flow, keys=set(), tmux_state=(True, set()))
