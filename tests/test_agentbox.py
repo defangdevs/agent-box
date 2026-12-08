@@ -531,6 +531,28 @@ class RenderTest(unittest.TestCase):
                     mod.Spec({"domain": "auto", "domainSuffix": bad,
                               "users": {"agent": {}}}, prof)
 
+    def test_every_supported_harness_whatever_agents_says(self):
+        """Issue #1146: `agents` is ignored. A template wrote it once into a
+        root-owned file, so a new harness never reached an existing box."""
+        mod = load_agentbox()
+        nix = (REPO / "modules/agent-box.nix.in").read_text()
+        match = re.search(r"supportedAgents = \[([^\]]*)\];", nix)
+        self.assertIsNotNone(match)
+        self.assertEqual(tuple(re.findall(r'"([^"]+)"', match.group(1))),
+                         mod.SUPPORTED_AGENTS)
+        with tempfile.TemporaryDirectory() as tmp:
+            prof = build_fake_profile(tmp)
+            for data in ({}, {"agents": ["claude", "codex"]},
+                         {"agents": ["claude"]}):
+                spec = mod.Spec(dict(data, domain="auto",
+                                     users={"agent": {}}), prof)
+                self.assertEqual(list(mod.SUPPORTED_AGENTS), spec.agents)
+                self.assertEqual("claude", spec.default_agent)
+                self.assertTrue(spec.codex_full_access)
+            with self.assertRaises(mod.ConfigError):
+                mod.Spec({"domain": "auto", "users": {"agent": {"sessions": {
+                    "main": {"agent": "gemini"}}}}}, prof)
+
     def test_domain_suffix_accepts_empty_string(self):
         """Empty is not malformed - Spec's own fallback already treats it as
         absent (see test_domain_suffix_defaults_to_sslip_io)."""
@@ -545,8 +567,8 @@ class RenderTest(unittest.TestCase):
     def test_rejects_bad_config(self):
         cases = [
             ({"users": {}}, "at least one user"),
-            ({"agents": ["claude"], "defaultAgent": "codex",
-              "users": {"a": {}}}, "not in agents"),
+            ({"defaultAgent": "opencode",
+              "users": {"a": {}}}, "not a supported harness"),
             ({"users": {"a": {"root": True}, "b": {"root": True}}},
              "at most one user"),
             ({"users": {"Bad Name": {}}}, "invalid user name"),
@@ -3328,9 +3350,8 @@ class ConfigSchemaTest(unittest.TestCase):
         self.assertIn(
             "remoteControlDaemon only for Claude or Codex",
             self.refused(lambda c: (
-                c["agents"].append("opencode"),
                 c["users"]["agent"]["sessions"]["main"].update(
-                    agent="opencode", remoteControlDaemon=True))))
+                    agent="agy", remoteControlDaemon=True))))
 
     def test_the_reported_coercions_are_refused_with_the_field_named(self):
         """Every example from issue #525, each with the path in the message.
