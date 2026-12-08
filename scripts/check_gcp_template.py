@@ -176,6 +176,10 @@ def run_boot(script, meta_ip, cap, state):
     fstab = state / "fstab"
     if not fstab.exists():
         fstab.write_text("# test fstab\n")
+    # Root in the bwrap user namespace cannot write runner-owned dirs/files.
+    for d in (cap, state, *(state / n for n in ("nix", "etc-agent-box", "etc-guides", "var-lib", "var-log"))):
+        d.chmod(0o777)
+    fstab.chmod(0o666)
     # Mount points must exist on the host for the bind; they are empty dirs.
     for mp in ("/nix", "/etc/agent-box", "/etc/agent-box-guides", "/var/lib/agent-box"):
         subprocess.run(["sudo", "mkdir", "-p", mp], check=True)
