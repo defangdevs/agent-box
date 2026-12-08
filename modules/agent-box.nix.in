@@ -41,7 +41,7 @@ let
     users = builtins.attrNames emailUsers;
     inherit (cfg.email) certificateFile keyFile maxMessageBytes;
   };
-  supportedAgents = [ "claude" "codex" ];
+  supportedAgents = [ "claude" "codex" "agy" ];
   # Everything a session's `agent` field may name: the agent CLIs plus the
   # pseudo-agent "shell" (issue #113) — a plain login shell in a supervised
   # tmux session, for manual investigation/clean-up. "shell" is always
@@ -777,7 +777,7 @@ let
         # import; allow exactly the bundled agent packages (mirrors the
         # host-side default set below).
         config.allowUnfreePredicate = pkg:
-          builtins.elem (lib.getName pkg) [ "claude-code" "codex" ];
+          builtins.elem (lib.getName pkg) [ "claude-code" "codex" "antigravity-cli" ];
       }
     else pkgs;
   # Flake ref the supervisor JIT-installs a harness from (issue #416).
@@ -818,7 +818,8 @@ let
   agentPackage = agent:
     if cfg.package != null then cfg.package
     else if agent == "claude" then agentPkgs.claude-code
-    else agentPkgs.codex;
+    else if agent == "codex" then agentPkgs.codex
+    else agentPkgs.antigravity-cli;
   # The harnesses baked into the system closure — EMPTY by default since
   # issue #416. `installAgents` is the ALLOW-list (which agents a session may
   # name); this is the much smaller question of which of them the box pays
@@ -1073,12 +1074,13 @@ let
 
   # The WhatsApp protocol client and Node dependencies are installed only
   # when this per-user CLI pairs a device. The CLI itself is Python stdlib,
-  # so the base image gains no Node closure.
+  # so the base image gains no Node closure. envStoreLib is spliced in above
+  # it so profile HARNESS parsing matches agent-box-profile and env-exec.py.
   whatsappCli = pkgs.writers.writePython3Bin "agent-box-whatsapp" {
-    flakeIgnore = [ "E501" "E302" "E305" ];
-  } ''
+    flakeIgnore = [ "E402" "F811" "E501" "E302" "E305" "W503" "W504" ];
+  } (envStoreLib + "\n\n" + ''
 @@include:src/whatsapp-cli.py@@
-  '';
+  '');
 
   # Routes a standing-watch batch to a session that already works on its
   # object (issue #1056). Called by agent-box-webhook-spawn before it starts
@@ -1483,13 +1485,13 @@ GH_BIN = "${pkgs.gh}/bin/gh"
       remoteControl = lib.mkOption {
         type = lib.types.bool;
         # codex's remote control is a different PROGRAM entirely (the
-        # app-server pairing daemon, not a TUI flag), so a seeded codex
-        # session left unset now defaults to the interactive TUI, the same
-        # default the CLI and web add-session writers use (issue #623).
-        # Every other harness keeps the old default. "codex" falls back to
-        # cfg.agent so a null (box-default) agent is judged the same way
-        # sessionsSeedFile itself resolves it.
-        default = (if config.agent != null then config.agent else cfg.agent) != "codex";
+        # app-server pairing daemon, not a TUI flag), and agy's remote
+        # control is not wired up, so seeded codex and agy sessions left
+        # unset default to false (the interactive TUI), matching the CLI
+        # and web add-session writers (issue #623). Claude keeps the old
+        # default. Both fall back to cfg.agent so a null (box-default)
+        # agent is judged the same way sessionsSeedFile itself resolves it.
+        default = !builtins.elem (if config.agent != null then config.agent else cfg.agent) [ "codex" "agy" ];
         description = "Mirror a Claude interactive session in the Claude apps (see users.<name>.remoteControl).";
       };
       remoteControlDaemon = lib.mkOption {
@@ -1647,10 +1649,11 @@ GH_BIN = "${pkgs.gh}/bin/gh"
       remoteControl = lib.mkOption {
         type = lib.types.bool;
         # See sessionOpts.remoteControl (issue #623): codex's remote control
-        # is the app-server pairing daemon, not a TUI flag, so a "main"
-        # session seeded for codex now defaults to false (the TUI) unless
-        # this is set explicitly. Every other harness keeps `true`.
-        default = (if config.agent != null then config.agent else cfg.agent) != "codex";
+        # is the app-server pairing daemon, not a TUI flag, and agy's remote
+        # control is not wired up, so a "main" session seeded for codex or
+        # agy defaults to false (the TUI) unless this is set explicitly.
+        # Claude keeps `true`.
+        default = !builtins.elem (if config.agent != null then config.agent else cfg.agent) [ "codex" "agy" ];
         description = ''
           Mirror Claude's ordinary interactive TUI in the Claude desktop and
           mobile apps. This corresponds to Claude's `--remote-control` flag
@@ -2037,13 +2040,13 @@ in
     agent = lib.mkOption {
       type = lib.types.enum supportedAgents;
       default = "claude";
-      description = "Default agent CLI to run. Supported values: claude, codex.";
+      description = "Default agent CLI to run. Supported values: claude, codex, agy.";
     };
 
     package = lib.mkOption {
       type = lib.types.nullOr lib.types.package;
       default = null;
-      defaultText = lib.literalExpression ''null (pkgs.claude-code for agent = "claude"; pkgs.codex for agent = "codex")'';
+      defaultText = lib.literalExpression ''null (pkgs.claude-code for agent = "claude"; pkgs.codex for agent = "codex"; pkgs.antigravity-cli for agent = "agy")'';
       description = ''
         Package to run for every agent user. Leave null to use the selected
         agent's default package.
@@ -3397,7 +3400,7 @@ in
     # Claude Code is unfree; allow just the bundled supported agent packages
     # (host can override).
     nixpkgs.config.allowUnfreePredicate =
-      lib.mkDefault (pkg: builtins.elem (lib.getName pkg) [ "claude-code" "codex" ]);
+      lib.mkDefault (pkg: builtins.elem (lib.getName pkg) [ "claude-code" "codex" "antigravity-cli" ]);
 
     # Agents self-serve tools with `nix profile add nixpkgs#<pkg>` (see the
     # agent unit's path below) — that flake-ref syntax needs both features.

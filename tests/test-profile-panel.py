@@ -283,6 +283,16 @@ class LoginProfile(ProfileFixture):
             'value="claude"',
             module.render_profile_options(module.read_profiles()))
 
+    def test_agy_is_offered_and_resolves_to_its_own_harness(self):
+        """A third harness shows in the assistant picker and the profile
+        harness list."""
+        module = self.daemon(AGENT_BOX_AGENTS="claude,codex,agy,shell")
+        self.write_profile("gem", "HARNESS=agy\nMODEL=gemini-3.1-pro\n")
+        self.assertIn('value="agy"', module.render_harness_options())
+        self.assertIn("agy", module.PROFILE_AGENTS)
+        self.assertIn('value="gem"',
+                      module.render_profile_options(module.read_profiles()))
+
     def test_login_preserves_custom_settings_and_resolves_them(self):
         self.write_profile("claude", "HARNESS=claude\nMODEL=sonnet\nTOKEN=private\n")
         module = self.daemon()
@@ -1572,6 +1582,14 @@ class ProfileSecrets(ProfileFixture):
                               key="T", value="1")
         self.assertEqual(status, 404)
         self.assertEqual(self.argv_log(), "")
+
+    def test_an_unknown_watch_status_is_not_shown_as_unused(self):
+        self.write_profile("triage", "HARNESS=claude\n")
+        module, _ = self.serve()
+        html = module.render_profiles(module.read_profiles(),
+                                      usage_unknown=True)
+        self.assertIn("standing-watch use unavailable", html)
+        self.assertIn("could not be checked", html)
 
     def test_a_box_without_a_broker_draws_no_secrets_half_and_refuses_one(self):
         self.write_profile("triage", "HARNESS=claude\nBASE_URL=https://x\n")

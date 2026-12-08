@@ -62,7 +62,7 @@ suffixes_yaml="$(jq -r 'join(", ")' <<<"$suffixes_json")"
 config_yaml="$(printf '%s\n' \
   'domain: auto' \
   "domainSuffixes: [$suffixes_yaml]" \
-  'agents: [claude, codex]' \
+  'agents: [claude, codex, agy]' \
   'web:' \
   '  enable: true' \
   'users:' \

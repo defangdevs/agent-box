@@ -271,6 +271,7 @@ let
   agentPackage = agent:
     if agent == "claude" then agentPkgs.claude-code
     else if agent == "codex" then agentPkgs.codex
+    else if agent == "agy" then agentPkgs.antigravity-cli
     else throw "nix/runtime.nix: unknown agent \"${agent}\" in eagerAgents";
 
   webhookEnabled = localWebhookScript != null;
@@ -373,8 +374,8 @@ let
       flakeIgnore = [ "E501" "E302" "E305" "W503" ];
     } (readSrc "email-cli.py"))
     (pkgs.writers.writePython3Bin "agent-box-whatsapp" {
-      flakeIgnore = [ "E501" "E302" "E305" ];
-    } (readSrc "whatsapp-cli.py"))
+      flakeIgnore = [ "E402" "F811" "E501" "E302" "E305" "W503" "W504" ];
+    } (envStoreLib + "\n\n" + (readSrc "whatsapp-cli.py")))
     (pkgs.writers.writePython3Bin "agent-box-slack" {
       flakeIgnore = [ "E501" "E302" "E305" ];
     } (readSrc "slack-cli.py"))
@@ -474,10 +475,13 @@ GH_BIN = "${pkgs.gh}/bin/gh"
   # distro packages; shipping them anyway keeps a session's PATH identical
   # on both backends, which is what the golden/spec convergence in Phase 5
   # will compare.
+  # openssh_gssapi, not openssh: Ubuntu's /etc/ssh/ssh_config ends with an
+  # unconditional `GSSAPIAuthentication yes`, which a client built without
+  # GSSAPI reports as 'Unsupported option' on every ssh/scp/git push (#1141).
   baseTools = with pkgs; [
     gawk diffutils gnupatch less file jq ripgrep
     gnutar gzip bzip2 xz zip unzip
-    curl wget openssh rsync iputils iproute2 dnsutils netcat-gnu openssl gnupg
+    curl wget openssh_gssapi rsync iputils iproute2 dnsutils netcat-gnu openssl gnupg
     procps psmisc util-linux
     python3 nano
     coreutils findutils gnugrep gnused bash

@@ -88,6 +88,7 @@
 #                                 All six empty = no handover route at all.
 
 import base64
+import concurrent.futures
 import contextlib
 import email.utils
 import errno
@@ -1902,6 +1903,155 @@ def prune_filter(name):
     return True
 
 
+class ProbeCache:
+    """Results of the slow CLI probes behind the full settings page.
+
+    Opening the page forked the webhook CLI once per session (a 7k-line
+    script: about 0.15s each, one after the other) and the email CLI once
+    (about 0.25s), which made 1s of a 1s render and 3-5s when the box was
+    cold. Each probe only reads a few files, so its answer is reusable for
+    as long as those files have not changed:
+
+      * the entry is tied to a SIGNATURE of the files the probe reads, so a
+        subscribe, an unsubscribe or an address change shows on the very
+        next render. Nothing here waits for a timer to see a change.
+      * what the files do not say is time: the CLI prints "5m ago" and
+        "expires in 40m". An entry younger than FRESH is served as is. An
+        older one with the same signature is served too, up to MAX_STALE,
+        while ONE background refresh replaces it. Past that, or on any
+        signature change, the caller waits for a new answer.
+      * at most one probe per name runs at a time, so a page load and a
+        live-feed refresh that arrive together share one fork.
+
+    A failed probe (None) is never kept. Values are strings: callers parse
+    them again, so none of them can mutate what the next one reads.
+    """
+
+    FRESH = 30.0
+    MAX_STALE = 300.0
+    LIMIT = 256
+
+    def __init__(self, workers=4):
+        self._entries = {}
+        self._failed = {}
+        self._locks = {}
+        self._refreshing = set()
+        self._guard = threading.Lock()
+        self._pool = concurrent.futures.ThreadPoolExecutor(
+            max_workers=workers, thread_name_prefix="probe")
+        # Background refreshes get their own workers: a render that is
+        # served from the cache must never queue behind them.
+        self._refresh_pool = concurrent.futures.ThreadPoolExecutor(
+            max_workers=workers, thread_name_prefix="refresh")
+
+    @staticmethod
+    def signature(paths):
+        out = []
+        for path in paths:
+            try:
+                info = os.stat(path)
+                out.append((info.st_mtime_ns, info.st_size, info.st_ino))
+            except OSError:
+                out.append(None)
+        return tuple(out)
+
+    def _lock_for(self, name):
+        with self._guard:
+            return self._locks.setdefault(name, threading.Lock())
+
+    def _lookup(self, name, sig, now):
+        """(value, age) of a usable entry, or None."""
+        with self._guard:
+            entry = self._entries.get(name)
+        if entry is None or entry[0] != sig:
+            return None
+        return entry[2], now - entry[1]
+
+    def _compute(self, name, paths, compute):
+        entered = time.monotonic()
+        with self._lock_for(name):
+            sig = self.signature(paths)
+            found = self._lookup(name, sig, time.monotonic())
+            if found is not None and found[1] < self.FRESH:
+                return found[0]
+            # A request that waited on this lock reuses a failed probe that
+            # just finished for the same inputs, instead of running its own
+            # (a 10 s CLI timeout would otherwise stack per waiter). Only
+            # the in-flight window: the next request starts a fresh probe.
+            failed = self._failed.get(name)
+            if (failed is not None and failed[0] == sig
+                    and failed[1] >= entered):
+                return None
+            value = compute()
+            if value is None:
+                with self._guard:
+                    self._failed[name] = (sig, time.monotonic())
+                    # Same bound as _entries: short-lived sessions that fail
+                    # must not leave a record behind forever.
+                    while len(self._failed) > self.LIMIT:
+                        del self._failed[min(
+                            self._failed, key=lambda k: self._failed[k][1])]
+            else:
+                with self._guard:
+                    self._failed.pop(name, None)
+                    self._entries[name] = (sig, time.monotonic(), value)
+                    # Hook sessions come and go all day, each with a key.
+                    while len(self._entries) > self.LIMIT:
+                        del self._entries[min(
+                            self._entries, key=lambda k: self._entries[k][1])]
+            return value
+
+    def _refresh(self, name, paths, compute):
+        try:
+            self._compute(name, paths, compute)
+        finally:
+            with self._guard:
+                self._refreshing.discard(name)
+
+    def get(self, name, paths, compute):
+        sig = self.signature(paths)
+        found = self._lookup(name, sig, time.monotonic())
+        if found is not None:
+            value, age = found
+            if age < self.FRESH:
+                return value
+            if age < self.MAX_STALE:
+                with self._guard:
+                    start = name not in self._refreshing
+                    if start:
+                        self._refreshing.add(name)
+                if start:
+                    try:
+                        self._refresh_pool.submit(
+                            self._refresh, name, paths, compute)
+                    except RuntimeError:
+                        with self._guard:
+                            self._refreshing.discard(name)
+                return value
+        return self._compute(name, paths, compute)
+
+    def forget(self, name):
+        with self._guard:
+            self._entries.pop(name, None)
+            self._failed.pop(name, None)
+
+    def prefetch(self, name, paths, compute):
+        """Start a probe without waiting, so it overlaps others. The later
+        get() for the same name joins it instead of forking again."""
+        try:
+            self._pool.submit(self.get, name, paths, compute)
+        except RuntimeError:
+            pass
+
+    def map(self, function, items):
+        """function over items, in order, concurrently."""
+        futures = [self._pool.submit(function, item) for item in items]
+        return [future.result() for future in futures]
+
+
+PROBES = ProbeCache()
+
+
 def webhook_cli(key, args):
     """Run the pinned webhook.py CLI scoped to one session key.
 
@@ -1940,14 +2090,50 @@ def webhook_subscriptions(key):
     entry already rendered with its note and expiry, plus filterState:
     why the topic list looks the way it does (local-webhook 0.13.0).
     """
+    shared = key == webhook_key("")
+    text = PROBES.get("webhook:" + key, webhook_state_files(key, shared),
+                      lambda: webhook_subscriptions_text(key))
+    if text is None:
+        return {}
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    if not shared:
+        # This entry is not tied to the dispatch file, so the list it
+        # carries may be out of date. The user key's entry is the one that
+        # is, and the only one anything reads the standing watches from.
+        data.pop("dispatch", None)
+    return data
+
+
+def webhook_state_files(key, shared=False):
+    """The files a `subscriptions` view is a function of: the session's own
+    filter and the two small files that say which sources and which default
+    branch a topic is read against, plus, for the one probe that reports the
+    standing watches (`shared`), the dispatch list they live in. Keeping that
+    file out of the others means a change to a watch costs one fork, not one
+    per session."""
+    base = webhook_state_dir()
+    names = ["filter.%s.json" % key, "sources.json", "default-branch.json"]
+    if shared:
+        names.append("filter.dispatch.json")
+    return [os.path.join(base, name) for name in names]
+
+
+def webhook_subscriptions_text(key):
+    """The CLI's `subscriptions` JSON for one key, or None when it did not
+    answer with something that parses to an object."""
     proc = webhook_cli(key, ["subscriptions"])
     if proc is None or proc.returncode != 0:
-        return {}
+        return None
     try:
         data = json.loads(proc.stdout)
     except ValueError:
-        return {}
-    return data if isinstance(data, dict) else {}
+        return None
+    return proc.stdout if isinstance(data, dict) else None
 
 
 def webhook_unsubscribe(key, topic, dispatch, watch_name=""):
@@ -2268,13 +2454,16 @@ def webhook_view():
     """
     names = sorted(n for n in read_sessions() if SESSION_RE.match(n))
     sessions = {}
-    watches = []
-    seen_dispatch = False
-    for name in names:
-        data = webhook_subscriptions(webhook_key(name))
-        if not seen_dispatch and data:
-            watches = webhook_entries(data, dispatch=True)
-            seen_dispatch = True
+    # Each probe is a fork of its own, and only a changed or aged one is
+    # actually run: do them side by side rather than one after the other.
+    # The standing watches are shared and outlive every session, so they are
+    # read once, under the user key, whatever the sessions answer.
+    keys = [webhook_key("")] + [webhook_key(n) for n in names]
+    answers = PROBES.map(webhook_subscriptions, keys)
+    # An empty answer is a failed probe, not an empty list: say so, so the
+    # page does not claim there are no watches.
+    watches = webhook_entries(answers[0], dispatch=True) if answers[0] else None
+    for name, data in zip(names, answers[1:]):
         topics = webhook_entries(data, dispatch=False)
         if not data:
             state = "unknown"
@@ -2303,10 +2492,6 @@ def webhook_view():
             # here can be said about it either way.
             "file": state not in ("absent", "unknown"),
         }
-    if not seen_dispatch:
-        # No sessions, or none answered: the standing watches are shared
-        # and outlive every session, so read them under the user key.
-        watches = webhook_entries(webhook_subscriptions(webhook_key("")), dispatch=True)
     return sessions, watches
 
 
@@ -2555,6 +2740,21 @@ def parse_defang_status(proc):
     return (True, "%s (%s)" % (who, tier) if tier else who)
 
 
+def parse_agy_status(proc):
+    """`agy models` is the nearest thing Antigravity has to a status
+    command: it has no `auth status`, `login` or `logout` subcommand. Signed
+    out, it prints "Please sign in to view available models" and exits 1;
+    signed in, it lists the models and exits 0. Neither answer names the
+    account, so the pill says only "Signed in".
+    """
+    if proc.returncode != 0:
+        return (False, "")
+    text = ((proc.stdout or "") + (proc.stderr or "")).lower()
+    if "please sign in" in text:
+        return (False, "")
+    return (True, "")
+
+
 def parse_whatsapp_status(proc):
     if proc.returncode != 0:
         return (False, "")
@@ -2576,6 +2776,7 @@ CONNECT_PARSERS = {
     "codex": parse_codex_status,
     "gh": parse_gh_status,
     "defang": parse_defang_status,
+    "agy": parse_agy_status,
     "whatsapp": parse_whatsapp_status,
 }
 
@@ -2692,6 +2893,55 @@ CONNECT_DEFS = [
         "destructive": False,
     },
     {
+        # The flow id is the harness name, as for claude and codex, so the
+        # eager-install table (AGENT_BOX_CONNECT_BINS) and the session that
+        # starts once sign-in lands (connect_signed_in) line up with it.
+        "id": "agy",
+        "binary": "agy",
+        "attr": "antigravity-cli",
+        "label": "Antigravity (agy)",
+        "note": "Google's Antigravity CLI, which runs Gemini models. Sign "
+                "in with your Google account: follow the link, then paste "
+                "the code Google shows you here.",
+        # agy has no sign-in subcommand: signing in is the first screen of
+        # its TUI, so the pane runs the bare CLI and answers that screen.
+        "start": [],
+        # Every agy run writes a fresh log file under
+        # ~/.gemini/antigravity-cli/log, and the page probes every
+        # CONNECT_STATUS_TTL seconds while it is open. --log-file is a
+        # global flag, so it has to come before the subcommand.
+        "status": ["--log-file", "/dev/null", "models"],
+        # No native sign-out outside the TUI (`/logout` in a session), so
+        # the card offers none rather than a button that cannot work.
+        "logout": None,
+        "remove": (),
+        "parse": "agy",
+        # The sign-in link is accounts.google.com. Its redirect is
+        # antigravity.google's own page, which shows the code to paste
+        # back, so the flow works from a box nobody's browser runs on.
+        "hosts": ("accounts.google.com",),
+        "needs_code": True,
+        "show_code": False,
+        "unset": (),
+        "shadow": (),
+        # "1. Google OAuth" is preselected; Enter takes it. The match spans
+        # the menu's last lines, not just the key-hint footer it ends with,
+        # because that footer is the same under every menu agy draws.
+        "prompt_re": re.compile(
+            r"Select login method:\s*\n\s*> 1\. Google OAuth"),
+        "prompt_lines": 4,
+        # A rejected code is not an exit either: agy reports "Got an error:
+        # token exchange failed ..." and waits on "Press any key to go back".
+        # Matching it fails the card at once, instead of after CONNECT_TTL,
+        # and lets "Sign in" start over.
+        "error_re": re.compile(r"Got an error: .*\n.*Press any key to go back"),
+        # The TUI does not exit once signed in; it opens a session. So
+        # success is a status probe that started after the pane did, and
+        # the card closes the pane itself (see connect_state).
+        "exits": False,
+        "destructive": False,
+    },
+    {
         "id": "whatsapp",
         "binary": "agent-box-whatsapp",
         "attr": None,
@@ -2723,6 +2973,10 @@ _defang_workspaces_cache = []
 _connect_probe_began = {}
 _connect_invalidated_at = {}
 _connect_probing = set()
+# flow id -> wall-clock time connect_start spawned its sign-in pane. The
+# boundary a non-exiting flow's success probe must start after; tmux's own
+# #{session_created} is whole seconds, too coarse to order against a probe.
+_connect_started = {}
 _connect_lock = threading.Lock()
 _connect_mutation_lock = threading.Lock()
 
@@ -3013,6 +3267,8 @@ def connect_logout_commands(flow):
     local account without exposing a token, so remove each explicitly. Other
     providers have one user-level credential store and one logout command.
     """
+    if flow["logout"] is None:
+        return None
     if flow["id"] != "github":
         return [flow["logout"]]
     proc = connect_run(
@@ -3057,6 +3313,8 @@ def connect_confirmed_disconnected(flow, proc):
         return "not logged into any github hosts" in text
     if flow["id"] == "defang":
         return "missing bearer token" in text
+    if flow["id"] == "agy":
+        return "please sign in" in text
     if flow["id"] == "whatsapp":
         try:
             data = json.loads(proc.stdout or "{}")
@@ -3076,6 +3334,9 @@ def connect_logout(flow):
     overrides are removed only after that point, so a failed native logout
     does not silently turn a partial mutation into a reported success.
     """
+    if flow["logout"] is None:
+        return ("%s has no sign-out command outside its own terminal. Run "
+                "/logout in a session that runs it." % flow["label"])
     with _connect_mutation_lock:
         commands = connect_logout_commands(flow)
         if commands is None:
@@ -3257,6 +3518,41 @@ def connect_age(flow_id):
         return max(0.0, time.time() - int(proc.stdout.strip()))
     except ValueError:
         return None
+
+
+def connect_stuck(flow, text):
+    """True when a CLI that does not exit on failure is showing its error
+    screen (the flow's `error_re`, matched against the last lines)."""
+    pattern = flow.get("error_re")
+    if pattern is None:
+        return False
+    lines = [x for x in (text or "").splitlines() if x.strip()]
+    return bool(pattern.search("\n".join(lines[-6:])))
+
+
+def connect_signed_in_since_start(flow_id):
+    """True when ONE snapshot of the cached status is fresh, says signed
+    in, and comes from a probe that began after the sign-in pane started.
+
+    The value, its stamp and its probe start are read under one lock, so a
+    refresh landing mid-check cannot pair an old "signed in" with a new
+    probe's timing. The boundary is the time connect_start recorded; a pane
+    this daemon did not start (it restarted mid-flow) falls back to tmux's
+    whole-second creation time, rounded UP so an earlier probe never
+    qualifies.
+    """
+    with _connect_lock:
+        started = _connect_started.get(flow_id)
+        hit = _connect_status_cache.get(flow_id)
+        began = _connect_probe_began.get(flow_id, 0.0)
+    if started is None:
+        age = connect_age(flow_id)
+        if age is None:
+            return False
+        started = int(time.time() - age) + 1
+    if not hit or time.monotonic() - hit[0] >= CONNECT_STATUS_TTL:
+        return False
+    return bool(hit[1][0]) and began >= started
 
 
 def connect_trusted_url(text, hosts):
@@ -3492,6 +3788,9 @@ def connect_signed_in(flow):
         return ensure_harness_session(
             "codex", remote_control=codex_session_default() == "daemon",
             remote_control_daemon=codex_session_default() == "daemon")
+    if flow_id == "agy":
+        # agy has no Remote Control wired up: an ordinary TUI session.
+        return ensure_harness_session("agy", remote_control=False)
     return None
 
 
@@ -4039,8 +4338,26 @@ def connect_state(flow, keys=None, tmux_state=None):
                 connect_expire(flow_id)
                 state = "exchanging"
         elif (connect_age(flow_id) or 0) > CONNECT_TTL:
+            # Before the failure and success checks below: a CLI that does
+            # not exit keeps its pane open on either screen, so only this
+            # reaps an abandoned one.
             connect_cancel(flow_id)
             state = "expired"
+        elif connect_stuck(flow, text):
+            state = "failed"
+            error = connect_error(text)
+        elif (not flow.get("exits", True)
+                and connect_signed_in_since_start(flow_id)):
+            # A CLI that stays open after signing in (agy goes straight
+            # into its TUI) never reaches the exit marker, so the status
+            # probe is the only witness. Only a probe that STARTED after
+            # the pane counts: an older "signed in" is about the login this
+            # pane may be replacing.
+            connect_cancel(flow_id)
+            running = False
+            state = "connected"
+            connected = True
+            error = connect_signed_in(flow)
         else:
             if flow["prompt_re"] is not None:
                 connect_answer_prompt(flow, text)
@@ -4121,7 +4438,8 @@ def connect_state(flow, keys=None, tmux_state=None):
         # WhatsApp remains removable while its stored device is linked but
         # the bridge is still reconnecting. Other providers expose removal
         # once their own status command reports the connection live.
-        "removable": connected or (flow_id == "whatsapp" and bool(detail)),
+        "removable": flow["logout"] is not None and (
+            connected or (flow_id == "whatsapp" and bool(detail))),
     }
 
 
@@ -4211,7 +4529,8 @@ def connect_start(flow):
         # Start a no-op for the whole linger window, with no way to retry
         # (agent-box#400). Reap the corpse and start fresh; a pane with no
         # exit marker yet is still in flight, so leave it be.
-        if not CONNECT_EXIT_RE.search(connect_capture(flow_id) or ""):
+        text = connect_capture(flow_id) or ""
+        if not CONNECT_EXIT_RE.search(text) and not connect_stuck(flow, text):
             return connect_state(flow)      # in flight: idempotent
         connect_cancel(flow_id)
         for _ in range(50):                 # let tmux free the name (~1s max)
@@ -4328,6 +4647,8 @@ def connect_start(flow):
     # beside it is dropped), and this client is the settings daemon.
     if server_path:
         script = "export PATH=%s; %s" % (shlex.quote(server_path), script)
+    with _connect_lock:
+        _connect_started[flow_id] = time.time()
     tmux("new-session", "-d", "-s", connect_pane(flow_id),
          "-x", str(CONNECT_COLS), "-y", str(CONNECT_ROWS), script)
     return connect_state(flow)
@@ -4347,9 +4668,12 @@ def connect_answer_prompt(flow, text):
     Only the last non-empty line is matched, so a prompt that has already
     been answered (its line is no longer the tail) is not answered twice,
     and one that is still waiting gets another keypress on the next poll.
+    A flow whose prompt is a menu sets `prompt_lines` to match its last few
+    lines instead; the menu is still gone from the tail once answered.
     """
-    line = next((x for x in reversed((text or "").splitlines()) if x.strip()), "")
-    if not flow["prompt_re"].search(line):
+    lines = [x for x in (text or "").splitlines() if x.strip()]
+    tail = "\n".join(lines[-flow.get("prompt_lines", 1):])
+    if not flow["prompt_re"].search(tail):
         return False
     tmux("send-keys", "-t", connect_target(flow["id"]), "C-m")
     return True
@@ -4368,6 +4692,8 @@ def connect_send_code(flow, code):
 
 
 def connect_cancel(flow_id):
+    with _connect_lock:
+        _connect_started.pop(flow_id, None)
     tmux("kill-session", "-t", "=" + connect_pane(flow_id))
 
 
@@ -6026,7 +6352,7 @@ def render_model_hints(profiles):
             % (MODEL_HINTS_ID, blob))
 
 
-def render_profiles(profiles, usage=None, secrets=None):
+def render_profiles(profiles, usage=None, secrets=None, usage_unknown=False):
     """The profiles list. Each row folds open onto its launch config and its
     environment KEY NAMES — never a value, the rule `agent-box-profile show`
     and `env ls` already keep, and the one that matters most here because a
@@ -6044,7 +6370,10 @@ def render_profiles(profiles, usage=None, secrets=None):
     A profile folds open onto TWO lists that must not be confused - harness
     environment (the assistant starts with it) and secrets for tools (the
     assistant never sees them). None, or a profile missing from it, means
-    the broker is off or did not answer, and that half is not drawn."""
+    the broker is off or did not answer, and that half is not drawn.
+
+    `usage_unknown` is True when the watch probe failed: no profile is then
+    claimed unused, and the delete confirmation says the check failed."""
     usage = usage or {}
     secrets = secrets or {}
     base = html.escape(BASE)
@@ -6073,7 +6402,14 @@ def render_profiles(profiles, usage=None, secrets=None):
                 len(configured), "" if len(configured) == 1 else "s"))
         topics = usage.get(name) or []
         watch_warn = ""
-        if topics:
+        if usage_unknown:
+            bits.append("standing-watch use unavailable")
+            watch_warn = (
+                " Standing-watch usage could not be checked, so a watch "
+                "may still use it; if one does, it would start the box "
+                "default agent instead."
+            )
+        elif topics:
             plural = "" if len(topics) == 1 else "es"
             bits.append("used by %d standing watch%s" % (len(topics), plural))
             # RAW here, not html.escape()'d: this only ever reaches the
@@ -6729,7 +7065,8 @@ def render_webhooks(watches):
     that explains why that wording exists."""
     rows = []
     stamp = hook_args_stamp()
-    for entry in watches:
+    failed = watches is None   # the shared probe did not answer
+    for entry in watches or []:
         topic = str(entry.get("topic") or "")
         if topic.startswith("email:") and entry.get("name") == "email-address":
             continue  # Managed together with SMTP acceptance in the address editor.
@@ -6752,7 +7089,9 @@ def render_webhooks(watches):
             watch_name=str(entry.get("name") or ""),
             editor=render_watch_editor(entry),
         ))
-    if not rows:
+    if failed:
+        rows.append('<li class="empty">Automatic session rules could not be read.</li>')
+    elif not rows:
         rows.append('<li class="empty">No automatic session rules.</li>')
     return ('<div class="sec-head"><h3>Automatic session rules</h3>'
             '<button type="button" class="btn" data-toggle="watch-editor" aria-controls="watch-editor" aria-expanded="true">Add rule</button></div>'
@@ -6769,14 +7108,40 @@ def email_cli(args):
                           capture_output=True, text=True, timeout=40)
 
 
-def render_email_addresses():
-    if not os.path.isfile("/etc/agent-box/email.json"):
-        return ""
+EMAIL_CONFIG = "/etc/agent-box/email.json"
+EMAIL_REGISTRY_ROOT = "/var/lib/agent-box-email/addresses"
+
+
+def email_list_files():
+    """What `addresses list` is a function of: the configuration and this
+    user's registry."""
+    return [EMAIL_CONFIG,
+            os.path.join(EMAIL_REGISTRY_ROOT, USER, "addresses.json")]
+
+
+def email_list_text():
+    """The registry as the CLI prints it, or None when it would not list."""
     try:
         result = email_cli(["list"])
-        if result.returncode:
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode:
+        return None
+    try:
+        json.loads(result.stdout)
+    except ValueError:
+        return None   # malformed output is not an answer worth keeping
+    return result.stdout
+
+
+def render_email_addresses():
+    if not os.path.isfile(EMAIL_CONFIG):
+        return ""
+    try:
+        text = PROBES.get("email", email_list_files(), email_list_text)
+        if text is None:
             raise ValueError("email registry unavailable")
-        data = json.loads(result.stdout)
+        data = json.loads(text)
     except (OSError, ValueError, subprocess.SubprocessError):
         return '<h3 id="email">Email addresses</h3><p class="note">Email addresses are unavailable.</p>'
     esc = html.escape
@@ -6947,7 +7312,15 @@ def render_connect_card(state):
     elif state["blocked"]:
         label, confirm = None, False
     elif state["state"] == "connected":
-        label, confirm = "Sign in again", state["destructive"]
+        # A CLI that stays open after signing in (agy) with stored
+        # credentials opens its TUI with no sign-in screen, so "Sign in
+        # again" would report success without any new sign-in, and the
+        # card has no sign-out to clear the credential first. Offer
+        # nothing rather than a button that cannot do what it says.
+        if (connect_flow(state["id"]) or {}).get("exits", True):
+            label, confirm = "Sign in again", state["destructive"]
+        else:
+            label, confirm = None, False
     elif not state["installed"]:
         # The CLI is not on this box yet (issue #416). Same button, same
         # pane — it just fetches first, and the label says so rather than
@@ -7012,6 +7385,12 @@ def render_connect_card(state):
         f'{action}{logout}</span></div>'
     )
     note = state["note"]
+    if (state["state"] == "connected"
+            and not (connect_flow(flow_id) or {}).get("exits", True)):
+        # The head offers neither "Sign in again" nor "Sign out" for such
+        # a CLI, so say how to switch accounts.
+        note += (' To use another account, run /logout in a session that '
+                 'runs it, then sign in here again.')
     if not state["installed"] and state["installable"]:
         note += (' The first sign-in also installs this tool and may take a '
                  'few minutes.')
@@ -7609,6 +7988,10 @@ def render_page(message="", kind="ok", prefer_connect_feedback=False,
     # It is also the most expensive thing on the page, so a partial render
     # that keeps none of the panels it feeds skips it entirely.
     unavailable, subs, watches = "", None, []
+    # The email listing is a fork of its own and the webhook panel renders
+    # it last: start it now so it runs beside the per-session probes.
+    if WEBHOOKS and want("webhooks-list") and os.path.isfile(EMAIL_CONFIG):
+        PROBES.prefetch("email", email_list_files(), email_list_text)
     if want("sessions-list", "profiles-list", "webhook-endpoint",
             "webhooks-list"):
         unavailable = webhook_unavailable()
@@ -7624,7 +8007,9 @@ def render_page(message="", kind="ok", prefer_connect_feedback=False,
     # now (#582) - computed once here, from the same `watches` the webhooks
     # panel below already walks, so the profiles panel's delete warning and
     # that panel's per-row badge never disagree about what "in use" means.
-    usage = profile_usage(watches) if want("profiles-list") else {}
+    usage_unknown = watches is None
+    usage = (profile_usage(watches)
+             if want("profiles-list") and not usage_unknown else {})
     if unavailable:
         webhooks_section = WEBHOOK_UNAVAILABLE_TPL.format(text=unavailable)
     elif want("webhook-endpoint", "webhooks-list"):
@@ -7652,7 +8037,8 @@ def render_page(message="", kind="ok", prefer_connect_feedback=False,
                 harnesses=render_harness_options(),
                 effort=render_effort_options(),
                 profiles=render_profiles(profiles, usage,
-                                         read_profile_secrets(profiles)),
+                                         read_profile_secrets(profiles),
+                                         usage_unknown),
                 modelhints=render_model_hints(profiles),
             ) if want("profiles-list") else "",
             webhooks_section=webhooks_section,
@@ -11665,7 +12051,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         # real Codex profile opens its TUI; a real Claude
                         # profile preserves the older additive RC flag.
                         "remoteControl": (codex_daemon or claude_daemon
-                                          or agent != "codex"),
+                                          or agent not in ("codex", "agy")),
                         "remoteControlDaemon": codex_daemon or claude_daemon,
                         # Compatibility for releases before issue #915.
                         "remoteControlServer": claude_daemon,
@@ -11915,6 +12301,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                          "--batch-seconds", form.get("batch_seconds", ["60"])[0]]
             try:
                 result = email_cli(args)
+                PROBES.forget("email")
                 if result.returncode:
                     raise ValueError("Check the address, purpose, worker profile and batching window. "
                                      "Remove any older automatic rule for the same address first. "
@@ -12063,8 +12450,24 @@ def make_server():
     return SettingsHTTPServer(("127.0.0.1", PORT), Handler)
 
 
+def warm_probes():
+    """Fill the probe cache before anyone opens the page, so the first load
+    after a restart or a box update does not pay for every fork. Best
+    effort: a failure here is only a slower first page."""
+    try:
+        if WEBHOOKS and not webhook_unavailable():
+            webhook_view()
+        if WEBHOOKS and os.path.isfile(EMAIL_CONFIG):
+            PROBES.get("email", email_list_files(), email_list_text)
+    except Exception as exc:  # noqa: BLE001 - never stop the daemon starting
+        sys.stderr.write("settings: probe warm-up failed: %s\n" % exc)
+
+
 def main():
-    make_server().serve_forever()
+    server = make_server()
+    threading.Thread(target=warm_probes, name="probe-warm",
+                     daemon=True).start()
+    server.serve_forever()
 
 
 if __name__ == "__main__":

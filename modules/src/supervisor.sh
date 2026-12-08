@@ -1606,6 +1606,16 @@ start_session() {
         cmd="$(printf '%q' "$BASH") -c $(printf '%q' 'export AGENT_BOX_CODEX_PID=$$; exec "$@"') agent-box-codex $cmd"
       fi
       ;;
+    agy)
+      # Antigravity CLI. Its --dangerously-skip-permissions is claude's
+      # flag by another CLI; -i runs the kickoff prompt and stays
+      # interactive (unlike headless -p). No resume: agy's --continue picks
+      # the most recent conversation, which in a shared cwd can be a
+      # sibling session's, so a respawn starts a new one instead.
+      [ "$skip" = true ] && cmd="$cmd --dangerously-skip-permissions"
+      append_extra
+      [ -n "$prompt" ] && cmd="$cmd -i $(printf '%q' "$prompt")"
+      ;;
     shell)
       append_extra
       ;;
@@ -1676,6 +1686,17 @@ start_session() {
     if [ ! -e "$cxhome/AGENTS.md" ]; then
       mkdir -p "$cxhome"
       ln -s "$AGENT_BOX_GUIDE_TARGET" "$cxhome/AGENTS.md"
+    fi
+  fi
+  # agy reads AGENTS.md itself, walking up from its cwd to the repository
+  # root, so a checkout below $HOME never reaches the pointer there. Its
+  # user-scope rules file is ~/.gemini/GEMINI.md: link that to the guide,
+  # as claude's ~/.claude/CLAUDE.md is above.
+  if [ "$agent" = agy ]; then
+    if [ -n "${AGENT_BOX_GUIDE_TARGET:-}" ] \
+         && [ ! -e "$HOME/.gemini/GEMINI.md" ]; then
+      mkdir -p "$HOME"/.gemini
+      ln -s "$AGENT_BOX_GUIDE_TARGET" "$HOME/.gemini/GEMINI.md"
     fi
   fi
   # The env-exec wrapper loads ~/.config/agent-box/env NOW — at spawn
