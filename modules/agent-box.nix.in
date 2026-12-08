@@ -41,7 +41,7 @@ let
     users = builtins.attrNames emailUsers;
     inherit (cfg.email) certificateFile keyFile maxMessageBytes;
   };
-  supportedAgents = [ "claude" "codex" ];
+  supportedAgents = [ "claude" "codex" "agy" ];
   # Everything a session's `agent` field may name: the agent CLIs plus the
   # pseudo-agent "shell" (issue #113) — a plain login shell in a supervised
   # tmux session, for manual investigation/clean-up. "shell" is always
@@ -162,6 +162,40 @@ let
     ''
     @@include:src/default-agents.md@@
   '';
+  # Topic guides (issue #1150). The canonical guide keeps what every task
+  # needs and names these files by path; an agent reads one when its subject
+  # comes up. agy loads at most 24 KB of a rules file and Codex 32 KiB of an
+  # AGENTS.md, so the always-loaded guide must stay small. Published for every
+  # box, whatever is enabled: a topic about a feature the box lacks is inert.
+  guideTopics = {
+    "acp" = ''
+      @@include:src/guide-topics/acp.md@@
+    '';
+    "email" = ''
+      @@include:src/guide-topics/email.md@@
+    '';
+    "files" = ''
+      @@include:src/guide-topics/files.md@@
+    '';
+    "sessions" = ''
+      @@include:src/guide-topics/sessions.md@@
+    '';
+    "slash-commands" = ''
+      @@include:src/guide-topics/slash-commands.md@@
+    '';
+    "ssh-key" = ''
+      @@include:src/guide-topics/ssh-key.md@@
+    '';
+    "webhook-senders" = ''
+      @@include:src/guide-topics/webhook-senders.md@@
+    '';
+    "webhooks" = ''
+      @@include:src/guide-topics/webhooks.md@@
+    '';
+    "whatsapp" = ''
+      @@include:src/guide-topics/whatsapp.md@@
+    '';
+  };
   # The canonical guide is published READ-ONLY under /etc (see
   # environment.etc below) rather than seeded into $HOME. environment.etc
   # symlinks are relinked by `nixos-rebuild switch` — which the self-update
@@ -242,6 +276,16 @@ let
     install -m444 ${pkgs.writeText "agent-box-secret-broker@.socket" ''
       @@include:src/units/agent-box-secret-broker@.socket@@
     ''} $out/etc/systemd/system/agent-box-secret-broker@.socket
+  '' + ''
+    install -m444 ${pkgs.writeText "agent-box-sk-agent@.service" ''
+      @@include:src/units/agent-box-sk-agent@.service@@
+    ''} $out/etc/systemd/system/agent-box-sk-agent@.service
+    install -m444 ${pkgs.writeText "agent-box-sk-agent@.socket" ''
+      @@include:src/units/agent-box-sk-agent@.socket@@
+    ''} $out/etc/systemd/system/agent-box-sk-agent@.socket
+    install -m444 ${pkgs.writeText "agent-box-sk-control@.socket" ''
+      @@include:src/units/agent-box-sk-control@.socket@@
+    ''} $out/etc/systemd/system/agent-box-sk-control@.socket
   '');
   # Shared by the "agent-box@" host-level ExecSearchPath (below) and the
   # per-user "agent-box@<name>" instance drop-in's environment.PATH — they
@@ -527,6 +571,13 @@ let
 
 @@include:src/secret-broker.py@@
   '');
+  # Browser-signed SSH agent (issue #1117): runs as a dynamic user behind
+  # agent-box-sk-agent@.socket, instantiated per configured user.
+  skAgentBin = pkgs.writers.writePython3Bin "agent-box-sk-agent" {
+    flakeIgnore = [ "E501" "E302" "E305" "W503" "W504" ];
+  } ''
+@@include:src/sk-agent.py@@
+  '';
   # Root reboot helper (issue #1054): a reboot that needs nothing from the
   # disk when the settings page's normal `sudo systemctl reboot` cannot exec.
   rebootHelperBin = pkgs.writers.writePython3Bin "agent-box-reboot-helper" {
@@ -760,7 +811,7 @@ let
         # import; allow exactly the bundled agent packages (mirrors the
         # host-side default set below).
         config.allowUnfreePredicate = pkg:
-          builtins.elem (lib.getName pkg) [ "claude-code" "codex" ];
+          builtins.elem (lib.getName pkg) [ "claude-code" "codex" "antigravity-cli" ];
       }
     else pkgs;
   # Flake ref the supervisor JIT-installs a harness from (issue #416).
@@ -801,7 +852,8 @@ let
   agentPackage = agent:
     if cfg.package != null then cfg.package
     else if agent == "claude" then agentPkgs.claude-code
-    else agentPkgs.codex;
+    else if agent == "codex" then agentPkgs.codex
+    else agentPkgs.antigravity-cli;
   # The harnesses baked into the system closure — EMPTY by default since
   # issue #416. `installAgents` is the ALLOW-list (which agents a session may
   # name); this is the much smaller question of which of them the box pays
@@ -1056,12 +1108,13 @@ let
 
   # The WhatsApp protocol client and Node dependencies are installed only
   # when this per-user CLI pairs a device. The CLI itself is Python stdlib,
-  # so the base image gains no Node closure.
+  # so the base image gains no Node closure. envStoreLib is spliced in above
+  # it so profile HARNESS parsing matches agent-box-profile and env-exec.py.
   whatsappCli = pkgs.writers.writePython3Bin "agent-box-whatsapp" {
-    flakeIgnore = [ "E501" "E302" "E305" ];
-  } ''
+    flakeIgnore = [ "E402" "F811" "E501" "E302" "E305" "W503" "W504" ];
+  } (envStoreLib + "\n\n" + ''
 @@include:src/whatsapp-cli.py@@
-  '';
+  '');
 
   # Routes a standing-watch batch to a session that already works on its
   # object (issue #1056). Called by agent-box-webhook-spawn before it starts
@@ -1262,6 +1315,11 @@ GH_BIN = "${pkgs.gh}/bin/gh"
   secretBrokerContract = builtins.fromJSON ''
 @@include:src/contract/agent-box-secret-broker.json@@
   '';
+  # modules/src/contract/agent-box-sk-agent.json (issue #1117): the
+  # browser-signed SSH agent's unit, resolved the same way.
+  skAgentContract = builtins.fromJSON ''
+@@include:src/contract/agent-box-sk-agent.json@@
+  '';
   # modules/src/contract/agent-box.json — the same treatment for the
   # per-session agent-box@ unit's fixed-program bindings (issue #451, PR 2's
   # second unit family). The per-instance URL/path/username values on this
@@ -1369,7 +1427,9 @@ GH_BIN = "${pkgs.gh}/bin/gh"
     "agent-box-env-exec" = "${envExecWrapper}";
     "agent-box-supervisor" = "${supervisorScript}/bin/agent-box-supervisor";
     python3 = webhookPython;
+    "agent-box-secret" = "${secretCli}/bin/agent-box-secret";
     "agent-box-secret-broker" = "${secretBrokerBin}/bin/agent-box-secret-broker";
+    "agent-box-sk-agent" = "${skAgentBin}/bin/agent-box-sk-agent";
     "agent-box-secret-worker" = "${secretWorkerBin}/bin/agent-box-secret-worker";
   };
   # Resolve one manifest entry to the value this backend binds it to. An
@@ -1459,13 +1519,13 @@ GH_BIN = "${pkgs.gh}/bin/gh"
       remoteControl = lib.mkOption {
         type = lib.types.bool;
         # codex's remote control is a different PROGRAM entirely (the
-        # app-server pairing daemon, not a TUI flag), so a seeded codex
-        # session left unset now defaults to the interactive TUI, the same
-        # default the CLI and web add-session writers use (issue #623).
-        # Every other harness keeps the old default. "codex" falls back to
-        # cfg.agent so a null (box-default) agent is judged the same way
-        # sessionsSeedFile itself resolves it.
-        default = (if config.agent != null then config.agent else cfg.agent) != "codex";
+        # app-server pairing daemon, not a TUI flag), and agy's remote
+        # control is not wired up, so seeded codex and agy sessions left
+        # unset default to false (the interactive TUI), matching the CLI
+        # and web add-session writers (issue #623). Claude keeps the old
+        # default. Both fall back to cfg.agent so a null (box-default)
+        # agent is judged the same way sessionsSeedFile itself resolves it.
+        default = !builtins.elem (if config.agent != null then config.agent else cfg.agent) [ "codex" "agy" ];
         description = "Mirror a Claude interactive session in the Claude apps (see users.<name>.remoteControl).";
       };
       remoteControlDaemon = lib.mkOption {
@@ -1623,10 +1683,11 @@ GH_BIN = "${pkgs.gh}/bin/gh"
       remoteControl = lib.mkOption {
         type = lib.types.bool;
         # See sessionOpts.remoteControl (issue #623): codex's remote control
-        # is the app-server pairing daemon, not a TUI flag, so a "main"
-        # session seeded for codex now defaults to false (the TUI) unless
-        # this is set explicitly. Every other harness keeps `true`.
-        default = (if config.agent != null then config.agent else cfg.agent) != "codex";
+        # is the app-server pairing daemon, not a TUI flag, and agy's remote
+        # control is not wired up, so a "main" session seeded for codex or
+        # agy defaults to false (the TUI) unless this is set explicitly.
+        # Claude keeps `true`.
+        default = !builtins.elem (if config.agent != null then config.agent else cfg.agent) [ "codex" "agy" ];
         description = ''
           Mirror Claude's ordinary interactive TUI in the Claude desktop and
           mobile apps. This corresponds to Claude's `--remote-control` flag
@@ -2013,13 +2074,13 @@ in
     agent = lib.mkOption {
       type = lib.types.enum supportedAgents;
       default = "claude";
-      description = "Default agent CLI to run. Supported values: claude, codex.";
+      description = "Default agent CLI to run. Supported values: claude, codex, agy.";
     };
 
     package = lib.mkOption {
       type = lib.types.nullOr lib.types.package;
       default = null;
-      defaultText = lib.literalExpression ''null (pkgs.claude-code for agent = "claude"; pkgs.codex for agent = "codex")'';
+      defaultText = lib.literalExpression ''null (pkgs.claude-code for agent = "claude"; pkgs.codex for agent = "codex"; pkgs.antigravity-cli for agent = "agy")'';
       description = ''
         Package to run for every agent user. Leave null to use the selected
         agent's default package.
@@ -3373,7 +3434,7 @@ in
     # Claude Code is unfree; allow just the bundled supported agent packages
     # (host can override).
     nixpkgs.config.allowUnfreePredicate =
-      lib.mkDefault (pkg: builtins.elem (lib.getName pkg) [ "claude-code" "codex" ]);
+      lib.mkDefault (pkg: builtins.elem (lib.getName pkg) [ "claude-code" "codex" "antigravity-cli" ]);
 
     # Agents self-serve tools with `nix profile add nixpkgs#<pkg>` (see the
     # agent unit's path below) — that flake-ref syntax needs both features.
@@ -3485,7 +3546,11 @@ in
       "sysctl.d/60-agent-box-cve-2026-98432.conf".source = cve202698432Sysctl;
       "agent-box/session-limit".text =
         "${if cfg.sessionLimit == null then "auto" else toString cfg.sessionLimit}\n";
-    } // lib.listToAttrs (lib.concatLists (lib.mapAttrsToList (name: u:
+    } // lib.mapAttrs' (topic: text: lib.nameValuePair "agent-box-guides/topics/${topic}.md" {
+      inherit text;
+      mode = "0444";
+    }) guideTopics
+    // lib.listToAttrs (lib.concatLists (lib.mapAttrsToList (name: u:
       lib.optional (u.agentsMd != null) (lib.nameValuePair "agent-box-guides/AGENTS.${name}.md" {
         source = canonicalAgentsMd name u;
         mode = "0444";
@@ -3543,7 +3608,14 @@ in
         # broker at all) - absent entirely when secrets.enable is false, so
         # both already-no-op by construction.
         + lib.optionalString secretsEnabled
-            "AGENT_BOX_SECRET_SOCKET=/run/agent-box-secrets/${name}.sock\n";
+            "AGENT_BOX_SECRET_SOCKET=/run/agent-box-secrets/${name}.sock\n"
+        # Browser-signed SSH (issue #1117). The socket is always listening
+        # and the agent behind it starts on the first connection, so ssh in
+        # any session finds it with no setup; with no key enrolled it
+        # answers an empty list and exits. An operator's own SSH_AUTH_SOCK
+        # (the module's `environment`) is left alone.
+        + lib.optionalString (!(u.environment ? SSH_AUTH_SOCK))
+            "SSH_AUTH_SOCK=/run/agent-box-sk/${name}/agent.sock\n";
     }) cfg.users
     # Codex autonomy for the WHOLE box (issue 234, see codexFullAccess).
     # codex reads /etc/codex/config.toml as its system layer, below the
@@ -3989,6 +4061,26 @@ in
     systemd.targets.sockets.wants =
       map (name: "agent-box-secret-broker@${name}.socket") (lib.attrNames cfg.users);
   }) {
+    # Browser-signed SSH agent (issue #1117): bind each user's instance of
+    # the packaged unit to the packaged binary. A per-INSTANCE drop-in,
+    # because a drop-in on the bare template does not reach an instance.
+    # It points the unit's bare executable name at the packaged binary.
+    systemd.services = lib.listToAttrs (map (name:
+      lib.nameValuePair "agent-box-sk-agent@${name}" {
+        overrideStrategy = "asDropin";
+        # Socket-activated, like the secret broker: the two-step restart
+        # would let the socket re-activate a stale survivor.
+        stopIfChanged = false;
+        serviceConfig.ExecStart = [ "" (contractBin (lib.elemAt skAgentContract.execStart 0)) ];
+      }) (lib.attrNames cfg.users));
+    # Instantiated for every configured user, sockets only: the service is
+    # socket-activated and exits when idle, so a user with no enrolled key
+    # holds no process. A template's own wantedBy instantiates nothing, so
+    # the target names each instance, as for the secret broker above.
+    systemd.targets.sockets.wants = lib.concatMap (name: [
+      "agent-box-sk-agent@${name}.socket"
+      "agent-box-sk-control@${name}.socket"
+    ]) (lib.attrNames cfg.users);
     # Advisory-only, deliberately NOT an mkIf on secretsEnabled (issue
     # #922): the hint is most useful BEFORE a box owner has even turned
     # secrets.enable on, so they can see what they would be moving over.
@@ -4915,6 +5007,14 @@ in
             # Pinned rather than resolved from PATH, like every other
             # AGENT_BOX_*_BIN on this unit.
             AGENT_BOX_PROFILE_BIN = "${profileCli}/bin/agent-box-profile";
+          }
+          // lib.optionalAttrs secretsEnabled {
+            # The profile rows' "Secrets for tools" half (issue #922):
+            # AGENT_BOX_SECRET_BIN (the CLI) comes from the settings
+            # contract; the broker's socket is the same path the agent unit
+            # exports. Absent when secrets are off, and the page then draws
+            # no secrets half at all.
+            AGENT_BOX_SECRET_SOCKET = "/run/agent-box-secrets/${name}.sock";
           }
           // lib.optionalAttrs webhookEnabled {
             # Webhook subscriptions panel (issue #227). The daemon runs

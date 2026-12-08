@@ -586,6 +586,7 @@ def capacity_check(sessions, targets=(), spawning=False, live=None, limit=None,
 #                                 All six empty = no handover route at all.
 
 import base64
+import concurrent.futures
 import contextlib
 import email.utils
 import errno
@@ -646,6 +647,16 @@ PROFILES_DIR = os.path.join(os.path.dirname(ENV_FILE), "profiles")
 # disagree. Empty on a box whose unit predates this: the editor still works,
 # only the resolved launch line and its warnings go missing.
 PROFILE_BIN = os.environ.get("AGENT_BOX_PROFILE_BIN", "")
+# Secret broker (issue #922). A profile carries two DIFFERENT kinds of value,
+# and this page keeps them apart: harness environment (the profile file; the
+# assistant starts with it, so an API key or an endpoint URL goes here) and
+# broker secrets (never in the assistant's environment; only a tool call
+# `exec_with_secrets` can inject one, into one command). The daemon is stdlib
+# only and the broker client needs `cryptography`, so it calls the pinned CLI
+# and sends a value on its stdin - never in argv. Both are empty when the box
+# has no broker, and the page then shows no secrets half at all.
+SECRET_BIN = os.environ.get("AGENT_BOX_SECRET_BIN", "")
+SECRET_SOCKET = os.environ.get("AGENT_BOX_SECRET_SOCKET", "")
 # Same charset and length the CLI's valid_name() enforces (profile-cli.sh):
 # one file per profile, so the name is also a path component.
 PROFILE_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}\Z")
@@ -1436,6 +1447,48 @@ def receive_publish(partial, wanted, slot):
         return name
     raise OSError(errno.EEXIST, "an upload already owns that name")
 
+# Security keys for browser-signed SSH (issue #1117).
+# Client for the security-key agent's control socket (issue #1117).
+#
+# Included into settings-daemon.py. Keep every name sk_-prefixed: the daemon
+# is a large stdlib-only program. The agent (modules/src/sk-agent.py) runs as
+# its own unprivileged user and owns the key store; this process, which runs
+# as the box user, can only ask it to list, enroll or delete keys.
+
+SK_CONTROL_SOCK = os.environ.get("AGENT_BOX_SK_CONTROL") or (
+    os.path.join(os.environ["AGENT_BOX_SK_DIR"], "control.sock")
+    if os.environ.get("AGENT_BOX_SK_DIR")
+    else "/run/agent-box-sk/%s/control.sock" % USER)
+
+
+def sk_control(message):
+    """One request to the running agent; None when it is not reachable."""
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+            conn.settimeout(5)
+            conn.connect(SK_CONTROL_SOCK)
+            conn.sendall(json.dumps(message).encode() + b"\n")
+            data = b""
+            while b"\n" not in data and len(data) < 1 << 20:
+                chunk = conn.recv(65536)
+                if not chunk:
+                    break
+                data += chunk
+        reply = json.loads(data.split(b"\n")[0])
+        return reply if isinstance(reply, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def sk_list():
+    """The enrolled keys, or None when the agent is not reachable."""
+    reply = sk_control({"op": "list"})
+    if not reply or not reply.get("ok"):
+        return None
+    return [k for k in reply.get("keys", []) if isinstance(k, dict)
+            and all(isinstance(k.get(f), str) for f in
+                    ("id", "label", "rp_id", "authorized_key"))]
+
 
 def session_url(name):
     """Where one session's terminal lives. SESSION_RE names are URL-safe
@@ -1607,6 +1660,77 @@ def profile_remove(name):
         # is then nothing to delete either.
         pass
     clear_default_profile(name)
+
+
+def secrets_enabled():
+    return bool(SECRET_BIN and SECRET_SOCKET)
+
+
+def secret_call(profile, verb, name="", value=None):
+    """One `agent-box-secret` call for `profile`: (True, payload) or
+    (False, message). The value goes in on stdin, never argv, and no
+    response carries one (the broker has no verb that reads a value back)."""
+    cmd = [SECRET_BIN, "--socket", SECRET_SOCKET, "--profile", profile,
+           "--json", verb]
+    if name:
+        cmd.append(name)
+    if value is not None:
+        cmd.append("--stdin")
+    try:
+        done = subprocess.run(cmd, input=value, capture_output=True,
+                              text=True, timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        return False, "The secret broker did not answer."
+    if done.returncode != 0:
+        text = (done.stderr or "").strip().splitlines()
+        text = text[-1] if text else "The secret broker refused that."
+        return False, text.replace("agent-box-secret: ", "", 1)[:300]
+    try:
+        payload = json.loads(done.stdout)
+    except ValueError:
+        return False, "The secret broker gave an answer this page cannot read."
+    return True, payload if isinstance(payload, dict) else {}
+
+
+def secret_entries(profile):
+    """[{name, configured}] for one profile, or None when the broker is off or
+    cannot be asked. A removed secret stays listed (configured false): the
+    broker keeps its name reserved, and env-exec still strips that name from
+    the assistant's environment."""
+    if not secrets_enabled():
+        return None
+    ok, payload = secret_call(profile, "list")
+    if not ok:
+        return None
+    return [{"name": item.get("name", ""),
+             "configured": bool(item.get("configured"))}
+            for item in payload.get("secrets", []) if isinstance(item, dict)]
+
+
+def read_profile_secrets(profiles):
+    """{profile: entries} for every profile; empty when the broker is off."""
+    out = {}
+    if not secrets_enabled():
+        return out
+    for name in profiles:
+        entries = secret_entries(name)
+        if entries is not None:
+            out[name] = entries
+    return out
+
+
+def harness_key_taken_by_secret(profile, key):
+    """The refusal text when `key` is already a broker secret name of this
+    profile, else "". env-exec strips every broker name from the assistant's
+    environment, so a harness setting of that name would silently never
+    arrive - refuse it where it is written instead."""
+    for item in secret_entries(profile) or []:
+        if item["name"] == key:
+            return ("%s is already a secret of profile %s, which the assistant "
+                    "never sees, so it cannot also be a harness setting. A "
+                    "removed secret keeps its name reserved too. Pick another "
+                    "name." % (key, profile))
+    return ""
 
 
 # The default profile: ONE pointer file naming it, the same one
@@ -2779,6 +2903,155 @@ def prune_filter(name):
     return True
 
 
+class ProbeCache:
+    """Results of the slow CLI probes behind the full settings page.
+
+    Opening the page forked the webhook CLI once per session (a 7k-line
+    script: about 0.15s each, one after the other) and the email CLI once
+    (about 0.25s), which made 1s of a 1s render and 3-5s when the box was
+    cold. Each probe only reads a few files, so its answer is reusable for
+    as long as those files have not changed:
+
+      * the entry is tied to a SIGNATURE of the files the probe reads, so a
+        subscribe, an unsubscribe or an address change shows on the very
+        next render. Nothing here waits for a timer to see a change.
+      * what the files do not say is time: the CLI prints "5m ago" and
+        "expires in 40m". An entry younger than FRESH is served as is. An
+        older one with the same signature is served too, up to MAX_STALE,
+        while ONE background refresh replaces it. Past that, or on any
+        signature change, the caller waits for a new answer.
+      * at most one probe per name runs at a time, so a page load and a
+        live-feed refresh that arrive together share one fork.
+
+    A failed probe (None) is never kept. Values are strings: callers parse
+    them again, so none of them can mutate what the next one reads.
+    """
+
+    FRESH = 30.0
+    MAX_STALE = 300.0
+    LIMIT = 256
+
+    def __init__(self, workers=4):
+        self._entries = {}
+        self._failed = {}
+        self._locks = {}
+        self._refreshing = set()
+        self._guard = threading.Lock()
+        self._pool = concurrent.futures.ThreadPoolExecutor(
+            max_workers=workers, thread_name_prefix="probe")
+        # Background refreshes get their own workers: a render that is
+        # served from the cache must never queue behind them.
+        self._refresh_pool = concurrent.futures.ThreadPoolExecutor(
+            max_workers=workers, thread_name_prefix="refresh")
+
+    @staticmethod
+    def signature(paths):
+        out = []
+        for path in paths:
+            try:
+                info = os.stat(path)
+                out.append((info.st_mtime_ns, info.st_size, info.st_ino))
+            except OSError:
+                out.append(None)
+        return tuple(out)
+
+    def _lock_for(self, name):
+        with self._guard:
+            return self._locks.setdefault(name, threading.Lock())
+
+    def _lookup(self, name, sig, now):
+        """(value, age) of a usable entry, or None."""
+        with self._guard:
+            entry = self._entries.get(name)
+        if entry is None or entry[0] != sig:
+            return None
+        return entry[2], now - entry[1]
+
+    def _compute(self, name, paths, compute):
+        entered = time.monotonic()
+        with self._lock_for(name):
+            sig = self.signature(paths)
+            found = self._lookup(name, sig, time.monotonic())
+            if found is not None and found[1] < self.FRESH:
+                return found[0]
+            # A request that waited on this lock reuses a failed probe that
+            # just finished for the same inputs, instead of running its own
+            # (a 10 s CLI timeout would otherwise stack per waiter). Only
+            # the in-flight window: the next request starts a fresh probe.
+            failed = self._failed.get(name)
+            if (failed is not None and failed[0] == sig
+                    and failed[1] >= entered):
+                return None
+            value = compute()
+            if value is None:
+                with self._guard:
+                    self._failed[name] = (sig, time.monotonic())
+                    # Same bound as _entries: short-lived sessions that fail
+                    # must not leave a record behind forever.
+                    while len(self._failed) > self.LIMIT:
+                        del self._failed[min(
+                            self._failed, key=lambda k: self._failed[k][1])]
+            else:
+                with self._guard:
+                    self._failed.pop(name, None)
+                    self._entries[name] = (sig, time.monotonic(), value)
+                    # Hook sessions come and go all day, each with a key.
+                    while len(self._entries) > self.LIMIT:
+                        del self._entries[min(
+                            self._entries, key=lambda k: self._entries[k][1])]
+            return value
+
+    def _refresh(self, name, paths, compute):
+        try:
+            self._compute(name, paths, compute)
+        finally:
+            with self._guard:
+                self._refreshing.discard(name)
+
+    def get(self, name, paths, compute):
+        sig = self.signature(paths)
+        found = self._lookup(name, sig, time.monotonic())
+        if found is not None:
+            value, age = found
+            if age < self.FRESH:
+                return value
+            if age < self.MAX_STALE:
+                with self._guard:
+                    start = name not in self._refreshing
+                    if start:
+                        self._refreshing.add(name)
+                if start:
+                    try:
+                        self._refresh_pool.submit(
+                            self._refresh, name, paths, compute)
+                    except RuntimeError:
+                        with self._guard:
+                            self._refreshing.discard(name)
+                return value
+        return self._compute(name, paths, compute)
+
+    def forget(self, name):
+        with self._guard:
+            self._entries.pop(name, None)
+            self._failed.pop(name, None)
+
+    def prefetch(self, name, paths, compute):
+        """Start a probe without waiting, so it overlaps others. The later
+        get() for the same name joins it instead of forking again."""
+        try:
+            self._pool.submit(self.get, name, paths, compute)
+        except RuntimeError:
+            pass
+
+    def map(self, function, items):
+        """function over items, in order, concurrently."""
+        futures = [self._pool.submit(function, item) for item in items]
+        return [future.result() for future in futures]
+
+
+PROBES = ProbeCache()
+
+
 def webhook_cli(key, args):
     """Run the pinned webhook.py CLI scoped to one session key.
 
@@ -2817,14 +3090,50 @@ def webhook_subscriptions(key):
     entry already rendered with its note and expiry, plus filterState:
     why the topic list looks the way it does (local-webhook 0.13.0).
     """
+    shared = key == webhook_key("")
+    text = PROBES.get("webhook:" + key, webhook_state_files(key, shared),
+                      lambda: webhook_subscriptions_text(key))
+    if text is None:
+        return {}
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    if not shared:
+        # This entry is not tied to the dispatch file, so the list it
+        # carries may be out of date. The user key's entry is the one that
+        # is, and the only one anything reads the standing watches from.
+        data.pop("dispatch", None)
+    return data
+
+
+def webhook_state_files(key, shared=False):
+    """The files a `subscriptions` view is a function of: the session's own
+    filter and the two small files that say which sources and which default
+    branch a topic is read against, plus, for the one probe that reports the
+    standing watches (`shared`), the dispatch list they live in. Keeping that
+    file out of the others means a change to a watch costs one fork, not one
+    per session."""
+    base = webhook_state_dir()
+    names = ["filter.%s.json" % key, "sources.json", "default-branch.json"]
+    if shared:
+        names.append("filter.dispatch.json")
+    return [os.path.join(base, name) for name in names]
+
+
+def webhook_subscriptions_text(key):
+    """The CLI's `subscriptions` JSON for one key, or None when it did not
+    answer with something that parses to an object."""
     proc = webhook_cli(key, ["subscriptions"])
     if proc is None or proc.returncode != 0:
-        return {}
+        return None
     try:
         data = json.loads(proc.stdout)
     except ValueError:
-        return {}
-    return data if isinstance(data, dict) else {}
+        return None
+    return proc.stdout if isinstance(data, dict) else None
 
 
 def webhook_unsubscribe(key, topic, dispatch, watch_name=""):
@@ -3145,13 +3454,16 @@ def webhook_view():
     """
     names = sorted(n for n in read_sessions() if SESSION_RE.match(n))
     sessions = {}
-    watches = []
-    seen_dispatch = False
-    for name in names:
-        data = webhook_subscriptions(webhook_key(name))
-        if not seen_dispatch and data:
-            watches = webhook_entries(data, dispatch=True)
-            seen_dispatch = True
+    # Each probe is a fork of its own, and only a changed or aged one is
+    # actually run: do them side by side rather than one after the other.
+    # The standing watches are shared and outlive every session, so they are
+    # read once, under the user key, whatever the sessions answer.
+    keys = [webhook_key("")] + [webhook_key(n) for n in names]
+    answers = PROBES.map(webhook_subscriptions, keys)
+    # An empty answer is a failed probe, not an empty list: say so, so the
+    # page does not claim there are no watches.
+    watches = webhook_entries(answers[0], dispatch=True) if answers[0] else None
+    for name, data in zip(names, answers[1:]):
         topics = webhook_entries(data, dispatch=False)
         if not data:
             state = "unknown"
@@ -3180,10 +3492,6 @@ def webhook_view():
             # here can be said about it either way.
             "file": state not in ("absent", "unknown"),
         }
-    if not seen_dispatch:
-        # No sessions, or none answered: the standing watches are shared
-        # and outlive every session, so read them under the user key.
-        watches = webhook_entries(webhook_subscriptions(webhook_key("")), dispatch=True)
     return sessions, watches
 
 
@@ -3432,6 +3740,21 @@ def parse_defang_status(proc):
     return (True, "%s (%s)" % (who, tier) if tier else who)
 
 
+def parse_agy_status(proc):
+    """`agy models` is the nearest thing Antigravity has to a status
+    command: it has no `auth status`, `login` or `logout` subcommand. Signed
+    out, it prints "Please sign in to view available models" and exits 1;
+    signed in, it lists the models and exits 0. Neither answer names the
+    account, so the pill says only "Signed in".
+    """
+    if proc.returncode != 0:
+        return (False, "")
+    text = ((proc.stdout or "") + (proc.stderr or "")).lower()
+    if "please sign in" in text:
+        return (False, "")
+    return (True, "")
+
+
 def parse_whatsapp_status(proc):
     if proc.returncode != 0:
         return (False, "")
@@ -3453,6 +3776,7 @@ CONNECT_PARSERS = {
     "codex": parse_codex_status,
     "gh": parse_gh_status,
     "defang": parse_defang_status,
+    "agy": parse_agy_status,
     "whatsapp": parse_whatsapp_status,
 }
 
@@ -3569,6 +3893,61 @@ CONNECT_DEFS = [
         "destructive": False,
     },
     {
+        # The flow id is the harness name, as for claude and codex, so the
+        # eager-install table (AGENT_BOX_CONNECT_BINS) and the session that
+        # starts once sign-in lands (connect_signed_in) line up with it.
+        "id": "agy",
+        "binary": "agy",
+        "attr": "antigravity-cli",
+        "label": "Antigravity (agy)",
+        "note": "Google's Antigravity CLI, which runs Gemini models. Sign "
+                "in with your Google account: follow the link, then paste "
+                "the code Google shows you here.",
+        # agy has no sign-in subcommand: signing in is the first screen of
+        # its TUI, so the pane runs the bare CLI and answers that screen.
+        "start": [],
+        # Every agy run writes a fresh log file under
+        # ~/.gemini/antigravity-cli/log, and the page probes every
+        # CONNECT_STATUS_TTL seconds while it is open. --log-file is a
+        # global flag, so it has to come before the subcommand.
+        "status": ["--log-file", "/dev/null", "models"],
+        # agy breaks a long line ITSELF at the pane width, with a leading
+        # space on the next line, so capture-pane -J cannot join it. Its
+        # Google sign-in URL is 704 characters (agy 1.5.21); at the default
+        # 512 columns the card took the first 510, without `scope`, and
+        # Google answered "Error 400: invalid_scope".
+        "cols": 4096,
+        # No native sign-out outside the TUI (`/logout` in a session), so
+        # the card offers none rather than a button that cannot work.
+        "logout": None,
+        "remove": (),
+        "parse": "agy",
+        # The sign-in link is accounts.google.com. Its redirect is
+        # antigravity.google's own page, which shows the code to paste
+        # back, so the flow works from a box nobody's browser runs on.
+        "hosts": ("accounts.google.com",),
+        "needs_code": True,
+        "show_code": False,
+        "unset": (),
+        "shadow": (),
+        # "1. Google OAuth" is preselected; Enter takes it. The match spans
+        # the menu's last lines, not just the key-hint footer it ends with,
+        # because that footer is the same under every menu agy draws.
+        "prompt_re": re.compile(
+            r"Select login method:\s*\n\s*> 1\. Google OAuth"),
+        "prompt_lines": 4,
+        # A rejected code is not an exit either: agy reports "Got an error:
+        # token exchange failed ..." and waits on "Press any key to go back".
+        # Matching it fails the card at once, instead of after CONNECT_TTL,
+        # and lets "Sign in" start over.
+        "error_re": re.compile(r"Got an error: .*\n.*Press any key to go back"),
+        # The TUI does not exit once signed in; it opens a session. So
+        # success is a status probe that started after the pane did, and
+        # the card closes the pane itself (see connect_state).
+        "exits": False,
+        "destructive": False,
+    },
+    {
         "id": "whatsapp",
         "binary": "agent-box-whatsapp",
         "attr": None,
@@ -3600,6 +3979,10 @@ _defang_workspaces_cache = []
 _connect_probe_began = {}
 _connect_invalidated_at = {}
 _connect_probing = set()
+# flow id -> wall-clock time connect_start spawned its sign-in pane. The
+# boundary a non-exiting flow's success probe must start after; tmux's own
+# #{session_created} is whole seconds, too coarse to order against a probe.
+_connect_started = {}
 _connect_lock = threading.Lock()
 _connect_mutation_lock = threading.Lock()
 
@@ -3890,6 +4273,8 @@ def connect_logout_commands(flow):
     local account without exposing a token, so remove each explicitly. Other
     providers have one user-level credential store and one logout command.
     """
+    if flow["logout"] is None:
+        return None
     if flow["id"] != "github":
         return [flow["logout"]]
     proc = connect_run(
@@ -3934,6 +4319,8 @@ def connect_confirmed_disconnected(flow, proc):
         return "not logged into any github hosts" in text
     if flow["id"] == "defang":
         return "missing bearer token" in text
+    if flow["id"] == "agy":
+        return "please sign in" in text
     if flow["id"] == "whatsapp":
         try:
             data = json.loads(proc.stdout or "{}")
@@ -3953,6 +4340,9 @@ def connect_logout(flow):
     overrides are removed only after that point, so a failed native logout
     does not silently turn a partial mutation into a reported success.
     """
+    if flow["logout"] is None:
+        return ("%s has no sign-out command outside its own terminal. Run "
+                "/logout in a session that runs it." % flow["label"])
     with _connect_mutation_lock:
         commands = connect_logout_commands(flow)
         if commands is None:
@@ -4134,6 +4524,41 @@ def connect_age(flow_id):
         return max(0.0, time.time() - int(proc.stdout.strip()))
     except ValueError:
         return None
+
+
+def connect_stuck(flow, text):
+    """True when a CLI that does not exit on failure is showing its error
+    screen (the flow's `error_re`, matched against the last lines)."""
+    pattern = flow.get("error_re")
+    if pattern is None:
+        return False
+    lines = [x for x in (text or "").splitlines() if x.strip()]
+    return bool(pattern.search("\n".join(lines[-6:])))
+
+
+def connect_signed_in_since_start(flow_id):
+    """True when ONE snapshot of the cached status is fresh, says signed
+    in, and comes from a probe that began after the sign-in pane started.
+
+    The value, its stamp and its probe start are read under one lock, so a
+    refresh landing mid-check cannot pair an old "signed in" with a new
+    probe's timing. The boundary is the time connect_start recorded; a pane
+    this daemon did not start (it restarted mid-flow) falls back to tmux's
+    whole-second creation time, rounded UP so an earlier probe never
+    qualifies.
+    """
+    with _connect_lock:
+        started = _connect_started.get(flow_id)
+        hit = _connect_status_cache.get(flow_id)
+        began = _connect_probe_began.get(flow_id, 0.0)
+    if started is None:
+        age = connect_age(flow_id)
+        if age is None:
+            return False
+        started = int(time.time() - age) + 1
+    if not hit or time.monotonic() - hit[0] >= CONNECT_STATUS_TTL:
+        return False
+    return bool(hit[1][0]) and began >= started
 
 
 def connect_trusted_url(text, hosts):
@@ -4369,6 +4794,9 @@ def connect_signed_in(flow):
         return ensure_harness_session(
             "codex", remote_control=codex_session_default() == "daemon",
             remote_control_daemon=codex_session_default() == "daemon")
+    if flow_id == "agy":
+        # agy has no Remote Control wired up: an ordinary TUI session.
+        return ensure_harness_session("agy", remote_control=False)
     return None
 
 
@@ -4405,20 +4833,44 @@ CODEX_REDACT_RES = (
 )
 
 
-def codex_session_default():
-    """"daemon" or "tui": what a finished Codex sign-in starts.
+def session_default(key, harness):
+    """"daemon" or "tui": what a finished sign-in of `harness` starts.
 
-    A runtime setting read from the env store (the module deliberately has no
-    option for it: `agent-box-session env set` needs no root and no rebuild).
-    The value is not a secret, so reading the one key is fine; nothing else
-    in the store is looked at.
+    Resolved profile first, then the env store (issue #1111). The profile is
+    the default profile when it runs `harness`, else the starter profile named
+    after the harness; the key is an ordinary profile env entry there. The
+    env-store key stays as the fallback for boxes that already set it. The
+    value is not a secret, so reading the one key is fine; nothing else is
+    looked at. codex-remote-control.sh resolves the same order.
     """
     value = ""
     try:
-        value = as_dict(load(ENV_FILE)).get(CODEX_SESSION_DEFAULT_KEY, "")
+        names = []
+        pointer = read_default_pointer()
+        if pointer:
+            names.append(pointer)
+        names.append(harness)
+        for name in names:
+            path = profile_path(name)
+            if not os.path.exists(path):
+                continue
+            data = as_dict(load(path))
+            if name == pointer and data.get("HARNESS") != harness:
+                continue
+            if data.get(key, "").strip():
+                value = data[key]
+                break
+        else:
+            value = as_dict(load(ENV_FILE)).get(key, "")
     except (OSError, ValueError):
         pass
     return "daemon" if value.strip() in ("daemon", "remote-control") else "tui"
+
+
+def codex_session_default():
+    """"daemon" or "tui": what a finished Codex sign-in starts. See
+    session_default for where the value is read from."""
+    return session_default(CODEX_SESSION_DEFAULT_KEY, "codex")
 
 
 def claude_session_default():
@@ -4428,12 +4880,7 @@ def claude_session_default():
     flag. This opt-in mirrors AGENT_BOX_CODEX_SESSION_DEFAULT without
     reinterpreting existing Claude sessions after an update.
     """
-    value = ""
-    try:
-        value = as_dict(load(ENV_FILE)).get(CLAUDE_SESSION_DEFAULT_KEY, "")
-    except (OSError, ValueError):
-        pass
-    return "daemon" if value.strip() in ("daemon", "remote-control") else "tui"
+    return session_default(CLAUDE_SESSION_DEFAULT_KEY, "claude")
 
 
 def codex_redact(text):
@@ -4905,8 +5352,26 @@ def connect_state(flow, keys=None, tmux_state=None):
                 connect_expire(flow_id)
                 state = "exchanging"
         elif (connect_age(flow_id) or 0) > CONNECT_TTL:
+            # Before the failure and success checks below: a CLI that does
+            # not exit keeps its pane open on either screen, so only this
+            # reaps an abandoned one.
             connect_cancel(flow_id)
             state = "expired"
+        elif connect_stuck(flow, text):
+            state = "failed"
+            error = connect_error(text)
+        elif (not flow.get("exits", True)
+                and connect_signed_in_since_start(flow_id)):
+            # A CLI that stays open after signing in (agy goes straight
+            # into its TUI) never reaches the exit marker, so the status
+            # probe is the only witness. Only a probe that STARTED after
+            # the pane counts: an older "signed in" is about the login this
+            # pane may be replacing.
+            connect_cancel(flow_id)
+            running = False
+            state = "connected"
+            connected = True
+            error = connect_signed_in(flow)
         else:
             if flow["prompt_re"] is not None:
                 connect_answer_prompt(flow, text)
@@ -4987,7 +5452,8 @@ def connect_state(flow, keys=None, tmux_state=None):
         # WhatsApp remains removable while its stored device is linked but
         # the bridge is still reconnecting. Other providers expose removal
         # once their own status command reports the connection live.
-        "removable": connected or (flow_id == "whatsapp" and bool(detail)),
+        "removable": flow["logout"] is not None and (
+            connected or (flow_id == "whatsapp" and bool(detail))),
     }
 
 
@@ -5077,7 +5543,8 @@ def connect_start(flow):
         # Start a no-op for the whole linger window, with no way to retry
         # (agent-box#400). Reap the corpse and start fresh; a pane with no
         # exit marker yet is still in flight, so leave it be.
-        if not CONNECT_EXIT_RE.search(connect_capture(flow_id) or ""):
+        text = connect_capture(flow_id) or ""
+        if not CONNECT_EXIT_RE.search(text) and not connect_stuck(flow, text):
             return connect_state(flow)      # in flight: idempotent
         connect_cancel(flow_id)
         for _ in range(50):                 # let tmux free the name (~1s max)
@@ -5194,8 +5661,11 @@ def connect_start(flow):
     # beside it is dropped), and this client is the settings daemon.
     if server_path:
         script = "export PATH=%s; %s" % (shlex.quote(server_path), script)
+    with _connect_lock:
+        _connect_started[flow_id] = time.time()
     tmux("new-session", "-d", "-s", connect_pane(flow_id),
-         "-x", str(CONNECT_COLS), "-y", str(CONNECT_ROWS), script)
+         "-x", str(flow.get("cols", CONNECT_COLS)), "-y", str(CONNECT_ROWS),
+         script)
     return connect_state(flow)
 
 
@@ -5213,9 +5683,12 @@ def connect_answer_prompt(flow, text):
     Only the last non-empty line is matched, so a prompt that has already
     been answered (its line is no longer the tail) is not answered twice,
     and one that is still waiting gets another keypress on the next poll.
+    A flow whose prompt is a menu sets `prompt_lines` to match its last few
+    lines instead; the menu is still gone from the tail once answered.
     """
-    line = next((x for x in reversed((text or "").splitlines()) if x.strip()), "")
-    if not flow["prompt_re"].search(line):
+    lines = [x for x in (text or "").splitlines() if x.strip()]
+    tail = "\n".join(lines[-flow.get("prompt_lines", 1):])
+    if not flow["prompt_re"].search(tail):
         return False
     tmux("send-keys", "-t", connect_target(flow["id"]), "C-m")
     return True
@@ -5234,6 +5707,8 @@ def connect_send_code(flow, code):
 
 
 def connect_cancel(flow_id):
+    with _connect_lock:
+        _connect_started.pop(flow_id, None)
     tmux("kill-session", "-t", "=" + connect_pane(flow_id))
 
 
@@ -5912,6 +6387,7 @@ HEAD_TPL = """<!doctype html>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="noindex">
 <meta name="agent-box-events" content="{events}" data-fp="{fp}">
+<meta name="agent-box-sk" content="{sk}">
 <link rel="icon" href="{favicon}">
 <title>{title}</title>
 """
@@ -5949,6 +6425,7 @@ STYLE = """<style>
   a.back { color: #8b949e; text-decoration: none; font-size: 13px; }
   a.back:hover { color: #e6edf3; }
   .note { color: #8b949e; font-size: 13px; margin: 6px 0 0; }
+  .sub-head { font-size: 13px; font-weight: 600; margin: 14px 0 0; }
   .note a { color: #58a6ff; text-decoration: none; }
   .note a:hover { text-decoration: underline; }
   code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -6827,6 +7304,28 @@ BODY = """<main>
 </main>
 </html>
 """
+
+# Drawn hidden for every user and filled in by the browser (settings.js
+# refresh()), so rendering the page never reaches the agent: the first
+# connection to its socket is what starts it, and a person with no keys
+# should not start one by opening Settings.
+SK_SECTION = """<section id="sk-section" data-sk-base="{base}/sk" hidden>
+    <div class="sec-head">
+      <h2 id="security-keys">Security keys</h2>
+      <button type="button" class="btn" data-sk-enroll hidden>Add security key</button>
+    </div>
+    <p class="note">Sign in over SSH from this box with a hardware key,
+    touched in this browser tab. No private key is stored here. Add each
+    key's line below to the server's <code>authorized_keys</code>.</p>
+    <ul class="tbl" id="sk-rows"></ul>
+    <span class="note" id="sk-status" role="status" aria-live="polite"></span>
+  </section>
+"""
+
+
+def render_sk_section():
+    return SK_SECTION.replace("{base}", html.escape(BASE))
+
 
 PASSWORD_SECTION = """<section>
     <div class="sec-head">
@@ -8855,6 +9354,284 @@ var Idiomorph=function(){"use strict";const e=()=>{};const n={morphStyle:"outerH
   // Still armed for the moment before the feed reports itself open; it
   // no-ops from then on.
   startPolling(8);
+  // Security keys (issue #1117): enrollment, removal, and the touch prompt
+  // for SSH sign requests that the box's ssh-agent hands to this tab.
+  (function () {
+    var section = function () { return document.getElementById("sk-section"); };
+    var supported = !!(window.PublicKeyCredential && navigator.credentials);
+    function b64u(buf) {
+      var bytes = new Uint8Array(buf), text = "";
+      for (var i = 0; i < bytes.length; i++) { text += String.fromCharCode(bytes[i]); }
+      return btoa(text).replace(/\\+/g, "-").replace(/\\//g, "_").replace(/={1,2}$/, "");
+    }
+    function unb64u(text) {
+      var pad = text.replace(/-/g, "+").replace(/_/g, "/");
+      while (pad.length % 4) { pad += "="; }
+      var raw = atob(pad), out = new Uint8Array(raw.length);
+      for (var i = 0; i < raw.length; i++) { out[i] = raw.charCodeAt(i); }
+      return out;
+    }
+    // The agent's address comes from the page head, not from the settings
+    // card, so the touch prompt also works on the workspace page, where the
+    // person is when an SSH session asks for it.
+    function base() {
+      var meta = document.querySelector('meta[name="agent-box-sk"]');
+      return meta ? meta.getAttribute("content") : "";
+    }
+    var hasKeys = false;
+    function post(path, body) {
+      return fetch(base() + path, {
+        method: "POST", credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body)
+      }).then(function (r) { return r.json().catch(function () { return { ok: false, reason: "unreadable response" }; }); });
+    }
+    function say(text) {
+      var el = document.getElementById("sk-status");
+      if (el) { el.textContent = text; }
+    }
+    // WebAuthn needs a domain name as the relying-party id: an IP literal
+    // makes create() throw SecurityError, so enrollment is not offered there.
+    function hostIsIp() {
+      return /^\\d{1,3}(\\.\\d{1,3}){3}$/.test(location.hostname) || location.hostname.indexOf(":") !== -1;
+    }
+    function enroll() {
+      var label = window.prompt("Name for this security key", "security key");
+      if (!label) { return; }
+      say("Touch your security key...");
+      navigator.credentials.create({ publicKey: {
+        rp: { id: location.hostname, name: "Agent Box" },
+        user: { id: crypto.getRandomValues(new Uint8Array(16)), name: "ssh", displayName: "ssh" },
+        challenge: crypto.getRandomValues(new Uint8Array(32)),
+        pubKeyCredParams: [{ type: "public-key", alg: -7 }],
+        authenticatorSelection: { authenticatorAttachment: "cross-platform", userVerification: "preferred" },
+        attestation: "none"
+      } }).then(function (cred) {
+        return post("/enroll", {
+          credential_id: b64u(cred.rawId),
+          spki: b64u(cred.response.getPublicKey()),
+          rp_id: location.hostname, label: label
+        });
+      }).then(function (reply) {
+        if (reply.ok) { void refresh(); say("Security key added."); } else { say("Could not add the key: " + (reply.reason || "failed")); }
+      }, function () { say("The key was not added."); });
+    }
+    document.addEventListener("click", function (event) {
+      var target = event.target.closest ? event.target.closest("[data-sk-enroll],[data-sk-delete]") : null;
+      if (!target || !section()) { return; }
+      if (target.hasAttribute("data-sk-enroll")) { enroll(); return; }
+      if (window.confirm("Remove this security key?")) {
+        post("/delete", { id: target.getAttribute("data-sk-delete") }).then(function (reply) {
+          if (reply.ok) { void refresh(); } else { say("Could not remove the key."); }
+        }, function () { say("Could not remove the key."); });
+      }
+    });
+    // At most one prompt at a time. Each prompt owns a token, so a late
+    // WebAuthn or fetch callback from an earlier prompt cannot clear the
+    // busy state of the one now showing. Answered ids are remembered so a
+    // delayed /pending response cannot reopen a request that was handled.
+    var active = null;
+    var answered = {};
+    var polling = false;
+    function prompt(request) {
+      var me = { abort: new AbortController() };
+      active = me;
+      var bar = document.createElement("div");
+      bar.id = "sk-prompt";
+      bar.setAttribute("role", "alertdialog");
+      bar.setAttribute("aria-label", "SSH security-key request");
+      bar.setAttribute("aria-describedby", "sk-prompt-text");
+      bar.style.cssText = "position:fixed;left:16px;right:16px;bottom:16px;z-index:1000;padding:12px 16px;border:1px solid #30363d;border-radius:8px;background:#161b22;color:#e6edf3";
+      var text = document.createElement("span");
+      text.id = "sk-prompt-text";
+      // The host key is whatever the ssh client reported; the agent cannot
+      // verify it, so it is labelled and never presented as the destination.
+      text.textContent = "Touch your security key to SSH as " + request.user +
+        (request.host_fingerprint ? " (host key reported by the client: " + request.host_fingerprint + ")" : "") + ". ";
+      var deny = document.createElement("button");
+      deny.type = "button"; deny.className = "btn"; deny.textContent = "Deny";
+      bar.appendChild(text); bar.appendChild(deny);
+      document.body.appendChild(bar);
+      var release = function () {
+        clearTimeout(timer);
+        bar.remove();
+        if (active === me) { active = null; }
+      };
+      // Handled for good: the agent gave a definitive answer, or its
+      // deadline passed. The request is never shown again.
+      var done = function () {
+        answered[request.id] = true;
+        release();
+      };
+      // Delivery is uncertain (the daemon could not reach the agent, or
+      // its reply could not be read): drop the prompt but leave the request
+      // eligible, so the next poll shows it again while the agent waits.
+      var undelivered = function () {
+        say("Could not reach the agent; check the settings service.");
+        release();
+      };
+      // One path for every answer, so a denial that fails to arrive is
+      // treated like an assertion that fails to arrive.
+      var deliver = function (body) {
+        return post("/answer", body).then(function (reply) {
+          if (!reply.ok && (reply.reason === "agent unavailable" || reply.reason === "unreadable response")) {
+            undelivered();
+            return;
+          }
+          if (!reply.ok) { say("The agent did not accept the answer; the request may have expired."); }
+          done();
+        }, undelivered);
+      };
+      // The agent stops waiting at its own deadline, and the ceremony would
+      // otherwise stay open and block every later prompt.
+      var timer = setTimeout(function () {
+        me.abort.abort();
+        done();
+      }, Math.max(1, request.expires_in || 60) * 1000);
+      deny.addEventListener("click", function () {
+        me.abort.abort();
+        void deliver({ id: request.id, deny: true });
+      });
+      navigator.credentials.get({ signal: me.abort.signal, publicKey: {
+        challenge: unb64u(request.challenge), rpId: request.rp_id,
+        allowCredentials: [{ type: "public-key", id: unb64u(request.credential_id) }],
+        userVerification: "discouraged"
+      } }).then(function (assertion) {
+        return deliver({
+          id: request.id,
+          authenticator_data: b64u(assertion.response.authenticatorData),
+          client_data_json: b64u(assertion.response.clientDataJSON),
+          signature: b64u(assertion.response.signature)
+        });
+      }, function () {
+        // The ceremony itself failed or was cancelled (a Deny or the
+        // deadline already aborted it and handled the request).
+        if (me.abort.signal.aborted) { return; }
+        return deliver({ id: request.id, deny: true });
+      });
+    }
+    function poll() {
+      // Only a person with an enrolled key can be asked for a touch, and
+      // each request reaches the agent, so nobody else polls it at all.
+      if (!supported || !hasKeys || active || polling) { return; }
+      polling = true;
+      fetch(base() + "/pending", { credentials: "same-origin" })
+        .then(function (r) { return r.json(); })
+        .then(function (reply) {
+          try {
+            var fresh = (reply.pending || []).filter(function (item) { return !answered[item.id]; });
+            if (fresh.length && !active) { prompt(fresh[0]); }
+          } finally { polling = false; }
+        }, function () { polling = false; });
+    }
+    // One read of the key list, after the page loads and after every change.
+    // The card is drawn hidden for everyone; it appears only when the agent
+    // answers, so a box without the feature shows nothing. Reading from the
+    // browser (and not while rendering the page) keeps the settings page from
+    // starting the agent each time it is drawn.
+    // Replies can arrive out of order, so only the newest lookup may change
+    // state; an older one (for example from before an enrollment) is dropped.
+    var generation = 0;
+    function refresh() {
+      var mine = ++generation;
+      return fetch(base() + "/keys", { credentials: "same-origin" })
+        .then(function (r) { return r.json(); })
+        .then(function (reply) {
+          if (mine !== generation) { return; }
+          if (!reply.ok) {
+            // The agent was not reachable: same recovery as a failed request.
+            hasKeys = false;
+            var gone = section();
+            if (gone) { gone.hidden = true; }
+            retryRefresh();
+            return;
+          }
+          var el = section();
+          var keys = reply.keys || [];
+          hasKeys = keys.length > 0;
+          if (!el) { return; }
+          el.hidden = false;
+          var rows = document.getElementById("sk-rows");
+          if (!rows) { return; }
+          while (rows.firstChild) { rows.removeChild(rows.firstChild); }
+          if (!keys.length) {
+            var none = document.createElement("li");
+            var note = document.createElement("span");
+            note.className = "note";
+            note.textContent = "No security keys yet.";
+            none.appendChild(note);
+            rows.appendChild(none);
+          }
+          keys.forEach(function (key) {
+            var item = document.createElement("li");
+            var cell = document.createElement("span");
+            cell.className = "dz";
+            var name = document.createElement("strong");
+            name.textContent = key.label;
+            var host = document.createElement("span");
+            host.className = "note";
+            host.textContent = key.rp_id;
+            var line = document.createElement("textarea");
+            line.readOnly = true;
+            line.rows = 2;
+            line.className = "sk-line";
+            line.setAttribute("aria-label", "authorized_keys line for " + key.label);
+            line.value = key.authorized_key;
+            cell.appendChild(name); cell.appendChild(host); cell.appendChild(line);
+            var remove = document.createElement("button");
+            remove.type = "button";
+            remove.className = "btn danger-btn";
+            remove.setAttribute("data-sk-delete", key.id);
+            remove.textContent = "Remove";
+            item.appendChild(cell); item.appendChild(remove);
+            rows.appendChild(item);
+          });
+        }, function () {
+          if (mine !== generation) { return; }
+          hasKeys = false;
+          retryRefresh();
+        });
+    }
+    // Key discovery must recover without a reload: the first lookup can fail,
+    // and a key can be added in another tab. A failed lookup is retried a few
+    // times with growing delays; after that, and for a no-key user, the list
+    // is read again when this tab regains focus (never on a timer, because
+    // each read starts the agent). Pending-request polling stays off until a
+    // key is known.
+    var retries = 0;
+    function retryRefresh() {
+      if (retries >= 3) { return; }
+      var delay = [5000, 15000, 45000][retries++];
+      setTimeout(function () { void refresh(); }, delay);
+    }
+    var lastFocusRefresh = 0;
+    function refreshOnFocus() {
+      if (hasKeys || !base() || document.visibilityState === "hidden") { return; }
+      var now = Date.now();
+      if (now - lastFocusRefresh < 10000) { return; }
+      lastFocusRefresh = now;
+      void refresh();
+    }
+    window.addEventListener("focus", refreshOnFocus);
+    document.addEventListener("visibilitychange", refreshOnFocus);
+    function init() {
+      var el = section();
+      if (el) {
+        var add = el.querySelector("[data-sk-enroll]");
+        if (add && supported && !hostIsIp()) { add.hidden = false; }
+        // Said whether or not WebAuthn is available: on plain HTTP at an IP
+        // address it is not, and the reason is still the address.
+        if (add && hostIsIp()) {
+          say("Adding a security key needs this box to be opened by a DNS name, not an IP address.");
+        }
+      }
+      if (base() && !loaded) { loaded = true; void refresh(); }
+    }
+    var loaded = false;
+    init();
+    document.addEventListener("DOMContentLoaded", init);
+    setInterval(poll, 2000);
+  })();
 })();
 </script>
 """
@@ -9307,7 +10084,7 @@ def render_model_hints(profiles):
             % (MODEL_HINTS_ID, blob))
 
 
-def render_profiles(profiles, usage=None):
+def render_profiles(profiles, usage=None, secrets=None, usage_unknown=False):
     """The profiles list. Each row folds open onto its launch config and its
     environment KEY NAMES — never a value, the rule `agent-box-profile show`
     and `env ls` already keep, and the one that matters most here because a
@@ -9319,8 +10096,18 @@ def render_profiles(profiles, usage=None):
     mistake is a watch quietly starting the box default agent instead - no
     error, no dropped events, just a worker nobody chose. Defaults to none
     in use, for a caller (a unit test, mainly) that has no watch list to
-    hand and does not care."""
+    hand and does not care.
+
+    `secrets` is read_profile_secrets(): {profile: [{name, configured}]}.
+    A profile folds open onto TWO lists that must not be confused - harness
+    environment (the assistant starts with it) and secrets for tools (the
+    assistant never sees them). None, or a profile missing from it, means
+    the broker is off or did not answer, and that half is not drawn.
+
+    `usage_unknown` is True when the watch probe failed: no profile is then
+    claimed unused, and the delete confirmation says the check failed."""
     usage = usage or {}
+    secrets = secrets or {}
     base = html.escape(BASE)
     default = default_profile(profiles)
     rows = []
@@ -9338,11 +10125,23 @@ def render_profiles(profiles, usage=None):
             bits.append("instructions")
         env_keys = profiles[name]["env"]
         if env_keys:
-            bits.append("%d custom setting%s" % (
+            bits.append("%d harness setting%s" % (
                 len(env_keys), "" if len(env_keys) == 1 else "s"))
+        secret_items = secrets.get(name)
+        configured = [i for i in secret_items or [] if i["configured"]]
+        if configured:
+            bits.append("%d secret%s" % (
+                len(configured), "" if len(configured) == 1 else "s"))
         topics = usage.get(name) or []
         watch_warn = ""
-        if topics:
+        if usage_unknown:
+            bits.append("standing-watch use unavailable")
+            watch_warn = (
+                " Standing-watch usage could not be checked, so a watch "
+                "may still use it; if one does, it would start the box "
+                "default agent instead."
+            )
+        elif topics:
             plural = "" if len(topics) == 1 else "es"
             bits.append("used by %d standing watch%s" % (len(topics), plural))
             # RAW here, not html.escape()'d: this only ever reaches the
@@ -9385,7 +10184,45 @@ def render_profiles(profiles, usage=None):
                 f'</span></li>'
             )
         env_list = ('<ul class="tbl subs">' + "".join(chips) + "</ul>") if chips else (
-            '<p class="note">No custom settings.</p>')
+            '<p class="note">No harness settings.</p>')
+        secret_half = ""
+        if secret_items is not None:
+            rows_s = []
+            for item in secret_items:
+                n = html.escape(item["name"])
+                if item["configured"]:
+                    rows_s.append(
+                        f'<li><span class="nm">{ICON_LOCK}<code>{n}</code></span>'
+                        f'<span class="acts"><form class="inline" method="post" '
+                        f'action="{base}/profiles/delsecret" '
+                        f'onsubmit="return confirm(\'Remove secret {n} from profile {safe}?\');">'
+                        f'<input type="hidden" name="name" value="{safe}">'
+                        f'<input type="hidden" name="key" value="{n}">'
+                        f'<button type="submit" class="icon idanger" aria-label="Remove" '
+                        f'title="Remove secret {n} from {safe}">{ICON_TRASH}</button>'
+                        f'</form></span></li>')
+                else:
+                    rows_s.append(
+                        f'<li><span class="nm">{ICON_LOCK}<code>{n}</code></span>'
+                        f'<span class="meta">removed; the name stays reserved</span></li>')
+            secret_list = ('<ul class="tbl subs">' + "".join(rows_s) + "</ul>") if rows_s else (
+                '<p class="note">No secrets.</p>')
+            secret_half = (
+                f'<p class="sub-head">Secrets for tools</p>'
+                f'<p class="note">Values the assistant never sees. It can only '
+                f'ask a tool (<code>exec_with_secrets</code>) to run one command '
+                f'with chosen secrets. Values are hidden after you save them. '
+                f'A name can be a secret or a harness setting, not both.</p>'
+                f'{secret_list}'
+                f'<form class="row" method="post" action="{base}/profiles/setsecret">'
+                f'<input type="hidden" name="name" value="{safe}">'
+                f'<input type="text" name="key" placeholder="SECRET_NAME" required '
+                f'pattern="[A-Za-z_][A-Za-z0-9_]*" autocomplete="off" '
+                f'aria-label="Secret name for {safe}">'
+                f'<textarea name="value" class="secret-value" rows="1" '
+                f'spellcheck="false" placeholder="value" required '
+                f'autocomplete="off" aria-label="Secret value for {safe}"></textarea>'
+                f'<button type="submit" class="btn">Add secret</button></form>')
         # Pre-filled edit form: the launch fields come back as they are
         # stored, so an edit is an edit and not a retype. SYSTEM_PROMPT is a
         # textarea for the same reason it is one above — it can span lines.
@@ -9453,10 +10290,12 @@ def render_profiles(profiles, usage=None):
             f'spellcheck="false" placeholder="instructions" '
             f'aria-label="Instructions for {safe}">{prompt_val}</textarea></div>'
             f'</form>'
-            f'<p class="note">These values are added whenever a session starts '
-            f'with this profile. They are hidden here, but sessions under the '
-            f'same account can access one another&rsquo;s values. Do not use '
-            f'profiles to separate trusted and untrusted work.</p>'
+            f'<p class="sub-head">Harness environment</p>'
+            f'<p class="note">Variables the assistant itself starts with: API '
+            f'keys, endpoint URLs and other settings that control how it runs. '
+            f'The assistant and every tool it runs can read them, and so can '
+            f'other sessions under the same account. Do not use profiles to '
+            f'separate trusted and untrusted work. Values are hidden here.</p>'
             f'{env_list}'
             f'<form class="row" method="post" action="{base}/profiles/setkey">'
             f'<input type="hidden" name="name" value="{safe}">'
@@ -9465,7 +10304,8 @@ def render_profiles(profiles, usage=None):
             f'aria-label="Setting name for {safe}">'
             f'<input type="password" name="value" placeholder="value" required '
             f'autocomplete="off" aria-label="Value for that key">'
-            f'<button type="submit" class="btn">Add</button></form>'
+            f'<button type="submit" class="btn">Add setting</button></form>'
+            f'{secret_half}'
             f'</div></details></li>'
         )
     body = "".join(rows) if rows else (
@@ -9616,6 +10456,14 @@ def render_sessions(subs=None):
                            f'{shown}">{shown}</span>')
             else:
                 subject = ""
+            # A stopped session has no assistant running, so there is
+            # nothing for the prompt to warn about (#1153).
+            if state == "stopped":
+                del_guard = ""
+            else:
+                del_guard = (
+                    f' onsubmit="return confirm(\'Delete session {safe}? '
+                    f'Its running assistant will stop.\');"')
             row = (
                 # The name deep-links into that session's own path. No
                 # userinfo in the href (issue 56).
@@ -9634,9 +10482,8 @@ def render_sessions(subs=None):
                 f'<input type="hidden" name="name" value="{safe}">'
                 f'<input type="hidden" name="back" value="settings">'
                 f'<button type="submit" class="btn small">{verb}</button></form>'
-                f'<form class="inline" method="post" action="{base}/sessions/delete" '
-                f'onsubmit="return confirm(\'Delete session {safe}? Its running '
-                f'assistant will stop.\');">'
+                f'<form class="inline" method="post" action="{base}/sessions/delete"'
+                f'{del_guard}>'
                 f'<input type="hidden" name="name" value="{safe}">'
                 f'<input type="hidden" name="back" value="settings">'
                 f'<button type="submit" class="icon idanger" aria-label="Delete" '
@@ -9957,7 +10804,8 @@ def render_webhooks(watches):
     that explains why that wording exists."""
     rows = []
     stamp = hook_args_stamp()
-    for entry in watches:
+    failed = watches is None   # the shared probe did not answer
+    for entry in watches or []:
         topic = str(entry.get("topic") or "")
         if topic.startswith("email:") and entry.get("name") == "email-address":
             continue  # Managed together with SMTP acceptance in the address editor.
@@ -9980,7 +10828,9 @@ def render_webhooks(watches):
             watch_name=str(entry.get("name") or ""),
             editor=render_watch_editor(entry),
         ))
-    if not rows:
+    if failed:
+        rows.append('<li class="empty">Automatic session rules could not be read.</li>')
+    elif not rows:
         rows.append('<li class="empty">No automatic session rules.</li>')
     return ('<div class="sec-head"><h3>Automatic session rules</h3>'
             '<button type="button" class="btn" data-toggle="watch-editor" aria-controls="watch-editor" aria-expanded="true">Add rule</button></div>'
@@ -9997,14 +10847,40 @@ def email_cli(args):
                           capture_output=True, text=True, timeout=40)
 
 
-def render_email_addresses():
-    if not os.path.isfile("/etc/agent-box/email.json"):
-        return ""
+EMAIL_CONFIG = "/etc/agent-box/email.json"
+EMAIL_REGISTRY_ROOT = "/var/lib/agent-box-email/addresses"
+
+
+def email_list_files():
+    """What `addresses list` is a function of: the configuration and this
+    user's registry."""
+    return [EMAIL_CONFIG,
+            os.path.join(EMAIL_REGISTRY_ROOT, USER, "addresses.json")]
+
+
+def email_list_text():
+    """The registry as the CLI prints it, or None when it would not list."""
     try:
         result = email_cli(["list"])
-        if result.returncode:
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode:
+        return None
+    try:
+        json.loads(result.stdout)
+    except ValueError:
+        return None   # malformed output is not an answer worth keeping
+    return result.stdout
+
+
+def render_email_addresses():
+    if not os.path.isfile(EMAIL_CONFIG):
+        return ""
+    try:
+        text = PROBES.get("email", email_list_files(), email_list_text)
+        if text is None:
             raise ValueError("email registry unavailable")
-        data = json.loads(result.stdout)
+        data = json.loads(text)
     except (OSError, ValueError, subprocess.SubprocessError):
         return '<h3 id="email">Email addresses</h3><p class="note">Email addresses are unavailable.</p>'
     esc = html.escape
@@ -10175,7 +11051,15 @@ def render_connect_card(state):
     elif state["blocked"]:
         label, confirm = None, False
     elif state["state"] == "connected":
-        label, confirm = "Sign in again", state["destructive"]
+        # A CLI that stays open after signing in (agy) with stored
+        # credentials opens its TUI with no sign-in screen, so "Sign in
+        # again" would report success without any new sign-in, and the
+        # card has no sign-out to clear the credential first. Offer
+        # nothing rather than a button that cannot do what it says.
+        if (connect_flow(state["id"]) or {}).get("exits", True):
+            label, confirm = "Sign in again", state["destructive"]
+        else:
+            label, confirm = None, False
     elif not state["installed"]:
         # The CLI is not on this box yet (issue #416). Same button, same
         # pane — it just fetches first, and the label says so rather than
@@ -10240,6 +11124,12 @@ def render_connect_card(state):
         f'{action}{logout}</span></div>'
     )
     note = state["note"]
+    if (state["state"] == "connected"
+            and not (connect_flow(flow_id) or {}).get("exits", True)):
+        # The head offers neither "Sign in again" nor "Sign out" for such
+        # a CLI, so say how to switch accounts.
+        note += (' To use another account, run /logout in a session that '
+                 'runs it, then sign in here again.')
     if not state["installed"] and state["installable"]:
         note += (' The first sign-in also installs this tool and may take a '
                  'few minutes.')
@@ -10768,6 +11658,7 @@ def render_head(title):
     return HEAD_TPL.format(
         title=title,
         events=html.escape(SESS_BASE + "/sessions/events"),
+        sk=html.escape(BASE + "/sk", quote=True),
         fp=session_fingerprint(),
         favicon=html.escape(FAVICON, quote=True),
     )
@@ -10836,6 +11727,10 @@ def render_page(message="", kind="ok", prefer_connect_feedback=False,
     # It is also the most expensive thing on the page, so a partial render
     # that keeps none of the panels it feeds skips it entirely.
     unavailable, subs, watches = "", None, []
+    # The email listing is a fork of its own and the webhook panel renders
+    # it last: start it now so it runs beside the per-session probes.
+    if WEBHOOKS and want("webhooks-list") and os.path.isfile(EMAIL_CONFIG):
+        PROBES.prefetch("email", email_list_files(), email_list_text)
     if want("sessions-list", "profiles-list", "webhook-endpoint",
             "webhooks-list"):
         unavailable = webhook_unavailable()
@@ -10851,7 +11746,9 @@ def render_page(message="", kind="ok", prefer_connect_feedback=False,
     # now (#582) - computed once here, from the same `watches` the webhooks
     # panel below already walks, so the profiles panel's delete warning and
     # that panel's per-row badge never disagree about what "in use" means.
-    usage = profile_usage(watches) if want("profiles-list") else {}
+    usage_unknown = watches is None
+    usage = (profile_usage(watches)
+             if want("profiles-list") and not usage_unknown else {})
     if unavailable:
         webhooks_section = WEBHOOK_UNAVAILABLE_TPL.format(text=unavailable)
     elif want("webhook-endpoint", "webhooks-list"):
@@ -10878,7 +11775,9 @@ def render_page(message="", kind="ok", prefer_connect_feedback=False,
                 base=html.escape(BASE),
                 harnesses=render_harness_options(),
                 effort=render_effort_options(),
-                profiles=render_profiles(profiles, usage),
+                profiles=render_profiles(profiles, usage,
+                                         read_profile_secrets(profiles),
+                                         usage_unknown),
                 modelhints=render_model_hints(profiles),
             ) if want("profiles-list") else "",
             webhooks_section=webhooks_section,
@@ -10888,7 +11787,7 @@ def render_page(message="", kind="ok", prefer_connect_feedback=False,
             password_section=(
                 PASSWORD_SECTION.format(base=html.escape(BASE))
                 if PASSWORD_CMD else ""
-            ),
+            ) + (render_sk_section() if want("sk-section") else ""),
             # Neither row is a region a partial render can keep, and each
             # asks systemd for its unit's state.
             update_row=(
@@ -13302,6 +14201,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                "it up at their next start."), "ok"),
         "profile_key_deleted": (("Setting removed from the profile. Sessions on it "
                                  "drop it at their next start."), "ok"),
+        "profile_secret_saved": (("Secret saved for the profile. Its value is "
+                                  "hidden; tools can use it from now on."), "ok"),
+        "profile_secret_deleted": (("Secret removed from the profile. Its name "
+                                    "stays reserved."), "ok"),
     }
 
     def _portal_handoff(self, form):
@@ -13710,6 +14613,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
         # headers, so the browser withholds the body even with the
         # operator's credentials attached. no-store comes from
         # _send_json, so it is never written to the browser's cache.
+        if parsed.path.rstrip("/") == BASE + "/sk/keys":
+            keys = sk_list()
+            self._send_json({"ok": keys is not None, "keys": keys or []})
+            return
+        if parsed.path.rstrip("/") == BASE + "/sk/pending":
+            reply = sk_control({"op": "pending"})
+            if reply is None:
+                reply = {"ok": True, "pending": [], "agent": False}
+            else:
+                reply["agent"] = True
+            self._send_json(reply)
+            return
         if parsed.path.rstrip("/") == BASE + "/webhooks/secret" and WEBHOOKS:
             source = (params.get("source", [""])[0]).strip()
             secret = webhook_secret(source) if SOURCE_RE.match(source or "") else ""
@@ -13795,8 +14710,72 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         self.send_error(501, "Unsupported method (HEAD)")
 
+    def _sk_post(self, path):
+        """JSON routes for security keys (issue #1117). Same-origin only."""
+        try:
+            declared = int(self.headers.get("Content-Length", "0") or "0")
+        except ValueError:
+            declared = -1
+        if declared < 0 or declared > TOKEN_MAX_BYTES:
+            # Unframed or oversized: answer without reading and close, so a
+            # negative length cannot make the read wait for EOF.
+            self.close_connection = True
+            self._send_json({"ok": False, "reason": "too large"},
+                            status=400 if declared < 0 else 413)
+            return
+        try:
+            doc = json.loads(self.rfile.read(declared) if declared else b"")
+        except ValueError:
+            doc = None
+        if not isinstance(doc, dict):
+            self._send_json({"ok": False, "reason": "bad request"}, status=400)
+            return
+        if path.endswith("/enroll"):
+            message = {"op": "enroll"}
+            for field in ("credential_id", "spki", "rp_id", "label"):
+                message[field] = doc.get(field)
+            reply = sk_control(message)
+            if reply is None:
+                self._send_json({"ok": False, "reason": "agent unavailable"},
+                                status=503)
+            elif not reply.get("ok"):
+                self._send_json({"ok": False, "reason": str(
+                    reply.get("reason") or "failed")}, status=400)
+            else:
+                self._send_json({"ok": True, "authorized_key": reply.get(
+                    "authorized_key", "")})
+        elif path.endswith("/delete"):
+            reply = sk_control({"op": "delete", "id": doc.get("id")})
+            ok = bool(reply and reply.get("ok"))
+            self._send_json({"ok": ok}, status=200 if ok else 404)
+        else:
+            message = {"op": "answer", "id": doc.get("id")}
+            if doc.get("deny"):
+                message["deny"] = True
+            else:
+                for field in ("authenticator_data", "client_data_json",
+                              "signature"):
+                    message[field] = doc.get(field)
+            reply = sk_control(message)
+            if reply is None:
+                # Not a refusal: the answer never reached the agent, so the
+                # browser must not treat the request as handled.
+                self._send_json({"ok": False, "reason": "agent unavailable"},
+                                status=503)
+                return
+            ok = bool(reply.get("ok"))
+            self._send_json({"ok": ok}, status=200 if ok else 404)
+
     def _read_form(self):
-        length = int(self.headers.get("Content-Length", "0") or "0")
+        try:
+            length = int(self.headers.get("Content-Length", "0") or "0")
+        except ValueError:
+            length = -1
+        if length < 0:
+            # Unframed: read nothing (a negative length would wait for EOF)
+            # and close, so the response still goes out.
+            self.close_connection = True
+            return urllib.parse.parse_qs("")
         raw = self.rfile.read(length).decode("utf-8") if length else ""
         return urllib.parse.parse_qs(raw)
 
@@ -13848,6 +14827,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         """Validate and apply a settings-page form submission."""
         self._note_sections()
+        # Malformed framing never reaches an action: a bad Content-Length
+        # used to raise here, and quietly treating it as an empty body would
+        # let an authenticated POST to /restart run with no form at all.
+        try:
+            framed = int(self.headers.get("Content-Length", "0") or "0") >= 0
+        except ValueError:
+            framed = False
+        if not framed:
+            self.close_connection = True
+            self._send_json({"ok": False, "reason": "bad request"},
+                            status=400)
+            return
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path.rstrip("/")
         receive_match = RECEIVE_CREATE_RE.fullmatch(parsed.path)
@@ -13900,6 +14891,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 "<h1>403</h1><p>Cross-site request blocked.</p>",
                 status=403,
             )
+            return
+        if path in (BASE + "/sk/enroll", BASE + "/sk/delete",
+                    BASE + "/sk/answer"):
+            self._sk_post(path)
             return
         form = self._read_form()
         if path == BASE + "/password" and PASSWORD_CMD:
@@ -14123,7 +15118,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             # every message below says "from now on" rather than "applied".
             action = path[len(BASE + "/profiles/"):]
             name = (form.get("name", [""])[0]).strip()
-            if action not in ("set", "delete", "setkey", "delkey", "default"):
+            if action not in ("set", "delete", "setkey", "delkey", "default",
+                              "setsecret", "delsecret"):
                 self._send_html("<h1>404</h1>", status=404)
                 return
             if not PROFILE_NAME_RE.fullmatch(name):
@@ -14155,6 +15151,57 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     clear_default_profile(name)
                     self._redirect("ok=profile_default_cleared")
                 return
+            if action in ("setsecret", "delsecret"):
+                key = (form.get("key", [""])[0]).strip()
+                profiles_now = read_profiles()
+                if name not in profiles_now:
+                    self._send_html(
+                        render_page("No profile named '%s' \u2014 it may have "
+                                    "just been deleted." % name, kind="error"),
+                        status=404)
+                    return
+                if not secrets_enabled():
+                    self._send_html(
+                        render_page("This box has no secret broker, so there "
+                                    "is nowhere to keep a secret.", kind="error"),
+                        status=400)
+                    return
+                # A secret name is the broker's own namespace, not an
+                # environment name: a launch option's name (MODEL) is a valid
+                # secret, which the custody CLI accepts too.
+                if not KEY_RE.match(key):
+                    self._send_html(
+                        render_page("Invalid secret name. Use letters, digits "
+                                    "and underscores; do not start with a "
+                                    "digit.", kind="error"), status=400)
+                    return
+                if action == "delsecret":
+                    ok, answer = secret_call(name, "remove", key)
+                    if not ok:
+                        self._send_html(render_page(answer, kind="error"), status=400)
+                        return
+                    self._redirect("ok=profile_secret_deleted")
+                    return
+                # A name is ONE class per profile. The assistant is started
+                # with every harness setting, and env-exec then strips every
+                # broker name from that environment, so a name in both would
+                # leave the harness setting silently unset.
+                if key in profiles_now[name]["env"]:
+                    self._send_html(
+                        render_page("%s is already a harness setting of "
+                                    "profile %s, which the assistant can read. "
+                                    "Remove it there first, or pick another "
+                                    "name." % (key, name), kind="error"),
+                        status=400)
+                    return
+                value = form.get("value", [""])[0]
+                value = value.replace("\r\n", "\n").replace("\r", "\n")
+                ok, answer = secret_call(name, "set", key, value)
+                if not ok:
+                    self._send_html(render_page(answer, kind="error"), status=400)
+                    return
+                self._redirect("ok=profile_secret_saved")
+                return
             if action == "delkey":
                 key = (form.get("key", [""])[0]).strip()
                 # A reserved key is launch config and is cleared by saving the
@@ -14181,7 +15228,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 key = (form.get("key", [""])[0]).strip()
                 value = form.get("value", [""])[0]
                 value = value.replace("\r\n", "\n").replace("\r", "\n")
-                message = profile_env_key_error(key)
+                message = (profile_env_key_error(key)
+                           or harness_key_taken_by_secret(name, key))
                 if message:
                     self._send_html(render_page(message, kind="error"), status=400)
                     return
@@ -14277,7 +15325,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                             kind="error"), status=400)
                         return
                     continue
-                message = profile_env_key_error(env_key)
+                message = (profile_env_key_error(env_key)
+                           or harness_key_taken_by_secret(name, env_key))
                 if not message and env_key in seen:
                     message = "Each environment setting must have a different name."
                 if message:
@@ -14479,7 +15528,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         # real Codex profile opens its TUI; a real Claude
                         # profile preserves the older additive RC flag.
                         "remoteControl": (codex_daemon or claude_daemon
-                                          or agent != "codex"),
+                                          or agent not in ("codex", "agy")),
                         "remoteControlDaemon": codex_daemon or claude_daemon,
                         # Compatibility for releases before issue #915.
                         "remoteControlServer": claude_daemon,
@@ -14729,6 +15778,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                          "--batch-seconds", form.get("batch_seconds", ["60"])[0]]
             try:
                 result = email_cli(args)
+                PROBES.forget("email")
                 if result.returncode:
                     raise ValueError("Check the address, purpose, worker profile and batching window. "
                                      "Remove any older automatic rule for the same address first. "
@@ -14877,8 +15927,24 @@ def make_server():
     return SettingsHTTPServer(("127.0.0.1", PORT), Handler)
 
 
+def warm_probes():
+    """Fill the probe cache before anyone opens the page, so the first load
+    after a restart or a box update does not pay for every fork. Best
+    effort: a failure here is only a slower first page."""
+    try:
+        if WEBHOOKS and not webhook_unavailable():
+            webhook_view()
+        if WEBHOOKS and os.path.isfile(EMAIL_CONFIG):
+            PROBES.get("email", email_list_files(), email_list_text)
+    except Exception as exc:  # noqa: BLE001 - never stop the daemon starting
+        sys.stderr.write("settings: probe warm-up failed: %s\n" % exc)
+
+
 def main():
-    make_server().serve_forever()
+    server = make_server()
+    threading.Thread(target=warm_probes, name="probe-warm",
+                     daemon=True).start()
+    server.serve_forever()
 
 
 if __name__ == "__main__":

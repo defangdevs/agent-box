@@ -1811,4 +1811,282 @@
   // Still armed for the moment before the feed reports itself open; it
   // no-ops from then on.
   startPolling(8);
+  // Security keys (issue #1117): enrollment, removal, and the touch prompt
+  // for SSH sign requests that the box's ssh-agent hands to this tab.
+  (function () {
+    var section = function () { return document.getElementById("sk-section"); };
+    var supported = !!(window.PublicKeyCredential && navigator.credentials);
+    function b64u(buf) {
+      var bytes = new Uint8Array(buf), text = "";
+      for (var i = 0; i < bytes.length; i++) { text += String.fromCharCode(bytes[i]); }
+      return btoa(text).replace(/\+/g, "-").replace(/\//g, "_").replace(/={1,2}$/, "");
+    }
+    function unb64u(text) {
+      var pad = text.replace(/-/g, "+").replace(/_/g, "/");
+      while (pad.length % 4) { pad += "="; }
+      var raw = atob(pad), out = new Uint8Array(raw.length);
+      for (var i = 0; i < raw.length; i++) { out[i] = raw.charCodeAt(i); }
+      return out;
+    }
+    // The agent's address comes from the page head, not from the settings
+    // card, so the touch prompt also works on the workspace page, where the
+    // person is when an SSH session asks for it.
+    function base() {
+      var meta = document.querySelector('meta[name="agent-box-sk"]');
+      return meta ? meta.getAttribute("content") : "";
+    }
+    var hasKeys = false;
+    function post(path, body) {
+      return fetch(base() + path, {
+        method: "POST", credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body)
+      }).then(function (r) { return r.json().catch(function () { return { ok: false, reason: "unreadable response" }; }); });
+    }
+    function say(text) {
+      var el = document.getElementById("sk-status");
+      if (el) { el.textContent = text; }
+    }
+    // WebAuthn needs a domain name as the relying-party id: an IP literal
+    // makes create() throw SecurityError, so enrollment is not offered there.
+    function hostIsIp() {
+      return /^\d{1,3}(\.\d{1,3}){3}$/.test(location.hostname) || location.hostname.indexOf(":") !== -1;
+    }
+    function enroll() {
+      var label = window.prompt("Name for this security key", "security key");
+      if (!label) { return; }
+      say("Touch your security key...");
+      navigator.credentials.create({ publicKey: {
+        rp: { id: location.hostname, name: "Agent Box" },
+        user: { id: crypto.getRandomValues(new Uint8Array(16)), name: "ssh", displayName: "ssh" },
+        challenge: crypto.getRandomValues(new Uint8Array(32)),
+        pubKeyCredParams: [{ type: "public-key", alg: -7 }],
+        authenticatorSelection: { authenticatorAttachment: "cross-platform", userVerification: "preferred" },
+        attestation: "none"
+      } }).then(function (cred) {
+        return post("/enroll", {
+          credential_id: b64u(cred.rawId),
+          spki: b64u(cred.response.getPublicKey()),
+          rp_id: location.hostname, label: label
+        });
+      }).then(function (reply) {
+        if (reply.ok) { void refresh(); say("Security key added."); } else { say("Could not add the key: " + (reply.reason || "failed")); }
+      }, function () { say("The key was not added."); });
+    }
+    document.addEventListener("click", function (event) {
+      var target = event.target.closest ? event.target.closest("[data-sk-enroll],[data-sk-delete]") : null;
+      if (!target || !section()) { return; }
+      if (target.hasAttribute("data-sk-enroll")) { enroll(); return; }
+      if (window.confirm("Remove this security key?")) {
+        post("/delete", { id: target.getAttribute("data-sk-delete") }).then(function (reply) {
+          if (reply.ok) { void refresh(); } else { say("Could not remove the key."); }
+        }, function () { say("Could not remove the key."); });
+      }
+    });
+    // At most one prompt at a time. Each prompt owns a token, so a late
+    // WebAuthn or fetch callback from an earlier prompt cannot clear the
+    // busy state of the one now showing. Answered ids are remembered so a
+    // delayed /pending response cannot reopen a request that was handled.
+    var active = null;
+    var answered = {};
+    var polling = false;
+    function prompt(request) {
+      var me = { abort: new AbortController() };
+      active = me;
+      var bar = document.createElement("div");
+      bar.id = "sk-prompt";
+      bar.setAttribute("role", "alertdialog");
+      bar.setAttribute("aria-label", "SSH security-key request");
+      bar.setAttribute("aria-describedby", "sk-prompt-text");
+      bar.style.cssText = "position:fixed;left:16px;right:16px;bottom:16px;z-index:1000;padding:12px 16px;border:1px solid #30363d;border-radius:8px;background:#161b22;color:#e6edf3";
+      var text = document.createElement("span");
+      text.id = "sk-prompt-text";
+      // The host key is whatever the ssh client reported; the agent cannot
+      // verify it, so it is labelled and never presented as the destination.
+      text.textContent = "Touch your security key to SSH as " + request.user +
+        (request.host_fingerprint ? " (host key reported by the client: " + request.host_fingerprint + ")" : "") + ". ";
+      var deny = document.createElement("button");
+      deny.type = "button"; deny.className = "btn"; deny.textContent = "Deny";
+      bar.appendChild(text); bar.appendChild(deny);
+      document.body.appendChild(bar);
+      var release = function () {
+        clearTimeout(timer);
+        bar.remove();
+        if (active === me) { active = null; }
+      };
+      // Handled for good: the agent gave a definitive answer, or its
+      // deadline passed. The request is never shown again.
+      var done = function () {
+        answered[request.id] = true;
+        release();
+      };
+      // Delivery is uncertain (the daemon could not reach the agent, or
+      // its reply could not be read): drop the prompt but leave the request
+      // eligible, so the next poll shows it again while the agent waits.
+      var undelivered = function () {
+        say("Could not reach the agent; check the settings service.");
+        release();
+      };
+      // One path for every answer, so a denial that fails to arrive is
+      // treated like an assertion that fails to arrive.
+      var deliver = function (body) {
+        return post("/answer", body).then(function (reply) {
+          if (!reply.ok && (reply.reason === "agent unavailable" || reply.reason === "unreadable response")) {
+            undelivered();
+            return;
+          }
+          if (!reply.ok) { say("The agent did not accept the answer; the request may have expired."); }
+          done();
+        }, undelivered);
+      };
+      // The agent stops waiting at its own deadline, and the ceremony would
+      // otherwise stay open and block every later prompt.
+      var timer = setTimeout(function () {
+        me.abort.abort();
+        done();
+      }, Math.max(1, request.expires_in || 60) * 1000);
+      deny.addEventListener("click", function () {
+        me.abort.abort();
+        void deliver({ id: request.id, deny: true });
+      });
+      navigator.credentials.get({ signal: me.abort.signal, publicKey: {
+        challenge: unb64u(request.challenge), rpId: request.rp_id,
+        allowCredentials: [{ type: "public-key", id: unb64u(request.credential_id) }],
+        userVerification: "discouraged"
+      } }).then(function (assertion) {
+        return deliver({
+          id: request.id,
+          authenticator_data: b64u(assertion.response.authenticatorData),
+          client_data_json: b64u(assertion.response.clientDataJSON),
+          signature: b64u(assertion.response.signature)
+        });
+      }, function () {
+        // The ceremony itself failed or was cancelled (a Deny or the
+        // deadline already aborted it and handled the request).
+        if (me.abort.signal.aborted) { return; }
+        return deliver({ id: request.id, deny: true });
+      });
+    }
+    function poll() {
+      // Only a person with an enrolled key can be asked for a touch, and
+      // each request reaches the agent, so nobody else polls it at all.
+      if (!supported || !hasKeys || active || polling) { return; }
+      polling = true;
+      fetch(base() + "/pending", { credentials: "same-origin" })
+        .then(function (r) { return r.json(); })
+        .then(function (reply) {
+          try {
+            var fresh = (reply.pending || []).filter(function (item) { return !answered[item.id]; });
+            if (fresh.length && !active) { prompt(fresh[0]); }
+          } finally { polling = false; }
+        }, function () { polling = false; });
+    }
+    // One read of the key list, after the page loads and after every change.
+    // The card is drawn hidden for everyone; it appears only when the agent
+    // answers, so a box without the feature shows nothing. Reading from the
+    // browser (and not while rendering the page) keeps the settings page from
+    // starting the agent each time it is drawn.
+    // Replies can arrive out of order, so only the newest lookup may change
+    // state; an older one (for example from before an enrollment) is dropped.
+    var generation = 0;
+    function refresh() {
+      var mine = ++generation;
+      return fetch(base() + "/keys", { credentials: "same-origin" })
+        .then(function (r) { return r.json(); })
+        .then(function (reply) {
+          if (mine !== generation) { return; }
+          if (!reply.ok) {
+            // The agent was not reachable: same recovery as a failed request.
+            hasKeys = false;
+            var gone = section();
+            if (gone) { gone.hidden = true; }
+            retryRefresh();
+            return;
+          }
+          var el = section();
+          var keys = reply.keys || [];
+          hasKeys = keys.length > 0;
+          if (!el) { return; }
+          el.hidden = false;
+          var rows = document.getElementById("sk-rows");
+          if (!rows) { return; }
+          while (rows.firstChild) { rows.removeChild(rows.firstChild); }
+          if (!keys.length) {
+            var none = document.createElement("li");
+            var note = document.createElement("span");
+            note.className = "note";
+            note.textContent = "No security keys yet.";
+            none.appendChild(note);
+            rows.appendChild(none);
+          }
+          keys.forEach(function (key) {
+            var item = document.createElement("li");
+            var cell = document.createElement("span");
+            cell.className = "dz";
+            var name = document.createElement("strong");
+            name.textContent = key.label;
+            var host = document.createElement("span");
+            host.className = "note";
+            host.textContent = key.rp_id;
+            var line = document.createElement("textarea");
+            line.readOnly = true;
+            line.rows = 2;
+            line.className = "sk-line";
+            line.setAttribute("aria-label", "authorized_keys line for " + key.label);
+            line.value = key.authorized_key;
+            cell.appendChild(name); cell.appendChild(host); cell.appendChild(line);
+            var remove = document.createElement("button");
+            remove.type = "button";
+            remove.className = "btn danger-btn";
+            remove.setAttribute("data-sk-delete", key.id);
+            remove.textContent = "Remove";
+            item.appendChild(cell); item.appendChild(remove);
+            rows.appendChild(item);
+          });
+        }, function () {
+          if (mine !== generation) { return; }
+          hasKeys = false;
+          retryRefresh();
+        });
+    }
+    // Key discovery must recover without a reload: the first lookup can fail,
+    // and a key can be added in another tab. A failed lookup is retried a few
+    // times with growing delays; after that, and for a no-key user, the list
+    // is read again when this tab regains focus (never on a timer, because
+    // each read starts the agent). Pending-request polling stays off until a
+    // key is known.
+    var retries = 0;
+    function retryRefresh() {
+      if (retries >= 3) { return; }
+      var delay = [5000, 15000, 45000][retries++];
+      setTimeout(function () { void refresh(); }, delay);
+    }
+    var lastFocusRefresh = 0;
+    function refreshOnFocus() {
+      if (hasKeys || !base() || document.visibilityState === "hidden") { return; }
+      var now = Date.now();
+      if (now - lastFocusRefresh < 10000) { return; }
+      lastFocusRefresh = now;
+      void refresh();
+    }
+    window.addEventListener("focus", refreshOnFocus);
+    document.addEventListener("visibilitychange", refreshOnFocus);
+    function init() {
+      var el = section();
+      if (el) {
+        var add = el.querySelector("[data-sk-enroll]");
+        if (add && supported && !hostIsIp()) { add.hidden = false; }
+        // Said whether or not WebAuthn is available: on plain HTTP at an IP
+        // address it is not, and the reason is still the address.
+        if (add && hostIsIp()) {
+          say("Adding a security key needs this box to be opened by a DNS name, not an IP address.");
+        }
+      }
+      if (base() && !loaded) { loaded = true; void refresh(); }
+    }
+    var loaded = false;
+    init();
+    document.addEventListener("DOMContentLoaded", init);
+    setInterval(poll, 2000);
+  })();
 })();

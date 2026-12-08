@@ -89,8 +89,25 @@ signed_in() { "$codex" login status >/dev/null 2>&1; }
 # `AGENT_BOX_CODEX_SESSION_DEFAULT=daemon` is the signal. In that mode the
 # pane signs in and reports status on its own; it mints a code only when
 # someone presses Enter. Keep the old `remote-control` value for compatibility.
+# The same key may sit in a profile (issue #1111): the daemon pane has no
+# profile of its own, so look where the settings page looks - the default
+# profile when it runs codex, else the starter profile named `codex` - and
+# fall back to this environment, which is the env store's copy.
+session_default="${AGENT_BOX_CODEX_SESSION_DEFAULT:-}"
+profdir="${AGENT_BOX_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/agent-box}/profiles"
+profval() { # FILE KEY -> last unquoted KEY=value line, if any
+  [ -r "$1" ] || return 0
+  sed -n "s/^$2=//p" "$1" | tail -n 1 | tr -d '"'
+}
+for cand in "$(head -n 1 "$profdir/.default" 2>/dev/null)" codex; do
+  case "$cand" in ''|*[!A-Za-z0-9._-]*) continue ;; esac
+  f="$profdir/$cand.env"
+  [ "$cand" = codex ] || [ "$(profval "$f" HARNESS)" = codex ] || continue
+  v="$(profval "$f" AGENT_BOX_CODEX_SESSION_DEFAULT)"
+  if [ -n "$v" ]; then session_default=$v; break; fi
+done
 quiet=false
-case "${AGENT_BOX_CODEX_SESSION_DEFAULT:-}" in
+case "$session_default" in
   daemon|remote-control) quiet=true ;;
 esac
 # Run the sign-in HERE rather than printing the command for someone to paste

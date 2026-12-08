@@ -1,0 +1,55 @@
+[Unit]
+Description=Browser-signed SSH agent for %i (issue #1117)
+After=agent-box-sk-agent@%i.socket agent-box-sk-control@%i.socket
+Requires=agent-box-sk-agent@%i.socket agent-box-sk-control@%i.socket
+
+[Service]
+# Its own unprivileged user, not %i. The agent parses bytes written by %i's
+# sessions - including skip-permissions agents - so a parser bug must not be
+# able to read %i's home, secrets or sessions. A dynamic user has no files
+# there and owns only its state directory, which is what keeps the key list
+# out of the sessions' reach: they enroll and remove keys through the
+# control socket, which validates every field. The agent holds NO private key.
+# The sockets come from the .socket unit (0600, owned by %i), and the agent
+# re-checks each peer's uid with SO_PEERCRED against AGENT_BOX_SK_USER.
+DynamicUser=yes
+# Socket-activated and short-lived: the agent exits when idle (at once when
+# no key is enrolled), and systemd starts it again on the next connection, so
+# a user with no keys pays for no resident process. A clean exit must not be
+# restarted, hence on-failure.
+Restart=on-failure
+RestartSec=5s
+StateDirectory=agent-box-sk/%i
+StateDirectoryMode=0700
+Environment=AGENT_BOX_SK_USER=%i
+ExecStart=agent-box-sk-agent
+StandardInput=null
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateUsers=no
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+UMask=0077
+MemoryMax=64M
+TasksMax=64

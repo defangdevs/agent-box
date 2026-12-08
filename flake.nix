@@ -336,12 +336,12 @@
               };
             # The bundled agent CLIs are unfree, and a flake package has no
             # host configuration.nix to carry an allowUnfreePredicate — so
-            # allow exactly those two here, the same set (and the same
+            # allow exactly those here, the same set (and the same
             # reasoning) as the module's agentPkgs import.
             agentPkgs = import nixpkgs {
               inherit system;
               config.allowUnfreePredicate = pkg:
-                builtins.elem (nixpkgs.lib.getName pkg) [ "claude-code" "codex" ];
+                builtins.elem (nixpkgs.lib.getName pkg) [ "claude-code" "codex" "antigravity-cli" ];
             };
           };
         }
@@ -608,7 +608,7 @@ open(sys.argv[3], "w").write(header + yaml.safe_dump(data, sort_keys=True))' \
             assert config == {
                 "domain": "auto",
                 "domainSuffixes": ["sslip.io"],
-                "agents": ["claude", "codex"],
+                "agents": ["claude", "codex", "agy"],
                 "web": {"enable": True},
                 "users": {"workspace": {"root": True}},
             }
@@ -2166,6 +2166,22 @@ open(sys.argv[3], "w").write(header + yaml.safe_dump(data, sort_keys=True))' \
               touch "$out"
             '';
 
+          # The security-key enrollment gating in settings.js (issue #1117),
+          # run in a stub browser.
+          sk-ui =
+            pkgs.runCommand "agent-box-sk-ui"
+              {
+                nativeBuildInputs = [ pkgs.nodejs ];
+                test = ./tests/test-sk-ui.cjs;
+                script = ./modules/src/settings.js;
+              } ''
+              mkdir -p repo/tests repo/modules/src
+              cp "$test" repo/tests/test-sk-ui.cjs
+              cp "$script" repo/modules/src/settings.js
+              node repo/tests/test-sk-ui.cjs
+              touch "$out"
+            '';
+
           assemble-module-escaping =
             pkgs.runCommand "agent-box-assemble-module-escaping"
               {
@@ -3058,16 +3074,20 @@ open(sys.argv[3], "w").write(header + yaml.safe_dump(data, sort_keys=True))' \
               {
                 nativeBuildInputs = [ pkgs.python3 pkgs.bash pkgs.coreutils pkgs.gnugrep pkgs.findutils pkgs.jq ];
                 cli = ./modules/src/whatsapp-cli.py;
+                envstore = ./modules/src/lib/envstore.py;
                 supervisor = ./modules/src/supervisor.sh;
+                agentsLib = ./modules/src/lib/agents.sh;
                 tests = ./tests/test-whatsapp-cli.py;
                 supervisorTests = ./tests/test-whatsapp-supervisor.sh;
                 slackSupervisorTests = ./tests/test-slack-supervisor.sh;
                 sessionTmpTests = ./tests/test-session-tmp.sh;
                 codexResumeTests = ./tests/test-codex-registered-thread.sh;
+                agySupervisorTests = ./tests/test-agy-supervisor.sh;
                 sessionStartHook = ./modules/src/claude-session-start-hook.sh;
               } ''
-              install -d repo/modules/src repo/tests
+              install -d repo/modules/src/lib repo/tests
               cp "$cli" repo/modules/src/whatsapp-cli.py
+              cp "$envstore" repo/modules/src/lib/envstore.py
               cp "$tests" repo/tests/test-whatsapp-cli.py
               python3 repo/tests/test-whatsapp-cli.py > log 2>&1 || {
                 cat log
@@ -3089,6 +3109,10 @@ open(sys.argv[3], "w").write(header + yaml.safe_dump(data, sort_keys=True))' \
                 cat log
                 exit 1
               }
+              bash "$agySupervisorTests" "$supervisor" "$agentsLib" >> log 2>&1 || {
+                cat log
+                exit 1
+              }
               cat log
               cp log "$out"
             '';
@@ -3099,11 +3123,13 @@ open(sys.argv[3], "w").write(header + yaml.safe_dump(data, sort_keys=True))' \
                 nativeBuildInputs = [ pkgs.python3 pkgs.bash pkgs.jq pkgs.util-linux ];
                 cli = ./tests/golden/vm/payloads/agent-box-session/bin/agent-box-session;
                 router = ./modules/src/whatsapp-cli.py;
+                envstore = ./modules/src/lib/envstore.py;
                 tests = ./tests/test-whatsapp-session.py;
               } ''
-              install -d repo/tests/golden/vm/payloads/agent-box-session/bin repo/tests repo/modules/src
+              install -d repo/tests/golden/vm/payloads/agent-box-session/bin repo/tests repo/modules/src/lib
               cp "$cli" repo/tests/golden/vm/payloads/agent-box-session/bin/agent-box-session
               cp "$router" repo/modules/src/whatsapp-cli.py
+              cp "$envstore" repo/modules/src/lib/envstore.py
               cp "$tests" repo/tests/test-whatsapp-session.py
               python3 repo/tests/test-whatsapp-session.py > log 2>&1 || {
                 cat log
@@ -3253,6 +3279,49 @@ open(sys.argv[3], "w").write(header + yaml.safe_dump(data, sort_keys=True))' \
               cp ${./bin/assemble-module.py} repo/bin/assemble-module.py
               cp -r ${./modules/src} repo/modules/src
               python3 repo/tests/test-receive.py > log 2>&1 || {
+                cat log
+                exit 1
+              }
+              cat log
+              cp log "$out"
+            '';
+
+          # The browser-signed ssh-agent (issue #1117). A software P-256 key
+          # stands in for the authenticator, and the real ssh client talks to
+          # a real sshd on loopback, because sshd cannot tell it from a
+          # YubiKey.
+          sk-agent =
+            pkgs.runCommand "agent-box-sk-agent-test"
+              {
+                nativeBuildInputs = [ pkgs.python3 pkgs.openssl pkgs.openssh ];
+              } ''
+              install -d repo/modules/src repo/tests
+              cp ${./modules/src/sk-agent.py} repo/modules/src/sk-agent.py
+              cp ${./tests/test-sk-agent.py} repo/tests/test-sk-agent.py
+              python3 repo/tests/test-sk-agent.py > log 2>&1 || {
+                cat log
+                exit 1
+              }
+              cat log
+              cp log "$out"
+            '';
+
+          # Security-key routes of the assembled settings daemon (issue
+          # #1117): enrollment, the authorized_keys line, and the touch
+          # prompt round trip through a real agent broker.
+          sk-daemon =
+            pkgs.runCommand "agent-box-sk-daemon-test"
+              {
+                nativeBuildInputs = [ pkgs.python3 pkgs.openssl ];
+                daemon = ./tests/golden/web/payloads/agent-box-settings/bin/agent-box-settings;
+              } ''
+              install -d repo/tests/golden/web/payloads/agent-box-settings/bin \
+                repo/modules/src repo/bin
+              cp "$daemon" \
+                repo/tests/golden/web/payloads/agent-box-settings/bin/agent-box-settings
+              cp ${./modules/src/sk-agent.py} repo/modules/src/sk-agent.py
+              cp ${./tests/test-sk-daemon.py} repo/tests/test-sk-daemon.py
+              python3 repo/tests/test-sk-daemon.py > log 2>&1 || {
                 cat log
                 exit 1
               }

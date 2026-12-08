@@ -1,5 +1,5 @@
 #!/nix/store/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-bash-5.3p15/bin/bash
-export AGENT_BOX_AGENTS='claude codex shell'
+export AGENT_BOX_AGENTS='claude codex agy shell'
 export AGENT_BOX_DEFAULT_AGENT=claude
 # A profile file is the env store in another directory, so it has the same
 # one parser (issue #212).
@@ -10,7 +10,7 @@ set -eu
 # exports, exactly as src/session-cli.sh does (issue #154, Phase 2).
 JQ=jq
 # An agent PROFILE (issue #321): the concrete worker, as opposed to the
-# HARNESS (claude/codex/shell) that `agent-box-session --harness` selects. A
+# HARNESS (claude/codex/agy/shell) that `agent-box-session --harness` selects. A
 # profile names a harness plus the knobs that make two sessions on the same
 # harness different workers — model, effort, an appended system prompt, and
 # environment for the session.
@@ -57,14 +57,18 @@ usage() {
   echo "       agent-box-session add [NAME] --profile PROFILE"
   echo "Reserved keys (turned into harness arguments):"
   echo "  HARNESS        $PROFILE_HARNESSES  (required; 'shell' is a session kind, not a worker)"
-  echo "  MODEL          claude: --model VALUE; codex: -m VALUE"
-  echo "  EFFORT         claude: --effort VALUE; codex: -c model_reasoning_effort=VALUE"
+  echo "  MODEL          claude, agy: --model VALUE; codex: -m VALUE"
+  echo "  EFFORT         claude, agy: --effort VALUE; codex: -c model_reasoning_effort=VALUE"
   echo "  SYSTEM_PROMPT  claude: --append-system-prompt VALUE"
-  echo "Any OTHER key is environment for sessions started with this profile,"
-  echo "applied at spawn on top of 'agent-box-session env'. It is convenience,"
+  echo "Any OTHER key is HARNESS environment for sessions started with this"
+  echo "profile, applied at spawn on top of 'agent-box-session env': API keys,"
+  echo "endpoint URLs and other settings that control how the assistant runs."
+  echo "The assistant and every tool it runs can read it. It is convenience,"
   echo "NOT isolation: a sibling session on this account reads it out of"
-  echo "/proc/<pid>/environ (issue #135, wiki: Users-vs-Sessions), so a secret"
-  echo "in a profile is a secret every session of this user has."
+  echo "/proc/<pid>/environ (issue #135, wiki: Users-vs-Sessions)."
+  echo "Secrets the assistant must NOT see live in the secret broker instead:"
+  echo "'agent-box-secret --profile NAME set KEY --stdin'. A name is one or the"
+  echo "other in a profile, never both."
   echo "NAME: letters, digits, '_' and '-', at most $NAME_MAX characters."
   echo "The DEFAULT profile (at most one) is preselected when a session is"
   echo "started from the settings page or workspace, and used by"
@@ -85,6 +89,18 @@ valid_key() {
   case "$1" in (*[!A-Za-z0-9_]*|""|[0-9]*) return 1 ;; esac
 }
 file_for() { printf '%s/%s.env\n' "$DIR" "$1"; }
+# secret_owns NAME KEY - succeeds when the secret broker holds KEY for profile
+# NAME. A profile's plain KEY=VALUE keys are HARNESS environment (the assistant
+# starts with them); broker secrets are the opposite - the assistant never
+# sees them, and env-exec strips every broker name from its environment. A
+# name in both would leave the harness setting silently unset, so `set`
+# refuses it. Best effort: no broker, no CLI or no answer means "no".
+secret_owns() {
+  [ -n "${AGENT_BOX_SECRET_SOCKET:-}" ] || return 1
+  command -v agent-box-secret >/dev/null 2>&1 || return 1
+  agent-box-secret --profile "$1" --json list 2>/dev/null \
+    | "$JQ" -e --arg k "$2" '.secrets[]? | select(.name == $k)' >/dev/null 2>&1
+}
 
 # The default profile is ONE pointer file naming it, not a DEFAULT=true key in
 # each profile: a key could be set in two files at once and every reader would
@@ -264,6 +280,14 @@ launch_json() {
       # one that refuses to pretend.
       [ -n "$res_SYSTEM_PROMPT" ] && warn="$warn|SYSTEM_PROMPT is ignored for the codex harness (no --append-system-prompt equivalent); put the instructions in the working directory's AGENTS.md"
       ;;
+    agy)
+      [ -n "$res_MODEL" ] && set -- "$@" --model "$res_MODEL"
+      [ -n "$res_EFFORT" ] && set -- "$@" --effort "$res_EFFORT"
+      # agy has no --append-system-prompt equivalent; its instructions come
+      # from AGENTS.md/GEMINI.md and ~/.gemini/GEMINI.md (seeded to point at
+      # the box guide). Say so rather than dropping the key silently.
+      [ -n "$res_SYSTEM_PROMPT" ] && warn="$warn|SYSTEM_PROMPT is ignored for the agy harness (no --append-system-prompt equivalent); put the instructions in the working directory's AGENTS.md"
+      ;;
     *)
       # shell, and any harness added later: no argument mapping exists, so
       # nothing is invented for it.
@@ -363,6 +387,14 @@ case "$cmd" in
             exit 2 ;;
         esac
       fi
+      case " $RESERVED " in
+        (*" $k "*) ;;
+        (*)
+          if secret_owns "$name" "$k"; then
+            echo "'$k' is already a secret of profile '$name' (agent-box-secret --profile $name list). A secret is never in the assistant's environment, so a harness setting of that name would never arrive. Pick another name: a removed secret keeps its name reserved too." >&2
+            exit 2
+          fi ;;
+      esac
       assign+=("$a")
     done
     # A newline in a value is no longer refused (issue #212): a SYSTEM_PROMPT

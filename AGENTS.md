@@ -547,6 +547,11 @@ passes, or add the check to the ruleset first. Read `rules/branches` before
 assuming any gate exists; the classic branch-protection API does not describe
 this repo. This is also how stale page-copy assertions reach master at all.
 
+**Fix a conflict on somebody else's branch with a merge, never a rebase.**
+Merge `origin/master` into their PR branch and push a normal commit. Do not
+rebase it or force-push it: that rewrites the author's history and can
+overwrite work they pushed meanwhile. Rebase only a branch you created.
+
 **A CONFLICTING PR reports "no checks reported", not a failure.** The workflows
 trigger on `pull_request`, which builds the MERGE commit, and a conflicted PR
 has none - so GitHub queues nothing and reports absence rather than red. Check

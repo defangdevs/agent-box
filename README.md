@@ -16,6 +16,7 @@ Supported agents:
 | --- | --- | --- | --- |
 | Claude Code | `pkgs.claude-code` | `--dangerously-skip-permissions` | An interactive TUI can enable per-session Remote Control (`--remote-control` or `/rc`); daemon mode runs persistent `claude remote-control` instead. |
 | Codex | `pkgs.codex` | `--dangerously-bypass-approvals-and-sandbox` | Per session, either the TUI in the browser terminal or daemon mode for Remote Control - not both. |
+| Antigravity (`agy`) | `pkgs.antigravity-cli` | `--dangerously-skip-permissions` | Google's CLI for Gemini models, which replaced Gemini CLI. No Remote Control, WhatsApp or webhook channel yet; a respawn starts a new conversation. |
 
 ## 1-click AWS launch
 
@@ -116,6 +117,21 @@ sessions. Anything that is not a fast-forward of the running revision is
 refused, and a failure rolls back to what was running.
 Verifying releases against an offline signing key is tracked in
 [issue 46](https://github.com/defangdevs/agent-box/issues/46).
+
+**Recovering a stuck native box.** Native boxes installed from a pinned
+`github:` URL before PR #1046 fail self-update with `the profile's ... entry
+is not locked to a commit` (and show `000000000000` on the settings page)
+because the installed `agentbox` did not strip `?narHash=...` from the profile
+manifest. Run the latest `agentbox` once as `root` to jump past it:
+
+```bash
+export PATH="/nix/var/nix/profiles/agent-box/bin:/nix/var/nix/profiles/default/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+new_rt=$(nix --extra-experimental-features 'nix-command flakes' build --no-link --print-out-paths github:defangdevs/agent-box/master#runtime | tail -n1)
+"$new_rt/bin/agentbox" update --config /etc/agent-box/config.yaml --profile /nix/var/nix/profiles/agent-box 2>&1 | tee /var/log/agent-box-update.log
+```
+
+Once that completes, the profile moves onto `/var/lib/agent-box/src` and the
+Settings page's Update button works normally for future updates.
 
 Template source: [`deploy/aws/lightsail-template.yaml`](./deploy/aws/lightsail-template.yaml).
 See [`deploy/aws/README.md`](./deploy/aws/README.md) for design notes and the S3-hosting
@@ -377,6 +393,8 @@ true` and `--remote-control server` spellings remain accepted. To make a
 successful settings-page Claude sign-in create the daemon instead of a TUI,
 set `AGENT_BOX_CLAUDE_SESSION_DEFAULT=daemon` in the agent-box environment
 before signing in (`remote-control` remains accepted as a legacy value).
+The same key may instead sit in the default profile (when it runs Claude) or
+the starter profile `claude`; a profile's value wins over the env store's.
 
 **Codex first login and pairing the Codex apps:** a Codex session with
 `remoteControlDaemon = true` runs the app-server daemon, *not* a TUI - but its tab
@@ -413,7 +431,10 @@ pairing clears the previous code. Older runtimes omit this field.
 To have a finished Codex sign-in start the remote-control session instead of a
 TUI, and to stop the pane minting a second code at startup, run
 `agent-box-session env set AGENT_BOX_CODEX_SESSION_DEFAULT daemon`
-(takes effect for new sign-ins and the next session start).
+(takes effect for new sign-ins and the next session start). The key may
+instead sit in the default profile (when it runs Codex) or the starter profile
+`codex`; the settings page and the daemon pane both read the profile first,
+then the env store (issue #1111).
 
 Credentials the ChatGPT backend has invalidated (password change, revoked
 session, expired refresh token) need no keys at all: `codex login status` is a

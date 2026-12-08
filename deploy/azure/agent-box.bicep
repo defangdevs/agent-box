@@ -427,7 +427,8 @@ fi
 # deploy-time agent parameter was dropped (issue #552): which CLI to run is
 # a choice the settings page's install+sign-in cards make per session, not
 # one this box needs to have made for it before it ever boots. `agentbox`
-# falls back to the first entry of `agents` on its own.
+# defaults to claude on its own. Current releases ignore `agents` and offer
+# every harness (issue #1146); the list stays for older prebuilt runtimes.
 install -d -m 0755 /etc/agent-box
 
 # Bicep has no character constraint for a string parameter -- only length --
@@ -502,7 +503,7 @@ fi
 
 cat > /etc/agent-box/config.yaml <<'AGENTBOX_CONFIG'
 domain: '@DOMAIN@'
-agents: [claude, codex]
+agents: [claude, codex, agy]
 web:
   enable: true
   aliases: @ALIASES@

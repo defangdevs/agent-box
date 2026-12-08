@@ -1009,6 +1009,12 @@ case "$cmd" in
         echo "No WhatsApp profile is selected and this box has no default profile." >&2
         exit 2
       fi
+      p_harness="$("${AGENT_BOX_PROFILE_BIN:-agent-box-profile}" launch "$profile" 2>/dev/null \
+        | "$JQ" -r '.harness // empty')" || p_harness=""
+      if [ -n "$p_harness" ] && [ "$p_harness" != claude ] && [ "$p_harness" != codex ]; then
+        echo "WhatsApp delivery to '$p_harness' sessions is not supported (profile '$profile'); select a Claude or Codex profile." >&2
+        exit 2
+      fi
       "$0" add --profile "$profile" --whatsapp true \
         --prompt "WhatsApp is connected to this session. Reply to incoming messages with the WhatsApp reply tool." >&2
       "$JQ" -ce '[.sessions | to_entries[] |
@@ -1260,6 +1266,9 @@ case "$cmd" in
     if [ -z "$remote_control" ]; then
       remote_control=true
       [ "$harness" = codex ] && remote_control=false
+      # agy's remote control is not wired up; record false so the registry
+      # never claims a mirror that does not exist.
+      [ "$harness" = agy ] && remote_control=false
     fi
     # Compatibility: before issue #915 Codex used remoteControl itself as
     # its daemon discriminator. Preserve that input while writing the new,
@@ -1299,7 +1308,8 @@ case "$cmd" in
       echo "WhatsApp cannot target a Claude daemon's app-created conversations" >&2
       exit 2
     fi
-    if [ "$whatsapp" = true ] && [ "$harness" != claude ] && [ "$harness" != codex ]; then
+    if { [ "$whatsapp" = true ] || [ -n "$route_start" ]; } \
+         && [ "$harness" != claude ] && [ "$harness" != codex ]; then
       echo "WhatsApp delivery to '$harness' sessions is not supported" >&2
       exit 2
     fi

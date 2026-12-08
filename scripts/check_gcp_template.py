@@ -30,8 +30,11 @@ from render import render  # noqa: E402
 
 AGENT_BOX = Path(os.environ.get("AGENT_BOX", str(ROOT)))
 CADDY = os.environ.get("CADDY") or shutil.which("caddy") or "caddy"
-IP = "34.105.12.34"
-PASSWORD = "correct horse 'battery' $(staple) `x`"
+# Test fixtures only: IPs are RFC 5737 documentation addresses (TEST-NET-3)
+# and the password is a dummy with shell metacharacters, to exercise quoting.
+IP = "203.0.113.10"  # NOSONAR: placeholder documentation address
+MISMATCH_IP = "203.0.113.99"  # NOSONAR: placeholder documentation address
+PASSWORD = "PLACEHOLDER-not-a-real-password 'q' $(x) `y`"  # NOSONAR: dummy fixture
 results = []
 
 
@@ -170,12 +173,18 @@ def run_boot(script, meta_ip, cap, state):
         (stubs / name).write_text(body)
     for f in stubs.iterdir():
         f.chmod(0o755)
+    # bwrap maps root through a user namespace; a 0700 dir owned by the runner
+    # is then unreadable to it ("boot.sh: Permission denied").
+    cap.parent.chmod(0o755)
     (cap.parent / "boot.sh").write_text(script)
     for d in ("nix", "etc-agent-box", "etc-guides", "var-lib", "var-log"):
         (state / d).mkdir(parents=True, exist_ok=True)
     fstab = state / "fstab"
     if not fstab.exists():
         fstab.write_text("# test fstab\n")
+    # Root in the bwrap user namespace cannot write or chmod runner-owned
+    # paths, so hand the state tree to real root (readable by the runner).
+    subprocess.run(["sudo", "chown", "-R", "root:root", str(cap), str(state)], check=True)
     # Mount points must exist on the host for the bind; they are empty dirs.
     for mp in ("/nix", "/etc/agent-box", "/etc/agent-box-guides", "/var/lib/agent-box"):
         subprocess.run(["sudo", "mkdir", "-p", mp], check=True)
@@ -191,6 +200,12 @@ def run_boot(script, meta_ip, cap, state):
            "--unshare-pid", "--die-with-parent",
            "bash", str(cap.parent / "boot.sh")]
     return subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+
+
+def marker_exists(state):
+    # The bootstrap makes var-lib 0700 root-owned; the runner cannot stat in it.
+    p = state / "var-lib/.gce-bootstrapped"
+    return subprocess.run(["sudo", "test", "-e", str(p)]).returncode == 0
 
 
 def test_boot(h):
@@ -216,16 +231,17 @@ def test_boot(h):
     check("boot: no plaintext AGENT_BOX_WEB_PASSWORD in env", (cap / "plain-seen").read_text().strip() == "0" if (cap / "plain-seen").exists() else False)
     cfg = yaml.safe_load((cap / "config.yaml").read_text()) if (cap / "config.yaml").exists() else {}
     check("boot: config domain is the IP", cfg.get("domain") == IP, str(cfg))
-    check("boot: config aliases", cfg.get("web", {}).get("aliases") == ["34-105-12-34.sslip.io", "34-105-12-34.example.dev"], str(cfg))
+    check("boot: config aliases", cfg.get("web", {}).get("aliases") == ["203-0-113-10.sslip.io", "203-0-113-10.example.dev"], str(cfg))
     check("boot: config user", list(cfg.get("users", {})) == ["workspace"], str(cfg))
     check("boot: AGENTS.md written verbatim", (cap / "AGENTS.stack.md").read_text() == md if (cap / "AGENTS.stack.md").exists() else False)
     log = (state / "var-log/agent-box-bootstrap.log").read_text()
     check("boot: hash not in bootstrap log", h not in log and base64.b64encode(h.encode()).decode() not in log)
-    check("boot: done marker written", (state / "var-lib/.gce-bootstrapped").exists())
+    check("boot: done marker written", marker_exists(state))
     check("boot: fstab gained the swap line exactly once",
           (state / "fstab").read_text().count("/agent-box-swap") <= 1)
     # Second boot: the guard must make it a no-op.
-    (cap / "calls").unlink(); (cap / "guest-attrs").unlink()
+    # cap is root-owned (see run_boot), so the runner cannot unlink in it.
+    subprocess.run(["sudo", "rm", "-f", str(cap / "calls"), str(cap / "guest-attrs")], check=True)
     r2 = run_boot(script, IP, cap, state)
     check("reboot: exits 0", r2.returncode == 0, r2.stderr[-800:])
     check("reboot: guard short-circuits (no calls, no reports)",
@@ -237,12 +253,12 @@ def test_mismatch(h):
     root = Path(tempfile.mkdtemp())
     cap = root / "cap"; cap.mkdir()
     script = render(public_ip=IP, password_hash=h)
-    r = run_boot(script, "35.1.1.1", cap, root / "state")
+    r = run_boot(script, MISMATCH_IP, cap, root / "state")
     attrs = (cap / "guest-attrs").read_text().split() if (cap / "guest-attrs").exists() else []
     check("mismatch: boot fails", r.returncode != 0)
     check("mismatch: reports failed", attrs[-1:] == ["agent-box/status=failed:configuring:exit-1"], str(attrs))
     check("mismatch: agentbox never ran", "agentbox apply" not in ((cap / "calls").read_text() if (cap / "calls").exists() else ""))
-    check("mismatch: no done marker", not (root / "state/var-lib/.gce-bootstrapped").exists())
+    check("mismatch: no done marker", not marker_exists(root / "state"))
 
 
 def test_renderer(config_yaml):
@@ -257,7 +273,7 @@ def test_renderer(config_yaml):
         caddy = "\n".join(p.read_text() for p in out.rglob("*") if p.is_file() and "addy" in p.name)
         check("renderer: real `agentbox apply --root` renders the GCE config", True)
         check("renderer: Caddy config names the IP and the aliases",
-              IP in caddy and "34-105-12-34.sslip.io" in caddy, caddy[:800])
+              IP in caddy and "203-0-113-10.sslip.io" in caddy, caddy[:800])
     except AssertionError as e:
         check("renderer: real `agentbox apply --root` renders the GCE config", False, str(e)[-1500:])
 
