@@ -840,7 +840,7 @@ let
     users = builtins.attrNames emailUsers;
     inherit (cfg.email) certificateFile keyFile maxMessageBytes;
   };
-  supportedAgents = [ "claude" "codex" "gemini" ];
+  supportedAgents = [ "claude" "codex" "agy" ];
   # Everything a session's `agent` field may name: the agent CLIs plus the
   # pseudo-agent "shell" (issue #113) — a plain login shell in a supervised
   # tmux session, for manual investigation/clean-up. "shell" is always
@@ -1613,7 +1613,7 @@ let
       memory guarantee.
     - Manage your own sessions without a rebuild:
       `agent-box-session ls|peers|add|rm|stop|restart`. `add` takes an optional name
-      plus `--harness claude|codex|gemini|shell`, `--cwd DIR` and `--prompt "TASK"` -
+      plus `--harness claude|codex|agy|shell`, `--cwd DIR` and `--prompt "TASK"` -
       use it to fan out work, add a reviewer agent, or open a plain shell. The
       kickoff prompt fires once: a later respawn (crash, reboot, Spot restart)
       resumes that session's transcript instead of redoing the work. An agent
@@ -1644,14 +1644,19 @@ let
       unavailable. The same is true of any other CLI: `nix profile add
       nixpkgs#<pkg>` puts it in `~/.nix-profile/bin`, which is FIRST on your
       PATH, so an install is visible to a pane that is already running.
-    - The `gemini` harness (Google's Gemini CLI) has no sign-in card, because the
-      CLI has no non-interactive login command. Give it a key with
-      `agent-box-session env set GEMINI_API_KEY VALUE` (or the Vertex variables),
-      or sign in with Google from inside the session's own terminal. It has no
-      Remote Control, WhatsApp or webhook channel; a profile's MODEL maps to
-      `-m`, and EFFORT and SYSTEM_PROMPT are ignored (put instructions in
-      GEMINI.md, which is seeded as a link to the box guide).
-    - `--harness` picks the CLI PROGRAM (claude, codex, gemini, shell). An agent PROFILE
+    - The `agy` harness is Google's Antigravity CLI, which replaced Gemini CLI
+      for individual Google accounts in 2026; it runs Gemini models. Sign in with
+      the Antigravity card on the settings page (Connections), which installs it
+      and takes the code Google shows, or from inside the session's own terminal.
+      A bare `GEMINI_API_KEY` does nothing: agy also needs
+      `"modelProvider": "gemini"` in `~/.gemini/antigravity-cli/settings.json`.
+      Sign out with `/logout` inside agy. It has no Remote Control, WhatsApp or
+      webhook channel, and a respawn starts a new conversation rather than
+      resuming the old one. A profile's MODEL maps to `--model` and EFFORT to
+      `--effort`; SYSTEM_PROMPT is ignored. agy reads `AGENTS.md`/`GEMINI.md` from the working directory up to
+      the repository root, plus `~/.gemini/GEMINI.md`, which is seeded as a link
+      to this guide (agy loads at most 24 KB of each).
+    - `--harness` picks the CLI PROGRAM (claude, codex, agy, shell). An agent PROFILE
       is the worker: a harness plus a model, an effort level, an appended system
       prompt and environment. Keep the two words apart, because the harnesses
       themselves do not: `claude --agent` and `opencode --agent` both name a
@@ -9822,7 +9827,7 @@ done
         # import; allow exactly the bundled agent packages (mirrors the
         # host-side default set below).
         config.allowUnfreePredicate = pkg:
-          builtins.elem (lib.getName pkg) [ "claude-code" "codex" ];
+          builtins.elem (lib.getName pkg) [ "claude-code" "codex" "antigravity-cli" ];
       }
     else pkgs;
   # Flake ref the supervisor JIT-installs a harness from (issue #416).
@@ -9864,7 +9869,7 @@ done
     if cfg.package != null then cfg.package
     else if agent == "claude" then agentPkgs.claude-code
     else if agent == "codex" then agentPkgs.codex
-    else agentPkgs.gemini-cli;
+    else agentPkgs.antigravity-cli;
   # The harnesses baked into the system closure — EMPTY by default since
   # issue #416. `installAgents` is the ALLOW-list (which agents a session may
   # name); this is the much smaller question of which of them the box pays
@@ -12089,9 +12094,9 @@ case "$cmd" in
     if [ -z "$remote_control" ]; then
       remote_control=true
       [ "$harness" = codex ] && remote_control=false
-      # gemini has no Remote Control at all; record false so the registry
-      # never claims a mirror that cannot exist.
-      [ "$harness" = gemini ] && remote_control=false
+      # agy's remote control is not wired up; record false so the registry
+      # never claims a mirror that does not exist.
+      [ "$harness" = agy ] && remote_control=false
     fi
     # Compatibility: before issue #915 Codex used remoteControl itself as
     # its daemon discriminator. Preserve that input while writing the new,
@@ -14088,7 +14093,7 @@ set -eu
 # exports, exactly as src/session-cli.sh does (issue #154, Phase 2).
 JQ=jq
 # An agent PROFILE (issue #321): the concrete worker, as opposed to the
-# HARNESS (claude/codex/gemini/shell) that `agent-box-session --harness` selects. A
+# HARNESS (claude/codex/agy/shell) that `agent-box-session --harness` selects. A
 # profile names a harness plus the knobs that make two sessions on the same
 # harness different workers — model, effort, an appended system prompt, and
 # environment for the session.
@@ -14135,8 +14140,8 @@ usage() {
   echo "       agent-box-session add [NAME] --profile PROFILE"
   echo "Reserved keys (turned into harness arguments):"
   echo "  HARNESS        $PROFILE_HARNESSES  (required; 'shell' is a session kind, not a worker)"
-  echo "  MODEL          claude: --model VALUE; codex, gemini: -m VALUE"
-  echo "  EFFORT         claude: --effort VALUE; codex: -c model_reasoning_effort=VALUE"
+  echo "  MODEL          claude, agy: --model VALUE; codex: -m VALUE"
+  echo "  EFFORT         claude, agy: --effort VALUE; codex: -c model_reasoning_effort=VALUE"
   echo "  SYSTEM_PROMPT  claude: --append-system-prompt VALUE"
   echo "Any OTHER key is HARNESS environment for sessions started with this"
   echo "profile, applied at spawn on top of 'agent-box-session env': API keys,"
@@ -14358,14 +14363,13 @@ launch_json() {
       # one that refuses to pretend.
       [ -n "$res_SYSTEM_PROMPT" ] && warn="$warn|SYSTEM_PROMPT is ignored for the codex harness (no --append-system-prompt equivalent); put the instructions in the working directory's AGENTS.md"
       ;;
-    gemini)
-      [ -n "$res_MODEL" ] && set -- "$@" -m "$res_MODEL"
-      # gemini has neither a reasoning-effort flag nor an
-      # --append-system-prompt equivalent; its instructions come from
-      # GEMINI.md (seeded to point at the box guide). Say so rather than
-      # dropping the keys silently.
-      [ -n "$res_EFFORT" ] && warn="$warn|EFFORT is ignored for the gemini harness (no reasoning-effort flag)"
-      [ -n "$res_SYSTEM_PROMPT" ] && warn="$warn|SYSTEM_PROMPT is ignored for the gemini harness (no --append-system-prompt equivalent); put the instructions in the working directory's GEMINI.md"
+    agy)
+      [ -n "$res_MODEL" ] && set -- "$@" --model "$res_MODEL"
+      [ -n "$res_EFFORT" ] && set -- "$@" --effort "$res_EFFORT"
+      # agy has no --append-system-prompt equivalent; its instructions come
+      # from AGENTS.md/GEMINI.md and ~/.gemini/GEMINI.md (seeded to point at
+      # the box guide). Say so rather than dropping the key silently.
+      [ -n "$res_SYSTEM_PROMPT" ] && warn="$warn|SYSTEM_PROMPT is ignored for the agy harness (no --append-system-prompt equivalent); put the instructions in the working directory's AGENTS.md"
       ;;
     *)
       # shell, and any harness added later: no argument mapping exists, so
@@ -14730,7 +14734,7 @@ agent_names() {
   # a list: agent-box-harness needs to ITERATE it (an `upgrade` with no
   # argument means all of them), and a second hand-written list somewhere
   # else is a list that drifts.
-  printf '%s\n' claude codex gemini
+  printf '%s\n' claude codex agy
 }
 
 agent_attr() {
@@ -14741,7 +14745,7 @@ agent_attr() {
   case "$1" in
     (claude) printf 'claude-code\n' ;;
     (codex)  printf 'codex\n' ;;
-    (gemini) printf 'gemini-cli\n' ;;
+    (agy)    printf 'antigravity-cli\n' ;;
     (*) return 1 ;;
   esac
 }
@@ -15237,7 +15241,7 @@ usage: agent-box-harness ls
   upgrade   move those onto the pin this box carries now; no NAME means
             every harness this box installed for you
 
-A harness is the CLI PROGRAM a session runs (claude, codex, gemini) — not an agent
+A harness is the CLI PROGRAM a session runs (claude, codex, agy) — not an agent
 profile, which is a harness plus a model and an effort level. `agent-box-
 profile` is the other one.
 
@@ -21981,13 +21985,13 @@ esac
       remoteControl = lib.mkOption {
         type = lib.types.bool;
         # codex's remote control is a different PROGRAM entirely (the
-        # app-server pairing daemon, not a TUI flag), and gemini has no
-        # remote-control mirror, so seeded codex and gemini sessions left
+        # app-server pairing daemon, not a TUI flag), and agy's remote
+        # control is not wired up, so seeded codex and agy sessions left
         # unset default to false (the interactive TUI), matching the CLI
         # and web add-session writers (issue #623). Claude keeps the old
         # default. Both fall back to cfg.agent so a null (box-default)
         # agent is judged the same way sessionsSeedFile itself resolves it.
-        default = !builtins.elem (if config.agent != null then config.agent else cfg.agent) [ "codex" "gemini" ];
+        default = !builtins.elem (if config.agent != null then config.agent else cfg.agent) [ "codex" "agy" ];
         description = "Mirror a Claude interactive session in the Claude apps (see users.<name>.remoteControl).";
       };
       remoteControlDaemon = lib.mkOption {
@@ -22145,11 +22149,11 @@ esac
       remoteControl = lib.mkOption {
         type = lib.types.bool;
         # See sessionOpts.remoteControl (issue #623): codex's remote control
-        # is the app-server pairing daemon, not a TUI flag, and gemini has no
-        # remote-control mirror, so a "main" session seeded for codex or
-        # gemini defaults to false (the TUI) unless this is set explicitly.
+        # is the app-server pairing daemon, not a TUI flag, and agy's remote
+        # control is not wired up, so a "main" session seeded for codex or
+        # agy defaults to false (the TUI) unless this is set explicitly.
         # Claude keeps `true`.
-        default = !builtins.elem (if config.agent != null then config.agent else cfg.agent) [ "codex" "gemini" ];
+        default = !builtins.elem (if config.agent != null then config.agent else cfg.agent) [ "codex" "agy" ];
         description = ''
           Mirror Claude's ordinary interactive TUI in the Claude desktop and
           mobile apps. This corresponds to Claude's `--remote-control` flag
@@ -23904,7 +23908,7 @@ esac
       # a list: agent-box-harness needs to ITERATE it (an `upgrade` with no
       # argument means all of them), and a second hand-written list somewhere
       # else is a list that drifts.
-      printf '%s\n' claude codex gemini
+      printf '%s\n' claude codex agy
     }
 
     agent_attr() {
@@ -23915,7 +23919,7 @@ esac
       case "$1" in
         (claude) printf 'claude-code\n' ;;
         (codex)  printf 'codex\n' ;;
-        (gemini) printf 'gemini-cli\n' ;;
+        (agy)    printf 'antigravity-cli\n' ;;
         (*) return 1 ;;
       esac
     }
@@ -25336,11 +25340,13 @@ esac
             cmd="$(printf '%q' "$BASH") -c $(printf '%q' 'export AGENT_BOX_CODEX_PID=$$; exec "$@"') agent-box-codex $cmd"
           fi
           ;;
-        gemini)
-          # Gemini CLI. --approval-mode yolo mirrors claude's
-          # --dangerously-skip-permissions; -i runs the kickoff prompt and stays
-          # interactive (unlike headless -p).
-          [ "$skip" = true ] && cmd="$cmd --approval-mode yolo"
+        agy)
+          # Antigravity CLI. Its --dangerously-skip-permissions is claude's
+          # flag by another CLI; -i runs the kickoff prompt and stays
+          # interactive (unlike headless -p). No resume: agy's --continue picks
+          # the most recent conversation, which in a shared cwd can be a
+          # sibling session's, so a respawn starts a new one instead.
+          [ "$skip" = true ] && cmd="$cmd --dangerously-skip-permissions"
           append_extra
           [ -n "$prompt" ] && cmd="$cmd -i $(printf '%q' "$prompt")"
           ;;
@@ -25416,13 +25422,11 @@ esac
           ln -s "$AGENT_BOX_GUIDE_TARGET" "$cxhome/AGENTS.md"
         fi
       fi
-      # gemini reads GEMINI.md (not AGENTS.md) at both project and user scope,
-      # mirroring claude's CLAUDE.md symlinks above.
-      if [ "$agent" = gemini ]; then
-        if [ -n "''${AGENT_BOX_AGENTS_POINTER:-}" ] \
-             && [ -e "$wd/AGENTS.md" ] && [ ! -e "$wd/GEMINI.md" ]; then
-          ln -s AGENTS.md "$wd/GEMINI.md"
-        fi
+      # agy reads AGENTS.md itself, walking up from its cwd to the repository
+      # root, so a checkout below $HOME never reaches the pointer there. Its
+      # user-scope rules file is ~/.gemini/GEMINI.md: link that to the guide,
+      # as claude's ~/.claude/CLAUDE.md is above.
+      if [ "$agent" = agy ]; then
         if [ -n "''${AGENT_BOX_GUIDE_TARGET:-}" ] \
              && [ ! -e "$HOME/.gemini/GEMINI.md" ]; then
           mkdir -p "$HOME"/.gemini
@@ -26095,13 +26099,13 @@ in
     agent = lib.mkOption {
       type = lib.types.enum supportedAgents;
       default = "claude";
-      description = "Default agent CLI to run. Supported values: claude, codex, gemini.";
+      description = "Default agent CLI to run. Supported values: claude, codex, agy.";
     };
 
     package = lib.mkOption {
       type = lib.types.nullOr lib.types.package;
       default = null;
-      defaultText = lib.literalExpression ''null (pkgs.claude-code for agent = "claude"; pkgs.codex for agent = "codex"; pkgs.gemini-cli for agent = "gemini")'';
+      defaultText = lib.literalExpression ''null (pkgs.claude-code for agent = "claude"; pkgs.codex for agent = "codex"; pkgs.antigravity-cli for agent = "agy")'';
       description = ''
         Package to run for every agent user. Leave null to use the selected
         agent's default package.
@@ -27455,7 +27459,7 @@ in
     # Claude Code is unfree; allow just the bundled supported agent packages
     # (host can override).
     nixpkgs.config.allowUnfreePredicate =
-      lib.mkDefault (pkg: builtins.elem (lib.getName pkg) [ "claude-code" "codex" ]);
+      lib.mkDefault (pkg: builtins.elem (lib.getName pkg) [ "claude-code" "codex" "antigravity-cli" ]);
 
     # Agents self-serve tools with `nix profile add nixpkgs#<pkg>` (see the
     # agent unit's path below) — that flake-ref syntax needs both features.
@@ -31901,6 +31905,21 @@ def parse_defang_status(proc):
     return (True, "%s (%s)" % (who, tier) if tier else who)
 
 
+def parse_agy_status(proc):
+    """`agy models` is the nearest thing Antigravity has to a status
+    command: it has no `auth status`, `login` or `logout` subcommand. Signed
+    out, it prints "Please sign in to view available models" and exits 1;
+    signed in, it lists the models and exits 0. Neither answer names the
+    account, so the pill says only "Signed in".
+    """
+    if proc.returncode != 0:
+        return (False, "")
+    text = ((proc.stdout or "") + (proc.stderr or "")).lower()
+    if "please sign in" in text:
+        return (False, "")
+    return (True, "")
+
+
 def parse_whatsapp_status(proc):
     if proc.returncode != 0:
         return (False, "")
@@ -31922,6 +31941,7 @@ CONNECT_PARSERS = {
     "codex": parse_codex_status,
     "gh": parse_gh_status,
     "defang": parse_defang_status,
+    "agy": parse_agy_status,
     "whatsapp": parse_whatsapp_status,
 }
 
@@ -32038,6 +32058,55 @@ CONNECT_DEFS = [
         "destructive": False,
     },
     {
+        # The flow id is the harness name, as for claude and codex, so the
+        # eager-install table (AGENT_BOX_CONNECT_BINS) and the session that
+        # starts once sign-in lands (connect_signed_in) line up with it.
+        "id": "agy",
+        "binary": "agy",
+        "attr": "antigravity-cli",
+        "label": "Antigravity (agy)",
+        "note": "Google's Antigravity CLI, which runs Gemini models. Sign "
+                "in with your Google account: follow the link, then paste "
+                "the code Google shows you here.",
+        # agy has no sign-in subcommand: signing in is the first screen of
+        # its TUI, so the pane runs the bare CLI and answers that screen.
+        "start": [],
+        # Every agy run writes a fresh log file under
+        # ~/.gemini/antigravity-cli/log, and the page probes every
+        # CONNECT_STATUS_TTL seconds while it is open. --log-file is a
+        # global flag, so it has to come before the subcommand.
+        "status": ["--log-file", "/dev/null", "models"],
+        # No native sign-out outside the TUI (`/logout` in a session), so
+        # the card offers none rather than a button that cannot work.
+        "logout": None,
+        "remove": (),
+        "parse": "agy",
+        # The sign-in link is accounts.google.com. Its redirect is
+        # antigravity.google's own page, which shows the code to paste
+        # back, so the flow works from a box nobody's browser runs on.
+        "hosts": ("accounts.google.com",),
+        "needs_code": True,
+        "show_code": False,
+        "unset": (),
+        "shadow": (),
+        # "1. Google OAuth" is preselected; Enter takes it. The match spans
+        # the menu's last lines, not just the key-hint footer it ends with,
+        # because that footer is the same under every menu agy draws.
+        "prompt_re": re.compile(
+            r"Select login method:\s*\n\s*> 1\. Google OAuth"),
+        "prompt_lines": 4,
+        # A rejected code is not an exit either: agy reports "Got an error:
+        # token exchange failed ..." and waits on "Press any key to go back".
+        # Matching it fails the card at once, instead of after CONNECT_TTL,
+        # and lets "Sign in" start over.
+        "error_re": re.compile(r"Got an error: .*\n.*Press any key to go back"),
+        # The TUI does not exit once signed in; it opens a session. So
+        # success is a status probe that started after the pane did, and
+        # the card closes the pane itself (see connect_state).
+        "exits": False,
+        "destructive": False,
+    },
+    {
         "id": "whatsapp",
         "binary": "agent-box-whatsapp",
         "attr": None,
@@ -32069,6 +32138,10 @@ _defang_workspaces_cache = []
 _connect_probe_began = {}
 _connect_invalidated_at = {}
 _connect_probing = set()
+# flow id -> wall-clock time connect_start spawned its sign-in pane. The
+# boundary a non-exiting flow's success probe must start after; tmux's own
+# #{session_created} is whole seconds, too coarse to order against a probe.
+_connect_started = {}
 _connect_lock = threading.Lock()
 _connect_mutation_lock = threading.Lock()
 
@@ -32359,6 +32432,8 @@ def connect_logout_commands(flow):
     local account without exposing a token, so remove each explicitly. Other
     providers have one user-level credential store and one logout command.
     """
+    if flow["logout"] is None:
+        return None
     if flow["id"] != "github":
         return [flow["logout"]]
     proc = connect_run(
@@ -32403,6 +32478,8 @@ def connect_confirmed_disconnected(flow, proc):
         return "not logged into any github hosts" in text
     if flow["id"] == "defang":
         return "missing bearer token" in text
+    if flow["id"] == "agy":
+        return "please sign in" in text
     if flow["id"] == "whatsapp":
         try:
             data = json.loads(proc.stdout or "{}")
@@ -32422,6 +32499,9 @@ def connect_logout(flow):
     overrides are removed only after that point, so a failed native logout
     does not silently turn a partial mutation into a reported success.
     """
+    if flow["logout"] is None:
+        return ("%s has no sign-out command outside its own terminal. Run "
+                "/logout in a session that runs it." % flow["label"])
     with _connect_mutation_lock:
         commands = connect_logout_commands(flow)
         if commands is None:
@@ -32603,6 +32683,41 @@ def connect_age(flow_id):
         return max(0.0, time.time() - int(proc.stdout.strip()))
     except ValueError:
         return None
+
+
+def connect_stuck(flow, text):
+    """True when a CLI that does not exit on failure is showing its error
+    screen (the flow's `error_re`, matched against the last lines)."""
+    pattern = flow.get("error_re")
+    if pattern is None:
+        return False
+    lines = [x for x in (text or "").splitlines() if x.strip()]
+    return bool(pattern.search("\n".join(lines[-6:])))
+
+
+def connect_signed_in_since_start(flow_id):
+    """True when ONE snapshot of the cached status is fresh, says signed
+    in, and comes from a probe that began after the sign-in pane started.
+
+    The value, its stamp and its probe start are read under one lock, so a
+    refresh landing mid-check cannot pair an old "signed in" with a new
+    probe's timing. The boundary is the time connect_start recorded; a pane
+    this daemon did not start (it restarted mid-flow) falls back to tmux's
+    whole-second creation time, rounded UP so an earlier probe never
+    qualifies.
+    """
+    with _connect_lock:
+        started = _connect_started.get(flow_id)
+        hit = _connect_status_cache.get(flow_id)
+        began = _connect_probe_began.get(flow_id, 0.0)
+    if started is None:
+        age = connect_age(flow_id)
+        if age is None:
+            return False
+        started = int(time.time() - age) + 1
+    if not hit or time.monotonic() - hit[0] >= CONNECT_STATUS_TTL:
+        return False
+    return bool(hit[1][0]) and began >= started
 
 
 def connect_trusted_url(text, hosts):
@@ -32838,6 +32953,9 @@ def connect_signed_in(flow):
         return ensure_harness_session(
             "codex", remote_control=codex_session_default() == "daemon",
             remote_control_daemon=codex_session_default() == "daemon")
+    if flow_id == "agy":
+        # agy has no Remote Control wired up: an ordinary TUI session.
+        return ensure_harness_session("agy", remote_control=False)
     return None
 
 
@@ -33393,8 +33511,26 @@ def connect_state(flow, keys=None, tmux_state=None):
                 connect_expire(flow_id)
                 state = "exchanging"
         elif (connect_age(flow_id) or 0) > CONNECT_TTL:
+            # Before the failure and success checks below: a CLI that does
+            # not exit keeps its pane open on either screen, so only this
+            # reaps an abandoned one.
             connect_cancel(flow_id)
             state = "expired"
+        elif connect_stuck(flow, text):
+            state = "failed"
+            error = connect_error(text)
+        elif (not flow.get("exits", True)
+                and connect_signed_in_since_start(flow_id)):
+            # A CLI that stays open after signing in (agy goes straight
+            # into its TUI) never reaches the exit marker, so the status
+            # probe is the only witness. Only a probe that STARTED after
+            # the pane counts: an older "signed in" is about the login this
+            # pane may be replacing.
+            connect_cancel(flow_id)
+            running = False
+            state = "connected"
+            connected = True
+            error = connect_signed_in(flow)
         else:
             if flow["prompt_re"] is not None:
                 connect_answer_prompt(flow, text)
@@ -33475,7 +33611,8 @@ def connect_state(flow, keys=None, tmux_state=None):
         # WhatsApp remains removable while its stored device is linked but
         # the bridge is still reconnecting. Other providers expose removal
         # once their own status command reports the connection live.
-        "removable": connected or (flow_id == "whatsapp" and bool(detail)),
+        "removable": flow["logout"] is not None and (
+            connected or (flow_id == "whatsapp" and bool(detail))),
     }
 
 
@@ -33565,7 +33702,8 @@ def connect_start(flow):
         # Start a no-op for the whole linger window, with no way to retry
         # (agent-box#400). Reap the corpse and start fresh; a pane with no
         # exit marker yet is still in flight, so leave it be.
-        if not CONNECT_EXIT_RE.search(connect_capture(flow_id) or ""):
+        text = connect_capture(flow_id) or ""
+        if not CONNECT_EXIT_RE.search(text) and not connect_stuck(flow, text):
             return connect_state(flow)      # in flight: idempotent
         connect_cancel(flow_id)
         for _ in range(50):                 # let tmux free the name (~1s max)
@@ -33682,6 +33820,8 @@ def connect_start(flow):
     # beside it is dropped), and this client is the settings daemon.
     if server_path:
         script = "export PATH=%s; %s" % (shlex.quote(server_path), script)
+    with _connect_lock:
+        _connect_started[flow_id] = time.time()
     tmux("new-session", "-d", "-s", connect_pane(flow_id),
          "-x", str(CONNECT_COLS), "-y", str(CONNECT_ROWS), script)
     return connect_state(flow)
@@ -33701,9 +33841,12 @@ def connect_answer_prompt(flow, text):
     Only the last non-empty line is matched, so a prompt that has already
     been answered (its line is no longer the tail) is not answered twice,
     and one that is still waiting gets another keypress on the next poll.
+    A flow whose prompt is a menu sets `prompt_lines` to match its last few
+    lines instead; the menu is still gone from the tail once answered.
     """
-    line = next((x for x in reversed((text or "").splitlines()) if x.strip()), "")
-    if not flow["prompt_re"].search(line):
+    lines = [x for x in (text or "").splitlines() if x.strip()]
+    tail = "\n".join(lines[-flow.get("prompt_lines", 1):])
+    if not flow["prompt_re"].search(tail):
         return False
     tmux("send-keys", "-t", connect_target(flow["id"]), "C-m")
     return True
@@ -33722,6 +33865,8 @@ def connect_send_code(flow, code):
 
 
 def connect_cancel(flow_id):
+    with _connect_lock:
+        _connect_started.pop(flow_id, None)
     tmux("kill-session", "-t", "=" + connect_pane(flow_id))
 
 
@@ -39057,7 +39202,15 @@ def render_connect_card(state):
     elif state["blocked"]:
         label, confirm = None, False
     elif state["state"] == "connected":
-        label, confirm = "Sign in again", state["destructive"]
+        # A CLI that stays open after signing in (agy) with stored
+        # credentials opens its TUI with no sign-in screen, so "Sign in
+        # again" would report success without any new sign-in, and the
+        # card has no sign-out to clear the credential first. Offer
+        # nothing rather than a button that cannot do what it says.
+        if (connect_flow(state["id"]) or {}).get("exits", True):
+            label, confirm = "Sign in again", state["destructive"]
+        else:
+            label, confirm = None, False
     elif not state["installed"]:
         # The CLI is not on this box yet (issue #416). Same button, same
         # pane — it just fetches first, and the label says so rather than
@@ -39122,6 +39275,12 @@ def render_connect_card(state):
         f'{action}{logout}</span></div>'
     )
     note = state["note"]
+    if (state["state"] == "connected"
+            and not (connect_flow(flow_id) or {}).get("exits", True)):
+        # The head offers neither "Sign in again" nor "Sign out" for such
+        # a CLI, so say how to switch accounts.
+        note += (' To use another account, run /logout in a session that '
+                 'runs it, then sign in here again.')
     if not state["installed"] and state["installable"]:
         note += (' The first sign-in also installs this tool and may take a '
                  'few minutes.')
@@ -43520,7 +43679,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         # real Codex profile opens its TUI; a real Claude
                         # profile preserves the older additive RC flag.
                         "remoteControl": (codex_daemon or claude_daemon
-                                          or agent not in ("codex", "gemini")),
+                                          or agent not in ("codex", "agy")),
                         "remoteControlDaemon": codex_daemon or claude_daemon,
                         # Compatibility for releases before issue #915.
                         "remoteControlServer": claude_daemon,

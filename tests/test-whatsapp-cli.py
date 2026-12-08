@@ -783,8 +783,8 @@ class WhatsAppRouteTest(unittest.TestCase):
         profiles = self.root / ".config/agent-box/profiles"
         profiles.mkdir(parents=True)
         (profiles / ".default").write_text("gem\n")
-        (profiles / "gem.env").write_text("HARNESS=gemini\nMODEL=gemini-2.5-pro\n")
-        with self.assertRaisesRegex(self.cli.RouteError, "gemini.*Claude or Codex"):
+        (profiles / "gem.env").write_text("HARNESS=agy\nMODEL=gemini-3.1-pro\n")
+        with self.assertRaisesRegex(self.cli.RouteError, "agy.*Claude or Codex"):
             self.cli.route_request(self.REQUEST, FakeRouter(
                 {"action": "NEW", "session": None, "links": [], "topic": "Greece", "reason": "llm"}))
         self.assertEqual([c for c in self.calls("agent-box-session") if c["argv"][0] == "add"], [])
@@ -793,9 +793,9 @@ class WhatsAppRouteTest(unittest.TestCase):
     def test_unsupported_explicit_whatsapp_profile_is_rejected_before_spawn(self):
         profiles = self.root / ".config/agent-box/profiles"
         profiles.mkdir(parents=True)
-        (profiles / "gem.env").write_text("HARNESS=gemini\n")
+        (profiles / "gem.env").write_text("HARNESS=agy\n")
         self.cli.profile("gem")
-        with self.assertRaisesRegex(self.cli.RouteError, "WhatsApp profile 'gem'.*gemini"):
+        with self.assertRaisesRegex(self.cli.RouteError, "WhatsApp profile 'gem'.*agy"):
             self.cli.route_request(self.REQUEST, FakeRouter(
                 {"action": "NEW", "session": None, "links": [], "topic": "Greece", "reason": "llm"}))
         self.assertEqual([c for c in self.calls("agent-box-session") if c["argv"][0] == "add"], [])
@@ -817,12 +817,12 @@ class WhatsAppRouteTest(unittest.TestCase):
         profiles = self.root / ".config/agent-box/profiles"
         profiles.mkdir(parents=True)
         # Last HARNESS wins (envstore.py semantics), and multiline quoted values
-        # containing HARNESS=gemini must not shadow the real HARNESS=claude.
+        # containing HARNESS=agy must not shadow the real HARNESS=claude.
         (profiles / ".default").write_text("work\n")
         (profiles / "work.env").write_text(
-            'HARNESS=gemini\n'
+            'HARNESS=agy\n'
             'SYSTEM_PROMPT="line one\n'
-            'HARNESS=gemini\n'
+            'HARNESS=agy\n'
             'line three"\n'
             'HARNESS=claude\n'
         )
@@ -830,17 +830,17 @@ class WhatsAppRouteTest(unittest.TestCase):
             {"action": "NEW", "session": None, "links": [], "topic": "Greece", "reason": "llm"}))
         self.assertEqual(out["session"], "wa-greece")
 
-        # Conversely, HARNESS=claude followed by HARNESS=gemini resolves to gemini.
-        (profiles / "gem.env").write_text("HARNESS=claude\nHARNESS=gemini\n")
+        # Conversely, HARNESS=claude followed by HARNESS=agy resolves to agy.
+        (profiles / "gem.env").write_text("HARNESS=claude\nHARNESS=agy\n")
         self.cli.profile("gem")
-        with self.assertRaisesRegex(self.cli.RouteError, "WhatsApp profile 'gem'.*gemini"):
+        with self.assertRaisesRegex(self.cli.RouteError, "WhatsApp profile 'gem'.*agy"):
             self.cli.route_request(self.REQUEST, FakeRouter(
                 {"action": "NEW", "session": None, "links": [], "topic": "Italy", "reason": "llm"}))
 
     def test_no_profile_fallback_validates_box_default_harness(self):
-        # Box default agent in env: gemini is rejected before spawning.
-        with mock.patch.dict(self.cli.os.environ, {"AGENT_BOX_DEFAULT_AGENT": "gemini"}):
-            with self.assertRaisesRegex(self.cli.RouteError, "box default harness.*gemini"):
+        # Box default agent in env: agy is rejected before spawning.
+        with mock.patch.dict(self.cli.os.environ, {"AGENT_BOX_DEFAULT_AGENT": "agy"}):
+            with self.assertRaisesRegex(self.cli.RouteError, "box default harness.*agy"):
                 self.cli.route_request(self.REQUEST, FakeRouter(
                     {"action": "NEW", "session": None, "links": [], "topic": "Greece", "reason": "llm"}))
         self.assertEqual([c for c in self.calls("agent-box-session") if c["argv"][0] == "add"], [])
@@ -848,16 +848,16 @@ class WhatsAppRouteTest(unittest.TestCase):
         # Box default agent in generated wrapper script: also rejected, even if
         # inherited AGENT_BOX_DEFAULT_AGENT says claude (wrapper wins).
         wrapper = self.root / "bin" / "wrapped-session"
-        wrapper.write_text("#!/bin/sh\nexport AGENT_BOX_DEFAULT_AGENT='gemini'\nexit 0\n")
+        wrapper.write_text("#!/bin/sh\nexport AGENT_BOX_DEFAULT_AGENT='agy'\nexit 0\n")
         wrapper.chmod(0o700)
         self.cli.SESSION_BIN = str(wrapper)
         with mock.patch.dict(self.cli.os.environ, {"AGENT_BOX_DEFAULT_AGENT": "claude"}):
-            with self.assertRaisesRegex(self.cli.RouteError, "box default harness.*gemini"):
+            with self.assertRaisesRegex(self.cli.RouteError, "box default harness.*agy"):
                 self.cli.route_request(self.REQUEST, FakeRouter(
                     {"action": "NEW", "session": None, "links": [], "topic": "Greece", "reason": "llm"}))
 
         # Conversely, when the wrapper exports claude/codex, an inherited
-        # AGENT_BOX_DEFAULT_AGENT=gemini must NOT block routing.
+        # AGENT_BOX_DEFAULT_AGENT=agy must NOT block routing.
         ok_wrapper = self.root / "bin" / "wrapped-session-claude"
         ok_wrapper.write_text(
             "#!/bin/sh\n"
@@ -865,7 +865,7 @@ class WhatsAppRouteTest(unittest.TestCase):
             "exec %s \"$@\"\n" % (self.root / "bin" / "agent-box-session"))
         ok_wrapper.chmod(0o700)
         self.cli.SESSION_BIN = str(ok_wrapper)
-        with mock.patch.dict(self.cli.os.environ, {"AGENT_BOX_DEFAULT_AGENT": "gemini"}):
+        with mock.patch.dict(self.cli.os.environ, {"AGENT_BOX_DEFAULT_AGENT": "agy"}):
             out = self.cli.route_request(
                 dict(self.REQUEST, message=dict(self.REQUEST["message"], id="M-wrapper-wins")),
                 FakeRouter({"action": "NEW", "session": None, "links": [],
@@ -888,7 +888,7 @@ class WhatsAppRouteTest(unittest.TestCase):
         profiles.mkdir(parents=True)
         (profiles / ".default").write_text("work\n")
         (profiles / "work.env").write_text("HARNESS=claude\n")
-        (profiles / "gem.env").write_text("HARNESS=gemini\n")
+        (profiles / "gem.env").write_text("HARNESS=agy\n")
         seen = []
 
         def fake_run(argv, **kwargs):
@@ -912,10 +912,10 @@ class WhatsAppRouteTest(unittest.TestCase):
     def test_trailing_space_in_default_pointer_matches_profile_cli(self):
         profiles = self.root / ".config/agent-box/profiles"
         profiles.mkdir(parents=True)
-        (profiles / "worker.env").write_text("HARNESS=gemini\n")
+        (profiles / "worker.env").write_text("HARNESS=agy\n")
         # Trailing space is rejected by `agent-box-profile default`, so on a
         # Claude-default box routing must fall back to Claude instead of
-        # selecting the Gemini `worker` profile.
+        # selecting the agy `worker` profile.
         (profiles / ".default").write_text("worker \n")
         with mock.patch.dict(self.cli.os.environ, {"AGENT_BOX_DEFAULT_AGENT": "claude"}):
             out = self.cli.route_request(self.REQUEST, FakeRouter(
@@ -958,11 +958,11 @@ class WhatsAppRouteTest(unittest.TestCase):
                 FakeRouter({"action": "NEW", "session": None, "links": [], "topic": "Spain", "reason": "llm"}))
         self.assertEqual(out2["session"], "wa-spain")
 
-        # Valid pointer still rejects Gemini even through PROFILE_BIN without
+        # Valid pointer still rejects agy even through PROFILE_BIN without
         # AGENT_BOX_PROFILES_DIR set.
         (profiles / ".default").write_text("worker\n")
         with mock.patch.dict(self.cli.os.environ, env_no_dir, clear=True):
-            with self.assertRaisesRegex(self.cli.RouteError, "default profile 'worker'.*gemini"):
+            with self.assertRaisesRegex(self.cli.RouteError, "default profile 'worker'.*agy"):
                 self.cli.route_request(
                     dict(self.REQUEST, message=dict(self.REQUEST["message"], id="M-valid")),
                     FakeRouter({"action": "NEW", "session": None, "links": [], "topic": "Rome", "reason": "llm"}))

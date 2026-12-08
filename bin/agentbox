@@ -79,6 +79,11 @@ def ttyd_socket(user_name):
     return f"{TTYD_SOCKET_DIR}/{user_name}/ttyd.sock"
 
 DEFAULT_CONFIG = "/etc/agent-box/config.yaml"
+# Every harness this release can run, in default-agent order. A box offers
+# all of them: each one installs lazily on first use, so an unused one costs
+# nothing. Keep in step with supportedAgents in modules/agent-box.nix.in
+# (tests/test_agentbox.py checks).
+SUPPORTED_AGENTS = ("claude", "codex", "agy")
 # Workspaces (Linux users) added after deploy, issue #1088. Root-owned state
 # beside the declared config: `agentbox workspace add` writes it and every
 # apply merges it into `users`, so config.yaml stays the operator's file.
@@ -772,7 +777,7 @@ BOX_SCHEMA = _Obj({
     "domainSuffix": DOMAIN_SUFFIX,
     "domainSuffixes": STR_LIST,
     "hostLabel": STR,
-    "agents": STR_LIST,
+    "agents": STR_LIST,  # accepted and ignored (issue #1146)
     "defaultAgent": STR,
     "repo": STR,
     "rev": STR,
@@ -891,7 +896,11 @@ class Spec:
         # built, so a derived label has to be carried forward with the
         # resolved domain — otherwise it stays frozen at the placeholder.
         self.host_label_from_domain = not data.get("hostLabel")
-        self.agents = list(data.get("agents") or ["claude"])
+        # `agents` is read and ignored (issue #1146). Every deploy template
+        # wrote it once at first boot into a root-owned file, so a harness
+        # added later never reached an existing box. Installs are lazy, so
+        # there is nothing to save by leaving one out.
+        self.agents = list(SUPPORTED_AGENTS)
         self.default_agent = data.get("defaultAgent") or self.agents[0]
         # Where this box's software came from. The profile's own manifest
         # wins over the config: a `repo:`/`rev:` key can disagree with what
@@ -1094,8 +1103,8 @@ class Spec:
 
         if self.default_agent not in self.agents:
             raise ConfigError(
-                f"defaultAgent {self.default_agent!r} is not in agents "
-                f"{self.agents!r}"
+                f"defaultAgent {self.default_agent!r} is not a supported "
+                f"harness {self.agents!r}"
             )
 
         users = data.get("users") or {}
@@ -1193,7 +1202,7 @@ class User:
             if agent not in spec.agents:
                 raise ConfigError(
                     f"user {name}: session {sname!r} uses agent {agent!r}, "
-                    f"which is not in agents {spec.agents!r}"
+                    f"which is not a supported harness {spec.agents!r}"
                 )
             daemon = bool((s or {}).get("remoteControlDaemon")
                           or (s or {}).get("remoteControlServer")
@@ -3761,9 +3770,9 @@ class Renderer:
         in a restart loop, with the seeded session showing up as one named
         "0" and never starting. Defaults mirror the module's per-session
         options (modules/agent-box.nix.in): skipPermissions defaults true;
-        remoteControl defaults true except for codex and gemini, which
+        remoteControl defaults true except for codex and agy, which
         default false (codex remote control is a different program, not a
-        TUI flag, issue #623; gemini has no remote-control mirror);
+        TUI flag, issue #623; agy's is not wired up);
         everything else null/[].
         """
         sessions = {}
@@ -3779,14 +3788,14 @@ class Renderer:
                 "skipPermissions": bool(s.get("skipPermissions", True)),
                 # codex's remote control is a different PROGRAM entirely
                 # (the app-server pairing daemon, not a TUI flag), and
-                # gemini has no remote-control mirror, so seeded codex and
-                # gemini sessions left unset default to false (the
+                # agy's remote control is not wired up, so seeded codex and
+                # agy sessions left unset default to false (the
                 # interactive TUI, issue #623), mirroring
                 # sessionOpts.remoteControl's default in agent-box.nix.in.
                 # Claude keeps the old default.
                 "remoteControl": (True if daemon else
                                   bool(s.get("remoteControl",
-                                             agent not in ("codex", "gemini")))),
+                                             agent not in ("codex", "agy")))),
                 "remoteControlDaemon": daemon,
                 # Explicit because existing Claude remoteControl=true records
                 # are ordinary TUIs mirrored to the apps. An update must not

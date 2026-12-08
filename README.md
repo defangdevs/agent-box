@@ -16,6 +16,7 @@ Supported agents:
 | --- | --- | --- | --- |
 | Claude Code | `pkgs.claude-code` | `--dangerously-skip-permissions` | An interactive TUI can enable per-session Remote Control (`--remote-control` or `/rc`); daemon mode runs persistent `claude remote-control` instead. |
 | Codex | `pkgs.codex` | `--dangerously-bypass-approvals-and-sandbox` | Per session, either the TUI in the browser terminal or daemon mode for Remote Control - not both. |
+| Antigravity (`agy`) | `pkgs.antigravity-cli` | `--dangerously-skip-permissions` | Google's CLI for Gemini models, which replaced Gemini CLI. No Remote Control, WhatsApp or webhook channel yet; a respawn starts a new conversation. |
 
 ## 1-click AWS launch
 

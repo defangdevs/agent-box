@@ -1606,11 +1606,13 @@ start_session() {
         cmd="$(printf '%q' "$BASH") -c $(printf '%q' 'export AGENT_BOX_CODEX_PID=$$; exec "$@"') agent-box-codex $cmd"
       fi
       ;;
-    gemini)
-      # Gemini CLI. --approval-mode yolo mirrors claude's
-      # --dangerously-skip-permissions; -i runs the kickoff prompt and stays
-      # interactive (unlike headless -p).
-      [ "$skip" = true ] && cmd="$cmd --approval-mode yolo"
+    agy)
+      # Antigravity CLI. Its --dangerously-skip-permissions is claude's
+      # flag by another CLI; -i runs the kickoff prompt and stays
+      # interactive (unlike headless -p). No resume: agy's --continue picks
+      # the most recent conversation, which in a shared cwd can be a
+      # sibling session's, so a respawn starts a new one instead.
+      [ "$skip" = true ] && cmd="$cmd --dangerously-skip-permissions"
       append_extra
       [ -n "$prompt" ] && cmd="$cmd -i $(printf '%q' "$prompt")"
       ;;
@@ -1686,13 +1688,11 @@ start_session() {
       ln -s "$AGENT_BOX_GUIDE_TARGET" "$cxhome/AGENTS.md"
     fi
   fi
-  # gemini reads GEMINI.md (not AGENTS.md) at both project and user scope,
-  # mirroring claude's CLAUDE.md symlinks above.
-  if [ "$agent" = gemini ]; then
-    if [ -n "${AGENT_BOX_AGENTS_POINTER:-}" ] \
-         && [ -e "$wd/AGENTS.md" ] && [ ! -e "$wd/GEMINI.md" ]; then
-      ln -s AGENTS.md "$wd/GEMINI.md"
-    fi
+  # agy reads AGENTS.md itself, walking up from its cwd to the repository
+  # root, so a checkout below $HOME never reaches the pointer there. Its
+  # user-scope rules file is ~/.gemini/GEMINI.md: link that to the guide,
+  # as claude's ~/.claude/CLAUDE.md is above.
+  if [ "$agent" = agy ]; then
     if [ -n "${AGENT_BOX_GUIDE_TARGET:-}" ] \
          && [ ! -e "$HOME/.gemini/GEMINI.md" ]; then
       mkdir -p "$HOME"/.gemini

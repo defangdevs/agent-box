@@ -26,7 +26,7 @@ usage: agent-box-harness ls
   upgrade   move those onto the pin this box carries now; no NAME means
             every harness this box installed for you
 
-A harness is the CLI PROGRAM a session runs (claude, codex, gemini) — not an agent
+A harness is the CLI PROGRAM a session runs (claude, codex, agy) — not an agent
 profile, which is a harness plus a model and an effort level. `agent-box-
 profile` is the other one.
 

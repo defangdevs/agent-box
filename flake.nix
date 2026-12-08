@@ -336,12 +336,12 @@
               };
             # The bundled agent CLIs are unfree, and a flake package has no
             # host configuration.nix to carry an allowUnfreePredicate — so
-            # allow exactly those two here, the same set (and the same
+            # allow exactly those here, the same set (and the same
             # reasoning) as the module's agentPkgs import.
             agentPkgs = import nixpkgs {
               inherit system;
               config.allowUnfreePredicate = pkg:
-                builtins.elem (nixpkgs.lib.getName pkg) [ "claude-code" "codex" ];
+                builtins.elem (nixpkgs.lib.getName pkg) [ "claude-code" "codex" "antigravity-cli" ];
             };
           };
         }
@@ -608,7 +608,7 @@ open(sys.argv[3], "w").write(header + yaml.safe_dump(data, sort_keys=True))' \
             assert config == {
                 "domain": "auto",
                 "domainSuffixes": ["sslip.io"],
-                "agents": ["claude", "codex"],
+                "agents": ["claude", "codex", "agy"],
                 "web": {"enable": True},
                 "users": {"workspace": {"root": True}},
             }
@@ -3082,7 +3082,7 @@ open(sys.argv[3], "w").write(header + yaml.safe_dump(data, sort_keys=True))' \
                 slackSupervisorTests = ./tests/test-slack-supervisor.sh;
                 sessionTmpTests = ./tests/test-session-tmp.sh;
                 codexResumeTests = ./tests/test-codex-registered-thread.sh;
-                geminiSupervisorTests = ./tests/test-gemini-supervisor.sh;
+                agySupervisorTests = ./tests/test-agy-supervisor.sh;
                 sessionStartHook = ./modules/src/claude-session-start-hook.sh;
               } ''
               install -d repo/modules/src/lib repo/tests
@@ -3109,7 +3109,7 @@ open(sys.argv[3], "w").write(header + yaml.safe_dump(data, sort_keys=True))' \
                 cat log
                 exit 1
               }
-              bash "$geminiSupervisorTests" "$supervisor" "$agentsLib" >> log 2>&1 || {
+              bash "$agySupervisorTests" "$supervisor" "$agentsLib" >> log 2>&1 || {
                 cat log
                 exit 1
               }
