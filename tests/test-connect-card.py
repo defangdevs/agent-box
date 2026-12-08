@@ -639,6 +639,32 @@ class AntigravityConnectTest(unittest.TestCase):
         self.assertEqual(self.cancelled, ["agy"])
         self.assertEqual(len(started), 1)
 
+    def test_the_pane_is_wide_enough_for_the_whole_sign_in_url(self):
+        """agy wraps a long line itself, so -J cannot rejoin it. At 512
+        columns the card kept the first 510 characters of agy 1.5.21's
+        704-character URL, without `scope`: "Error 400: invalid_scope"."""
+        self.daemon.live_sessions = lambda: set()
+        started = []
+        real_tmux = self.daemon.tmux
+
+        def tmux(*args):
+            if args[0] == "new-session":
+                started.append(args)
+            return real_tmux(*args)
+        self.daemon.tmux = tmux
+        self.daemon.connect_start(self.flow)
+        self.assertEqual(len(started), 1)
+        cols = int(started[0][started[0].index("-x") + 1])
+        self.assertGreaterEqual(cols, 2 * 704)
+        url = ("https://accounts.google.com/o/oauth2/auth?access_type=offline"
+               "&client_id=1.apps.googleusercontent.com&code_challenge=x"
+               "&redirect_uri=https%3A%2F%2Fantigravity.google%2F"
+               "&response_type=code&scope=https%3A%2F%2Fwww.googleapis.com"
+               "%2Fauth%2Fcloud-platform+openid&state=s")
+        screen = " Your browser should open automatically. If not:\n %s\n" % url
+        self.assertEqual(url, self.daemon.connect_trusted_url(
+            screen, self.flow["hosts"]))
+
     def test_no_sign_out_button_without_a_native_sign_out(self):
         self.daemon._connect_status_cache["agy"] = (
             self.daemon.time.monotonic(), (True, ""))
