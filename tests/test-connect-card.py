@@ -468,8 +468,11 @@ class AntigravityConnectTest(unittest.TestCase):
 
         self.daemon.tmux = tmux
         self.daemon.connect_cancel = self.cancelled.append
-        self.daemon.time.time = lambda: self.created + 30
-        self.addCleanup(setattr, self.daemon.time, "time", __import__("time").time)
+        self.now = self.created + 30
+        clock = mock.patch.object(self.daemon.time, "time", lambda: self.now)
+        clock.start()
+        self.addCleanup(clock.stop)
+        self.daemon._connect_started.clear()
 
     def probe(self, connected, began):
         now = self.daemon.time.monotonic()
@@ -544,6 +547,43 @@ class AntigravityConnectTest(unittest.TestCase):
         self.assertEqual(got["state"], "waiting")
         self.assertEqual(self.cancelled, [])
 
+    def test_a_probe_in_the_panes_first_second_but_before_it_does_not_count(self):
+        # tmux says the pane was created at 1000; it really started at
+        # 1000.8. A probe that began at 1000.2 predates it.
+        self.screen = self.CODE_SCREEN
+        self.daemon._connect_started["antigravity"] = self.created + 0.8
+        self.probe(True, self.created + 0.2)
+        self.daemon._connect_probing.add("antigravity")  # no real probe
+        self.assertEqual(self.state()["state"], "waiting")
+        self.assertEqual(self.cancelled, [])
+        # Without connect_start's record (a daemon restarted mid-flow),
+        # tmux's whole second is rounded up, so the same probe is refused.
+        self.daemon._connect_started.clear()
+        self.assertEqual(self.state()["state"], "waiting")
+        self.probe(True, self.created + 1)
+        self.assertEqual(self.state()["state"], "connected")
+
+    def test_a_negative_refresh_is_not_paired_with_an_older_positive(self):
+        # The snapshot that times the probe must also be the one that says
+        # signed in.
+        self.screen = self.CODE_SCREEN
+        self.probe(False, self.created + 5)
+        self.daemon._connect_probing.add("antigravity")  # no real probe
+        with mock.patch.object(self.daemon, "connect_status",
+                               lambda _flow: (True, "")):
+            got = self.state()
+        self.assertEqual(got["state"], "waiting")
+        self.assertEqual(self.cancelled, [])
+
+    def test_a_failed_pane_still_expires(self):
+        # agy keeps its error screen open, so only CONNECT_TTL reaps it.
+        self.screen = (" Got an error: token exchange failed\n"
+                       " Press any key to go back.\n")
+        self.assertEqual(self.state()["state"], "failed")
+        self.now = self.created + self.daemon.CONNECT_TTL + 1
+        self.assertEqual(self.state()["state"], "expired")
+        self.assertEqual(self.cancelled, ["antigravity"])
+
     def test_a_cli_that_exits_still_needs_its_exit_marker(self):
         # The probe shortcut is only for a flow that declares it does not
         # exit; claude's pane keeps waiting for its own exit line.
@@ -571,9 +611,9 @@ class AntigravityConnectTest(unittest.TestCase):
                        " Press any key to go back.\n")
         self.daemon.live_sessions = lambda: {
             self.daemon.connect_pane("antigravity")}
-        self.daemon.time.sleep = lambda _s: None
-        self.addCleanup(setattr, self.daemon.time, "sleep",
-                        __import__("time").sleep)
+        nap = mock.patch.object(self.daemon.time, "sleep", lambda _s: None)
+        nap.start()
+        self.addCleanup(nap.stop)
         started = []
         real_tmux = self.daemon.tmux
 

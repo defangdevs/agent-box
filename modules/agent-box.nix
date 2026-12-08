@@ -32130,6 +32130,10 @@ _defang_workspaces_cache = []
 _connect_probe_began = {}
 _connect_invalidated_at = {}
 _connect_probing = set()
+# flow id -> wall-clock time connect_start spawned its sign-in pane. The
+# boundary a non-exiting flow's success probe must start after; tmux's own
+# #{session_created} is whole seconds, too coarse to order against a probe.
+_connect_started = {}
 _connect_lock = threading.Lock()
 _connect_mutation_lock = threading.Lock()
 
@@ -32683,15 +32687,29 @@ def connect_stuck(flow, text):
     return bool(pattern.search("\n".join(lines[-6:])))
 
 
-def connect_probed_since_start(flow_id):
-    """True when the cached status is fresh AND its probe began after the
-    flow's sign-in pane was created."""
-    age = connect_age(flow_id)
-    if age is None or not connect_fresh(flow_id):
-        return False
+def connect_signed_in_since_start(flow_id):
+    """True when ONE snapshot of the cached status is fresh, says signed
+    in, and comes from a probe that began after the sign-in pane started.
+
+    The value, its stamp and its probe start are read under one lock, so a
+    refresh landing mid-check cannot pair an old "signed in" with a new
+    probe's timing. The boundary is the time connect_start recorded; a pane
+    this daemon did not start (it restarted mid-flow) falls back to tmux's
+    whole-second creation time, rounded UP so an earlier probe never
+    qualifies.
+    """
     with _connect_lock:
+        started = _connect_started.get(flow_id)
+        hit = _connect_status_cache.get(flow_id)
         began = _connect_probe_began.get(flow_id, 0.0)
-    return began >= time.time() - age
+    if started is None:
+        age = connect_age(flow_id)
+        if age is None:
+            return False
+        started = int(time.time() - age) + 1
+    if not hit or time.monotonic() - hit[0] >= CONNECT_STATUS_TTL:
+        return False
+    return bool(hit[1][0]) and began >= started
 
 
 def connect_trusted_url(text, hosts):
@@ -33481,11 +33499,17 @@ def connect_state(flow, keys=None, tmux_state=None):
             else:
                 connect_expire(flow_id)
                 state = "exchanging"
+        elif (connect_age(flow_id) or 0) > CONNECT_TTL:
+            # Before the failure and success checks below: a CLI that does
+            # not exit keeps its pane open on either screen, so only this
+            # reaps an abandoned one.
+            connect_cancel(flow_id)
+            state = "expired"
         elif connect_stuck(flow, text):
             state = "failed"
             error = connect_error(text)
-        elif (not flow.get("exits", True) and connected
-                and connect_probed_since_start(flow_id)):
+        elif (not flow.get("exits", True)
+                and connect_signed_in_since_start(flow_id)):
             # A CLI that stays open after signing in (agy goes straight
             # into its TUI) never reaches the exit marker, so the status
             # probe is the only witness. Only a probe that STARTED after
@@ -33494,10 +33518,8 @@ def connect_state(flow, keys=None, tmux_state=None):
             connect_cancel(flow_id)
             running = False
             state = "connected"
+            connected = True
             error = connect_signed_in(flow)
-        elif (connect_age(flow_id) or 0) > CONNECT_TTL:
-            connect_cancel(flow_id)
-            state = "expired"
         else:
             if flow["prompt_re"] is not None:
                 connect_answer_prompt(flow, text)
@@ -33787,6 +33809,8 @@ def connect_start(flow):
     # beside it is dropped), and this client is the settings daemon.
     if server_path:
         script = "export PATH=%s; %s" % (shlex.quote(server_path), script)
+    with _connect_lock:
+        _connect_started[flow_id] = time.time()
     tmux("new-session", "-d", "-s", connect_pane(flow_id),
          "-x", str(CONNECT_COLS), "-y", str(CONNECT_ROWS), script)
     return connect_state(flow)
@@ -33830,6 +33854,8 @@ def connect_send_code(flow, code):
 
 
 def connect_cancel(flow_id):
+    with _connect_lock:
+        _connect_started.pop(flow_id, None)
     tmux("kill-session", "-t", "=" + connect_pane(flow_id))
 
 
