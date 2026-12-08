@@ -140,6 +140,9 @@ def build_fake_profile(root):
               "default-agents-host-native.md",
               "default-agents-containers.md"):
         shutil.copy(SRC / g, share / "guides" / g)
+    (share / "guides" / "topics").mkdir()
+    for g in (SRC / "guide-topics").glob("*.md"):
+        shutil.copy(g, share / "guides" / "topics" / g.name)
     (share / "contract").mkdir()
     for j in (SRC / "contract").glob("*.json"):
         shutil.copy(j, share / "contract" / j.name)
@@ -748,6 +751,45 @@ class RenderTest(unittest.TestCase):
         # native side ever bound it.
         leaked = re.findall(r"@[A-Z][A-Z_]*@", guide)
         self.assertEqual([], leaked, f"unbound guide token(s): {leaked}")
+
+    def test_the_always_loaded_guide_fits_every_harness(self):
+        """Issue #1150: agy loads at most 24 KB of ~/.gemini/GEMINI.md and
+        Codex 32 KiB of an AGENTS.md, and both link to this file. At 71 KB
+        agy saw about a third of it. Detail lives in topic files the guide
+        names by path; 20,000 bytes leaves room for a deployment's notes."""
+        guide = (FIXTURE / "etc/agent-box-guides/AGENTS.agent.md").read_bytes()
+        self.assertLessEqual(len(guide), 20000)
+        topics = FIXTURE / "etc/agent-box-guides/topics"
+        shipped = {p.name for p in topics.glob("*.md")}
+        self.assertEqual({p.name for p in (SRC / "guide-topics").glob("*.md")},
+                         shipped)
+        text = guide.decode()
+        named = set(re.findall(r"`(?:/etc/agent-box-guides/)?(?:topics/)?"
+                               r"([a-z-]+\.md)`", text))
+        named -= {"AGENTS.md", "GEMINI.md"}
+        self.assertTrue(named)
+        self.assertEqual(set(), named - shipped,
+                         "the guide names a topic file that is not shipped")
+        self.assertEqual(set(), shipped - named,
+                         "a topic file is shipped but the guide never names it")
+
+    def test_the_deployment_notes_reach_the_guide(self):
+        """A template writes its AgentsMd text to AGENTS.stack.md at first
+        boot. Nothing loaded that file, so no agent ever read it (#1150)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "out"
+            stack = out / "etc/agent-box-guides/AGENTS.stack.md"
+            stack.parent.mkdir(parents=True)
+            stack.write_text("## This Station\n\n- Provisioned as Test.\n")
+            prof = build_fake_profile(tmp)
+            proc = subprocess.run(
+                [sys.executable, str(AGENTBOX), "apply", "--config",
+                 str(CONFIG_JSON), "--profile", str(prof), "--root", str(out)],
+                capture_output=True, text=True)
+            self.assertEqual(0, proc.returncode, proc.stderr)
+            guide = (out / "etc/agent-box-guides/AGENTS.agent.md").read_text()
+            self.assertTrue(guide.endswith("## This Station\n\n"
+                                           "- Provisioned as Test.\n"))
 
     def test_webhooks_need_no_config_at_all(self):
         """A box with no `webhook:` key still gets webhooks (issue #425).
@@ -1735,6 +1777,9 @@ class RenderTest(unittest.TestCase):
         check it the same way the rest of the render is checked.
         """
         guide = (FIXTURE / "etc/agent-box-guides/AGENTS.agent.md").read_text()
+        for topic in sorted((FIXTURE / "etc/agent-box-guides/topics")
+                            .glob("*.md")):
+            guide += topic.read_text()
         promised = set(re.findall(r"`(agent-box-[a-z-]+)", guide))
         self.assertTrue(promised, "no agent-box-* commands found in the guide")
         wrappers = {p.name for p

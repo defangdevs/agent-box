@@ -162,6 +162,40 @@ let
     ''
     @@include:src/default-agents.md@@
   '';
+  # Topic guides (issue #1150). The canonical guide keeps what every task
+  # needs and names these files by path; an agent reads one when its subject
+  # comes up. agy loads at most 24 KB of a rules file and Codex 32 KiB of an
+  # AGENTS.md, so the always-loaded guide must stay small. Published for every
+  # box, whatever is enabled: a topic about a feature the box lacks is inert.
+  guideTopics = {
+    "acp" = ''
+      @@include:src/guide-topics/acp.md@@
+    '';
+    "email" = ''
+      @@include:src/guide-topics/email.md@@
+    '';
+    "files" = ''
+      @@include:src/guide-topics/files.md@@
+    '';
+    "sessions" = ''
+      @@include:src/guide-topics/sessions.md@@
+    '';
+    "slash-commands" = ''
+      @@include:src/guide-topics/slash-commands.md@@
+    '';
+    "ssh-key" = ''
+      @@include:src/guide-topics/ssh-key.md@@
+    '';
+    "webhook-senders" = ''
+      @@include:src/guide-topics/webhook-senders.md@@
+    '';
+    "webhooks" = ''
+      @@include:src/guide-topics/webhooks.md@@
+    '';
+    "whatsapp" = ''
+      @@include:src/guide-topics/whatsapp.md@@
+    '';
+  };
   # The canonical guide is published READ-ONLY under /etc (see
   # environment.etc below) rather than seeded into $HOME. environment.etc
   # symlinks are relinked by `nixos-rebuild switch` — which the self-update
@@ -3512,7 +3546,11 @@ in
       "sysctl.d/60-agent-box-cve-2026-98432.conf".source = cve202698432Sysctl;
       "agent-box/session-limit".text =
         "${if cfg.sessionLimit == null then "auto" else toString cfg.sessionLimit}\n";
-    } // lib.listToAttrs (lib.concatLists (lib.mapAttrsToList (name: u:
+    } // lib.mapAttrs' (topic: text: lib.nameValuePair "agent-box-guides/topics/${topic}.md" {
+      inherit text;
+      mode = "0444";
+    }) guideTopics
+    // lib.listToAttrs (lib.concatLists (lib.mapAttrsToList (name: u:
       lib.optional (u.agentsMd != null) (lib.nameValuePair "agent-box-guides/AGENTS.${name}.md" {
         source = canonicalAgentsMd name u;
         mode = "0444";
