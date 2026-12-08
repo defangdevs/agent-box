@@ -170,6 +170,9 @@ def run_boot(script, meta_ip, cap, state):
         (stubs / name).write_text(body)
     for f in stubs.iterdir():
         f.chmod(0o755)
+    # bwrap maps root through a user namespace; a 0700 dir owned by the runner
+    # is then unreadable to it ("boot.sh: Permission denied").
+    cap.parent.chmod(0o755)
     (cap.parent / "boot.sh").write_text(script)
     for d in ("nix", "etc-agent-box", "etc-guides", "var-lib", "var-log"):
         (state / d).mkdir(parents=True, exist_ok=True)
@@ -205,9 +208,6 @@ def marker_exists(state):
 def test_boot(h):
     import yaml
     root = Path(tempfile.mkdtemp())
-    # bwrap maps root through a user namespace; a 0700 dir owned by the runner
-    # is then unreadable to it ("boot.sh: Permission denied").
-    root.chmod(0o755)
     cap = root / "cap"; cap.mkdir()
     state = root / "state"
     md = "Use pnpm.\nAGENTBOX_CONFIG\n$(id)\n"
