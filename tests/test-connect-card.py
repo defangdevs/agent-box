@@ -97,11 +97,13 @@ class ConnectCardCheckingTest(unittest.TestCase):
             base_state(id="agy", state="connected"))
         self.assertNotIn("Sign in again", page)
         self.assertNotIn("/connect/start", page)
+        self.assertIn("run /logout in a session", page)
 
     def test_signed_in_exiting_cli_still_offers_sign_in_again(self):
         page = self.daemon.render_connect_card(
             base_state(id="claude", state="connected"))
         self.assertIn("Sign in again", page)
+        self.assertNotIn("run /logout in a session", page)
 
     def test_checking_non_destructive_offers_a_working_button(self):
         html = self.daemon.render_connect_card(

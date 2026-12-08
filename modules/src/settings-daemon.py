@@ -7369,6 +7369,12 @@ def render_connect_card(state):
         f'{action}{logout}</span></div>'
     )
     note = state["note"]
+    if (state["state"] == "connected"
+            and not (connect_flow(flow_id) or {}).get("exits", True)):
+        # The head offers neither "Sign in again" nor "Sign out" for such
+        # a CLI, so say how to switch accounts.
+        note += (' To use another account, run /logout in a session that '
+                 'runs it, then sign in here again.')
     if not state["installed"] and state["installable"]:
         note += (' The first sign-in also installs this tool and may take a '
                  'few minutes.')
