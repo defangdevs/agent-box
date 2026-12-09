@@ -34483,6 +34483,12 @@ STYLE = """<style>
                                         color: #8b949e; font-size: 12px; }
   .tbl li.foldrow details[open] summary .nm::before,
   .tbl li.foldrow details[open] summary .conn-head strong::before { content: "▼ "; }
+  /* The inactive-sessions fold (issue #1163): the caret goes on the summary
+     itself, since there is no .nm in it, and its rows are inset like .subs. */
+  .tbl li.inactive-fold summary { justify-content: flex-start; color: #8b949e; }
+  .tbl li.inactive-fold summary::before { content: "▶ "; font-size: 12px; }
+  .tbl li.inactive-fold details[open] summary::before { content: "▼ "; }
+  .tbl li.inactive-fold ul.tbl.subs li { padding-left: 16px; }
   /* The fold body: an inset table with no border of its own, so its rows
      read as belonging to the session above them. */
   ul.tbl.subs { margin: 0; border: 0; border-radius: 0; background: #0d1117; }
@@ -38492,9 +38498,9 @@ def render_sessions(subs=None):
                 )
         if idle_items:
             items.append(
-                '<li class="foldrow"><details data-fold="sessions-inactive">'
+                '<li class="foldrow inactive-fold"><details data-fold="sessions-inactive">'
                 f'<summary>Inactive sessions ({len(idle_items)})</summary>'
-                '<ul class="tbl sessions">' + "".join(idle_items) + '</ul>'
+                '<ul class="tbl sessions subs">' + "".join(idle_items) + '</ul>'
                 '</details></li>'
             )
         body = "".join(items)

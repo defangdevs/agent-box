@@ -6767,9 +6767,9 @@ def render_sessions(subs=None):
                 )
         if idle_items:
             items.append(
-                '<li class="foldrow"><details data-fold="sessions-inactive">'
+                '<li class="foldrow inactive-fold"><details data-fold="sessions-inactive">'
                 f'<summary>Inactive sessions ({len(idle_items)})</summary>'
-                '<ul class="tbl sessions">' + "".join(idle_items) + '</ul>'
+                '<ul class="tbl sessions subs">' + "".join(idle_items) + '</ul>'
                 '</details></li>'
             )
         body = "".join(items)
