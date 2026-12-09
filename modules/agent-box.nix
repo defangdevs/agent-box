@@ -34483,6 +34483,12 @@ STYLE = """<style>
                                         color: #8b949e; font-size: 12px; }
   .tbl li.foldrow details[open] summary .nm::before,
   .tbl li.foldrow details[open] summary .conn-head strong::before { content: "▼ "; }
+  /* The inactive-sessions fold (issue #1163): the caret goes on the summary
+     itself, since there is no .nm in it, and its rows are inset like .subs. */
+  .tbl li.inactive-fold summary { justify-content: flex-start; color: #8b949e; }
+  .tbl li.inactive-fold summary::before { content: "▶ "; font-size: 12px; }
+  .tbl li.inactive-fold details[open] summary::before { content: "▼ "; }
+  .tbl li.inactive-fold ul.tbl.subs li { padding-left: 16px; }
   /* The fold body: an inset table with no border of its own, so its rows
      read as belonging to the session above them. */
   ul.tbl.subs { margin: 0; border: 0; border-radius: 0; background: #0d1117; }
@@ -38324,6 +38330,7 @@ def render_sessions(subs=None):
     else:
         live = live_sessions()
         items = []
+        idle_items = []
         for name in sorted(entries):
             safe = html.escape(name)
             agent = html.escape(str(entries[name].get("agent") or "?"))
@@ -38474,18 +38481,28 @@ def render_sessions(subs=None):
                 f'title="Delete {safe}">{ICON_TRASH}</button></form>'
                 f'</span>'
             )
+            # Stopped sessions stay listed for their transcripts, but go in
+            # a fold of their own, closed by default (issue #1163).
+            target = idle_items if state == "stopped" else items
             if subs is None:
-                items.append(f"<li>{row}</li>")
+                target.append(f"<li>{row}</li>")
             else:
                 # data-fold is the handle the live feed's DOM swap restores
                 # an open row by; without it every session state change
                 # would shut a fold the operator had just opened.
-                items.append(
+                target.append(
                     f'<li class="foldrow"><details data-fold="subs-{safe}">'
                     f'<summary>{row}</summary>'
                     f'{render_session_subs(subs.get(name), name)}'
                     f'</details></li>'
                 )
+        if idle_items:
+            items.append(
+                '<li class="foldrow inactive-fold"><details data-fold="sessions-inactive">'
+                f'<summary>Inactive sessions ({len(idle_items)})</summary>'
+                '<ul class="tbl sessions subs">' + "".join(idle_items) + '</ul>'
+                '</details></li>'
+            )
         body = "".join(items)
     return '<ul class="tbl sessions"><li class="tbl-head">Session</li>' + body + "</ul>"
 
@@ -39821,10 +39838,14 @@ def render_users():
 def render_home(message="", selected=None, kind="ok", view="tabs"):
     entries = {n: v for n, v in read_sessions().items() if SESSION_RE.match(n)}
     names = list(entries)
+    stopped = {n for n, v in entries.items() if v.get("stopped")}
+    # Stopped sessions are kept for their transcripts (issue #1163), not for
+    # the tab bar or the grid: they appear on the Sessions panel's inactive
+    # fold. One that was asked for by name still gets its tab and pane.
+    names = [n for n in names if n not in stopped or n == selected]
     if selected not in entries:
         selected = "main" if "main" in entries else (names[0] if names else None)
     live = live_sessions()
-    stopped = {n for n, v in entries.items() if v.get("stopped")}
     died = {n for n, v in entries.items() if crashed_status(v) is not None}
     # Dismissing keeps the selected tab and the layout it was dismissed in
     # (SESSION_RE names are URL-safe, so nothing here is escaped away).
