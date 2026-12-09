@@ -66,6 +66,22 @@
           // Keep creation drafts and visibility, while updating the profile
           // choices that another settings action may have added or removed.
           beforeNodeMorphed: function (from, to) {
+            // A half-typed draft (the WhatsApp number) is the operator's,
+            // not the server's: the profile-star form is posted by fetch and
+            // its response morphs #connect-list (issue #1161).
+            if (from.nodeType === 1 && from.matches("input[data-draft]")) {
+              return false;
+            }
+            // The pairing QR is drawn by the browser from data-qr, so the
+            // server's copy of the box is empty. Redraw only when the payload
+            // moved, and never morph the drawing away (issue #1161).
+            if (from.nodeType === 1 && from.matches(".conn-qr")) {
+              if (to.getAttribute && from.getAttribute("data-qr") !== to.getAttribute("data-qr")) {
+                from.setAttribute("data-qr", to.getAttribute("data-qr") || "");
+                drawQr(from);
+              }
+              return false;
+            }
             if (from.nodeType === 1 && from.matches("#watch-editor, #email-editor")) {
               refreshEditorProfiles(from, to);
               return false;
@@ -93,6 +109,49 @@
       });
     });
     syncEditors();
+    drawQrs();
+  }
+  // Draw the WhatsApp pairing QR into each .conn-qr box from its data-qr
+  // payload with the vendored encoder. Plain SVG attributes, no style, so the
+  // page's content security policy needs nothing extra. Always dark on white
+  // with a four-module quiet zone, whatever the page theme.
+  function drawQr(box) {
+    var payload = box.getAttribute("data-qr");
+    box.textContent = "";
+    if (!payload || typeof window.qrcode !== "function") { return; }
+    var qr;
+    try {
+      qr = window.qrcode(0, "L");
+      qr.addData(payload);
+      qr.make();
+    } catch (e) { return; }
+    var n = qr.getModuleCount(), size = n + 8, d = "";
+    for (var r = 0; r < n; r++) {
+      for (var c = 0; c < n; c++) {
+        if (qr.isDark(r, c)) { d += "M" + (c + 4) + " " + (r + 4) + "h1v1h-1z"; }
+      }
+    }
+    var ns = "http://www.w3.org/2000/svg";
+    var svg = document.createElementNS(ns, "svg");
+    svg.setAttribute("viewBox", "0 0 " + size + " " + size);
+    svg.setAttribute("width", "240");
+    svg.setAttribute("height", "240");
+    svg.setAttribute("shape-rendering", "crispEdges");
+    var bg = document.createElementNS(ns, "rect");
+    bg.setAttribute("width", size);
+    bg.setAttribute("height", size);
+    bg.setAttribute("fill", "#fff");
+    var path = document.createElementNS(ns, "path");
+    path.setAttribute("d", d);
+    path.setAttribute("fill", "#000");
+    svg.appendChild(bg);
+    svg.appendChild(path);
+    box.appendChild(svg);
+  }
+  function drawQrs() {
+    document.querySelectorAll(".conn-qr[data-qr]").forEach(function (box) {
+      if (!box.firstChild) { drawQr(box); }
+    });
   }
   function parseHTML(text) {
     return new DOMParser().parseFromString(text, "text/html");
@@ -1492,6 +1551,7 @@
       // created here stayed invisible until a full reload — and the picker
       // could not offer the profile the operator had just made.
       var doc = parseHTML(t);
+      settleDrafts(f, doc);
       applyDoc(doc, sections ||
         ["msg-slot", "restart-banner", "secrets-list", "sessions-list", "profiles-list",
          "profile-picker", "webhook-endpoint", "webhooks-list",
@@ -2089,4 +2149,37 @@
     document.addEventListener("DOMContentLoaded", init);
     setInterval(poll, 2000);
   })();
+
+  // Keep a half-typed draft across a full page load (issue #1161). Keys carry
+  // the settings base path, so box users sharing an origin do not share drafts.
+  var draftScope = "draft:" + String(location.pathname || "").replace(/\/(connect|profiles)\/.*$/, "") + ":";
+  function draftStore() { try { return window.sessionStorage; } catch (e) { return null; } }
+  function restoreDrafts() {
+    var st = draftStore();
+    if (!st) { return; }
+    document.querySelectorAll("input[data-draft]").forEach(function (input) {
+      var saved = st.getItem(draftScope + input.getAttribute("data-draft"));
+      if (saved !== null) { input.value = saved; }
+    });
+  }
+  // Called once a submitted form's answer has been read: a draft is spent
+  // only when the server did not reject the form.
+  function settleDrafts(f, doc) {
+    var st = draftStore();
+    if (!st || !f.querySelector || !f.querySelector("input[data-draft]")) { return; }
+    var msg = doc.querySelector("#msg-slot .msg");
+    if (msg && msg.dataset.kind === "error") { return; }
+    f.querySelectorAll("input[data-draft]").forEach(function (input) {
+      try { st.removeItem(draftScope + input.getAttribute("data-draft")); } catch (x) { /* private mode */ }
+    });
+  }
+  document.addEventListener("input", function (e) {
+    var input = e.target.closest ? e.target.closest("input[data-draft]") : null;
+    var st = draftStore();
+    if (input && st) {
+      try { st.setItem(draftScope + input.getAttribute("data-draft"), input.value); } catch (x) { /* private mode */ }
+    }
+  });
+  if (document.readyState === "loading") { document.addEventListener("DOMContentLoaded", restoreDrafts); }
+  else { restoreDrafts(); }
 })();

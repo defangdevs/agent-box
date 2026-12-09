@@ -205,6 +205,33 @@ class WhatsAppConnectTest(unittest.TestCase):
         self.assertEqual("7JVT986A", self.daemon.connect_user_code(text, "whatsapp"))
         self.assertIsNone(self.daemon.connect_user_code("no code yet", "whatsapp"))
 
+    def test_pairing_qr_is_the_newest_bridge_line(self):
+        text = ("WhatsApp pairing QR: 2@old+/=,abc,def,ghi1234567890\n"
+                "WhatsApp pairing code: 7JVT986A\n"
+                "WhatsApp pairing QR: 2@new+/=,abc,def,ghi1234567890\n")
+        self.assertEqual("2@new+/=,abc,def,ghi1234567890",
+                         self.daemon.connect_pairing_qr(text))
+        for bad in ("no qr", "WhatsApp pairing QR: short",
+                    "WhatsApp pairing QR: 2@a b,c,d,eeeeeeeeeeee",
+                    "x WhatsApp pairing QR: 2@aaaaaaaaaaaaaaaaaaaa"):
+            self.assertIsNone(self.daemon.connect_pairing_qr(bad), bad)
+
+    def test_pairing_card_shows_qr_and_code(self):
+        qr = "2@abc+/=,def,ghi,jkl1234567890"
+        both = self.daemon.render_connect_card(base_state(
+            id="whatsapp", state="waiting", code="7JVT986A", qr=qr))
+        self.assertIn('class="conn-qr"', both)
+        self.assertIn('data-qr="%s"' % qr, both)
+        self.assertIn("7JVT-986A", both)
+        only_qr = self.daemon.render_connect_card(base_state(
+            id="whatsapp", state="waiting", qr=qr))
+        self.assertIn('data-qr="%s"' % qr, only_qr)
+        self.assertNotIn("conn-code", only_qr)
+        only_code = self.daemon.render_connect_card(base_state(
+            id="whatsapp", state="waiting", code="7JVT986A"))
+        self.assertNotIn("conn-qr", only_code)
+        self.assertIn("7JVT-986A", only_code)
+
     def test_pairing_card_shows_phone_form_then_code(self):
         with tempfile.TemporaryDirectory() as temp:
             self.daemon.ENV_FILE = os.path.join(temp, "env")
@@ -278,13 +305,24 @@ class WhatsAppConnectTest(unittest.TestCase):
     def test_incomplete_split_phone_does_not_replace_saved_number(self):
         with open(self.daemon.ENV_FILE, "w", encoding="utf-8") as handle:
             handle.write("LOCAL_WHATSAPP_PHONE=14155550100\n")
-        for phone, country in (("", "+1"), ("4155550123", "1"),
+        for phone, country in (("4155550123", "1"),
                                ("+14155550123", "+1"),
                                ("415+5550123", "+1")):
             with self.subTest(phone=phone, country=country):
                 status, body = self.post_start(self.serve(), phone, country)
                 self.assertEqual(400, status)
                 self.assertIn("country calling code", body)
+        with open(self.daemon.ENV_FILE, encoding="utf-8") as handle:
+            self.assertEqual("LOCAL_WHATSAPP_PHONE=14155550100\n", handle.read())
+
+    def test_prefilled_country_with_blank_number_keeps_saved_number(self):
+        # The country field now carries a real +1 value (issue #1161).
+        with open(self.daemon.ENV_FILE, "w", encoding="utf-8") as handle:
+            handle.write("LOCAL_WHATSAPP_PHONE=14155550100\n")
+        self.daemon.whatsapp_profile = lambda profile: ""
+        self.daemon.connect_start = lambda flow: {"state": "waiting", "error": None}
+        status, _ = self.post_start(self.serve(), "", "+1")
+        self.assertEqual(303, status)
         with open(self.daemon.ENV_FILE, encoding="utf-8") as handle:
             self.assertEqual("LOCAL_WHATSAPP_PHONE=14155550100\n", handle.read())
 

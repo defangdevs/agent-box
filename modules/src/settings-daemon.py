@@ -3567,6 +3567,19 @@ def connect_trusted_url(text, hosts):
     return None
 
 
+# The WhatsApp bridge prints each pairing QR payload on a line of its own and
+# a later line replaces an earlier one (about every 20 s). The payload is
+# base64 groups joined by commas behind a version prefix.
+WHATSAPP_QR_RE = re.compile(r"^WhatsApp pairing QR: ([A-Za-z0-9+/=,@._-]{16,1024})\s*$",
+                            re.MULTILINE)
+
+
+def connect_pairing_qr(text):
+    """The newest WhatsApp pairing QR payload in the pane, or None."""
+    found = WHATSAPP_QR_RE.findall(text or "")
+    return found[-1] if found else None
+
+
 def connect_user_code(text, flow_id=None):
     """The one-time code a device flow prints in the pane. Searched with
     URLs removed, so a `code=` query parameter cannot pose as one."""
@@ -4301,7 +4314,7 @@ def connect_state(flow, keys=None, tmux_state=None):
     running = connect_pane(flow_id) in live
     status = connect_status(flow)
     connected, detail = status if status is not None else (False, "")
-    url = code = error = None
+    url = code = error = qr = None
     if running:
         # A LIVE pane owns the card; the status answer does not get to
         # overrule it. Reaping a pane because the cached status still says
@@ -4354,7 +4367,8 @@ def connect_state(flow, keys=None, tmux_state=None):
                 connect_answer_prompt(flow, text)
             url = connect_trusted_url(text, flow["hosts"])
             code = connect_user_code(text, flow_id) if flow["show_code"] else None
-            state = "waiting" if url or code else "starting"
+            qr = connect_pairing_qr(text) if flow_id == "whatsapp" else None
+            state = "waiting" if url or code or qr else "starting"
     elif os.path.exists(connect_done_path(flow_id)):
         # The pane already closed on a sign-in no render saw finish (issue
         # #751): finish it now, on a fresh probe that STARTED after the
@@ -4405,6 +4419,7 @@ def connect_state(flow, keys=None, tmux_state=None):
         "detail": detail,
         "url": url,
         "code": code,
+        "qr": qr,
         "error": error,
         # What the last completed sign-in did to the sessions already
         # running on it (issue #751). The settings page promotes this
@@ -5889,6 +5904,9 @@ ICON_TRASH = (
 # still lands on window, which is how settings.js reaches it.
 SCRIPT = """<script>
 @@include:vendor/idiomorph.min.js@@
+</script>
+<script>
+@@include:vendor/qrcode.js@@
 </script>
 <script>
 @@include:settings.js@@
@@ -7447,18 +7465,30 @@ def render_connect_step(state):
         f'<button type="submit" class="btn small">Cancel</button></form>'
     )
     if flow_id == "whatsapp":
-        if state["state"] == "waiting" and state["code"]:
-            code = state["code"]
-            shown = (code[:4] + "-" + code[4:]
-                     if re.fullmatch(r"[A-Z0-9]{8}", code) else code)
-            return (
-                '<div class="conn-step"><p class="note">On your phone, open '
-                'WhatsApp &rarr; Linked devices &rarr; Link a device &rarr; '
-                'Link with phone number instead. Enter this code:</p>'
-                f'<p><code class="conn-code">{html.escape(shown)}</code>'
-                f'{copy_button("the pairing code", value=code)}</p>'
-                f'{cancel}</div>'
-            )
+        if state["state"] == "waiting" and (state["code"] or state.get("qr")):
+            qr = state.get("qr")
+            parts = ['<div class="conn-step">']
+            if qr:
+                parts.append(
+                    '<p class="note">On your phone, open WhatsApp &rarr; Linked '
+                    'devices &rarr; Link a device, then scan this QR code. It '
+                    'refreshes by itself.</p>'
+                    f'<div class="conn-qr" role="img" aria-label="WhatsApp pairing QR code" '
+                    f'data-qr="{html.escape(qr, quote=True)}"></div>')
+            if state["code"]:
+                code = state["code"]
+                shown = (code[:4] + "-" + code[4:]
+                         if re.fullmatch(r"[A-Z0-9]{8}", code) else code)
+                lead = ("Or, if you cannot scan, choose " if qr else
+                        "On your phone, open WhatsApp &rarr; Linked devices "
+                        "&rarr; Link a device, then choose ")
+                parts.append(
+                    f'<p class="note">{lead}Link with phone number instead '
+                    'and enter this code:</p>'
+                    f'<p><code class="conn-code">{html.escape(shown)}</code>'
+                    f'{copy_button("the pairing code", value=code)}</p>')
+            parts.append(cancel + '</div>')
+            return "".join(parts)
         if state["state"] in ("starting", "exchanging", "waiting"):
             return ('<div class="conn-step"><p class="note">Preparing the '
                     'WhatsApp device link&hellip;</p>' + cancel + '</div>')
@@ -7486,11 +7516,11 @@ def render_connect_step(state):
             'class="row conn-form">'
             f'<input type="hidden" name="flow" value="{flow_id}">'
             '<label class="field conn-field conn-country"><span class="note">Country code</span>'
-            '<input type="tel" name="phone_country" autocomplete="tel-country-code" '
+            '<input type="tel" name="phone_country" data-draft="wa-country" autocomplete="tel-country-code" '
             'inputmode="tel" maxlength="4" pattern="\\+[0-9]{1,3}" '
-            f'placeholder="+1" aria-label="WhatsApp country calling code"{required}></label>'
+            f'value="+1" aria-label="WhatsApp country calling code"{required}></label>'
             '<label class="field conn-field conn-national"><span class="note">WhatsApp '
-            'number</span><input type="tel" name="phone" autocomplete="tel-national" '
+            'number</span><input type="tel" name="phone" data-draft="wa-phone" autocomplete="tel-national" '
             'inputmode="tel" enterkeyhint="go" placeholder="(555) 123-2435" '
             f'aria-label="WhatsApp national phone number"{required}></label>'
             f'{render_whatsapp_profile_field()}'
@@ -11317,6 +11347,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     raw_phone = form.get("phone", [""])[0].strip()
                     raw_country = form.get("phone_country", [""])[0].strip()
                     phone = ""
+                    # The country field is prefilled with +1, so a blank
+                    # number beside it means "use the saved number" when one
+                    # exists (issue #1161).
+                    saved_phone = re.sub(
+                        r"\D", "", as_dict(load(ENV_FILE)).get("LOCAL_WHATSAPP_PHONE", ""))
+                    if not raw_phone and 7 <= len(saved_phone) <= 15:
+                        raw_country = ""
                     if raw_country or raw_phone:
                         # Safari can replace a full +1 contact value with its
                         # national form even though autocomplete="tel" means
