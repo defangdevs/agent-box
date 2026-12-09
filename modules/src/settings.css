@@ -163,6 +163,8 @@ ul.tbl.subs li { padding-left: 40px; }
              gap: 12px; }
 .tbl li.conn-row > details > .note { margin: 4px 16px 0; }
 .conn-warn { color: #d29922; }
+.conn-qr { margin: 8px 0; line-height: 0; }
+.conn-qr svg { max-width: 100%; height: auto; border-radius: 4px; }
 .conn-code { font-size: 15px; letter-spacing: 1px; color: #e6edf3; }
 .conn-error { color: #f85149; }
 .conn-field { gap: 6px; }

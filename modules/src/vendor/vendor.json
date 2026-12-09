@@ -28,6 +28,19 @@
       "license": "0BSD",
       "used_by": "modules/src/settings-daemon.py (SCRIPT), for applyDoc() in modules/src/settings.js",
       "note": "DOM morphing for the settings/workspace live swap. Replaces a wholesale replaceWith(), whose collateral damage -- lost focus, lost caret, a folded row snapping shut under the operator (issue #410) -- was being hand-repaired after every swap."
+    },
+    {
+      "name": "qrcode-generator",
+      "version": "2.0.4",
+      "tag": "js2.0.4",
+      "repo": "kazuhikoarase/qrcode-generator",
+      "path": "qrcode.js",
+      "url": "https://raw.githubusercontent.com/kazuhikoarase/qrcode-generator/js2.0.4/js/dist/qrcode.js",
+      "url_template": "https://raw.githubusercontent.com/{repo}/{tag}/js/dist/qrcode.js",
+      "sha256": "79ec86f82856005b1c887905cfccfcfbec3821ca61c7fd5a952faa5f778f791c",
+      "license": "MIT",
+      "used_by": "modules/src/settings-daemon.py (SCRIPT), for the WhatsApp pairing QR in modules/src/settings.js",
+      "note": "Pure-JS QR encoder. The browser draws the WhatsApp pairing QR from the payload the bridge prints (issue #1161). Its tag has no leading v, so --update needs --version js2.0.4."
     }
   ]
 }
