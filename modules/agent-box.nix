@@ -25049,7 +25049,7 @@ esac
             #   automatically restarted (agent-box session <uuid>) ...
             # "--" ends option parsing, so the prompt stays positional whatever
             # extraArgs contain. Harmless when extraArgs are empty.
-            [ -n "$prompt" ] && cmd="$cmd -- $(printf '%q' "$prompt")"
+            [ -n "$prompt" ] && cmd="$cmd -- $(quote_prompt "$prompt")"
           fi
           ;;
         codex)
@@ -25111,7 +25111,7 @@ esac
             # bringing the daemon back. The target is empty until a task in this
             # agent-box session has subscribed successfully.
             cmd="$(printf '%q' "''${AGENT_BOX_CODEX_RC:?}") $(printf '%q' "''${AGENT_BOX_HOST_LABEL:-}")"
-            cmd="$cmd $(printf '%q' "$codex_target") $(printf '%q' "$prompt")"
+            cmd="$cmd $(printf '%q' "$codex_target") $(quote_prompt "$prompt")"
             cmd="$cmd $(printf '%q' "$bin")"
             if [ "$skip" = true ]; then
               cmd="$cmd -c approval_policy=never -c sandbox_mode=danger-full-access"
@@ -25131,11 +25131,11 @@ esac
               codex_autonomy
               append_extra_sans_resume
               cmd="$cmd -- $(printf '%q' "$codex_target")"
-              [ -n "$prompt" ] && cmd="$cmd $(printf '%q' "$prompt")"
+              [ -n "$prompt" ] && cmd="$cmd $(quote_prompt "$prompt")"
             else
               codex_autonomy
               append_extra
-              [ -n "$prompt" ] && cmd="$cmd -- $(printf '%q' "[agent-box session $bid] $prompt")"
+              [ -n "$prompt" ] && cmd="$cmd -- $(quote_prompt "[agent-box session $bid] $prompt")"
             fi
           else
             codex_autonomy
@@ -25146,7 +25146,7 @@ esac
             # "--" as above: a trailing -i/--image in extraArgs would swallow
             # the prompt and codex would open with no task at all.
             if [ -n "$prompt" ]; then
-              cmd="$cmd -- $(printf '%q' "[agent-box session $bid] $prompt")"
+              cmd="$cmd -- $(quote_prompt "[agent-box session $bid] $prompt")"
             fi
           fi
           if [ "$rcdaemon" != true ]; then
@@ -25163,7 +25163,7 @@ esac
           # sibling session's, so a respawn starts a new one instead.
           [ "$skip" = true ] && cmd="$cmd --dangerously-skip-permissions"
           append_extra
-          [ -n "$prompt" ] && cmd="$cmd -i $(printf '%q' "$prompt")"
+          [ -n "$prompt" ] && cmd="$cmd -i $(quote_prompt "$prompt")"
           ;;
         shell)
           append_extra
@@ -25172,7 +25172,7 @@ esac
           # Unknown/future harness: pass the prompt positionally (the common
           # convention) but skip id/resume wiring we can't verify.
           append_extra
-          [ -n "$prompt" ] && cmd="$cmd $(printf '%q' "$prompt")"
+          [ -n "$prompt" ] && cmd="$cmd $(quote_prompt "$prompt")"
           ;;
       esac
       if [ "$agent" = claude ]; then
@@ -25423,8 +25423,30 @@ esac
             'if .sessions | has($s) then del(.sessions[$s].died) else . end' \
             2>/dev/null || true
         fi
+      else
+        echo "supervisor: $sname: tmux new-session failed (command ''${#cmd} bytes); will retry" >&2
       fi
       registry_unlock
+    }
+
+    # Shell-quote a kickoff prompt for the tmux command line. tmux refuses a
+    # command over ~16 KB ("command too long"), and a webhook batch can build a
+    # prompt larger than that, so a big one goes to a 0600 file in the session
+    # tmp dir and the command reads it back with "$(cat FILE)" (issue #1165).
+    quote_prompt() {
+      if [ "''${#1}" -le 6000 ]; then
+        printf '%q' "$1"
+        return 0
+      fi
+      _qd="$SESSION_TMP_DIR/$sname"
+      if [ ! -L "$SESSION_TMP_DIR" ] && [ ! -L "$_qd" ] \
+         && mkdir -p -m 700 "$SESSION_TMP_DIR" "$_qd" 2>/dev/null \
+         && (umask 077; printf '%s' "$1" >"$_qd/kickoff-prompt.txt") 2>/dev/null; then
+        printf '"$(cat %q)"' "$_qd/kickoff-prompt.txt"
+      else
+        # Cannot spill: truncate rather than build a command tmux will refuse.
+        printf '%q' "''${1:0:6000}"
+      fi
     }
 
     # Sweep webhook filter files left by sessions that are no longer listed.
