@@ -278,13 +278,24 @@ class WhatsAppConnectTest(unittest.TestCase):
     def test_incomplete_split_phone_does_not_replace_saved_number(self):
         with open(self.daemon.ENV_FILE, "w", encoding="utf-8") as handle:
             handle.write("LOCAL_WHATSAPP_PHONE=14155550100\n")
-        for phone, country in (("", "+1"), ("4155550123", "1"),
+        for phone, country in (("4155550123", "1"),
                                ("+14155550123", "+1"),
                                ("415+5550123", "+1")):
             with self.subTest(phone=phone, country=country):
                 status, body = self.post_start(self.serve(), phone, country)
                 self.assertEqual(400, status)
                 self.assertIn("country calling code", body)
+        with open(self.daemon.ENV_FILE, encoding="utf-8") as handle:
+            self.assertEqual("LOCAL_WHATSAPP_PHONE=14155550100\n", handle.read())
+
+    def test_prefilled_country_with_blank_number_keeps_saved_number(self):
+        # The country field now carries a real +1 value (issue #1161).
+        with open(self.daemon.ENV_FILE, "w", encoding="utf-8") as handle:
+            handle.write("LOCAL_WHATSAPP_PHONE=14155550100\n")
+        self.daemon.whatsapp_profile = lambda profile: ""
+        self.daemon.connect_start = lambda flow: {"state": "waiting", "error": None}
+        status, _ = self.post_start(self.serve(), "", "+1")
+        self.assertEqual(303, status)
         with open(self.daemon.ENV_FILE, encoding="utf-8") as handle:
             self.assertEqual("LOCAL_WHATSAPP_PHONE=14155550100\n", handle.read())
 

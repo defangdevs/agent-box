@@ -66,6 +66,11 @@
           // Keep creation drafts and visibility, while updating the profile
           // choices that another settings action may have added or removed.
           beforeNodeMorphed: function (from, to) {
+            // A half-typed draft (the WhatsApp number) is the operator's,
+            // not the server's (issue #1161).
+            if (from.nodeType === 1 && from.matches("input[data-draft]")) {
+              return false;
+            }
             if (from.nodeType === 1 && from.matches("#watch-editor, #email-editor")) {
               refreshEditorProfiles(from, to);
               return false;
@@ -2088,5 +2093,36 @@
     init();
     document.addEventListener("DOMContentLoaded", init);
     setInterval(poll, 2000);
+  })();
+
+  // Keep a half-typed draft across a full page load, such as the one that
+  // follows starring a profile before the form is submitted (issue #1161).
+  (function () {
+    function store() { try { return window.sessionStorage; } catch (e) { return null; } }
+    function restore() {
+      var st = store();
+      if (!st) { return; }
+      document.querySelectorAll("input[data-draft]").forEach(function (input) {
+        var saved = st.getItem("draft:" + input.getAttribute("data-draft"));
+        if (saved !== null) { input.value = saved; }
+      });
+    }
+    document.addEventListener("input", function (e) {
+      var input = e.target.closest ? e.target.closest("input[data-draft]") : null;
+      var st = store();
+      if (input && st) {
+        try { st.setItem("draft:" + input.getAttribute("data-draft"), input.value); } catch (x) { /* private mode */ }
+      }
+    });
+    document.addEventListener("submit", function (e) {
+      var st = store();
+      if (!st || !e.target.querySelector || !e.target.querySelector("input[data-draft]")) { return; }
+      try {
+        st.removeItem("draft:wa-country");
+        st.removeItem("draft:wa-phone");
+      } catch (x) { /* private mode */ }
+    });
+    if (document.readyState === "loading") { document.addEventListener("DOMContentLoaded", restore); }
+    else { restore(); }
   })();
 })();

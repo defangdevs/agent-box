@@ -7475,11 +7475,11 @@ def render_connect_step(state):
             'class="row conn-form">'
             f'<input type="hidden" name="flow" value="{flow_id}">'
             '<label class="field conn-field conn-country"><span class="note">Country code</span>'
-            '<input type="tel" name="phone_country" autocomplete="tel-country-code" '
+            '<input type="tel" name="phone_country" data-draft="wa-country" autocomplete="tel-country-code" '
             'inputmode="tel" maxlength="4" pattern="\\+[0-9]{1,3}" '
-            f'placeholder="+1" aria-label="WhatsApp country calling code"{required}></label>'
+            f'value="+1" aria-label="WhatsApp country calling code"{required}></label>'
             '<label class="field conn-field conn-national"><span class="note">WhatsApp '
-            'number</span><input type="tel" name="phone" autocomplete="tel-national" '
+            'number</span><input type="tel" name="phone" data-draft="wa-phone" autocomplete="tel-national" '
             'inputmode="tel" enterkeyhint="go" placeholder="(555) 123-2435" '
             f'aria-label="WhatsApp national phone number"{required}></label>'
             f'{render_whatsapp_profile_field()}'
@@ -11302,6 +11302,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     raw_phone = form.get("phone", [""])[0].strip()
                     raw_country = form.get("phone_country", [""])[0].strip()
                     phone = ""
+                    # The country field is prefilled with +1, so a blank
+                    # number beside it means "use the saved number" when one
+                    # exists (issue #1161).
+                    saved_phone = re.sub(
+                        r"\D", "", as_dict(load(ENV_FILE)).get("LOCAL_WHATSAPP_PHONE", ""))
+                    if not raw_phone and 7 <= len(saved_phone) <= 15:
+                        raw_country = ""
                     if raw_country or raw_phone:
                         # Safari can replace a full +1 contact value with its
                         # national form even though autocomplete="tel" means
