@@ -9,8 +9,8 @@ import tempfile
 from urllib.request import urlopen
 
 
-REV = "1d352170c148a30e9bc52899cc22bbc7dd35c740"
-SHA256 = "474ec5a9fb7762dc1e6a57c8f549c67d3b006d6680834189a86c5fdccb7ef1de"
+REV = "efed22ed17c85ca85b46234a47129c07d4ef0b24"
+SHA256 = "55e9f80acad4f5276f6e538ac6ef7d46ccbd33097f40795a89f9db2df663e8a7"
 HOME = Path.home()
 RUNTIME = HOME / ".local/share/local-slack"
 SCRIPT = RUNTIME / "slack.py"
