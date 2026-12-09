@@ -3567,6 +3567,19 @@ def connect_trusted_url(text, hosts):
     return None
 
 
+# The WhatsApp bridge prints each pairing QR payload on a line of its own and
+# a later line replaces an earlier one (about every 20 s). The payload is
+# base64 groups joined by commas behind a version prefix.
+WHATSAPP_QR_RE = re.compile(r"^WhatsApp pairing QR: ([A-Za-z0-9+/=,@._-]{16,1024})\s*$",
+                            re.MULTILINE)
+
+
+def connect_pairing_qr(text):
+    """The newest WhatsApp pairing QR payload in the pane, or None."""
+    found = WHATSAPP_QR_RE.findall(text or "")
+    return found[-1] if found else None
+
+
 def connect_user_code(text, flow_id=None):
     """The one-time code a device flow prints in the pane. Searched with
     URLs removed, so a `code=` query parameter cannot pose as one."""
@@ -4301,7 +4314,7 @@ def connect_state(flow, keys=None, tmux_state=None):
     running = connect_pane(flow_id) in live
     status = connect_status(flow)
     connected, detail = status if status is not None else (False, "")
-    url = code = error = None
+    url = code = error = qr = None
     if running:
         # A LIVE pane owns the card; the status answer does not get to
         # overrule it. Reaping a pane because the cached status still says
@@ -4354,7 +4367,8 @@ def connect_state(flow, keys=None, tmux_state=None):
                 connect_answer_prompt(flow, text)
             url = connect_trusted_url(text, flow["hosts"])
             code = connect_user_code(text, flow_id) if flow["show_code"] else None
-            state = "waiting" if url or code else "starting"
+            qr = connect_pairing_qr(text) if flow_id == "whatsapp" else None
+            state = "waiting" if url or code or qr else "starting"
     elif os.path.exists(connect_done_path(flow_id)):
         # The pane already closed on a sign-in no render saw finish (issue
         # #751): finish it now, on a fresh probe that STARTED after the
@@ -4405,6 +4419,7 @@ def connect_state(flow, keys=None, tmux_state=None):
         "detail": detail,
         "url": url,
         "code": code,
+        "qr": qr,
         "error": error,
         # What the last completed sign-in did to the sessions already
         # running on it (issue #751). The settings page promotes this
@@ -5891,6 +5906,9 @@ SCRIPT = """<script>
 @@include:vendor/idiomorph.min.js@@
 </script>
 <script>
+@@include:vendor/qrcode.js@@
+</script>
+<script>
 @@include:settings.js@@
 </script>
 """
@@ -6599,6 +6617,7 @@ def render_sessions(subs=None):
     else:
         live = live_sessions()
         items = []
+        idle_items = []
         for name in sorted(entries):
             safe = html.escape(name)
             agent = html.escape(str(entries[name].get("agent") or "?"))
@@ -6749,18 +6768,28 @@ def render_sessions(subs=None):
                 f'title="Delete {safe}">{ICON_TRASH}</button></form>'
                 f'</span>'
             )
+            # Stopped sessions stay listed for their transcripts, but go in
+            # a fold of their own, closed by default (issue #1163).
+            target = idle_items if state == "stopped" else items
             if subs is None:
-                items.append(f"<li>{row}</li>")
+                target.append(f"<li>{row}</li>")
             else:
                 # data-fold is the handle the live feed's DOM swap restores
                 # an open row by; without it every session state change
                 # would shut a fold the operator had just opened.
-                items.append(
+                target.append(
                     f'<li class="foldrow"><details data-fold="subs-{safe}">'
                     f'<summary>{row}</summary>'
                     f'{render_session_subs(subs.get(name), name)}'
                     f'</details></li>'
                 )
+        if idle_items:
+            items.append(
+                '<li class="foldrow inactive-fold"><details data-fold="sessions-inactive">'
+                f'<summary>Inactive sessions ({len(idle_items)})</summary>'
+                '<ul class="tbl sessions subs">' + "".join(idle_items) + '</ul>'
+                '</details></li>'
+            )
         body = "".join(items)
     return '<ul class="tbl sessions"><li class="tbl-head">Session</li>' + body + "</ul>"
 
@@ -7436,18 +7465,30 @@ def render_connect_step(state):
         f'<button type="submit" class="btn small">Cancel</button></form>'
     )
     if flow_id == "whatsapp":
-        if state["state"] == "waiting" and state["code"]:
-            code = state["code"]
-            shown = (code[:4] + "-" + code[4:]
-                     if re.fullmatch(r"[A-Z0-9]{8}", code) else code)
-            return (
-                '<div class="conn-step"><p class="note">On your phone, open '
-                'WhatsApp &rarr; Linked devices &rarr; Link a device &rarr; '
-                'Link with phone number instead. Enter this code:</p>'
-                f'<p><code class="conn-code">{html.escape(shown)}</code>'
-                f'{copy_button("the pairing code", value=code)}</p>'
-                f'{cancel}</div>'
-            )
+        if state["state"] == "waiting" and (state["code"] or state.get("qr")):
+            qr = state.get("qr")
+            parts = ['<div class="conn-step">']
+            if qr:
+                parts.append(
+                    '<p class="note">On your phone, open WhatsApp &rarr; Linked '
+                    'devices &rarr; Link a device, then scan this QR code. It '
+                    'refreshes by itself.</p>'
+                    f'<div class="conn-qr" role="img" aria-label="WhatsApp pairing QR code" '
+                    f'data-qr="{html.escape(qr, quote=True)}"></div>')
+            if state["code"]:
+                code = state["code"]
+                shown = (code[:4] + "-" + code[4:]
+                         if re.fullmatch(r"[A-Z0-9]{8}", code) else code)
+                lead = ("Or, if you cannot scan, choose " if qr else
+                        "On your phone, open WhatsApp &rarr; Linked devices "
+                        "&rarr; Link a device, then choose ")
+                parts.append(
+                    f'<p class="note">{lead}Link with phone number instead '
+                    'and enter this code:</p>'
+                    f'<p><code class="conn-code">{html.escape(shown)}</code>'
+                    f'{copy_button("the pairing code", value=code)}</p>')
+            parts.append(cancel + '</div>')
+            return "".join(parts)
         if state["state"] in ("starting", "exchanging", "waiting"):
             return ('<div class="conn-step"><p class="note">Preparing the '
                     'WhatsApp device link&hellip;</p>' + cancel + '</div>')
@@ -8096,10 +8137,14 @@ def render_users():
 def render_home(message="", selected=None, kind="ok", view="tabs"):
     entries = {n: v for n, v in read_sessions().items() if SESSION_RE.match(n)}
     names = list(entries)
+    stopped = {n for n, v in entries.items() if v.get("stopped")}
+    # Stopped sessions are kept for their transcripts (issue #1163), not for
+    # the tab bar or the grid: they appear on the Sessions panel's inactive
+    # fold. One that was asked for by name still gets its tab and pane.
+    names = [n for n in names if n not in stopped or n == selected]
     if selected not in entries:
         selected = "main" if "main" in entries else (names[0] if names else None)
     live = live_sessions()
-    stopped = {n for n, v in entries.items() if v.get("stopped")}
     died = {n for n, v in entries.items() if crashed_status(v) is not None}
     # Dismissing keeps the selected tab and the layout it was dismissed in
     # (SESSION_RE names are URL-safe, so nothing here is escaped away).
