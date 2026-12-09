@@ -12324,7 +12324,7 @@ import time
 from urllib.request import urlopen
 
 
-REV = "8f62228d1ca1d19ba60665d3640902ee21c37da5"
+REV = "1d352170c148a30e9bc52899cc22bbc7dd35c740"
 FILES = {
     "bridge.mjs": "675dc7140651dccb07d887ddc3b2cc8eb25a3df37881c5127788ed89bcf820f5",
     "state.mjs": "01f0adde862c90284771ea1689a34a3fa1048d1fe2dea28b5214cc945539c799",
@@ -12333,7 +12333,7 @@ FILES = {
 }
 # local-router's single file, fetched with the bridge at the same REV. The
 # route subcommand loads it from the runtime directory.
-ROUTER_FILE = ("local-router/router.py", "ef913fc4c41109e6ed97b5ed6279fe2d491990a5de39a9087a7b83889ea2640c")
+ROUTER_FILE = ("local-router/router.py", "285338d85139eacf22e2de8e5053367cfbfe04f5877022bffbc37163494dfc79")
 HOME = Path.home()
 RUNTIME = HOME / ".local/share/local-whatsapp"
 STATE = HOME / ".local/state/local-whatsapp"
@@ -13202,8 +13202,8 @@ import time
 from urllib.request import urlopen
 
 
-REV = "a54bb56dba4e6c8aafb57231ba81211eeb1e78ab"
-ROUTER_FILE = ("local-router/router.py", "cd0f1a591b8ccd1f0bba29b45098c5c4c3f631ea9b07acab31fb855651298a8d")
+REV = "1d352170c148a30e9bc52899cc22bbc7dd35c740"
+ROUTER_FILE = ("local-router/router.py", "285338d85139eacf22e2de8e5053367cfbfe04f5877022bffbc37163494dfc79")
 HOME = Path.home()
 RUNTIME = HOME / ".local/share/agent-box/watch-route"
 STATE = HOME / ".local/state/agent-box/watch-route"
@@ -37915,6 +37915,12 @@ var qrcode = function() {
           // Keep creation drafts and visibility, while updating the profile
           // choices that another settings action may have added or removed.
           beforeNodeMorphed: function (from, to) {
+            // A half-typed draft (the WhatsApp number) is the operator's,
+            // not the server's: the profile-star form is posted by fetch and
+            // its response morphs #connect-list (issue #1161).
+            if (from.nodeType === 1 && from.matches("input[data-draft]")) {
+              return false;
+            }
             // The pairing QR is drawn by the browser from data-qr, so the
             // server's copy of the box is empty. Redraw only when the payload
             // moved, and never morph the drawing away (issue #1161).
@@ -39394,6 +39400,7 @@ var qrcode = function() {
       // created here stayed invisible until a full reload — and the picker
       // could not offer the profile the operator had just made.
       var doc = parseHTML(t);
+      settleDrafts(f, doc);
       applyDoc(doc, sections ||
         ["msg-slot", "restart-banner", "secrets-list", "sessions-list", "profiles-list",
          "profile-picker", "webhook-endpoint", "webhooks-list",
@@ -39991,6 +39998,39 @@ var qrcode = function() {
     document.addEventListener("DOMContentLoaded", init);
     setInterval(poll, 2000);
   })();
+
+  // Keep a half-typed draft across a full page load (issue #1161). Keys carry
+  // the settings base path, so box users sharing an origin do not share drafts.
+  var draftScope = "draft:" + String(location.pathname || "").replace(/\\/(connect|profiles)\\/.*$/, "") + ":";
+  function draftStore() { try { return window.sessionStorage; } catch (e) { return null; } }
+  function restoreDrafts() {
+    var st = draftStore();
+    if (!st) { return; }
+    document.querySelectorAll("input[data-draft]").forEach(function (input) {
+      var saved = st.getItem(draftScope + input.getAttribute("data-draft"));
+      if (saved !== null) { input.value = saved; }
+    });
+  }
+  // Called once a submitted form's answer has been read: a draft is spent
+  // only when the server did not reject the form.
+  function settleDrafts(f, doc) {
+    var st = draftStore();
+    if (!st || !f.querySelector || !f.querySelector("input[data-draft]")) { return; }
+    var msg = doc.querySelector("#msg-slot .msg");
+    if (msg && msg.dataset.kind === "error") { return; }
+    f.querySelectorAll("input[data-draft]").forEach(function (input) {
+      try { st.removeItem(draftScope + input.getAttribute("data-draft")); } catch (x) { /* private mode */ }
+    });
+  }
+  document.addEventListener("input", function (e) {
+    var input = e.target.closest ? e.target.closest("input[data-draft]") : null;
+    var st = draftStore();
+    if (input && st) {
+      try { st.setItem(draftScope + input.getAttribute("data-draft"), input.value); } catch (x) { /* private mode */ }
+    }
+  });
+  if (document.readyState === "loading") { document.addEventListener("DOMContentLoaded", restoreDrafts); }
+  else { restoreDrafts(); }
 })();
 </script>
 """
@@ -41598,11 +41638,11 @@ def render_connect_step(state):
             'class="row conn-form">'
             f'<input type="hidden" name="flow" value="{flow_id}">'
             '<label class="field conn-field conn-country"><span class="note">Country code</span>'
-            '<input type="tel" name="phone_country" autocomplete="tel-country-code" '
+            '<input type="tel" name="phone_country" data-draft="wa-country" autocomplete="tel-country-code" '
             'inputmode="tel" maxlength="4" pattern="\\+[0-9]{1,3}" '
-            f'placeholder="+1" aria-label="WhatsApp country calling code"{required}></label>'
+            f'value="+1" aria-label="WhatsApp country calling code"{required}></label>'
             '<label class="field conn-field conn-national"><span class="note">WhatsApp '
-            'number</span><input type="tel" name="phone" autocomplete="tel-national" '
+            'number</span><input type="tel" name="phone" data-draft="wa-phone" autocomplete="tel-national" '
             'inputmode="tel" enterkeyhint="go" placeholder="(555) 123-2435" '
             f'aria-label="WhatsApp national phone number"{required}></label>'
             f'{render_whatsapp_profile_field()}'
@@ -45429,6 +45469,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     raw_phone = form.get("phone", [""])[0].strip()
                     raw_country = form.get("phone_country", [""])[0].strip()
                     phone = ""
+                    # The country field is prefilled with +1, so a blank
+                    # number beside it means "use the saved number" when one
+                    # exists (issue #1161).
+                    saved_phone = re.sub(
+                        r"\D", "", as_dict(load(ENV_FILE)).get("LOCAL_WHATSAPP_PHONE", ""))
+                    if not raw_phone and 7 <= len(saved_phone) <= 15:
+                        raw_country = ""
                     if raw_country or raw_phone:
                         # Safari can replace a full +1 contact value with its
                         # national form even though autocomplete="tel" means
