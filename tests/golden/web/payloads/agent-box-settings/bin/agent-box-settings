@@ -7609,11 +7609,6 @@ var Idiomorph=function(){"use strict";const e=()=>{};const n={morphStyle:"outerH
           // Keep creation drafts and visibility, while updating the profile
           // choices that another settings action may have added or removed.
           beforeNodeMorphed: function (from, to) {
-            // A half-typed draft (the WhatsApp number) is the operator's,
-            // not the server's (issue #1161).
-            if (from.nodeType === 1 && from.matches("input[data-draft]")) {
-              return false;
-            }
             if (from.nodeType === 1 && from.matches("#watch-editor, #email-editor")) {
               refreshEditorProfiles(from, to);
               return false;
