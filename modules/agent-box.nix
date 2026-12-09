@@ -37626,7 +37626,7 @@ var Idiomorph=function(){"use strict";const e=()=>{};const n={morphStyle:"outerH
 
   // Keep a half-typed draft across a full page load (issue #1161). Keys carry
   // the settings base path, so box users sharing an origin do not share drafts.
-  var draftScope = "draft:" + location.pathname.replace(/\\/(connect|profiles)\\/.*$/, "") + ":";
+  var draftScope = "draft:" + String(location.pathname || "").replace(/\\/(connect|profiles)\\/.*$/, "") + ":";
   function draftStore() { try { return window.sessionStorage; } catch (e) { return null; } }
   function restoreDrafts() {
     var st = draftStore();
