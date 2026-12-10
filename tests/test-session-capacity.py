@@ -248,6 +248,16 @@ class Hibernation(unittest.TestCase):
         self.append(transcript, self.WARNING)
         self.assertTrue(self.archived(sessions))
 
+    def test_archived_rc_ignores_the_echo_after_a_restart(self):
+        sessions, transcript = self.claude()
+        self.append(transcript, self.WARNING)
+        self.assertTrue(self.archived(sessions))
+        stamp = capacity._archived_parse_time(self.WARNING["timestamp"])
+        sessions["idle"]["archivedAckAt"] = stamp - 60
+        self.assertFalse(self.archived(sessions))
+        sessions["idle"]["archivedAckAt"] = stamp - 10_000
+        self.assertTrue(self.archived(sessions))
+
     def test_archived_rc_refuses_unproven_states(self):
         sessions, transcript = self.claude()
         self.append(transcript, self.WARNING)
@@ -255,6 +265,12 @@ class Hibernation(unittest.TestCase):
         self.assertFalse(self.archived(sessions, created=2_000_000_000))
         # Input after the warning means somebody uses the session.
         self.append(transcript, {"type": "user", "message": {"content": "hi"}})
+        self.assertFalse(self.archived(sessions))
+        # Queued input after the warning is input too (#1170).
+        sessions, transcript = self.claude()
+        self.append(transcript, self.WARNING,
+                    {"type": "queue-operation", "operation": "enqueue",
+                     "timestamp": "2026-11-09T12:00:20Z"})
         self.assertFalse(self.archived(sessions))
         # Reworded warning fails safe.
         sessions, transcript = self.claude()
@@ -273,6 +289,77 @@ class Hibernation(unittest.TestCase):
         self.append(transcript, self.WARNING)
         sessions["idle"]["remoteControlDaemon"] = True
         self.assertFalse(self.archived(sessions))
+
+    def delistable(self, sessions):
+        return capacity.archived_delistable(
+            "idle", sessions["idle"], {"idle"},
+            created=lambda _n: 1_000_000_000)
+
+    def test_archived_user_session_is_delisted_only_when_nothing_holds_it(self):
+        sessions, transcript = self.claude()
+        sessions["idle"]["origin"] = "user"
+        # Not archived: nothing to decide.
+        self.assertFalse(self.delistable(sessions))
+        self.append(transcript, self.WARNING)
+        self.assertTrue(self.delistable(sessions))
+        # Only a session a person started; the rest park.
+        for origin in ("webhook", "agent", "sign_in", None):
+            other = dict(sessions["idle"], origin=origin)
+            if origin is None:
+                other.pop("origin")
+            self.assertFalse(self.delistable({"idle": other}), origin)
+        self.assertFalse(self.delistable(
+            {"idle": dict(sessions["idle"], ephemeral=True)}))
+        self.assertFalse(self.delistable(
+            {"idle": dict(sessions["idle"], whatsapp=True)}))
+        # A restart's 4090 echo is not an archive, so it is not a removal.
+        stamp = capacity._archived_parse_time(self.WARNING["timestamp"])
+        self.assertFalse(self.delistable(
+            {"idle": dict(sessions["idle"], archivedAckAt=stamp - 60)}))
+        # A webhook subscription or an unresolved assignment keeps the row.
+        watch = "webhook/filter.tester-idle.json"
+        self.write_json(watch, {"topics": [{"topic": "github:o/r"}]})
+        self.assertFalse(self.delistable(sessions))
+        self.write_json(watch, {"topics": [{"topic": "inbox:idle"}]})
+        self.assertTrue(self.delistable(sessions))
+        self.write_json(".local/state/agent-box/lease/idle.json",
+                        {"outcome": None})
+        self.assertFalse(self.delistable(sessions))
+        self.write_json(".local/state/agent-box/lease/idle.json",
+                        {"outcome": "done"})
+        self.assertTrue(self.delistable(sessions))
+
+    def test_archived_removal_rechecks_the_parked_row(self):
+        sessions, transcript = self.claude()
+        self.append(transcript, self.WARNING)
+        parked = dict(sessions["idle"], origin="user", stopped=True,
+                      archivedAt=1_000_000_100)
+
+        def removable(entry):
+            return capacity.archived_removable("idle", entry)
+
+        self.assertTrue(removable(parked))
+        # A wake clears `stopped`; a WhatsApp selection sets `whatsapp`.
+        self.assertFalse(removable(dict(parked, stopped=False)))
+        self.assertFalse(removable(dict(parked, whatsapp=True)))
+        # Only an archive park, a person's session, never a one-shot.
+        self.assertFalse(removable({k: v for k, v in parked.items()
+                                    if k != "archivedAt"}))
+        self.assertFalse(removable(dict(parked, origin="webhook")))
+        self.assertFalse(removable(dict(parked, ephemeral=True)))
+        # Input that reached the transcript after the check keeps the row.
+        self.append(transcript, {"type": "queue-operation",
+                                 "operation": "enqueue",
+                                 "timestamp": "2026-11-09T12:00:30Z"})
+        self.assertFalse(removable(parked))
+        sessions, transcript = self.claude()
+        self.append(transcript, self.WARNING)
+        parked = dict(sessions["idle"], origin="user", stopped=True,
+                      archivedAt=1_000_000_100)
+        # A route that subscribed since the check keeps the row.
+        watch = "webhook/filter.tester-idle.json"
+        self.write_json(watch, {"topics": [{"topic": "routed:idle"}]})
+        self.assertFalse(removable(parked))
 
     def test_archived_scan_isolates_a_session_with_bad_state(self):
         sessions, transcript = self.claude()

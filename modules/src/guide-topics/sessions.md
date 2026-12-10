@@ -9,7 +9,12 @@ out work, add a reviewer agent, or open a plain shell. The kickoff prompt
 fires once: a later respawn resumes that session's transcript instead of
 redoing the work. An agent quitting cleanly (`/quit`) or `stop NAME` parks a
 session - still listed, not respawned - until `restart NAME` revives it;
-`rm` delists it for good. `restart --all` bounces every session. Listed
+`rm` delists it for good. Archiving a Claude conversation in the Claude app
+does the same from there: a session a person started, with no subscription,
+assignment or queued message, is removed (its transcript stays on disk).
+A one-shot (`--ephemeral`) session is delisted by the supervisor as soon as
+its pane exits, and a WhatsApp-target session is parked; any other is parked
+and `ls` shows it as `archived`. `restart --all` bounces every session. Listed
 sessions start within about 2s.
 
 A session that exits with an error stays as a post-mortem shell: the tmux

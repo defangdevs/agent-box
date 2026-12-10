@@ -59,6 +59,21 @@ kill_session() {
   return 1
 }
 
+# Put back the archive marks a restart replaced when its kill failed: the pane
+# is still running with its old marks, and a refreshed archivedAckAt would hide
+# its archive warning for good (#1170). PRIOR is the JSON the restart read.
+restore_archive_marks() {
+  registry_lock
+  # $3 is the archivedAckAt THIS restart wrote. A later restart that wrote its
+  # own has taken over the marks, so leave them alone.
+  registry_edit --arg n "$1" --argjson p "$2" --argjson mine "${3:-null}" \
+    '(.sessions[$n] // empty | select(.archivedAckAt == $mine)) |= (del(.archivedAt) | del(.archivedAckAt)
+       | if $p.archivedAt != null then .archivedAt = $p.archivedAt else . end
+       | if $p.archivedAckAt != null then .archivedAckAt = $p.archivedAckAt
+         else . end)'
+  registry_unlock
+}
+
 usage() {
   echo "usage: agent-box-session ls | capacity"
   echo "Hook starts share one RAM-sized limit (about one/GiB); manual sessions bypass it."
@@ -586,7 +601,7 @@ case "$cmd" in
       # crashed pane recorded (issue #516). tmux says a post-mortem bash pane
       # is alive, so liveness alone cannot tell a dead agent from a running
       # one, and this used to report the crash as `live`.
-      "$JQ" -r '.sessions | to_entries[] | [.key, (.value.agent // "?"), (if .value.stopped == true and (.value.hibernatedAt | type) == "string" then "hibernated" elif .value.stopped == true then "stopped" else "starting" end), (.value.died // "" | tostring)] | @tsv' "$REGISTRY_FILE" \
+      "$JQ" -r '.sessions | to_entries[] | [.key, (.value.agent // "?"), (if .value.stopped == true and (.value.hibernatedAt | type) == "string" then "hibernated" elif .value.stopped == true and (.value.archivedAt | type) == "number" then "archived" elif .value.stopped == true then "stopped" else "starting" end), (.value.died // "" | tostring)] | @tsv' "$REGISTRY_FILE" \
       | while IFS="$(printf '\t')" read -r n a state dead; do
         case $'\n'"$live"$'\n' in
           *$'\n'"$n"$'\n'*)
@@ -1491,10 +1506,32 @@ case "$cmd" in
     ;;
   rm)
     now=0
+    ifarchived=0
     if [ "${1:-}" = "--now" ]; then now=1; shift; fi
+    # --if-archived: the supervisor's removal of a session it parked for an
+    # archive (#1170). It removes only if, under the registry lock, the row is
+    # STILL a parked archive nobody has since claimed; otherwise it leaves it.
+    if [ "${1:-}" = "--if-archived" ]; then ifarchived=1; now=1; shift; fi
     name="${1:-}"
     valid_name "$name" || { usage >&2; exit 2; }
     registry_ensure
+    if [ "$ifarchived" = 1 ]; then
+      registry_lock
+      if ! "${AGENT_BOX_CAPACITY_BIN:-agent-box-session-capacity}" archived-removable "$REGISTRY_FILE" "$name" >/dev/null 2>&1; then
+        registry_unlock
+        echo "session '$name' kept — no longer an unclaimed archived park" >&2
+        exit 1
+      fi
+      registry_edit --arg n "$name" 'del(.sessions[$n])'
+      registry_unlock
+      kill_session "$name" || exit 1
+      prune_filter "$name"
+      prune_session_state "$name"
+      hooklog_end "$name" rm
+      lease_clear "$name"
+      echo "session '$name' removed"
+      exit 0
+    fi
     # A one-shot session removing ITSELF kills the pane running the turn that
     # called us, and anything queued behind that turn dies unread. Defer to a
     # detached waiter that removes it once the turn is closed and the queue
@@ -1536,6 +1573,16 @@ case "$cmd" in
     # id) stays listed for a later 'restart' to revive — unless the session
     # is one-shot (--ephemeral), for which parked means finished and the
     # supervisor reaps the entry on its next tick.
+    # --archived is the supervisor's park of a Remote Control conversation
+    # archived in the app (#1170): it only changes how the row reads in `ls`.
+    archived=0
+    expect_ack=""
+    if [ "${1:-}" = "--archived" ]; then archived=1; shift; fi
+    # --expect-ack JSON: park only if archivedAckAt is still the value the
+    # supervisor saw when it decided (a restart since then changes it).
+    if [ "$archived" = 1 ] && [ "${1:-}" = "--expect-ack" ]; then
+      expect_ack="${2:-null}"; shift 2
+    fi
     name="${1:-}"
     valid_name "$name" || { usage >&2; exit 2; }
     registry_ensure
@@ -1548,17 +1595,27 @@ case "$cmd" in
       echo "no such session: '$name' (see agent-box-session ls)" >&2
       exit 2
     fi
+    if [ -n "$expect_ack" ] && ! "$JQ" -e --arg n "$name" --argjson e "$expect_ack" \
+        '(.sessions[$n].archivedAckAt) == $e and .sessions[$n].stopped != true' \
+        "$REGISTRY_FILE" >/dev/null 2>&1; then
+      registry_unlock
+      echo "session '$name' left running — it was restarted since the archive was seen" >&2
+      exit 3
+    fi
     # Read before the write, under the same lock the write takes: what is
     # printed below must describe the entry this command actually parked.
     eph=0
     "$JQ" -e --arg n "$name" '.sessions[$n].ephemeral == true' \
       "$REGISTRY_FILE" >/dev/null 2>&1 && eph=1
-    registry_edit --arg n "$name" \
+    registry_edit --arg n "$name" --argjson arch "$archived" \
       '.sessions[$n] |= (.stopped = true | del(.hibernatedAt)
-                         | del(.hibernationGeneration))'
+                         | del(.hibernationGeneration) | del(.archivedAt)
+                         | if $arch == 1 then .archivedAt = now else . end)'
     registry_unlock
     kill_session "$name" || exit 1
-    if [ "$eph" = 1 ]; then
+    if [ "$eph" != 1 ] && [ "$archived" = 1 ]; then
+      echo "session '$name' stopped — its conversation was archived in the app; 'agent-box-session restart $name' revives the pane, 'agent-box-session rm $name' delists it"
+    elif [ "$eph" = 1 ]; then
       echo "session '$name' stopped — one-shot (--ephemeral), so the supervisor delists it within ~2s; its transcript is kept"
     else
       echo "session '$name' stopped — still listed, not respawned; 'agent-box-session restart $name' revives it"
@@ -1572,11 +1629,18 @@ case "$cmd" in
       registry_lock
       mapfile -t restart_names < <("$JQ" -r '.sessions | keys[]' "$REGISTRY_FILE")
       "${AGENT_BOX_CAPACITY_BIN:-agent-box-session-capacity}" check "$REGISTRY_FILE" "${restart_names[@]}" >/dev/null
+      restart_marks="$("$JQ" -c '.sessions | map_values({archivedAt, archivedAckAt})' "$REGISTRY_FILE")"
       registry_edit 'del(.sessions[].stopped) | del(.sessions[].hibernatedAt)
-                     | del(.sessions[].hibernationGeneration)'
+                     | del(.sessions[].hibernationGeneration)
+                     | .sessions |= map_values(if (has("archivedAt") or has("archivedAckAt"))
+                         then .archivedAckAt = now | del(.archivedAt) else . end)'
+      restart_acks="$("$JQ" -c '.sessions | map_values(.archivedAckAt)' "$REGISTRY_FILE")"
       registry_unlock
       "$JQ" -r '.sessions | keys[]' "$REGISTRY_FILE" | while IFS= read -r n; do
-        [ -n "$n" ] && kill_session "$n" || true
+        [ -n "$n" ] || continue
+        kill_session "$n" || restore_archive_marks "$n" \
+          "$("$JQ" -c --arg n "$n" '.[$n] // {}' <<<"$restart_marks")" \
+          "$("$JQ" -c --arg n "$n" '.[$n]' <<<"$restart_acks")" || true
       done
       echo "all sessions killed — the supervisor restarts each within ~2s (re-reading env)"
     else
@@ -1588,13 +1652,18 @@ case "$cmd" in
       registry_lock
       if taken "$name"; then
         "${AGENT_BOX_CAPACITY_BIN:-agent-box-session-capacity}" check "$REGISTRY_FILE" "$name" >/dev/null
+        restart_marks="$("$JQ" -c --arg n "$name" '.sessions[$n] | {archivedAt, archivedAckAt}' "$REGISTRY_FILE")"
         registry_edit --arg n "$name" \
           '.sessions[$n] |= (del(.stopped) | del(.hibernatedAt)
-                             | del(.hibernationGeneration))'
+                             | del(.hibernationGeneration)
+                             | if (has("archivedAt") or has("archivedAckAt"))
+                               then .archivedAckAt = now | del(.archivedAt)
+                               else . end)'
+        restart_ack="$("$JQ" -c --arg n "$name" '.sessions[$n].archivedAckAt' "$REGISTRY_FILE")"
         registry_unlock
         # A stopped session has no live tmux session to kill; kill_session
         # treats that "can't find session" as success.
-        kill_session "$name" || exit 1
+        kill_session "$name" || { restore_archive_marks "$name" "$restart_marks" "$restart_ack"; exit 1; }
         echo "session '$name' killed — the supervisor restarts it within ~2s"
       else
         registry_unlock

@@ -1327,7 +1327,12 @@ let
       fires once: a later respawn resumes that session's transcript instead of
       redoing the work. An agent quitting cleanly (`/quit`) or `stop NAME` parks a
       session - still listed, not respawned - until `restart NAME` revives it;
-      `rm` delists it for good. `restart --all` bounces every session. Listed
+      `rm` delists it for good. Archiving a Claude conversation in the Claude app
+      does the same from there: a session a person started, with no subscription,
+      assignment or queued message, is removed (its transcript stays on disk).
+      A one-shot (`--ephemeral`) session is delisted by the supervisor as soon as
+      its pane exits, and a WhatsApp-target session is parked; any other is parked
+      and `ls` shows it as `archived`. `restart --all` bounces every session. Listed
       sessions start within about 2s.
 
       A session that exits with an error stays as a post-mortem shell: the tmux
@@ -8084,6 +8089,7 @@ def hibernation_candidate(sessions, excludes=(), name=None, token=None,
 # TUI writes one informational warning to its transcript, then keeps running.
 # Nothing else records it, so the supervisor parks such a session the way a
 # clean /exit would. Unknown or reworded evidence leaves the session up.
+ARCHIVED_RESTART_GRACE_S = 900
 ARCHIVED_RC_SIGNS = ("(code 4090)", "archived")
 
 
@@ -8127,6 +8133,43 @@ def _archived_session_created(name):
     return int(raw) if proc.returncode == 0 and raw.isdecimal() else None
 
 
+def _archived_transcript_quiet(name, entry):
+    """(records, index of the archive warning) when the transcript proves the
+    conversation was archived and nothing has happened since, else None."""
+    target = _hibernate_claude_transcript(name, entry)
+    if target is None:
+        return None
+    records = _hibernate_records(target[1])
+    if not records:
+        return None
+    turns = [(i, r) for i, r in enumerate(records)
+             if r.get("type") in ("assistant", "user")
+             and isinstance(r.get("message"), dict)]
+    warned = [i for i, r in enumerate(records) if _archived_rc_warning(r)]
+    if not warned:
+        return None
+    at = warned[-1]
+    # No user or assistant record may follow the warning: later input means
+    # somebody is using the session, and an open turn is never parked.
+    if any(i > at for i, _ in turns):
+        return None
+    # Queued input is input too: an enqueue after the warning is waiting to be
+    # read, and removing the session would drop it unread.
+    if any(i > at and r.get("type") == "queue-operation"
+           and r.get("operation") == "enqueue"
+           for i, r in enumerate(records)):
+        return None
+    before = [r for i, r in turns if i < at]
+    # No proof of a closed turn (none seen, or the last is open) means no park.
+    if not before:
+        return None
+    last = before[-1]
+    if not (last.get("type") == "assistant"
+            and last["message"].get("stop_reason") == "end_turn"):
+        return None
+    return records, at
+
+
 def archived_probe(name, entry, live, created=_archived_session_created):
     if not isinstance(entry, dict) or name not in live:
         return False
@@ -8135,36 +8178,77 @@ def archived_probe(name, entry, live, created=_archived_session_created):
             or entry.get("remoteControlDaemon") is True
             or entry.get("remoteControlServer") is True):
         return False
-    target = _hibernate_claude_transcript(name, entry)
-    if target is None:
+    quiet = _archived_transcript_quiet(name, entry)
+    if quiet is None:
         return False
-    records = _hibernate_records(target[1])
-    if not records:
-        return False
-    turns = [(i, r) for i, r in enumerate(records)
-             if r.get("type") in ("assistant", "user")
-             and isinstance(r.get("message"), dict)]
-    warned = [i for i, r in enumerate(records) if _archived_rc_warning(r)]
-    if not warned:
-        return False
-    at = warned[-1]
-    # No user or assistant record may follow the warning: later input means
-    # somebody is using the session, and an open turn is never parked.
-    if any(i > at for i, _ in turns):
-        return False
-    before = [r for i, r in turns if i < at]
-    # No proof of a closed turn (none seen, or the last is open) means no park.
-    if not before:
-        return False
-    last = before[-1]
-    if not (last.get("type") == "assistant"
-            and last["message"].get("stop_reason") == "end_turn"):
-        return False
+    records, at = quiet
     # A resumed session replays the old transcript tail. Only a warning
     # written by THIS tmux session counts, or restart would re-park at once.
     stamp = _archived_parse_time(records[at].get("timestamp"))
+    # `restart` of a parked-by-archive session resumes onto the SAME archived
+    # bridge, and the server closes it with 4090 again (#1170). That echo is
+    # not a new archive: ignore warnings soon after the restart.
+    ack = entry.get("archivedAckAt")
+    if (isinstance(ack, (int, float)) and not isinstance(ack, bool)
+            and (stamp is None or stamp < ack + ARCHIVED_RESTART_GRACE_S)):
+        return False
     started = created(name)
     return stamp is not None and started is not None and stamp > started
+
+
+def archived_delistable(name, entry, live, created=_archived_session_created):
+    """Whether an archived session may be REMOVED rather than parked (#1170).
+
+    Archiving in the app means "I am done with this", so leaving a parked row
+    makes the person close it a second time on the box. But removal is the one
+    disposition `restart` cannot undo, so it needs more than the archive
+    warning: a person must have started the session (`origin: user` - not the
+    sign-in session, a declared one, an agent's fan-out or a webhook worker),
+    and nothing may still be addressed to it. Anything unknown parks instead.
+    """
+    if not archived_probe(name, entry, live, created=created):
+        return False
+    if entry.get("origin") != "user" or entry.get("ephemeral") is True:
+        return False
+    if entry.get("whatsapp") is True:
+        return False
+    try:
+        lease = _hibernate_has_lease(name)[0]
+        watching = _hibernate_has_watch(name)[0]
+        pending = _hibernate_has_whatsapp_delivery(name)[0]
+    except (SessionHibernationError, OSError):
+        return False
+    return not (lease or watching or pending)
+
+
+def archived_removable(name, entry):
+    """Whether a session PARKED by an archive may now be removed (#1170).
+
+    The supervisor parks first and removes second, because parking is atomic
+    under the registry lock and removal is not undoable. This is the second
+    look, taken under that lock: a wake clears `stopped`, `whatsapp select`
+    sets `whatsapp`, and a route or lease leaves a filter, lease or queued
+    message behind, so anything that arrived since the eligibility check
+    keeps the row.
+    """
+    if (not isinstance(entry, dict) or entry.get("stopped") is not True
+            or not isinstance(entry.get("archivedAt"), (int, float))
+            or isinstance(entry.get("archivedAt"), bool)
+            or entry.get("origin") != "user"
+            or entry.get("ephemeral") is True
+            or entry.get("whatsapp") is True):
+        return False
+    try:
+        # The pane is down now, so its transcript writers have stopped: input
+        # that arrived between the eligibility check and the park shows here.
+        if _archived_transcript_quiet(name, entry) is None:
+            return False
+        lease = _hibernate_has_lease(name)[0]
+        watching = _hibernate_has_watch(name)[0]
+        pending = _hibernate_has_whatsapp_delivery(name)[0]
+    except (SessionHibernationError, OSError):
+        return False
+    return not (lease or watching or pending)
 
 
 def archived_sessions(sessions):
@@ -8271,6 +8355,30 @@ def capacity_main():
             for archived_name in archived_sessions(sessions):
                 print(archived_name)
             return 0
+        if command == "archived-delist":
+            # May this archived session be removed instead of parked? Exit 0
+            # means yes. Re-probes from scratch: the caller acts on the answer
+            # at once, and `rm` is not something `restart` can take back.
+            if len(sys.argv) != 4:
+                print("usage: agent-box-session-capacity archived-delist REGISTRY NAME",
+                      file=sys.stderr)
+                return 2
+            try:
+                archived_live = capacity_live_checked()
+                archived_ok = archived_delistable(
+                    sys.argv[3], sessions.get(sys.argv[3]), archived_live)
+            except (SessionCapacityError, SessionHibernationError, OSError):
+                return 1
+            return 0 if archived_ok else 1
+        if command == "archived-removable":
+            # Second look at a session the supervisor has already parked for
+            # an archive: exit 0 means it may be removed now (#1170).
+            if len(sys.argv) != 4:
+                print("usage: agent-box-session-capacity archived-removable REGISTRY NAME",
+                      file=sys.stderr)
+                return 2
+            return 0 if archived_removable(
+                sys.argv[3], sessions.get(sys.argv[3])) else 1
         if command == "hibernate-candidate":
             result = hibernation_candidate(sessions, excludes=sys.argv[3:])
             if result is None:
@@ -10702,6 +10810,21 @@ kill_session() {
   return 1
 }
 
+# Put back the archive marks a restart replaced when its kill failed: the pane
+# is still running with its old marks, and a refreshed archivedAckAt would hide
+# its archive warning for good (#1170). PRIOR is the JSON the restart read.
+restore_archive_marks() {
+  registry_lock
+  # $3 is the archivedAckAt THIS restart wrote. A later restart that wrote its
+  # own has taken over the marks, so leave them alone.
+  registry_edit --arg n "$1" --argjson p "$2" --argjson mine "''${3:-null}" \
+    '(.sessions[$n] // empty | select(.archivedAckAt == $mine)) |= (del(.archivedAt) | del(.archivedAckAt)
+       | if $p.archivedAt != null then .archivedAt = $p.archivedAt else . end
+       | if $p.archivedAckAt != null then .archivedAckAt = $p.archivedAckAt
+         else . end)'
+  registry_unlock
+}
+
 usage() {
   echo "usage: agent-box-session ls | capacity"
   echo "Hook starts share one RAM-sized limit (about one/GiB); manual sessions bypass it."
@@ -11229,7 +11352,7 @@ case "$cmd" in
       # crashed pane recorded (issue #516). tmux says a post-mortem bash pane
       # is alive, so liveness alone cannot tell a dead agent from a running
       # one, and this used to report the crash as `live`.
-      "$JQ" -r '.sessions | to_entries[] | [.key, (.value.agent // "?"), (if .value.stopped == true and (.value.hibernatedAt | type) == "string" then "hibernated" elif .value.stopped == true then "stopped" else "starting" end), (.value.died // "" | tostring)] | @tsv' "$REGISTRY_FILE" \
+      "$JQ" -r '.sessions | to_entries[] | [.key, (.value.agent // "?"), (if .value.stopped == true and (.value.hibernatedAt | type) == "string" then "hibernated" elif .value.stopped == true and (.value.archivedAt | type) == "number" then "archived" elif .value.stopped == true then "stopped" else "starting" end), (.value.died // "" | tostring)] | @tsv' "$REGISTRY_FILE" \
       | while IFS="$(printf '\t')" read -r n a state dead; do
         case $'\n'"$live"$'\n' in
           *$'\n'"$n"$'\n'*)
@@ -12134,10 +12257,32 @@ case "$cmd" in
     ;;
   rm)
     now=0
+    ifarchived=0
     if [ "''${1:-}" = "--now" ]; then now=1; shift; fi
+    # --if-archived: the supervisor's removal of a session it parked for an
+    # archive (#1170). It removes only if, under the registry lock, the row is
+    # STILL a parked archive nobody has since claimed; otherwise it leaves it.
+    if [ "''${1:-}" = "--if-archived" ]; then ifarchived=1; now=1; shift; fi
     name="''${1:-}"
     valid_name "$name" || { usage >&2; exit 2; }
     registry_ensure
+    if [ "$ifarchived" = 1 ]; then
+      registry_lock
+      if ! "''${AGENT_BOX_CAPACITY_BIN:-agent-box-session-capacity}" archived-removable "$REGISTRY_FILE" "$name" >/dev/null 2>&1; then
+        registry_unlock
+        echo "session '$name' kept — no longer an unclaimed archived park" >&2
+        exit 1
+      fi
+      registry_edit --arg n "$name" 'del(.sessions[$n])'
+      registry_unlock
+      kill_session "$name" || exit 1
+      prune_filter "$name"
+      prune_session_state "$name"
+      hooklog_end "$name" rm
+      lease_clear "$name"
+      echo "session '$name' removed"
+      exit 0
+    fi
     # A one-shot session removing ITSELF kills the pane running the turn that
     # called us, and anything queued behind that turn dies unread. Defer to a
     # detached waiter that removes it once the turn is closed and the queue
@@ -12179,6 +12324,16 @@ case "$cmd" in
     # id) stays listed for a later 'restart' to revive — unless the session
     # is one-shot (--ephemeral), for which parked means finished and the
     # supervisor reaps the entry on its next tick.
+    # --archived is the supervisor's park of a Remote Control conversation
+    # archived in the app (#1170): it only changes how the row reads in `ls`.
+    archived=0
+    expect_ack=""
+    if [ "''${1:-}" = "--archived" ]; then archived=1; shift; fi
+    # --expect-ack JSON: park only if archivedAckAt is still the value the
+    # supervisor saw when it decided (a restart since then changes it).
+    if [ "$archived" = 1 ] && [ "''${1:-}" = "--expect-ack" ]; then
+      expect_ack="''${2:-null}"; shift 2
+    fi
     name="''${1:-}"
     valid_name "$name" || { usage >&2; exit 2; }
     registry_ensure
@@ -12191,17 +12346,27 @@ case "$cmd" in
       echo "no such session: '$name' (see agent-box-session ls)" >&2
       exit 2
     fi
+    if [ -n "$expect_ack" ] && ! "$JQ" -e --arg n "$name" --argjson e "$expect_ack" \
+        '(.sessions[$n].archivedAckAt) == $e and .sessions[$n].stopped != true' \
+        "$REGISTRY_FILE" >/dev/null 2>&1; then
+      registry_unlock
+      echo "session '$name' left running — it was restarted since the archive was seen" >&2
+      exit 3
+    fi
     # Read before the write, under the same lock the write takes: what is
     # printed below must describe the entry this command actually parked.
     eph=0
     "$JQ" -e --arg n "$name" '.sessions[$n].ephemeral == true' \
       "$REGISTRY_FILE" >/dev/null 2>&1 && eph=1
-    registry_edit --arg n "$name" \
+    registry_edit --arg n "$name" --argjson arch "$archived" \
       '.sessions[$n] |= (.stopped = true | del(.hibernatedAt)
-                         | del(.hibernationGeneration))'
+                         | del(.hibernationGeneration) | del(.archivedAt)
+                         | if $arch == 1 then .archivedAt = now else . end)'
     registry_unlock
     kill_session "$name" || exit 1
-    if [ "$eph" = 1 ]; then
+    if [ "$eph" != 1 ] && [ "$archived" = 1 ]; then
+      echo "session '$name' stopped — its conversation was archived in the app; 'agent-box-session restart $name' revives the pane, 'agent-box-session rm $name' delists it"
+    elif [ "$eph" = 1 ]; then
       echo "session '$name' stopped — one-shot (--ephemeral), so the supervisor delists it within ~2s; its transcript is kept"
     else
       echo "session '$name' stopped — still listed, not respawned; 'agent-box-session restart $name' revives it"
@@ -12215,11 +12380,18 @@ case "$cmd" in
       registry_lock
       mapfile -t restart_names < <("$JQ" -r '.sessions | keys[]' "$REGISTRY_FILE")
       "''${AGENT_BOX_CAPACITY_BIN:-agent-box-session-capacity}" check "$REGISTRY_FILE" "''${restart_names[@]}" >/dev/null
+      restart_marks="$("$JQ" -c '.sessions | map_values({archivedAt, archivedAckAt})' "$REGISTRY_FILE")"
       registry_edit 'del(.sessions[].stopped) | del(.sessions[].hibernatedAt)
-                     | del(.sessions[].hibernationGeneration)'
+                     | del(.sessions[].hibernationGeneration)
+                     | .sessions |= map_values(if (has("archivedAt") or has("archivedAckAt"))
+                         then .archivedAckAt = now | del(.archivedAt) else . end)'
+      restart_acks="$("$JQ" -c '.sessions | map_values(.archivedAckAt)' "$REGISTRY_FILE")"
       registry_unlock
       "$JQ" -r '.sessions | keys[]' "$REGISTRY_FILE" | while IFS= read -r n; do
-        [ -n "$n" ] && kill_session "$n" || true
+        [ -n "$n" ] || continue
+        kill_session "$n" || restore_archive_marks "$n" \
+          "$("$JQ" -c --arg n "$n" '.[$n] // {}' <<<"$restart_marks")" \
+          "$("$JQ" -c --arg n "$n" '.[$n]' <<<"$restart_acks")" || true
       done
       echo "all sessions killed — the supervisor restarts each within ~2s (re-reading env)"
     else
@@ -12231,13 +12403,18 @@ case "$cmd" in
       registry_lock
       if taken "$name"; then
         "''${AGENT_BOX_CAPACITY_BIN:-agent-box-session-capacity}" check "$REGISTRY_FILE" "$name" >/dev/null
+        restart_marks="$("$JQ" -c --arg n "$name" '.sessions[$n] | {archivedAt, archivedAckAt}' "$REGISTRY_FILE")"
         registry_edit --arg n "$name" \
           '.sessions[$n] |= (del(.stopped) | del(.hibernatedAt)
-                             | del(.hibernationGeneration))'
+                             | del(.hibernationGeneration)
+                             | if (has("archivedAt") or has("archivedAckAt"))
+                               then .archivedAckAt = now | del(.archivedAt)
+                               else . end)'
+        restart_ack="$("$JQ" -c --arg n "$name" '.sessions[$n].archivedAckAt' "$REGISTRY_FILE")"
         registry_unlock
         # A stopped session has no live tmux session to kill; kill_session
         # treats that "can't find session" as success.
-        kill_session "$name" || exit 1
+        kill_session "$name" || { restore_archive_marks "$name" "$restart_marks" "$restart_ack"; exit 1; }
         echo "session '$name' killed — the supervisor restarts it within ~2s"
       else
         registry_unlock
@@ -25793,12 +25970,27 @@ esac
 
     # Park Claude sessions whose Remote Control conversation was archived in the
     # app (#940): the TUI keeps running after the server closes the bridge, so
-    # nothing else ever frees the pane. Parked, not removed: `restart` resumes it.
+    # nothing else ever frees the pane. A session a person started, with nothing
+    # still addressed to it, is removed: archiving it already said "done", and a
+    # parked row made them close it twice (#1170). Its transcript stays on disk.
+    # Every other one is parked, not removed: `restart` resumes it.
     park_archived_rc() {
       _arch="$("''${AGENT_BOX_CAPACITY_BIN:-agent-box-session-capacity}" archived "$REGISTRY_FILE" 2>/dev/null)" || return 0
       while IFS= read -r _n; do
         case "$_n" in (*[!A-Za-z0-9_-]*|"") continue ;; esac
-        agent-box-session stop "$_n" >/dev/null 2>&1 || true
+        # What this decision rests on: a restart since then changes it, and the
+        # park below refuses to act on a session that has moved on (#1170).
+        _ack="$($JQ -c --arg n "$_n" '.sessions[$n].archivedAckAt' "$REGISTRY_FILE" 2>/dev/null)" || continue
+        [ -n "$_ack" ] || _ack=null
+        _del=0
+        "''${AGENT_BOX_CAPACITY_BIN:-agent-box-session-capacity}" archived-delist "$REGISTRY_FILE" "$_n" >/dev/null 2>&1 && _del=1
+        # Park first: that is atomic under the registry lock. Removal then
+        # re-checks under the same lock, so a wake, a WhatsApp selection or a
+        # route that landed after the check above keeps the row (#1170).
+        agent-box-session stop --archived --expect-ack "$_ack" "$_n" >/dev/null 2>&1 || continue
+        if [ "$_del" = 1 ] && agent-box-session rm --if-archived "$_n" >/dev/null 2>&1; then
+          echo "supervisor: $_n: conversation archived in the app; session removed (transcript kept)" >&2
+        fi
       done < <(printf '%s\n' "$_arch")
     }
 
