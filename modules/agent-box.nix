@@ -15762,6 +15762,35 @@ _hc_main "$@"
       fi
     }
 
+    # Issue #1169: a standing watch created while the box's GitHub login was still
+    # unknown stores default_subagent_when's NARROW (no-login) rules, and nothing
+    # revisited them once the login resolved, so @mentions, assignments and review
+    # verdicts never spawned a session. Rewrites every dispatch entry whose rules
+    # are EXACTLY that no-login default to the full default for $LOCAL_WEBHOOK_SELF.
+    # An entry the caller wrote rules for never equals the default, so it is left
+    # alone. Called by agent-box-webhook-self whenever it knows the login.
+    upgrade_default_watches() {
+      [ -n "''${LOCAL_WEBHOOK_SELF:-}" ] || return 0
+      f="$STATE_DIR/filter.dispatch.json"
+      [ -s "$f" ] || return 0
+      old="$(LOCAL_WEBHOOK_SELF=''' default_subagent_when)" || return 0
+      new="$(default_subagent_when)" || return 0
+      tmp="$f.upgrade.$$"
+      if "$JQ" --argjson old "$old" --argjson new "$new" '
+            def canon: walk(if type == "object" then to_entries | sort_by(.key) | from_entries else . end);
+            . as $doc | ($old | canon) as $o
+            | [($doc.topics // [])[] | select(type == "object" and (.name // "") == ""
+                and ((.include // .when) | . != null and canon == $o))] | length as $n
+            | if $n == 0 then empty else
+                $doc | .topics |= map(if type == "object" and (.name // "") == ""
+                    and ((.include // .when) | . != null and canon == $o)
+                  then del(.when) | .include = $new else . end) end
+          ' "$f" > "$tmp" 2>/dev/null && [ -s "$tmp" ]; then
+        mv -f "$tmp" "$f" && echo "agent-box-webhook: upgraded standing watch(es) from the no-login default to the full default for $LOCAL_WEBHOOK_SELF (issue #1169)" >&2
+      fi
+      rm -f "$tmp" 2>/dev/null || true
+    }
+
     # The other half of a claim (issue #706): WHICH of the claimed object's events
     # this session actually needs. A claim answers "which object is mine"; on its
     # own it says nothing about relevance, and webhook.py hands a session every
@@ -16601,6 +16630,10 @@ _hc_main "$@"
           remember_codex_wake
         fi
         ;;
+      upgrade-default-watches)
+        ensure_state_for_read
+        upgrade_default_watches
+        ;;
       unsubscribe)
         # webhook.py owns topic parsing, TTL/renew semantics and the filter
         # file — including the per-session LOCAL_WEBHOOK_SESSION scope, which
@@ -17119,9 +17152,19 @@ valid() {
   esac
 }
 
+# Issue #1169: a standing watch created before the login was known holds the
+# narrow no-login rules. Now that a login is known, let the CLI upgrade those.
+# Best-effort and silent on stdout (this script's stdout is the login).
+upgrade_watches() {
+  command -v agent-box-webhook >/dev/null 2>&1 || return 0
+  LOCAL_WEBHOOK_SELF="$1" LOCAL_WEBHOOK_STATE_DIR="$STATE_DIR" \
+    agent-box-webhook upgrade-default-watches >/dev/null 2>&1 </dev/null || true
+}
+
 # An explicit value beats every other source, and is not cached: the env store
 # it comes from is already the durable copy.
 if [ -n "''${LOCAL_WEBHOOK_SELF:-}" ] && valid "''${LOCAL_WEBHOOK_SELF}"; then
+  upgrade_watches "$LOCAL_WEBHOOK_SELF"
   printf '%s\n' "$LOCAL_WEBHOOK_SELF"
   exit 0
 fi
@@ -17140,6 +17183,7 @@ if [ -r "$FILE" ]; then
 fi
 
 if [ "$REFRESH" = 0 ] && [ -n "$cached" ] && [ "$cached_fp" = "$fp" ]; then
+  upgrade_watches "$cached"
   printf '%s\n' "$cached"
   exit 0
 fi
@@ -17183,6 +17227,7 @@ if valid "''${login:-}"; then
     chmod 0644 "$tmp" 2>/dev/null &&
     mv "$tmp" "$FILE" 2>/dev/null || rm -f "$tmp" 2>/dev/null
   rm -f "$STAMP" 2>/dev/null || true
+  upgrade_watches "$login"
   printf '%s\n' "$login"
   exit 0
 fi

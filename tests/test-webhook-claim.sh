@@ -933,6 +933,27 @@ unset LOCAL_WEBHOOK_SELF
 hint_case "an unknown login says @self mutes nobody" \
   '"@self" mutes nobody' defangdevs/agent-box --ignore-sender @self
 
+# --- issue #1169: a watch made before the login was known is upgraded ---
+unset LOCAL_WEBHOOK_SELF
+narrow=$(run 'github:acme/*' --deliver-to subagent --profile github | awk 'f{print; exit} $0=="--when"{f=1}')
+mkdir -p "$LOCAL_WEBHOOK_STATE_DIR"
+custom='{"path":"action","in":["opened"]}'
+jq -n --argjson n "$narrow" --argjson c "$custom" \
+  '{topics:[{topic:"github:acme/*",when:$n,spawnConfig:{profile:"github"}},{topic:"github:other/*",include:$c}]}' \
+  > "$LOCAL_WEBHOOK_STATE_DIR/filter.dispatch.json"
+LOCAL_WEBHOOK_SELF= bash "$SCRIPT" upgrade-default-watches 2>/dev/null
+if jq -e '.topics[0] | has("when") and (has("include") | not)' "$LOCAL_WEBHOOK_STATE_DIR/filter.dispatch.json" >/dev/null; then
+  ok "no login: watch is left alone"
+else no "no login: watch is left alone"; fi
+LOCAL_WEBHOOK_SELF=botlogin bash "$SCRIPT" upgrade-default-watches 2>/dev/null
+if jq -e '(.topics[0] | has("when") | not) and (.topics[0].include | tojson | contains("botlogin") and contains("@")) and .topics[0].spawnConfig.profile == "github"' \
+     "$LOCAL_WEBHOOK_STATE_DIR/filter.dispatch.json" >/dev/null; then
+  ok "login known: the no-login default becomes the full default, profile kept"
+else no "login known: the no-login default becomes the full default, profile kept"; fi
+if jq -e --argjson c "$custom" '.topics[1].include == $c' "$LOCAL_WEBHOOK_STATE_DIR/filter.dispatch.json" >/dev/null; then
+  ok "login known: a watch with its own rules is untouched"
+else no "login known: a watch with its own rules is untouched"; fi
+
 # The wrapper's own help must say where the instructions belong.
 if bash "$SCRIPT" --help 2>&1 | grep -q "put the worker's instructions"; then
   ok "subscribe --help points worker instructions at a profile"
