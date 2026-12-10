@@ -717,6 +717,21 @@ REV = os.environ.get("AGENT_BOX_REV", "")
 # is unprivileged — no sudo, unlike the trigger in UPDATE_CMD.
 UPDATE_UNIT = os.environ.get("AGENT_BOX_UPDATE_UNIT", "")
 SYSTEMCTL = os.environ.get("AGENT_BOX_SYSTEMCTL", "")
+# Read-only ~/sites/*.caddy previews and systemd --user services panel
+# (issue #1131, Part 1). Derived from $HOME (always set by systemd for
+# User=%i; empty in hermetic tests that clear HOME).
+SITES_DIR = (
+    os.path.join(os.environ["HOME"], "sites")
+    if os.environ.get("HOME") else ""
+)
+SITES_SNIPPET_MAX_BYTES = 65536
+USER_SERVICES_LIMIT = 50
+UINT64_MAX = (1 << 64) - 1
+SITE_HOST_RE = re.compile(
+    r"^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?"
+    r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+"
+    r"(?::\d{1,5})?(?:/[^\s*{}]*)?\Z"
+)
 # Full sudo command line that reboots the whole box. Set for the ROOT
 # terminal user only — a reboot is the one Danger-zone action that
 # crosses the user boundary (Restart all bounces the caller's own unit
@@ -7278,6 +7293,7 @@ BODY = """<main>
   {sessions_section}
   {profiles_section}
   {webhooks_section}
+  {sites_section}
   <section>
     <div class="sec-head">
       <h2 id="api-keys-and-secrets">API keys and secrets<a class="heading-anchor" href="#api-keys-and-secrets" aria-label="Copy link to API keys and secrets" title="Copy link to API keys and secrets"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M7.775 3.275a3.25 3.25 0 0 1 4.596 0l.354.354a3.25 3.25 0 0 1 0 4.596l-2.25 2.25a3.25 3.25 0 0 1-4.596 0 .75.75 0 0 1 1.06-1.06 1.75 1.75 0 0 0 2.475 0l2.25-2.25a1.75 1.75 0 0 0 0-2.475l-.354-.354a1.75 1.75 0 0 0-2.475 0L7.7 5.47a.75.75 0 1 1-1.06-1.06Zm.45 9.45a3.25 3.25 0 0 1-4.596 0l-.354-.354a3.25 3.25 0 0 1 0-4.596l2.25-2.25a3.25 3.25 0 0 1 4.596 0 .75.75 0 0 1-1.06 1.06 1.75 1.75 0 0 0-2.475 0l-2.25 2.25a1.75 1.75 0 0 0 0 2.475l.354.354a1.75 1.75 0 0 0 2.475 0L8.3 10.53a.75.75 0 1 1 1.06 1.06Z"/></svg></a></h2>
@@ -14219,6 +14235,7 @@ def render_page(message="", kind="ok", prefer_connect_feedback=False,
                 modelhints=render_model_hints(profiles),
             ) if want("profiles-list") else "",
             webhooks_section=webhooks_section,
+            sites_section=render_sites_section() if sections is None else "",
             connect_section=connect_section,
             message=msg_html,
             restart_banner=restart_html,
@@ -14239,6 +14256,267 @@ def render_page(message="", kind="ok", prefer_connect_feedback=False,
             ),
         )
         + SCRIPT
+    )
+
+
+SITES_SECTION_TPL = """<section aria-labelledby="sites-and-services">
+    <h2 id="sites-and-services">Sites and services<a class="heading-anchor" href="#sites-and-services" aria-label="Copy link to Sites and services" title="Copy link to Sites and services"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M7.775 3.275a3.25 3.25 0 0 1 4.596 0l.354.354a3.25 3.25 0 0 1 0 4.596l-2.25 2.25a3.25 3.25 0 0 1-4.596 0 .75.75 0 0 1 1.06-1.06 1.75 1.75 0 0 0 2.475 0l2.25-2.25a1.75 1.75 0 0 0 0-2.475l-.354-.354a1.75 1.75 0 0 0-2.475 0L7.7 5.47a.75.75 0 1 1-1.06-1.06Zm.45 9.45a3.25 3.25 0 0 1-4.596 0l-.354-.354a3.25 3.25 0 0 1 0-4.596l2.25-2.25a3.25 3.25 0 0 1 4.596 0 .75.75 0 0 1-1.06 1.06 1.75 1.75 0 0 0-2.475 0l-2.25 2.25a1.75 1.75 0 0 0 0 2.475l.354.354a1.75 1.75 0 0 0 2.475 0L8.3 10.53a.75.75 0 1 1 1.06 1.06Z"/></svg></a></h2>
+    <p class="note">Read-only view of <code>~/sites/*.caddy</code> preview snippets and your <code>systemd --user</code> services with current memory usage.</p>
+    <div id="sites-list">{sites_list}</div>
+    <div id="user-services-list">{services_list}</div>
+  </section>"""
+
+
+def parse_caddy_snippet(text):
+    """Extract top-level site labels and reverse_proxy upstreams from a
+    ~/sites/*.caddy snippet (issue #1131). Pure stdlib, best-effort.
+    """
+    sites = []
+    upstreams = []
+    seen_sites = set()
+    seen_upstreams = set()
+    depth = 0
+    for raw in text.splitlines():
+        line = re.sub(r"(?:^|\s)#.*$", "", raw).strip()
+        if not line:
+            continue
+        if depth == 0 and line.endswith("{"):
+            header = line[:-1].strip()
+            if header and not (header.startswith("(") and header.endswith(")")):
+                for tok in re.split(r"[\s,]+", header):
+                    if tok and tok not in seen_sites:
+                        seen_sites.add(tok)
+                        sites.append(tok)
+        parts = line.split()
+        if parts and parts[0] == "reverse_proxy":
+            skip_next = False
+            first_arg = True
+            for tok in parts[1:]:
+                if tok == "{":
+                    break
+                if skip_next:
+                    skip_next = False
+                    continue
+                if tok.startswith("-"):
+                    if tok in ("--from", "--to", "--header-up", "--header-down"):
+                        skip_next = True
+                    continue
+                if first_arg and (tok.startswith("@") or tok.startswith("/") or tok == "*"):
+                    first_arg = False
+                    continue
+                first_arg = False
+                if tok not in seen_upstreams:
+                    seen_upstreams.add(tok)
+                    upstreams.append(tok)
+        depth = max(0, depth + line.count("{") - line.count("}"))
+    return sites, upstreams
+
+
+def site_preview_href(label):
+    """Return a safe http(s) URL for a Caddy site label, or None."""
+    if not label or any(c in label for c in "*{} \t\r\n"):
+        return None
+    if label.startswith(("https://", "http://")):
+        parsed = urllib.parse.urlsplit(label)
+        if parsed.scheme in ("http", "https") and parsed.netloc:
+            return label
+        return None
+    if SITE_HOST_RE.fullmatch(label):
+        return "https://" + label
+    return None
+
+
+def read_sites_snippets():
+    """List ~/sites/*.caddy snippets with their site addresses and upstreams."""
+    if not SITES_DIR or not os.path.isdir(SITES_DIR):
+        return []
+    try:
+        names = sorted(n for n in os.listdir(SITES_DIR) if n.endswith(".caddy"))
+    except OSError:
+        return []
+    snippets = []
+    for name in names:
+        path = os.path.join(SITES_DIR, name)
+        try:
+            with open(path, "rb") as fh:
+                info = os.fstat(fh.fileno())
+                if not stat.S_ISREG(info.st_mode):
+                    continue
+                raw = fh.read(SITES_SNIPPET_MAX_BYTES)
+        except OSError:
+            continue
+        text = raw.decode("utf-8", errors="replace")
+        sites, upstreams = parse_caddy_snippet(text)
+        snippets.append({
+            "file": name,
+            "sites": sites,
+            "upstreams": upstreams,
+        })
+    return snippets
+
+
+def format_mem_bytes(value):
+    """Format a systemd MemoryCurrent byte count for display."""
+    if value is None or value < 0 or value >= UINT64_MAX:
+        return "--"
+    if value >= 1024 ** 3:
+        return "%.2f GiB" % (value / (1024 ** 3))
+    if value >= 1024 ** 2:
+        return "%.1f MiB" % (value / (1024 ** 2))
+    if value >= 1024:
+        return "%.0f KiB" % (value / 1024)
+    return "%d B" % value
+
+
+def _user_bus_env():
+    """Environment for talking to this Linux user's systemd --user bus,
+    or None if no user bus socket is present.
+    """
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR") or ("/run/user/%d" % os.getuid())
+    bus_path = os.path.join(runtime_dir, "bus")
+    if not os.path.exists(bus_path):
+        return None
+    env = dict(os.environ)
+    env["XDG_RUNTIME_DIR"] = runtime_dir
+    env["DBUS_SESSION_BUS_ADDRESS"] = "unix:path=" + bus_path
+    return env
+
+
+def read_user_services():
+    """Read this user's systemd --user service units and MemoryCurrent."""
+    ctl = SYSTEMCTL or shutil.which("systemctl") or ""
+    env = _user_bus_env()
+    if not ctl or env is None:
+        return []
+    try:
+        listed = subprocess.run(
+            [ctl, "--user", "list-units", "--type=service", "--all",
+             "--no-legend", "--no-pager", "--plain"],
+            capture_output=True, text=True, env=env, timeout=5, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    if listed.returncode != 0:
+        return []
+    base_state = {}
+    unit_names = []
+    for line in (listed.stdout or "").splitlines():
+        parts = line.split(None, 4)
+        if len(parts) < 4:
+            continue
+        unit, load, active, sub = parts[0], parts[1], parts[2], parts[3]
+        if not unit.endswith(".service") or load == "not-found":
+            continue
+        if unit not in base_state:
+            unit_names.append(unit)
+            base_state[unit] = (active, sub)
+    if not unit_names:
+        return []
+    props = {}
+    try:
+        shown = subprocess.run(
+            [ctl, "--user", "show",
+             "--property=Id,ActiveState,SubState,MemoryCurrent",
+             "--", *unit_names],
+            capture_output=True, text=True, env=env, timeout=5, check=False,
+        )
+        if shown.returncode == 0:
+            for block in (shown.stdout or "").strip().split("\n\n"):
+                cur = {}
+                for row in block.splitlines():
+                    k, sep, v = row.partition("=")
+                    if sep:
+                        cur[k] = v
+                uid_name = cur.get("Id", "")
+                if uid_name:
+                    props[uid_name] = cur
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    services = []
+    for unit in unit_names:
+        cur = props.get(unit, {})
+        fallback_active, fallback_sub = base_state[unit]
+        active = cur.get("ActiveState") or fallback_active
+        sub = cur.get("SubState") or fallback_sub
+        raw_mem = cur.get("MemoryCurrent", "")
+        mem_bytes = None
+        if raw_mem.isdigit():
+            val = int(raw_mem)
+            if 0 <= val < UINT64_MAX:
+                mem_bytes = val
+        services.append({
+            "unit": unit,
+            "active": active,
+            "sub": sub,
+            "memory_bytes": mem_bytes,
+            "memory_human": format_mem_bytes(mem_bytes),
+        })
+    services.sort(key=lambda s: (
+        0 if s["active"] == "active" else 1,
+        -(s["memory_bytes"] if s["memory_bytes"] is not None else -1),
+        s["unit"],
+    ))
+    return services[:USER_SERVICES_LIMIT]
+
+
+def render_sites_section():
+    """Render the read-only ~/sites/*.caddy and systemd --user services card."""
+    snippets = read_sites_snippets()
+    site_rows = []
+    for item in snippets:
+        fname = html.escape(item["file"])
+        site_parts = []
+        for label in item["sites"]:
+            href = site_preview_href(label)
+            safe_label = html.escape(label)
+            if href:
+                site_parts.append(
+                    f'<a href="{html.escape(href, quote=True)}" '
+                    f'target="_blank" rel="noopener noreferrer">{safe_label}</a>'
+                )
+            else:
+                site_parts.append(f"<code>{safe_label}</code>")
+        sites_html = ", ".join(site_parts) if site_parts else '<span class="note">no site block</span>'
+        if item["upstreams"]:
+            up_html = " &rarr; " + ", ".join(
+                f"<code>{html.escape(u)}</code>" for u in item["upstreams"]
+            )
+        else:
+            up_html = ""
+        site_rows.append(
+            f'<li><span class="nm"><code>{fname}</code>'
+            f'<span class="note">{sites_html}{up_html}</span></span></li>'
+        )
+    sites_body = (
+        "".join(site_rows)
+        if site_rows else '<li class="empty">No ~/sites/*.caddy snippets.</li>'
+    )
+    sites_list = '<ul class="tbl"><li class="tbl-head">Sites (~/sites/*.caddy)</li>' + sites_body + "</ul>"
+
+    services = read_user_services()
+    svc_rows = []
+    for svc in services:
+        unit = html.escape(svc["unit"])
+        state = html.escape(
+            f'{svc["active"]} ({svc["sub"]})' if svc["sub"] else svc["active"]
+        )
+        mem = html.escape(svc["memory_human"])
+        svc_rows.append(
+            f'<li><span class="nm"><code>{unit}</code>'
+            f'<span class="note">{state}</span></span>'
+            f'<span class="note">{mem}</span></li>'
+        )
+    svc_body = (
+        "".join(svc_rows)
+        if svc_rows else '<li class="empty">No systemd --user services found.</li>'
+    )
+    services_list = (
+        '<ul class="tbl"><li class="tbl-head"><span>User services (systemd --user)</span>'
+        '<span>Memory</span></li>' + svc_body + "</ul>"
+    )
+    return SITES_SECTION_TPL.format(
+        sites_list=sites_list,
+        services_list=services_list,
     )
 
 

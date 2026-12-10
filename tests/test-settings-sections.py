@@ -106,7 +106,8 @@ class SectionsTest(unittest.TestCase):
         for name in ("webhook_view", "webhook_unavailable", "render_webhooks",
                      "render_email_addresses", "connect_flows",
                      "profile_usage", "render_model_hints",
-                     "render_update_line", "render_reboot_line"):
+                     "render_update_line", "render_reboot_line",
+                     "render_sites_section"):
             patcher = mock.patch.object(self.daemon, name,
                                         side_effect=Expensive(name))
             patcher.start()
@@ -377,6 +378,120 @@ class StreamTest(unittest.TestCase):
             got = self.frames("?topics=sessions,resources",
                               ["sessions", "resources"])
         self.assertEqual(got["resources"], {"ok": True, "cpu": None})
+
+
+class SitesServicesPanelTest(unittest.TestCase):
+    """Read-only ~/sites/*.caddy and systemd --user panel (issue #1131)."""
+
+    @classmethod
+    def setUpClass(cls):
+        handle, cls.env_file = tempfile.mkstemp(prefix="abx-sites-env.")
+        os.close(handle)
+        cls.daemon = load_daemon(cls.env_file)
+
+    @classmethod
+    def tearDownClass(cls):
+        os.unlink(cls.env_file)
+
+    def test_parse_caddy_snippet_extracts_sites_and_upstreams(self):
+        snippet = """
+        # Comment line
+        (shared_auth) {
+            forward_auth localhost:9000
+        }
+        app.example.com, https://demo.ts.net:8443 {
+            import shared_auth
+            reverse_proxy /api/* 127.0.0.1:4401 {
+                header_up Host {upstream_hostport}
+            }
+            reverse_proxy --from /static localhost:4402
+        }
+        :8080 {
+            reverse_proxy unix//run/app.sock
+        }
+        """
+        sites, upstreams = self.daemon.parse_caddy_snippet(snippet)
+        self.assertEqual(sites, ["app.example.com", "https://demo.ts.net:8443", ":8080"])
+        self.assertEqual(upstreams, ["127.0.0.1:4401", "localhost:4402", "unix//run/app.sock"])
+        self.assertEqual(self.daemon.site_preview_href("app.example.com"), "https://app.example.com")
+        self.assertEqual(
+            self.daemon.site_preview_href("https://demo.ts.net:8443"),
+            "https://demo.ts.net:8443",
+        )
+        self.assertIsNone(self.daemon.site_preview_href(":8080"))
+        self.assertIsNone(self.daemon.site_preview_href("*.example.com"))
+        self.assertIsNone(self.daemon.site_preview_href("javascript:alert(1)"))
+
+    def test_render_sites_and_user_services_with_memory(self):
+        with tempfile.TemporaryDirectory(prefix="abx-sites.") as tmpdir:
+            with open(os.path.join(tmpdir, "app.caddy"), "w", encoding="utf-8") as fh:
+                fh.write("preview.example.com {\n  reverse_proxy 127.0.0.1:4405\n}\n")
+            with open(os.path.join(tmpdir, "notes.txt"), "w", encoding="utf-8") as fh:
+                fh.write("ignored.example.com {\n  reverse_proxy 127.0.0.1:9999\n}\n")
+
+            list_out = (
+                "preview-big.service loaded active running Big Preview\n"
+                "preview-small.service loaded active running Small Preview\n"
+                "preview-idle.service loaded inactive dead Idle Preview\n"
+                "ghost.service not-found inactive dead Missing\n"
+            )
+            show_out = (
+                "Id=preview-big.service\n"
+                "ActiveState=active\n"
+                "SubState=running\n"
+                "MemoryCurrent=268435456\n\n"
+                "Id=preview-small.service\n"
+                "ActiveState=active\n"
+                "SubState=running\n"
+                "MemoryCurrent=10485760\n\n"
+                "Id=preview-idle.service\n"
+                "ActiveState=inactive\n"
+                "SubState=dead\n"
+                "MemoryCurrent=18446744073709551615\n"
+            )
+
+            def fake_run(cmd, **kwargs):
+                if cmd and cmd[0] == "/bin/systemctl":
+                    if "list-units" in cmd:
+                        return mock.Mock(returncode=0, stdout=list_out, stderr="")
+                    if "show" in cmd:
+                        return mock.Mock(returncode=0, stdout=show_out, stderr="")
+                    raise AssertionError(f"unexpected systemctl command: {cmd}")
+                return mock.Mock(returncode=1, stdout="", stderr="")
+
+            with mock.patch.object(self.daemon, "SITES_DIR", tmpdir), \
+                    mock.patch.object(self.daemon, "SYSTEMCTL", "/bin/systemctl"), \
+                    mock.patch.object(self.daemon, "_user_bus_env",
+                                      return_value={"XDG_RUNTIME_DIR": "/run/user/1000"}), \
+                    mock.patch.object(self.daemon.subprocess, "run", side_effect=fake_run):
+                page = self.daemon.render_page()
+
+            self.assertIn('id="sites-and-services"', page)
+            self.assertIn("app.caddy", page)
+            self.assertIn('href="https://preview.example.com"', page)
+            self.assertIn("127.0.0.1:4405", page)
+            self.assertNotIn("notes.txt", page)
+            self.assertNotIn("ghost.service", page)
+            self.assertIn("preview-big.service", page)
+            self.assertIn("256.0 MiB", page)
+            self.assertIn("preview-small.service", page)
+            self.assertIn("10.0 MiB", page)
+            self.assertIn("preview-idle.service", page)
+            self.assertIn("--", page)
+            # Active services sorted by memory descending, before inactive.
+            self.assertLess(page.index("preview-big.service"),
+                            page.index("preview-small.service"))
+            self.assertLess(page.index("preview-small.service"),
+                            page.index("preview-idle.service"))
+
+    def test_empty_state_without_sites_or_user_bus(self):
+        with mock.patch.object(self.daemon, "SITES_DIR", ""), \
+                mock.patch.object(self.daemon, "_user_bus_env", return_value=None), \
+                mock.patch.object(self.daemon.subprocess, "run",
+                                  side_effect=AssertionError("should not run systemctl")):
+            section = self.daemon.render_sites_section()
+        self.assertIn("No ~/sites/*.caddy snippets.", section)
+        self.assertIn("No systemd --user services found.", section)
 
 
 class ProbeCacheTest(unittest.TestCase):
