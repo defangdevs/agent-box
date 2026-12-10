@@ -8133,6 +8133,43 @@ def _archived_session_created(name):
     return int(raw) if proc.returncode == 0 and raw.isdecimal() else None
 
 
+def _archived_transcript_quiet(name, entry):
+    """(records, index of the archive warning) when the transcript proves the
+    conversation was archived and nothing has happened since, else None."""
+    target = _hibernate_claude_transcript(name, entry)
+    if target is None:
+        return None
+    records = _hibernate_records(target[1])
+    if not records:
+        return None
+    turns = [(i, r) for i, r in enumerate(records)
+             if r.get("type") in ("assistant", "user")
+             and isinstance(r.get("message"), dict)]
+    warned = [i for i, r in enumerate(records) if _archived_rc_warning(r)]
+    if not warned:
+        return None
+    at = warned[-1]
+    # No user or assistant record may follow the warning: later input means
+    # somebody is using the session, and an open turn is never parked.
+    if any(i > at for i, _ in turns):
+        return None
+    # Queued input is input too: an enqueue after the warning is waiting to be
+    # read, and removing the session would drop it unread.
+    if any(i > at and r.get("type") == "queue-operation"
+           and r.get("operation") == "enqueue"
+           for i, r in enumerate(records)):
+        return None
+    before = [r for i, r in turns if i < at]
+    # No proof of a closed turn (none seen, or the last is open) means no park.
+    if not before:
+        return None
+    last = before[-1]
+    if not (last.get("type") == "assistant"
+            and last["message"].get("stop_reason") == "end_turn"):
+        return None
+    return records, at
+
+
 def archived_probe(name, entry, live, created=_archived_session_created):
     if not isinstance(entry, dict) or name not in live:
         return False
@@ -8141,37 +8178,10 @@ def archived_probe(name, entry, live, created=_archived_session_created):
             or entry.get("remoteControlDaemon") is True
             or entry.get("remoteControlServer") is True):
         return False
-    target = _hibernate_claude_transcript(name, entry)
-    if target is None:
+    quiet = _archived_transcript_quiet(name, entry)
+    if quiet is None:
         return False
-    records = _hibernate_records(target[1])
-    if not records:
-        return False
-    turns = [(i, r) for i, r in enumerate(records)
-             if r.get("type") in ("assistant", "user")
-             and isinstance(r.get("message"), dict)]
-    warned = [i for i, r in enumerate(records) if _archived_rc_warning(r)]
-    if not warned:
-        return False
-    at = warned[-1]
-    # No user or assistant record may follow the warning: later input means
-    # somebody is using the session, and an open turn is never parked.
-    if any(i > at for i, _ in turns):
-        return False
-    # Queued input is input too: an enqueue after the warning is waiting to be
-    # read, and removing the session would drop it unread.
-    if any(i > at and r.get("type") == "queue-operation"
-           and r.get("operation") == "enqueue"
-           for i, r in enumerate(records)):
-        return False
-    before = [r for i, r in turns if i < at]
-    # No proof of a closed turn (none seen, or the last is open) means no park.
-    if not before:
-        return False
-    last = before[-1]
-    if not (last.get("type") == "assistant"
-            and last["message"].get("stop_reason") == "end_turn"):
-        return False
+    records, at = quiet
     # A resumed session replays the old transcript tail. Only a warning
     # written by THIS tmux session counts, or restart would re-park at once.
     stamp = _archived_parse_time(records[at].get("timestamp"))
@@ -8229,6 +8239,10 @@ def archived_removable(name, entry):
             or entry.get("whatsapp") is True):
         return False
     try:
+        # The pane is down now, so its transcript writers have stopped: input
+        # that arrived between the eligibility check and the park shows here.
+        if _archived_transcript_quiet(name, entry) is None:
+            return False
         lease = _hibernate_has_lease(name)[0]
         watching = _hibernate_has_watch(name)[0]
         pending = _hibernate_has_whatsapp_delivery(name)[0]
@@ -12313,7 +12327,13 @@ case "$cmd" in
     # --archived is the supervisor's park of a Remote Control conversation
     # archived in the app (#1170): it only changes how the row reads in `ls`.
     archived=0
+    expect_ack=""
     if [ "''${1:-}" = "--archived" ]; then archived=1; shift; fi
+    # --expect-ack JSON: park only if archivedAckAt is still the value the
+    # supervisor saw when it decided (a restart since then changes it).
+    if [ "$archived" = 1 ] && [ "''${1:-}" = "--expect-ack" ]; then
+      expect_ack="''${2:-null}"; shift 2
+    fi
     name="''${1:-}"
     valid_name "$name" || { usage >&2; exit 2; }
     registry_ensure
@@ -12325,6 +12345,13 @@ case "$cmd" in
     if ! taken "$name"; then
       echo "no such session: '$name' (see agent-box-session ls)" >&2
       exit 2
+    fi
+    if [ -n "$expect_ack" ] && ! "$JQ" -e --arg n "$name" --argjson e "$expect_ack" \
+        '(.sessions[$n].archivedAckAt) == $e and .sessions[$n].stopped != true' \
+        "$REGISTRY_FILE" >/dev/null 2>&1; then
+      registry_unlock
+      echo "session '$name' left running — it was restarted since the archive was seen" >&2
+      exit 3
     fi
     # Read before the write, under the same lock the write takes: what is
     # printed below must describe the entry this command actually parked.
@@ -25897,12 +25924,16 @@ esac
       _arch="$("''${AGENT_BOX_CAPACITY_BIN:-agent-box-session-capacity}" archived "$REGISTRY_FILE" 2>/dev/null)" || return 0
       while IFS= read -r _n; do
         case "$_n" in (*[!A-Za-z0-9_-]*|"") continue ;; esac
+        # What this decision rests on: a restart since then changes it, and the
+        # park below refuses to act on a session that has moved on (#1170).
+        _ack="$($JQ -c --arg n "$_n" '.sessions[$n].archivedAckAt' "$REGISTRY_FILE" 2>/dev/null)" || continue
+        [ -n "$_ack" ] || _ack=null
         _del=0
         "''${AGENT_BOX_CAPACITY_BIN:-agent-box-session-capacity}" archived-delist "$REGISTRY_FILE" "$_n" >/dev/null 2>&1 && _del=1
         # Park first: that is atomic under the registry lock. Removal then
         # re-checks under the same lock, so a wake, a WhatsApp selection or a
         # route that landed after the check above keeps the row (#1170).
-        agent-box-session stop --archived "$_n" >/dev/null 2>&1 || continue
+        agent-box-session stop --archived --expect-ack "$_ack" "$_n" >/dev/null 2>&1 || continue
         if [ "$_del" = 1 ] && agent-box-session rm --if-archived "$_n" >/dev/null 2>&1; then
           echo "supervisor: $_n: conversation archived in the app; session removed (transcript kept)" >&2
         fi

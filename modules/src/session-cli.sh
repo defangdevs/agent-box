@@ -1576,7 +1576,13 @@ case "$cmd" in
     # --archived is the supervisor's park of a Remote Control conversation
     # archived in the app (#1170): it only changes how the row reads in `ls`.
     archived=0
+    expect_ack=""
     if [ "${1:-}" = "--archived" ]; then archived=1; shift; fi
+    # --expect-ack JSON: park only if archivedAckAt is still the value the
+    # supervisor saw when it decided (a restart since then changes it).
+    if [ "$archived" = 1 ] && [ "${1:-}" = "--expect-ack" ]; then
+      expect_ack="${2:-null}"; shift 2
+    fi
     name="${1:-}"
     valid_name "$name" || { usage >&2; exit 2; }
     registry_ensure
@@ -1588,6 +1594,13 @@ case "$cmd" in
     if ! taken "$name"; then
       echo "no such session: '$name' (see agent-box-session ls)" >&2
       exit 2
+    fi
+    if [ -n "$expect_ack" ] && ! "$JQ" -e --arg n "$name" --argjson e "$expect_ack" \
+        '(.sessions[$n].archivedAckAt) == $e and .sessions[$n].stopped != true' \
+        "$REGISTRY_FILE" >/dev/null 2>&1; then
+      registry_unlock
+      echo "session '$name' left running — it was restarted since the archive was seen" >&2
+      exit 3
     fi
     # Read before the write, under the same lock the write takes: what is
     # printed below must describe the entry this command actually parked.

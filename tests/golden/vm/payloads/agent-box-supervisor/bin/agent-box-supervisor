@@ -3466,12 +3466,16 @@ park_archived_rc() {
   _arch="$("${AGENT_BOX_CAPACITY_BIN:-agent-box-session-capacity}" archived "$REGISTRY_FILE" 2>/dev/null)" || return 0
   while IFS= read -r _n; do
     case "$_n" in (*[!A-Za-z0-9_-]*|"") continue ;; esac
+    # What this decision rests on: a restart since then changes it, and the
+    # park below refuses to act on a session that has moved on (#1170).
+    _ack="$($JQ -c --arg n "$_n" '.sessions[$n].archivedAckAt' "$REGISTRY_FILE" 2>/dev/null)" || continue
+    [ -n "$_ack" ] || _ack=null
     _del=0
     "${AGENT_BOX_CAPACITY_BIN:-agent-box-session-capacity}" archived-delist "$REGISTRY_FILE" "$_n" >/dev/null 2>&1 && _del=1
     # Park first: that is atomic under the registry lock. Removal then
     # re-checks under the same lock, so a wake, a WhatsApp selection or a
     # route that landed after the check above keeps the row (#1170).
-    agent-box-session stop --archived "$_n" >/dev/null 2>&1 || continue
+    agent-box-session stop --archived --expect-ack "$_ack" "$_n" >/dev/null 2>&1 || continue
     if [ "$_del" = 1 ] && agent-box-session rm --if-archived "$_n" >/dev/null 2>&1; then
       echo "supervisor: $_n: conversation archived in the app; session removed (transcript kept)" >&2
     fi

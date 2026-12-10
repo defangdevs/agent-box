@@ -737,6 +737,43 @@ def _archived_session_created(name):
     return int(raw) if proc.returncode == 0 and raw.isdecimal() else None
 
 
+def _archived_transcript_quiet(name, entry):
+    """(records, index of the archive warning) when the transcript proves the
+    conversation was archived and nothing has happened since, else None."""
+    target = _hibernate_claude_transcript(name, entry)
+    if target is None:
+        return None
+    records = _hibernate_records(target[1])
+    if not records:
+        return None
+    turns = [(i, r) for i, r in enumerate(records)
+             if r.get("type") in ("assistant", "user")
+             and isinstance(r.get("message"), dict)]
+    warned = [i for i, r in enumerate(records) if _archived_rc_warning(r)]
+    if not warned:
+        return None
+    at = warned[-1]
+    # No user or assistant record may follow the warning: later input means
+    # somebody is using the session, and an open turn is never parked.
+    if any(i > at for i, _ in turns):
+        return None
+    # Queued input is input too: an enqueue after the warning is waiting to be
+    # read, and removing the session would drop it unread.
+    if any(i > at and r.get("type") == "queue-operation"
+           and r.get("operation") == "enqueue"
+           for i, r in enumerate(records)):
+        return None
+    before = [r for i, r in turns if i < at]
+    # No proof of a closed turn (none seen, or the last is open) means no park.
+    if not before:
+        return None
+    last = before[-1]
+    if not (last.get("type") == "assistant"
+            and last["message"].get("stop_reason") == "end_turn"):
+        return None
+    return records, at
+
+
 def archived_probe(name, entry, live, created=_archived_session_created):
     if not isinstance(entry, dict) or name not in live:
         return False
@@ -745,37 +782,10 @@ def archived_probe(name, entry, live, created=_archived_session_created):
             or entry.get("remoteControlDaemon") is True
             or entry.get("remoteControlServer") is True):
         return False
-    target = _hibernate_claude_transcript(name, entry)
-    if target is None:
+    quiet = _archived_transcript_quiet(name, entry)
+    if quiet is None:
         return False
-    records = _hibernate_records(target[1])
-    if not records:
-        return False
-    turns = [(i, r) for i, r in enumerate(records)
-             if r.get("type") in ("assistant", "user")
-             and isinstance(r.get("message"), dict)]
-    warned = [i for i, r in enumerate(records) if _archived_rc_warning(r)]
-    if not warned:
-        return False
-    at = warned[-1]
-    # No user or assistant record may follow the warning: later input means
-    # somebody is using the session, and an open turn is never parked.
-    if any(i > at for i, _ in turns):
-        return False
-    # Queued input is input too: an enqueue after the warning is waiting to be
-    # read, and removing the session would drop it unread.
-    if any(i > at and r.get("type") == "queue-operation"
-           and r.get("operation") == "enqueue"
-           for i, r in enumerate(records)):
-        return False
-    before = [r for i, r in turns if i < at]
-    # No proof of a closed turn (none seen, or the last is open) means no park.
-    if not before:
-        return False
-    last = before[-1]
-    if not (last.get("type") == "assistant"
-            and last["message"].get("stop_reason") == "end_turn"):
-        return False
+    records, at = quiet
     # A resumed session replays the old transcript tail. Only a warning
     # written by THIS tmux session counts, or restart would re-park at once.
     stamp = _archived_parse_time(records[at].get("timestamp"))
@@ -833,6 +843,10 @@ def archived_removable(name, entry):
             or entry.get("whatsapp") is True):
         return False
     try:
+        # The pane is down now, so its transcript writers have stopped: input
+        # that arrived between the eligibility check and the park shows here.
+        if _archived_transcript_quiet(name, entry) is None:
+            return False
         lease = _hibernate_has_lease(name)[0]
         watching = _hibernate_has_watch(name)[0]
         pending = _hibernate_has_whatsapp_delivery(name)[0]

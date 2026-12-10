@@ -330,7 +330,8 @@ class Hibernation(unittest.TestCase):
         self.assertTrue(self.delistable(sessions))
 
     def test_archived_removal_rechecks_the_parked_row(self):
-        sessions, _transcript = self.claude()
+        sessions, transcript = self.claude()
+        self.append(transcript, self.WARNING)
         parked = dict(sessions["idle"], origin="user", stopped=True,
                       archivedAt=1_000_000_100)
 
@@ -346,6 +347,15 @@ class Hibernation(unittest.TestCase):
                                     if k != "archivedAt"}))
         self.assertFalse(removable(dict(parked, origin="webhook")))
         self.assertFalse(removable(dict(parked, ephemeral=True)))
+        # Input that reached the transcript after the check keeps the row.
+        self.append(transcript, {"type": "queue-operation",
+                                 "operation": "enqueue",
+                                 "timestamp": "2026-11-09T12:00:30Z"})
+        self.assertFalse(removable(parked))
+        sessions, transcript = self.claude()
+        self.append(transcript, self.WARNING)
+        parked = dict(sessions["idle"], origin="user", stopped=True,
+                      archivedAt=1_000_000_100)
         # A route that subscribed since the check keeps the row.
         watch = "webhook/filter.tester-idle.json"
         self.write_json(watch, {"topics": [{"topic": "routed:idle"}]})
