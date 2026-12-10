@@ -784,6 +784,31 @@ def archived_probe(name, entry, live, created=_archived_session_created):
     return stamp is not None and started is not None and stamp > started
 
 
+def archived_delistable(name, entry, live, created=_archived_session_created):
+    """Whether an archived session may be REMOVED rather than parked (#1170).
+
+    Archiving in the app means "I am done with this", so leaving a parked row
+    makes the person close it a second time on the box. But removal is the one
+    disposition `restart` cannot undo, so it needs more than the archive
+    warning: a person must have started the session (`origin: user` - not the
+    sign-in session, a declared one, an agent's fan-out or a webhook worker),
+    and nothing may still be addressed to it. Anything unknown parks instead.
+    """
+    if not archived_probe(name, entry, live, created=created):
+        return False
+    if entry.get("origin") != "user" or entry.get("ephemeral") is True:
+        return False
+    if entry.get("whatsapp") is True:
+        return False
+    try:
+        lease = _hibernate_has_lease(name)[0]
+        watching = _hibernate_has_watch(name)[0]
+        pending = _hibernate_has_whatsapp_delivery(name)[0]
+    except (SessionHibernationError, OSError):
+        return False
+    return not (lease or watching or pending)
+
+
 def archived_sessions(sessions):
     try:
         live = capacity_live_checked()
@@ -888,6 +913,21 @@ def capacity_main():
             for archived_name in archived_sessions(sessions):
                 print(archived_name)
             return 0
+        if command == "archived-delist":
+            # May this archived session be removed instead of parked? Exit 0
+            # means yes. Re-probes from scratch: the caller acts on the answer
+            # at once, and `rm` is not something `restart` can take back.
+            if len(sys.argv) != 4:
+                print("usage: agent-box-session-capacity archived-delist REGISTRY NAME",
+                      file=sys.stderr)
+                return 2
+            try:
+                archived_live = capacity_live_checked()
+                archived_ok = archived_delistable(
+                    sys.argv[3], sessions.get(sys.argv[3]), archived_live)
+            except (SessionCapacityError, SessionHibernationError, OSError):
+                return 1
+            return 0 if archived_ok else 1
         if command == "hibernate-candidate":
             result = hibernation_candidate(sessions, excludes=sys.argv[3:])
             if result is None:

@@ -1327,7 +1327,10 @@ let
       fires once: a later respawn resumes that session's transcript instead of
       redoing the work. An agent quitting cleanly (`/quit`) or `stop NAME` parks a
       session - still listed, not respawned - until `restart NAME` revives it;
-      `rm` delists it for good. `restart --all` bounces every session. Listed
+      `rm` delists it for good. Archiving a Claude conversation in the Claude app
+      does the same from there: a session a person started, with no subscription,
+      assignment or queued message, is removed (its transcript stays on disk);
+      any other is parked and `ls` shows it as `archived`. `restart --all` bounces every session. Listed
       sessions start within about 2s.
 
       A session that exits with an error stays as a post-mortem shell: the tmux
@@ -8175,6 +8178,31 @@ def archived_probe(name, entry, live, created=_archived_session_created):
     return stamp is not None and started is not None and stamp > started
 
 
+def archived_delistable(name, entry, live, created=_archived_session_created):
+    """Whether an archived session may be REMOVED rather than parked (#1170).
+
+    Archiving in the app means "I am done with this", so leaving a parked row
+    makes the person close it a second time on the box. But removal is the one
+    disposition `restart` cannot undo, so it needs more than the archive
+    warning: a person must have started the session (`origin: user` - not the
+    sign-in session, a declared one, an agent's fan-out or a webhook worker),
+    and nothing may still be addressed to it. Anything unknown parks instead.
+    """
+    if not archived_probe(name, entry, live, created=created):
+        return False
+    if entry.get("origin") != "user" or entry.get("ephemeral") is True:
+        return False
+    if entry.get("whatsapp") is True:
+        return False
+    try:
+        lease = _hibernate_has_lease(name)[0]
+        watching = _hibernate_has_watch(name)[0]
+        pending = _hibernate_has_whatsapp_delivery(name)[0]
+    except (SessionHibernationError, OSError):
+        return False
+    return not (lease or watching or pending)
+
+
 def archived_sessions(sessions):
     try:
         live = capacity_live_checked()
@@ -8279,6 +8307,21 @@ def capacity_main():
             for archived_name in archived_sessions(sessions):
                 print(archived_name)
             return 0
+        if command == "archived-delist":
+            # May this archived session be removed instead of parked? Exit 0
+            # means yes. Re-probes from scratch: the caller acts on the answer
+            # at once, and `rm` is not something `restart` can take back.
+            if len(sys.argv) != 4:
+                print("usage: agent-box-session-capacity archived-delist REGISTRY NAME",
+                      file=sys.stderr)
+                return 2
+            try:
+                archived_live = capacity_live_checked()
+                archived_ok = archived_delistable(
+                    sys.argv[3], sessions.get(sys.argv[3]), archived_live)
+            except (SessionCapacityError, SessionHibernationError, OSError):
+                return 1
+            return 0 if archived_ok else 1
         if command == "hibernate-candidate":
             result = hibernation_candidate(sessions, excludes=sys.argv[3:])
             if result is None:
@@ -25776,11 +25819,20 @@ esac
 
     # Park Claude sessions whose Remote Control conversation was archived in the
     # app (#940): the TUI keeps running after the server closes the bridge, so
-    # nothing else ever frees the pane. Parked, not removed: `restart` resumes it.
+    # nothing else ever frees the pane. A session a person started, with nothing
+    # still addressed to it, is removed: archiving it already said "done", and a
+    # parked row made them close it twice (#1170). Its transcript stays on disk.
+    # Every other one is parked, not removed: `restart` resumes it.
     park_archived_rc() {
       _arch="$("''${AGENT_BOX_CAPACITY_BIN:-agent-box-session-capacity}" archived "$REGISTRY_FILE" 2>/dev/null)" || return 0
       while IFS= read -r _n; do
         case "$_n" in (*[!A-Za-z0-9_-]*|"") continue ;; esac
+        if "''${AGENT_BOX_CAPACITY_BIN:-agent-box-session-capacity}" archived-delist "$REGISTRY_FILE" "$_n" >/dev/null 2>&1; then
+          if agent-box-session rm --now "$_n" >/dev/null 2>&1; then
+            echo "supervisor: $_n: conversation archived in the app; session removed (transcript kept)" >&2
+            continue
+          fi
+        fi
         agent-box-session stop --archived "$_n" >/dev/null 2>&1 || true
       done < <(printf '%s\n' "$_arch")
     }

@@ -25,6 +25,21 @@ def capacity_main():
             for archived_name in archived_sessions(sessions):
                 print(archived_name)
             return 0
+        if command == "archived-delist":
+            # May this archived session be removed instead of parked? Exit 0
+            # means yes. Re-probes from scratch: the caller acts on the answer
+            # at once, and `rm` is not something `restart` can take back.
+            if len(sys.argv) != 4:
+                print("usage: agent-box-session-capacity archived-delist REGISTRY NAME",
+                      file=sys.stderr)
+                return 2
+            try:
+                archived_live = capacity_live_checked()
+                archived_ok = archived_delistable(
+                    sys.argv[3], sessions.get(sys.argv[3]), archived_live)
+            except (SessionCapacityError, SessionHibernationError, OSError):
+                return 1
+            return 0 if archived_ok else 1
         if command == "hibernate-candidate":
             result = hibernation_candidate(sessions, excludes=sys.argv[3:])
             if result is None:

@@ -3458,11 +3458,20 @@ reap_ephemeral() {
 
 # Park Claude sessions whose Remote Control conversation was archived in the
 # app (#940): the TUI keeps running after the server closes the bridge, so
-# nothing else ever frees the pane. Parked, not removed: `restart` resumes it.
+# nothing else ever frees the pane. A session a person started, with nothing
+# still addressed to it, is removed: archiving it already said "done", and a
+# parked row made them close it twice (#1170). Its transcript stays on disk.
+# Every other one is parked, not removed: `restart` resumes it.
 park_archived_rc() {
   _arch="$("${AGENT_BOX_CAPACITY_BIN:-agent-box-session-capacity}" archived "$REGISTRY_FILE" 2>/dev/null)" || return 0
   while IFS= read -r _n; do
     case "$_n" in (*[!A-Za-z0-9_-]*|"") continue ;; esac
+    if "${AGENT_BOX_CAPACITY_BIN:-agent-box-session-capacity}" archived-delist "$REGISTRY_FILE" "$_n" >/dev/null 2>&1; then
+      if agent-box-session rm --now "$_n" >/dev/null 2>&1; then
+        echo "supervisor: $_n: conversation archived in the app; session removed (transcript kept)" >&2
+        continue
+      fi
+    fi
     agent-box-session stop --archived "$_n" >/dev/null 2>&1 || true
   done < <(printf '%s\n' "$_arch")
 }

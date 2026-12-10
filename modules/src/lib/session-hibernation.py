@@ -618,6 +618,31 @@ def archived_probe(name, entry, live, created=_archived_session_created):
     return stamp is not None and started is not None and stamp > started
 
 
+def archived_delistable(name, entry, live, created=_archived_session_created):
+    """Whether an archived session may be REMOVED rather than parked (#1170).
+
+    Archiving in the app means "I am done with this", so leaving a parked row
+    makes the person close it a second time on the box. But removal is the one
+    disposition `restart` cannot undo, so it needs more than the archive
+    warning: a person must have started the session (`origin: user` - not the
+    sign-in session, a declared one, an agent's fan-out or a webhook worker),
+    and nothing may still be addressed to it. Anything unknown parks instead.
+    """
+    if not archived_probe(name, entry, live, created=created):
+        return False
+    if entry.get("origin") != "user" or entry.get("ephemeral") is True:
+        return False
+    if entry.get("whatsapp") is True:
+        return False
+    try:
+        lease = _hibernate_has_lease(name)[0]
+        watching = _hibernate_has_watch(name)[0]
+        pending = _hibernate_has_whatsapp_delivery(name)[0]
+    except (SessionHibernationError, OSError):
+        return False
+    return not (lease or watching or pending)
+
+
 def archived_sessions(sessions):
     try:
         live = capacity_live_checked()

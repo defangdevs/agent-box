@@ -284,6 +284,45 @@ class Hibernation(unittest.TestCase):
         sessions["idle"]["remoteControlDaemon"] = True
         self.assertFalse(self.archived(sessions))
 
+    def delistable(self, sessions):
+        return capacity.archived_delistable(
+            "idle", sessions["idle"], {"idle"},
+            created=lambda _n: 1_000_000_000)
+
+    def test_archived_user_session_is_delisted_only_when_nothing_holds_it(self):
+        sessions, transcript = self.claude()
+        sessions["idle"]["origin"] = "user"
+        # Not archived: nothing to decide.
+        self.assertFalse(self.delistable(sessions))
+        self.append(transcript, self.WARNING)
+        self.assertTrue(self.delistable(sessions))
+        # Only a session a person started; the rest park.
+        for origin in ("webhook", "agent", "sign_in", None):
+            other = dict(sessions["idle"], origin=origin)
+            if origin is None:
+                other.pop("origin")
+            self.assertFalse(self.delistable({"idle": other}), origin)
+        self.assertFalse(self.delistable(
+            {"idle": dict(sessions["idle"], ephemeral=True)}))
+        self.assertFalse(self.delistable(
+            {"idle": dict(sessions["idle"], whatsapp=True)}))
+        # A restart's 4090 echo is not an archive, so it is not a removal.
+        stamp = capacity._archived_parse_time(self.WARNING["timestamp"])
+        self.assertFalse(self.delistable(
+            {"idle": dict(sessions["idle"], archivedAckAt=stamp - 60)}))
+        # A webhook subscription or an unresolved assignment keeps the row.
+        watch = "webhook/filter.tester-idle.json"
+        self.write_json(watch, {"topics": [{"topic": "github:o/r"}]})
+        self.assertFalse(self.delistable(sessions))
+        self.write_json(watch, {"topics": [{"topic": "inbox:idle"}]})
+        self.assertTrue(self.delistable(sessions))
+        self.write_json(".local/state/agent-box/lease/idle.json",
+                        {"outcome": None})
+        self.assertFalse(self.delistable(sessions))
+        self.write_json(".local/state/agent-box/lease/idle.json",
+                        {"outcome": "done"})
+        self.assertTrue(self.delistable(sessions))
+
     def test_archived_scan_isolates_a_session_with_bad_state(self):
         sessions, transcript = self.claude()
         self.append(transcript, self.WARNING)
