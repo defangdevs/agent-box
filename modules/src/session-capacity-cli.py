@@ -40,6 +40,15 @@ def capacity_main():
             except (SessionCapacityError, SessionHibernationError, OSError):
                 return 1
             return 0 if archived_ok else 1
+        if command == "archived-removable":
+            # Second look at a session the supervisor has already parked for
+            # an archive: exit 0 means it may be removed now (#1170).
+            if len(sys.argv) != 4:
+                print("usage: agent-box-session-capacity archived-removable REGISTRY NAME",
+                      file=sys.stderr)
+                return 2
+            return 0 if archived_removable(
+                sys.argv[3], sessions.get(sys.argv[3])) else 1
         if command == "hibernate-candidate":
             result = hibernation_candidate(sessions, excludes=sys.argv[3:])
             if result is None:

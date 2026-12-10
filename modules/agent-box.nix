@@ -8211,6 +8211,32 @@ def archived_delistable(name, entry, live, created=_archived_session_created):
     return not (lease or watching or pending)
 
 
+def archived_removable(name, entry):
+    """Whether a session PARKED by an archive may now be removed (#1170).
+
+    The supervisor parks first and removes second, because parking is atomic
+    under the registry lock and removal is not undoable. This is the second
+    look, taken under that lock: a wake clears `stopped`, `whatsapp select`
+    sets `whatsapp`, and a route or lease leaves a filter, lease or queued
+    message behind, so anything that arrived since the eligibility check
+    keeps the row.
+    """
+    if (not isinstance(entry, dict) or entry.get("stopped") is not True
+            or not isinstance(entry.get("archivedAt"), (int, float))
+            or isinstance(entry.get("archivedAt"), bool)
+            or entry.get("origin") != "user"
+            or entry.get("ephemeral") is True
+            or entry.get("whatsapp") is True):
+        return False
+    try:
+        lease = _hibernate_has_lease(name)[0]
+        watching = _hibernate_has_watch(name)[0]
+        pending = _hibernate_has_whatsapp_delivery(name)[0]
+    except (SessionHibernationError, OSError):
+        return False
+    return not (lease or watching or pending)
+
+
 def archived_sessions(sessions):
     try:
         live = capacity_live_checked()
@@ -8330,6 +8356,15 @@ def capacity_main():
             except (SessionCapacityError, SessionHibernationError, OSError):
                 return 1
             return 0 if archived_ok else 1
+        if command == "archived-removable":
+            # Second look at a session the supervisor has already parked for
+            # an archive: exit 0 means it may be removed now (#1170).
+            if len(sys.argv) != 4:
+                print("usage: agent-box-session-capacity archived-removable REGISTRY NAME",
+                      file=sys.stderr)
+                return 2
+            return 0 if archived_removable(
+                sys.argv[3], sessions.get(sys.argv[3])) else 1
         if command == "hibernate-candidate":
             result = hibernation_candidate(sessions, excludes=sys.argv[3:])
             if result is None:
@@ -12208,10 +12243,32 @@ case "$cmd" in
     ;;
   rm)
     now=0
+    ifarchived=0
     if [ "''${1:-}" = "--now" ]; then now=1; shift; fi
+    # --if-archived: the supervisor's removal of a session it parked for an
+    # archive (#1170). It removes only if, under the registry lock, the row is
+    # STILL a parked archive nobody has since claimed; otherwise it leaves it.
+    if [ "''${1:-}" = "--if-archived" ]; then ifarchived=1; now=1; shift; fi
     name="''${1:-}"
     valid_name "$name" || { usage >&2; exit 2; }
     registry_ensure
+    if [ "$ifarchived" = 1 ]; then
+      registry_lock
+      if ! "''${AGENT_BOX_CAPACITY_BIN:-agent-box-session-capacity}" archived-removable "$REGISTRY_FILE" "$name" >/dev/null 2>&1; then
+        registry_unlock
+        echo "session '$name' kept — no longer an unclaimed archived park" >&2
+        exit 1
+      fi
+      registry_edit --arg n "$name" 'del(.sessions[$n])'
+      registry_unlock
+      kill_session "$name" || exit 1
+      prune_filter "$name"
+      prune_session_state "$name"
+      hooklog_end "$name" rm
+      lease_clear "$name"
+      echo "session '$name' removed"
+      exit 0
+    fi
     # A one-shot session removing ITSELF kills the pane running the turn that
     # called us, and anything queued behind that turn dies unread. Defer to a
     # detached waiter that removes it once the turn is closed and the queue
@@ -25840,13 +25897,15 @@ esac
       _arch="$("''${AGENT_BOX_CAPACITY_BIN:-agent-box-session-capacity}" archived "$REGISTRY_FILE" 2>/dev/null)" || return 0
       while IFS= read -r _n; do
         case "$_n" in (*[!A-Za-z0-9_-]*|"") continue ;; esac
-        if "''${AGENT_BOX_CAPACITY_BIN:-agent-box-session-capacity}" archived-delist "$REGISTRY_FILE" "$_n" >/dev/null 2>&1; then
-          if agent-box-session rm --now "$_n" >/dev/null 2>&1; then
-            echo "supervisor: $_n: conversation archived in the app; session removed (transcript kept)" >&2
-            continue
-          fi
+        _del=0
+        "''${AGENT_BOX_CAPACITY_BIN:-agent-box-session-capacity}" archived-delist "$REGISTRY_FILE" "$_n" >/dev/null 2>&1 && _del=1
+        # Park first: that is atomic under the registry lock. Removal then
+        # re-checks under the same lock, so a wake, a WhatsApp selection or a
+        # route that landed after the check above keeps the row (#1170).
+        agent-box-session stop --archived "$_n" >/dev/null 2>&1 || continue
+        if [ "$_del" = 1 ] && agent-box-session rm --if-archived "$_n" >/dev/null 2>&1; then
+          echo "supervisor: $_n: conversation archived in the app; session removed (transcript kept)" >&2
         fi
-        agent-box-session stop --archived "$_n" >/dev/null 2>&1 || true
       done < <(printf '%s\n' "$_arch")
     }
 

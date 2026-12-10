@@ -649,6 +649,32 @@ def archived_delistable(name, entry, live, created=_archived_session_created):
     return not (lease or watching or pending)
 
 
+def archived_removable(name, entry):
+    """Whether a session PARKED by an archive may now be removed (#1170).
+
+    The supervisor parks first and removes second, because parking is atomic
+    under the registry lock and removal is not undoable. This is the second
+    look, taken under that lock: a wake clears `stopped`, `whatsapp select`
+    sets `whatsapp`, and a route or lease leaves a filter, lease or queued
+    message behind, so anything that arrived since the eligibility check
+    keeps the row.
+    """
+    if (not isinstance(entry, dict) or entry.get("stopped") is not True
+            or not isinstance(entry.get("archivedAt"), (int, float))
+            or isinstance(entry.get("archivedAt"), bool)
+            or entry.get("origin") != "user"
+            or entry.get("ephemeral") is True
+            or entry.get("whatsapp") is True):
+        return False
+    try:
+        lease = _hibernate_has_lease(name)[0]
+        watching = _hibernate_has_watch(name)[0]
+        pending = _hibernate_has_whatsapp_delivery(name)[0]
+    except (SessionHibernationError, OSError):
+        return False
+    return not (lease or watching or pending)
+
+
 def archived_sessions(sessions):
     try:
         live = capacity_live_checked()

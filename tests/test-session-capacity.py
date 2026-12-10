@@ -329,6 +329,28 @@ class Hibernation(unittest.TestCase):
                         {"outcome": "done"})
         self.assertTrue(self.delistable(sessions))
 
+    def test_archived_removal_rechecks_the_parked_row(self):
+        sessions, _transcript = self.claude()
+        parked = dict(sessions["idle"], origin="user", stopped=True,
+                      archivedAt=1_000_000_100)
+
+        def removable(entry):
+            return capacity.archived_removable("idle", entry)
+
+        self.assertTrue(removable(parked))
+        # A wake clears `stopped`; a WhatsApp selection sets `whatsapp`.
+        self.assertFalse(removable(dict(parked, stopped=False)))
+        self.assertFalse(removable(dict(parked, whatsapp=True)))
+        # Only an archive park, a person's session, never a one-shot.
+        self.assertFalse(removable({k: v for k, v in parked.items()
+                                    if k != "archivedAt"}))
+        self.assertFalse(removable(dict(parked, origin="webhook")))
+        self.assertFalse(removable(dict(parked, ephemeral=True)))
+        # A route that subscribed since the check keeps the row.
+        watch = "webhook/filter.tester-idle.json"
+        self.write_json(watch, {"topics": [{"topic": "routed:idle"}]})
+        self.assertFalse(removable(parked))
+
     def test_archived_scan_isolates_a_session_with_bad_state(self):
         sessions, transcript = self.claude()
         self.append(transcript, self.WARNING)

@@ -1506,10 +1506,32 @@ case "$cmd" in
     ;;
   rm)
     now=0
+    ifarchived=0
     if [ "${1:-}" = "--now" ]; then now=1; shift; fi
+    # --if-archived: the supervisor's removal of a session it parked for an
+    # archive (#1170). It removes only if, under the registry lock, the row is
+    # STILL a parked archive nobody has since claimed; otherwise it leaves it.
+    if [ "${1:-}" = "--if-archived" ]; then ifarchived=1; now=1; shift; fi
     name="${1:-}"
     valid_name "$name" || { usage >&2; exit 2; }
     registry_ensure
+    if [ "$ifarchived" = 1 ]; then
+      registry_lock
+      if ! "${AGENT_BOX_CAPACITY_BIN:-agent-box-session-capacity}" archived-removable "$REGISTRY_FILE" "$name" >/dev/null 2>&1; then
+        registry_unlock
+        echo "session '$name' kept — no longer an unclaimed archived park" >&2
+        exit 1
+      fi
+      registry_edit --arg n "$name" 'del(.sessions[$n])'
+      registry_unlock
+      kill_session "$name" || exit 1
+      prune_filter "$name"
+      prune_session_state "$name"
+      hooklog_end "$name" rm
+      lease_clear "$name"
+      echo "session '$name' removed"
+      exit 0
+    fi
     # A one-shot session removing ITSELF kills the pane running the turn that
     # called us, and anything queued behind that turn dies unread. Defer to a
     # detached waiter that removes it once the turn is closed and the queue
