@@ -266,6 +266,12 @@ class Hibernation(unittest.TestCase):
         # Input after the warning means somebody uses the session.
         self.append(transcript, {"type": "user", "message": {"content": "hi"}})
         self.assertFalse(self.archived(sessions))
+        # Queued input after the warning is input too (#1170).
+        sessions, transcript = self.claude()
+        self.append(transcript, self.WARNING,
+                    {"type": "queue-operation", "operation": "enqueue",
+                     "timestamp": "2026-11-09T12:00:20Z"})
+        self.assertFalse(self.archived(sessions))
         # Reworded warning fails safe.
         sessions, transcript = self.claude()
         self.append(transcript, dict(self.WARNING, content="Remote Control ended"))

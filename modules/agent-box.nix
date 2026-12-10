@@ -1329,8 +1329,10 @@ let
       session - still listed, not respawned - until `restart NAME` revives it;
       `rm` delists it for good. Archiving a Claude conversation in the Claude app
       does the same from there: a session a person started, with no subscription,
-      assignment or queued message, is removed (its transcript stays on disk);
-      any other is parked and `ls` shows it as `archived`. `restart --all` bounces every session. Listed
+      assignment or queued message, is removed (its transcript stays on disk).
+      A one-shot (`--ephemeral`) session is delisted by the supervisor as soon as
+      its pane exits, and a WhatsApp-target session is parked; any other is parked
+      and `ls` shows it as `archived`. `restart --all` bounces every session. Listed
       sessions start within about 2s.
 
       A session that exits with an error stays as a post-mortem shell: the tmux
@@ -8156,6 +8158,12 @@ def archived_probe(name, entry, live, created=_archived_session_created):
     # somebody is using the session, and an open turn is never parked.
     if any(i > at for i, _ in turns):
         return False
+    # Queued input is input too: an enqueue after the warning is waiting to be
+    # read, and removing the session would drop it unread.
+    if any(i > at and r.get("type") == "queue-operation"
+           and r.get("operation") == "enqueue"
+           for i, r in enumerate(records)):
+        return False
     before = [r for i, r in turns if i < at]
     # No proof of a closed turn (none seen, or the last is open) means no park.
     if not before:
@@ -10758,8 +10766,10 @@ kill_session() {
 # its archive warning for good (#1170). PRIOR is the JSON the restart read.
 restore_archive_marks() {
   registry_lock
-  registry_edit --arg n "$1" --argjson p "$2" \
-    '(.sessions[$n] // empty) |= (del(.archivedAt) | del(.archivedAckAt)
+  # $3 is the archivedAckAt THIS restart wrote. A later restart that wrote its
+  # own has taken over the marks, so leave them alone.
+  registry_edit --arg n "$1" --argjson p "$2" --argjson mine "''${3:-null}" \
+    '(.sessions[$n] // empty | select(.archivedAckAt == $mine)) |= (del(.archivedAt) | del(.archivedAckAt)
        | if $p.archivedAt != null then .archivedAt = $p.archivedAt else . end
        | if $p.archivedAckAt != null then .archivedAckAt = $p.archivedAckAt
          else . end)'
@@ -12291,11 +12301,13 @@ case "$cmd" in
                      | del(.sessions[].hibernationGeneration)
                      | .sessions |= map_values(if (has("archivedAt") or has("archivedAckAt"))
                          then .archivedAckAt = now | del(.archivedAt) else . end)'
+      restart_acks="$("$JQ" -c '.sessions | map_values(.archivedAckAt)' "$REGISTRY_FILE")"
       registry_unlock
       "$JQ" -r '.sessions | keys[]' "$REGISTRY_FILE" | while IFS= read -r n; do
         [ -n "$n" ] || continue
         kill_session "$n" || restore_archive_marks "$n" \
-          "$("$JQ" -c --arg n "$n" '.[$n] // {}' <<<"$restart_marks")" || true
+          "$("$JQ" -c --arg n "$n" '.[$n] // {}' <<<"$restart_marks")" \
+          "$("$JQ" -c --arg n "$n" '.[$n]' <<<"$restart_acks")" || true
       done
       echo "all sessions killed — the supervisor restarts each within ~2s (re-reading env)"
     else
@@ -12314,10 +12326,11 @@ case "$cmd" in
                              | if (has("archivedAt") or has("archivedAckAt"))
                                then .archivedAckAt = now | del(.archivedAt)
                                else . end)'
+        restart_ack="$("$JQ" -c --arg n "$name" '.sessions[$n].archivedAckAt' "$REGISTRY_FILE")"
         registry_unlock
         # A stopped session has no live tmux session to kill; kill_session
         # treats that "can't find session" as success.
-        kill_session "$name" || { restore_archive_marks "$name" "$restart_marks"; exit 1; }
+        kill_session "$name" || { restore_archive_marks "$name" "$restart_marks" "$restart_ack"; exit 1; }
         echo "session '$name' killed — the supervisor restarts it within ~2s"
       else
         registry_unlock

@@ -64,8 +64,10 @@ kill_session() {
 # its archive warning for good (#1170). PRIOR is the JSON the restart read.
 restore_archive_marks() {
   registry_lock
-  registry_edit --arg n "$1" --argjson p "$2" \
-    '(.sessions[$n] // empty) |= (del(.archivedAt) | del(.archivedAckAt)
+  # $3 is the archivedAckAt THIS restart wrote. A later restart that wrote its
+  # own has taken over the marks, so leave them alone.
+  registry_edit --arg n "$1" --argjson p "$2" --argjson mine "${3:-null}" \
+    '(.sessions[$n] // empty | select(.archivedAckAt == $mine)) |= (del(.archivedAt) | del(.archivedAckAt)
        | if $p.archivedAt != null then .archivedAt = $p.archivedAt else . end
        | if $p.archivedAckAt != null then .archivedAckAt = $p.archivedAckAt
          else . end)'
@@ -1597,11 +1599,13 @@ case "$cmd" in
                      | del(.sessions[].hibernationGeneration)
                      | .sessions |= map_values(if (has("archivedAt") or has("archivedAckAt"))
                          then .archivedAckAt = now | del(.archivedAt) else . end)'
+      restart_acks="$("$JQ" -c '.sessions | map_values(.archivedAckAt)' "$REGISTRY_FILE")"
       registry_unlock
       "$JQ" -r '.sessions | keys[]' "$REGISTRY_FILE" | while IFS= read -r n; do
         [ -n "$n" ] || continue
         kill_session "$n" || restore_archive_marks "$n" \
-          "$("$JQ" -c --arg n "$n" '.[$n] // {}' <<<"$restart_marks")" || true
+          "$("$JQ" -c --arg n "$n" '.[$n] // {}' <<<"$restart_marks")" \
+          "$("$JQ" -c --arg n "$n" '.[$n]' <<<"$restart_acks")" || true
       done
       echo "all sessions killed — the supervisor restarts each within ~2s (re-reading env)"
     else
@@ -1620,10 +1624,11 @@ case "$cmd" in
                              | if (has("archivedAt") or has("archivedAckAt"))
                                then .archivedAckAt = now | del(.archivedAt)
                                else . end)'
+        restart_ack="$("$JQ" -c --arg n "$name" '.sessions[$n].archivedAckAt' "$REGISTRY_FILE")"
         registry_unlock
         # A stopped session has no live tmux session to kill; kill_session
         # treats that "can't find session" as success.
-        kill_session "$name" || { restore_archive_marks "$name" "$restart_marks"; exit 1; }
+        kill_session "$name" || { restore_archive_marks "$name" "$restart_marks" "$restart_ack"; exit 1; }
         echo "session '$name' killed — the supervisor restarts it within ~2s"
       else
         registry_unlock

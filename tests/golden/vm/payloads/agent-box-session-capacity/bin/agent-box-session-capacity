@@ -762,6 +762,12 @@ def archived_probe(name, entry, live, created=_archived_session_created):
     # somebody is using the session, and an open turn is never parked.
     if any(i > at for i, _ in turns):
         return False
+    # Queued input is input too: an enqueue after the warning is waiting to be
+    # read, and removing the session would drop it unread.
+    if any(i > at and r.get("type") == "queue-operation"
+           and r.get("operation") == "enqueue"
+           for i, r in enumerate(records)):
+        return False
     before = [r for i, r in turns if i < at]
     # No proof of a closed turn (none seen, or the last is open) means no park.
     if not before:
