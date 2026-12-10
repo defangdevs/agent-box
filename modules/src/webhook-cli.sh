@@ -642,20 +642,29 @@ upgrade_default_watches() {
   [ -s "$f" ] || return 0
   old="$(LOCAL_WEBHOOK_SELF='' default_subagent_when)" || return 0
   new="$(default_subagent_when)" || return 0
-  tmp="$f.upgrade.$$"
-  if "$JQ" --argjson old "$old" --argjson new "$new" '
-        def canon: walk(if type == "object" then to_entries | sort_by(.key) | from_entries else . end);
-        . as $doc | ($old | canon) as $o
-        | [($doc.topics // [])[] | select(type == "object" and (.name // "") == ""
-            and ((.include // .when) | . != null and canon == $o))] | length as $n
-        | if $n == 0 then empty else
-            $doc | .topics |= map(if type == "object" and (.name // "") == ""
-                and ((.include // .when) | . != null and canon == $o)
-              then del(.when) | .include = $new else . end) end
-      ' "$f" > "$tmp" 2>/dev/null && [ -s "$tmp" ]; then
-    mv -f "$tmp" "$f" && echo "agent-box-webhook: upgraded standing watch(es) from the no-login default to the full default for $LOCAL_WEBHOOK_SELF (issue #1169)" >&2
-  fi
-  rm -f "$tmp" 2>/dev/null || true
+  # webhook.py serializes every dispatch writer with an flock on the sibling
+  # ".lock"; hold the same lock from the read through the replacement, or a
+  # subscribe landing in between is silently overwritten. Without flock, skip:
+  # the next call retries, and a lost subscription cannot be restored.
+  command -v flock >/dev/null 2>&1 || return 0
+  (
+    exec 9>"$f.lock" || exit 0
+    flock -x 9 || exit 0
+    tmp="$f.upgrade.$$"
+    if "$JQ" --argjson old "$old" --argjson new "$new" '
+          def canon: walk(if type == "object" then to_entries | sort_by(.key) | from_entries else . end);
+          . as $doc | ($old | canon) as $o
+          | [($doc.topics // [])[] | select(type == "object" and (.name // "") == ""
+              and ((.include // .when) | . != null and canon == $o))] | length as $n
+          | if $n == 0 then empty else
+              $doc | .topics |= map(if type == "object" and (.name // "") == ""
+                  and ((.include // .when) | . != null and canon == $o)
+                then del(.when) | .include = $new else . end) end
+        ' "$f" > "$tmp" 2>/dev/null && [ -s "$tmp" ]; then
+      mv -f "$tmp" "$f" && echo "agent-box-webhook: upgraded standing watch(es) from the no-login default to the full default for $LOCAL_WEBHOOK_SELF (issue #1169)" >&2
+    fi
+    rm -f "$tmp" 2>/dev/null || true
+  )
 }
 
 # The other half of a claim (issue #706): WHICH of the claimed object's events
