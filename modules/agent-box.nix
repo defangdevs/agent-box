@@ -12214,7 +12214,7 @@ case "$cmd" in
                          | if $arch == 1 then .archivedAt = now else . end)'
     registry_unlock
     kill_session "$name" || exit 1
-    if [ "$archived" = 1 ]; then
+    if [ "$eph" != 1 ] && [ "$archived" = 1 ]; then
       echo "session '$name' stopped — its conversation was archived in the app; 'agent-box-session restart $name' revives the pane, 'agent-box-session rm $name' delists it"
     elif [ "$eph" = 1 ]; then
       echo "session '$name' stopped — one-shot (--ephemeral), so the supervisor delists it within ~2s; its transcript is kept"
@@ -12232,7 +12232,7 @@ case "$cmd" in
       "''${AGENT_BOX_CAPACITY_BIN:-agent-box-session-capacity}" check "$REGISTRY_FILE" "''${restart_names[@]}" >/dev/null
       registry_edit 'del(.sessions[].stopped) | del(.sessions[].hibernatedAt)
                      | del(.sessions[].hibernationGeneration)
-                     | .sessions |= map_values(if has("archivedAt")
+                     | .sessions |= map_values(if (has("archivedAt") or has("archivedAckAt"))
                          then .archivedAckAt = now | del(.archivedAt) else . end)'
       registry_unlock
       "$JQ" -r '.sessions | keys[]' "$REGISTRY_FILE" | while IFS= read -r n; do
@@ -12251,7 +12251,7 @@ case "$cmd" in
         registry_edit --arg n "$name" \
           '.sessions[$n] |= (del(.stopped) | del(.hibernatedAt)
                              | del(.hibernationGeneration)
-                             | if has("archivedAt")
+                             | if (has("archivedAt") or has("archivedAckAt"))
                                then .archivedAckAt = now | del(.archivedAt)
                                else . end)'
         registry_unlock
