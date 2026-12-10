@@ -629,6 +629,44 @@ default_subagent_when() {
   fi
 }
 
+# Issue #1169: a standing watch created while the box's GitHub login was still
+# unknown stores default_subagent_when's NARROW (no-login) rules, and nothing
+# revisited them once the login resolved, so @mentions, assignments and review
+# verdicts never spawned a session. Rewrites every dispatch entry whose rules
+# are EXACTLY that no-login default to the full default for $LOCAL_WEBHOOK_SELF.
+# An entry the caller wrote rules for never equals the default, so it is left
+# alone. Called by agent-box-webhook-self whenever it knows the login.
+upgrade_default_watches() {
+  [ -n "${LOCAL_WEBHOOK_SELF:-}" ] || return 0
+  f="$STATE_DIR/filter.dispatch.json"
+  [ -s "$f" ] || return 0
+  old="$(LOCAL_WEBHOOK_SELF='' default_subagent_when)" || return 0
+  new="$(default_subagent_when)" || return 0
+  # webhook.py serializes every dispatch writer with an flock on the sibling
+  # ".lock"; hold the same lock from the read through the replacement, or a
+  # subscribe landing in between is silently overwritten. Without flock, skip:
+  # the next call retries, and a lost subscription cannot be restored.
+  command -v flock >/dev/null 2>&1 || return 0
+  (
+    exec 9>"$f.lock" || exit 0
+    flock -x 9 || exit 0
+    tmp="$f.upgrade.$$"
+    if "$JQ" --argjson old "$old" --argjson new "$new" '
+          def canon: walk(if type == "object" then to_entries | sort_by(.key) | from_entries else . end);
+          . as $doc | ($old | canon) as $o
+          | [($doc.topics // [])[] | select(type == "object" and (.name // "") == ""
+              and ((.include // .when) | . != null and canon == $o))] | length as $n
+          | if $n == 0 then empty else
+              $doc | .topics |= map(if type == "object" and (.name // "") == ""
+                  and ((.include // .when) | . != null and canon == $o)
+                then del(.when) | .include = $new else . end) end
+        ' "$f" > "$tmp" 2>/dev/null && [ -s "$tmp" ]; then
+      mv -f "$tmp" "$f" && echo "agent-box-webhook: upgraded standing watch(es) from the no-login default to the full default for $LOCAL_WEBHOOK_SELF (issue #1169)" >&2
+    fi
+    rm -f "$tmp" 2>/dev/null || true
+  )
+}
+
 # The other half of a claim (issue #706): WHICH of the claimed object's events
 # this session actually needs. A claim answers "which object is mine"; on its
 # own it says nothing about relevance, and webhook.py hands a session every
@@ -1467,6 +1505,10 @@ case "$cmd" in
     if [ "$deliver_to" = session ] && [ -n "${topic:-}" ]; then
       remember_codex_wake
     fi
+    ;;
+  upgrade-default-watches)
+    ensure_state_for_read
+    upgrade_default_watches
     ;;
   unsubscribe)
     # webhook.py owns topic parsing, TTL/renew semantics and the filter

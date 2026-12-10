@@ -74,9 +74,19 @@ valid() {
   esac
 }
 
+# Issue #1169: a standing watch created before the login was known holds the
+# narrow no-login rules. Now that a login is known, let the CLI upgrade those.
+# Best-effort and silent on stdout (this script's stdout is the login).
+upgrade_watches() {
+  command -v agent-box-webhook >/dev/null 2>&1 || return 0
+  LOCAL_WEBHOOK_SELF="$1" LOCAL_WEBHOOK_STATE_DIR="$STATE_DIR" \
+    agent-box-webhook upgrade-default-watches >/dev/null 2>&1 </dev/null || true
+}
+
 # An explicit value beats every other source, and is not cached: the env store
 # it comes from is already the durable copy.
 if [ -n "${LOCAL_WEBHOOK_SELF:-}" ] && valid "${LOCAL_WEBHOOK_SELF}"; then
+  upgrade_watches "$LOCAL_WEBHOOK_SELF"
   printf '%s\n' "$LOCAL_WEBHOOK_SELF"
   exit 0
 fi
@@ -95,6 +105,7 @@ if [ -r "$FILE" ]; then
 fi
 
 if [ "$REFRESH" = 0 ] && [ -n "$cached" ] && [ "$cached_fp" = "$fp" ]; then
+  upgrade_watches "$cached"
   printf '%s\n' "$cached"
   exit 0
 fi
@@ -138,6 +149,7 @@ if valid "${login:-}"; then
     chmod 0644 "$tmp" 2>/dev/null &&
     mv "$tmp" "$FILE" 2>/dev/null || rm -f "$tmp" 2>/dev/null
   rm -f "$STAMP" 2>/dev/null || true
+  upgrade_watches "$login"
   printf '%s\n' "$login"
   exit 0
 fi

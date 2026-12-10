@@ -2358,6 +2358,7 @@ open(sys.argv[3], "w").write(header + yaml.safe_dump(data, sort_keys=True))' \
                   pkgs.jq
                   pkgs.gawk
                   pkgs.python3
+                  pkgs.util-linux # flock: the dispatch-filter lock (#1169)
                 ];
                 script = ./modules/src/webhook-cli.sh;
                 tests = ./tests/test-webhook-claim.sh;
