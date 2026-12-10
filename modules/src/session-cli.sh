@@ -59,6 +59,19 @@ kill_session() {
   return 1
 }
 
+# Put back the archive marks a restart replaced when its kill failed: the pane
+# is still running with its old marks, and a refreshed archivedAckAt would hide
+# its archive warning for good (#1170). PRIOR is the JSON the restart read.
+restore_archive_marks() {
+  registry_lock
+  registry_edit --arg n "$1" --argjson p "$2" \
+    '(.sessions[$n] // empty) |= (del(.archivedAt) | del(.archivedAckAt)
+       | if $p.archivedAt != null then .archivedAt = $p.archivedAt else . end
+       | if $p.archivedAckAt != null then .archivedAckAt = $p.archivedAckAt
+         else . end)'
+  registry_unlock
+}
+
 usage() {
   echo "usage: agent-box-session ls | capacity"
   echo "Hook starts share one RAM-sized limit (about one/GiB); manual sessions bypass it."
@@ -1579,13 +1592,16 @@ case "$cmd" in
       registry_lock
       mapfile -t restart_names < <("$JQ" -r '.sessions | keys[]' "$REGISTRY_FILE")
       "${AGENT_BOX_CAPACITY_BIN:-agent-box-session-capacity}" check "$REGISTRY_FILE" "${restart_names[@]}" >/dev/null
+      restart_marks="$("$JQ" -c '.sessions | map_values({archivedAt, archivedAckAt})' "$REGISTRY_FILE")"
       registry_edit 'del(.sessions[].stopped) | del(.sessions[].hibernatedAt)
                      | del(.sessions[].hibernationGeneration)
                      | .sessions |= map_values(if (has("archivedAt") or has("archivedAckAt"))
                          then .archivedAckAt = now | del(.archivedAt) else . end)'
       registry_unlock
       "$JQ" -r '.sessions | keys[]' "$REGISTRY_FILE" | while IFS= read -r n; do
-        [ -n "$n" ] && kill_session "$n" || true
+        [ -n "$n" ] || continue
+        kill_session "$n" || restore_archive_marks "$n" \
+          "$("$JQ" -c --arg n "$n" '.[$n] // {}' <<<"$restart_marks")" || true
       done
       echo "all sessions killed — the supervisor restarts each within ~2s (re-reading env)"
     else
@@ -1597,6 +1613,7 @@ case "$cmd" in
       registry_lock
       if taken "$name"; then
         "${AGENT_BOX_CAPACITY_BIN:-agent-box-session-capacity}" check "$REGISTRY_FILE" "$name" >/dev/null
+        restart_marks="$("$JQ" -c --arg n "$name" '.sessions[$n] | {archivedAt, archivedAckAt}' "$REGISTRY_FILE")"
         registry_edit --arg n "$name" \
           '.sessions[$n] |= (del(.stopped) | del(.hibernatedAt)
                              | del(.hibernationGeneration)
@@ -1606,7 +1623,7 @@ case "$cmd" in
         registry_unlock
         # A stopped session has no live tmux session to kill; kill_session
         # treats that "can't find session" as success.
-        kill_session "$name" || exit 1
+        kill_session "$name" || { restore_archive_marks "$name" "$restart_marks"; exit 1; }
         echo "session '$name' killed — the supervisor restarts it within ~2s"
       else
         registry_unlock
