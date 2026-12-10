@@ -6690,6 +6690,109 @@ def ensure_web_hash(spec, name, etc="/etc/agent-box"):
         fh.write(source.read_text().strip() + "\n")
 
 
+def _template_unit_name(unit):
+    """Return 'foo@.service' for 'foo@bar.service', or None if not an instance."""
+    if "@" not in unit or "." not in unit:
+        return None
+    prefix, rest = unit.split("@", 1)
+    if rest.startswith("."):
+        return None
+    _, dot, suffix = rest.rpartition(".")
+    if not dot or not suffix:
+        return None
+    return f"{prefix}@.{suffix}"
+
+
+def find_unmanaged_dropins(tree, root="/"):
+    """Find systemd *.conf drop-ins under agent-box unit .d/ directories
+    that `agentbox apply` did not render (issue #1130).
+
+    Only scans .d/ directories belonging to units whose unit file (or template
+    unit file) is rendered by agentbox, so system units like multi-user.target
+    or nix-daemon.service where agentbox merely contributes a drop-in are left
+    alone.
+    """
+    systemd_dir = Path(root) / "etc" / "systemd" / "system"
+    rendered_units = set()
+    managed_dropins = set()
+    for raw_path in tree.files:
+        p = Path(raw_path)
+        if p.parent == systemd_dir:
+            rendered_units.add(p.name)
+        elif p.parent.parent == systemd_dir and p.parent.name.endswith(".d"):
+            managed_dropins.add((p.parent.name, p.name))
+
+    unmanaged = []
+    notes = []
+    checked_dirs = 0
+    try:
+        entries = sorted(systemd_dir.iterdir(), key=lambda e: e.name)
+    except FileNotFoundError:
+        return unmanaged, notes, checked_dirs
+    except PermissionError as e:
+        notes.append(f"could not read {systemd_dir}: {e.strerror or e}")
+        return unmanaged, notes, checked_dirs
+
+    for d in entries:
+        if not d.name.endswith(".d") or not d.is_dir():
+            continue
+        unit = d.name[:-2]
+        tmpl = _template_unit_name(unit)
+        if unit not in rendered_units and (tmpl is None or tmpl not in rendered_units):
+            continue
+        checked_dirs += 1
+        try:
+            dropins = sorted(d.iterdir(), key=lambda e: e.name)
+        except PermissionError as e:
+            notes.append(f"could not read {d}: {e.strerror or e}")
+            continue
+        for entry in dropins:
+            if not entry.name.endswith(".conf"):
+                continue
+            if entry.is_dir():
+                continue
+            if (d.name, entry.name) not in managed_dropins:
+                unmanaged.append(str(entry))
+
+    return unmanaged, notes, checked_dirs
+
+
+def cmd_doctor(args):
+    """Read-only advisory check for unmanaged systemd drop-ins (issue #1130).
+
+    Always exits 0 for valid configs: lists *.conf drop-ins under agent-box
+    unit .d/ directories that `agentbox apply` did not render.
+    """
+    profile = resolve_profile(args.profile)
+    config = load_config(args.config)
+    if args.root is None:
+        config = merge_workspaces(config)
+    root = args.root or "/"
+    spec = Spec(config, profile, root=root)
+    tree = Renderer(spec, profile, root=root, config=args.config).render()
+    unmanaged, notes, checked = find_unmanaged_dropins(tree, root=root)
+    noun = "directory" if checked == 1 else "directories"
+    if unmanaged:
+        print(
+            f"doctor: found {len(unmanaged)} unmanaged systemd drop-in(s) "
+            f"across {checked} agent-box unit .d/ {noun}:"
+        )
+        for path in unmanaged:
+            print(f"  {path}")
+        print(
+            "note: unmanaged drop-ins are not rendered by `agentbox apply` "
+            "and may override or conflict with agent-box updates."
+        )
+    else:
+        print(
+            f"doctor: ok (no unmanaged systemd drop-ins found across "
+            f"{checked} agent-box unit .d/ {noun})"
+        )
+    for note in notes:
+        print(f"note: {note}")
+    return 0
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(
         prog="agentbox", description=__doc__.split("\n")[0])
@@ -6778,6 +6881,18 @@ def main(argv=None):
                    choices=["SUCCESS", "FAILURE"])
     s.add_argument("--reason", default="agent-box first boot complete")
     s.set_defaults(func=cmd_signal)
+
+    d = sub.add_parser(
+        "doctor",
+        help="report unmanaged systemd drop-ins under agent-box units")
+    d.add_argument("--config", default=DEFAULT_CONFIG)
+    d.add_argument(
+        "--profile",
+        help="runtime profile path (default: derived from argv[0])")
+    d.add_argument(
+        "--root",
+        help="inspect this directory instead of the live host")
+    d.set_defaults(func=cmd_doctor)
 
     args = ap.parse_args(argv)
     try:
