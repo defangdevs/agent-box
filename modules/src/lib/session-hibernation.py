@@ -527,6 +527,7 @@ def hibernation_candidate(sessions, excludes=(), name=None, token=None,
 # TUI writes one informational warning to its transcript, then keeps running.
 # Nothing else records it, so the supervisor parks such a session the way a
 # clean /exit would. Unknown or reworded evidence leaves the session up.
+ARCHIVED_RESTART_GRACE_S = 900
 ARCHIVED_RC_SIGNS = ("(code 4090)", "archived")
 
 
@@ -606,6 +607,13 @@ def archived_probe(name, entry, live, created=_archived_session_created):
     # A resumed session replays the old transcript tail. Only a warning
     # written by THIS tmux session counts, or restart would re-park at once.
     stamp = _archived_parse_time(records[at].get("timestamp"))
+    # `restart` of a parked-by-archive session resumes onto the SAME archived
+    # bridge, and the server closes it with 4090 again (#1170). That echo is
+    # not a new archive: ignore warnings soon after the restart.
+    ack = entry.get("archivedAckAt")
+    if (isinstance(ack, (int, float)) and not isinstance(ack, bool)
+            and (stamp is None or stamp < ack + ARCHIVED_RESTART_GRACE_S)):
+        return False
     started = created(name)
     return stamp is not None and started is not None and stamp > started
 

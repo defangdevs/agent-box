@@ -8084,6 +8084,7 @@ def hibernation_candidate(sessions, excludes=(), name=None, token=None,
 # TUI writes one informational warning to its transcript, then keeps running.
 # Nothing else records it, so the supervisor parks such a session the way a
 # clean /exit would. Unknown or reworded evidence leaves the session up.
+ARCHIVED_RESTART_GRACE_S = 900
 ARCHIVED_RC_SIGNS = ("(code 4090)", "archived")
 
 
@@ -8163,6 +8164,13 @@ def archived_probe(name, entry, live, created=_archived_session_created):
     # A resumed session replays the old transcript tail. Only a warning
     # written by THIS tmux session counts, or restart would re-park at once.
     stamp = _archived_parse_time(records[at].get("timestamp"))
+    # `restart` of a parked-by-archive session resumes onto the SAME archived
+    # bridge, and the server closes it with 4090 again (#1170). That echo is
+    # not a new archive: ignore warnings soon after the restart.
+    ack = entry.get("archivedAckAt")
+    if (isinstance(ack, (int, float)) and not isinstance(ack, bool)
+            and (stamp is None or stamp < ack + ARCHIVED_RESTART_GRACE_S)):
+        return False
     started = created(name)
     return stamp is not None and started is not None and stamp > started
 
@@ -11229,7 +11237,7 @@ case "$cmd" in
       # crashed pane recorded (issue #516). tmux says a post-mortem bash pane
       # is alive, so liveness alone cannot tell a dead agent from a running
       # one, and this used to report the crash as `live`.
-      "$JQ" -r '.sessions | to_entries[] | [.key, (.value.agent // "?"), (if .value.stopped == true and (.value.hibernatedAt | type) == "string" then "hibernated" elif .value.stopped == true then "stopped" else "starting" end), (.value.died // "" | tostring)] | @tsv' "$REGISTRY_FILE" \
+      "$JQ" -r '.sessions | to_entries[] | [.key, (.value.agent // "?"), (if .value.stopped == true and (.value.hibernatedAt | type) == "string" then "hibernated" elif .value.stopped == true and (.value.archivedAt | type) == "number" then "archived" elif .value.stopped == true then "stopped" else "starting" end), (.value.died // "" | tostring)] | @tsv' "$REGISTRY_FILE" \
       | while IFS="$(printf '\t')" read -r n a state dead; do
         case $'\n'"$live"$'\n' in
           *$'\n'"$n"$'\n'*)
@@ -12179,6 +12187,10 @@ case "$cmd" in
     # id) stays listed for a later 'restart' to revive — unless the session
     # is one-shot (--ephemeral), for which parked means finished and the
     # supervisor reaps the entry on its next tick.
+    # --archived is the supervisor's park of a Remote Control conversation
+    # archived in the app (#1170): it only changes how the row reads in `ls`.
+    archived=0
+    if [ "''${1:-}" = "--archived" ]; then archived=1; shift; fi
     name="''${1:-}"
     valid_name "$name" || { usage >&2; exit 2; }
     registry_ensure
@@ -12196,12 +12208,15 @@ case "$cmd" in
     eph=0
     "$JQ" -e --arg n "$name" '.sessions[$n].ephemeral == true' \
       "$REGISTRY_FILE" >/dev/null 2>&1 && eph=1
-    registry_edit --arg n "$name" \
+    registry_edit --arg n "$name" --argjson arch "$archived" \
       '.sessions[$n] |= (.stopped = true | del(.hibernatedAt)
-                         | del(.hibernationGeneration))'
+                         | del(.hibernationGeneration) | del(.archivedAt)
+                         | if $arch == 1 then .archivedAt = now else . end)'
     registry_unlock
     kill_session "$name" || exit 1
-    if [ "$eph" = 1 ]; then
+    if [ "$archived" = 1 ]; then
+      echo "session '$name' stopped — its conversation was archived in the app; 'agent-box-session restart $name' revives the pane, 'agent-box-session rm $name' delists it"
+    elif [ "$eph" = 1 ]; then
       echo "session '$name' stopped — one-shot (--ephemeral), so the supervisor delists it within ~2s; its transcript is kept"
     else
       echo "session '$name' stopped — still listed, not respawned; 'agent-box-session restart $name' revives it"
@@ -12216,7 +12231,9 @@ case "$cmd" in
       mapfile -t restart_names < <("$JQ" -r '.sessions | keys[]' "$REGISTRY_FILE")
       "''${AGENT_BOX_CAPACITY_BIN:-agent-box-session-capacity}" check "$REGISTRY_FILE" "''${restart_names[@]}" >/dev/null
       registry_edit 'del(.sessions[].stopped) | del(.sessions[].hibernatedAt)
-                     | del(.sessions[].hibernationGeneration)'
+                     | del(.sessions[].hibernationGeneration)
+                     | .sessions |= map_values(if has("archivedAt")
+                         then .archivedAckAt = now | del(.archivedAt) else . end)'
       registry_unlock
       "$JQ" -r '.sessions | keys[]' "$REGISTRY_FILE" | while IFS= read -r n; do
         [ -n "$n" ] && kill_session "$n" || true
@@ -12233,7 +12250,10 @@ case "$cmd" in
         "''${AGENT_BOX_CAPACITY_BIN:-agent-box-session-capacity}" check "$REGISTRY_FILE" "$name" >/dev/null
         registry_edit --arg n "$name" \
           '.sessions[$n] |= (del(.stopped) | del(.hibernatedAt)
-                             | del(.hibernationGeneration))'
+                             | del(.hibernationGeneration)
+                             | if has("archivedAt")
+                               then .archivedAckAt = now | del(.archivedAt)
+                               else . end)'
         registry_unlock
         # A stopped session has no live tmux session to kill; kill_session
         # treats that "can't find session" as success.
@@ -25744,7 +25764,7 @@ esac
       _arch="$("''${AGENT_BOX_CAPACITY_BIN:-agent-box-session-capacity}" archived "$REGISTRY_FILE" 2>/dev/null)" || return 0
       while IFS= read -r _n; do
         case "$_n" in (*[!A-Za-z0-9_-]*|"") continue ;; esac
-        agent-box-session stop "$_n" >/dev/null 2>&1 || true
+        agent-box-session stop --archived "$_n" >/dev/null 2>&1 || true
       done < <(printf '%s\n' "$_arch")
     }
 

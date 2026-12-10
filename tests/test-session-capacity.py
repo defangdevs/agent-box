@@ -248,6 +248,16 @@ class Hibernation(unittest.TestCase):
         self.append(transcript, self.WARNING)
         self.assertTrue(self.archived(sessions))
 
+    def test_archived_rc_ignores_the_echo_after_a_restart(self):
+        sessions, transcript = self.claude()
+        self.append(transcript, self.WARNING)
+        self.assertTrue(self.archived(sessions))
+        stamp = capacity._archived_parse_time(self.WARNING["timestamp"])
+        sessions["idle"]["archivedAckAt"] = stamp - 60
+        self.assertFalse(self.archived(sessions))
+        sessions["idle"]["archivedAckAt"] = stamp - 10_000
+        self.assertTrue(self.archived(sessions))
+
     def test_archived_rc_refuses_unproven_states(self):
         sessions, transcript = self.claude()
         self.append(transcript, self.WARNING)

@@ -3463,7 +3463,7 @@ park_archived_rc() {
   _arch="$("${AGENT_BOX_CAPACITY_BIN:-agent-box-session-capacity}" archived "$REGISTRY_FILE" 2>/dev/null)" || return 0
   while IFS= read -r _n; do
     case "$_n" in (*[!A-Za-z0-9_-]*|"") continue ;; esac
-    agent-box-session stop "$_n" >/dev/null 2>&1 || true
+    agent-box-session stop --archived "$_n" >/dev/null 2>&1 || true
   done < <(printf '%s\n' "$_arch")
 }
 
