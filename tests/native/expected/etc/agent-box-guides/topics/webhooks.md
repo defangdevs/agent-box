@@ -116,8 +116,10 @@ issue, branch or commit in the transcripts of your Claude and Codex sessions
 and makes one small model call. If a session you can message holds the
 object, the batch goes to it as a `routed:<name>` event (marked untrusted
 like any GitHub event) and nothing starts; a stopped or hibernated owner is
-woken. No claim is needed for this. When the owner cannot be messaged, or
-only an earlier session touched the object, the new worker's prompt lists
+woken. A live Claude Remote Control daemon conversation is eligible when its
+exact webhook peer and inbox can be verified; the relay asks a model to copy
+the untrusted event, so exact wording is not guaranteed. No claim is needed
+for this. When the owner cannot be messaged, or only an earlier session touched the object, the new worker's prompt lists
 those transcripts under `EARLIER WORK ON THESE EVENTS' OBJECT`: read the end
 of each file (`tail -c 20000 FILE`) before acting, and do not edit that
 session's worktree. Any router failure simply starts a session. The router

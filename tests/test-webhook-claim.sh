@@ -23,6 +23,8 @@ WEBHOOK_PY=${2:-}
 SCRIPT=$(cd "$(dirname "$SCRIPT")" && pwd)/$(basename "$SCRIPT")
 
 BASH_BIN=$(command -v bash)
+CLAIM_TEST_REAL_PY=$(command -v python3)
+export CLAIM_TEST_REAL_PY
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
@@ -36,6 +38,7 @@ export AGENT_BOX_WEBHOOK_SCRIPT="$work/webhook.py"
 mkdir -p "$work/bin"
 cat > "$work/bin/python3" <<EOF
 #!$BASH_BIN
+case "\$1" in -|-c) exec "\$CLAIM_TEST_REAL_PY" "\$@" ;; esac
 shift            # the webhook.py path
 printf '%s\n' "\$@"
 exit "\${CLAIM_TEST_EXIT:-0}"
@@ -73,7 +76,32 @@ bash "$SCRIPT" unsubscribe defangdevs/agent-box >/dev/null 2>"$work/err"
 [ ! -e "$wake_file" ] \
   && ok "the last unsubscribe removes the Codex restart target" \
   || no "the last unsubscribe removes the Codex restart target"
-unset CODEX_THREAD_ID LOCAL_WEBHOOK_SESSION
+unset CODEX_THREAD_ID CODEX_SESSION_ID LOCAL_WEBHOOK_SESSION
+# Claims require a live peer. A socket-owning process provides one without a
+# real receiver or network, leaving these tests focused on predicate shapes.
+export LOCAL_WEBHOOK_SESSION=claim-test
+mkdir -p "$LOCAL_WEBHOOK_STATE_DIR/instances"
+if run defangdevs/agent-box --claim 42 --all-events >"$work/out"; then
+  no "a claim with no live peer is refused" "exit 0"
+elif grep -q 'live session peer' "$work/err"; then
+  ok "a claim with no live peer is refused"
+else
+  no "a claim with no live peer is refused" "$(cat "$work/err")"
+fi
+python3 -c 'import os,socket,time
+s=socket.socket(socket.AF_UNIX)
+d=os.open(os.environ["LOCAL_WEBHOOK_STATE_DIR"]+"/instances",os.O_RDONLY)
+s.bind("/proc/self/fd/%d/claim-test.%d.sock" % (d,os.getpid()))
+s.listen(16)
+while True:
+ c,_=s.accept(); c.close()' &
+claim_test_peer_pid=$!
+trap 'kill "$claim_test_peer_pid" 2>/dev/null || true; wait "$claim_test_peer_pid" 2>/dev/null || true; rm -rf "$work"' EXIT
+for _ in {1..100}; do
+  [ -S "$LOCAL_WEBHOOK_STATE_DIR/instances/claim-test.$claim_test_peer_pid.sock" ] && break
+  sleep .02
+done
+[ -S "$LOCAL_WEBHOOK_STATE_DIR/instances/claim-test.$claim_test_peer_pid.sock" ] || exit 1
 # The --include value the wrapper built, or empty.
 include_of() {
   run "$@" | awk '/^--include$/ { getline; print; exit }'
@@ -651,7 +679,7 @@ esac
 # note on a renew, so synthesizing one unconditionally would overwrite the
 # caller's own text every time they re-subscribe.
 mkdir -p "$LOCAL_WEBHOOK_STATE_DIR"
-cat > "$LOCAL_WEBHOOK_STATE_DIR/filter.json" <<'FILTER'
+cat > "$LOCAL_WEBHOOK_STATE_DIR/filter.claim-test.json" <<'FILTER'
 {"enabled": true, "topics": [{"topic": "github:defangdevs/agent-box",
                               "note": "PR 42: the note I wrote myself"}]}
 FILTER
