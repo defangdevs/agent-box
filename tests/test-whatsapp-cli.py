@@ -63,7 +63,7 @@ class WhatsAppInstallTest(unittest.TestCase):
         def urlopen(url, timeout):
             name = url.rsplit("/", 1)[-1]
             self.assertTrue(url.endswith(
-                f"/{self.cli.REV}/local-router/{name}" if name == "router.py"
+                f"/{self.cli.ROUTER_REV}/local-router/{name}" if name == "router.py"
                 else f"/{self.cli.REV}/local-whatsapp/{name}"))
             content = b"wrong" if corrupt else self.files[name]
             calls.append(name)
@@ -472,6 +472,30 @@ class WhatsAppRouteTest(unittest.TestCase):
 
     def test_probe_limits_fit_the_bridge_deadline(self):
         self.assertLess(sum(v["timeout"] for v in self.cli.PROBE_LIMITS.values()), 120)
+
+    def test_auto_backend_probes_agy_last_and_caches_it(self):
+        order = ("claude", "codex", "agy")
+        router = types.SimpleNamespace(
+            DEFAULT_ORDER=order,
+            BACKENDS={name: mock.Mock(return_value=name) for name in order},
+            probe=mock.Mock(side_effect=lambda backend: backend == "agy"),
+        )
+        with mock.patch.object(self.cli.shutil, "which", side_effect=lambda name: name):
+            factory = self.cli.router_backend(router)
+            self.assertEqual(factory(), "agy")
+            self.assertEqual(factory(), "agy")
+        self.assertEqual(router.probe.call_args_list, [mock.call(name) for name in order])
+        router.BACKENDS["agy"].assert_called_with(timeout=15)
+
+    def test_auto_backend_skips_missing_cheap_harnesses(self):
+        router = types.SimpleNamespace(
+            DEFAULT_ORDER=("claude", "codex", "agy"),
+            BACKENDS={"agy": mock.Mock(return_value="agy")},
+            probe=mock.Mock(return_value=True),
+        )
+        with mock.patch.object(self.cli.shutil, "which", side_effect=lambda name: name if name == "agy" else None):
+            self.assertEqual(self.cli.router_backend(router)(), "agy")
+        router.probe.assert_called_once_with("agy")
 
     def test_backend_error_drops_the_cached_choice(self):
         self.cli.write_private(self.cli.ROUTE_BACKEND_CACHE, {"name": "claude", "at": 1e12})

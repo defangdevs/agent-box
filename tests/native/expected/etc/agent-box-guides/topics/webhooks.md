@@ -113,14 +113,16 @@ bursts coalesce into one. Watches are shared, never expire by default, and
 
 Before a watch starts a session, `agent-box-watch-route` looks for the PR,
 issue, branch or commit in the transcripts of your Claude and Codex sessions
-and makes one small model call. If a session you can message holds the
+and asks a small model to pick the destination. Auto mode reuses WhatsApp's
+cached backend when available, then tries the installed harnesses in order
+(Claude, Codex, Antigravity). If a session you can message holds the
 object, the batch goes to it as a `routed:<name>` event (marked untrusted
 like any GitHub event) and nothing starts; a stopped or hibernated owner is
 woken. No claim is needed for this. When the owner cannot be messaged, or
 only an earlier session touched the object, the new worker's prompt lists
 those transcripts under `EARLIER WORK ON THESE EVENTS' OBJECT`: read the end
 of each file (`tail -c 20000 FILE`) before acting, and do not edit that
-session's worktree. Any router failure simply starts a session. The router
+session's worktree. If routing fails, the watch starts a session. The router
 uses `AGENT_BOX_ROUTER_BACKEND` and `AGENT_BOX_ROUTER_MODEL`.
 
 ## Working as a hook-* session

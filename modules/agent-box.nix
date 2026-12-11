@@ -1706,14 +1706,16 @@ let
 
       Before a watch starts a session, `agent-box-watch-route` looks for the PR,
       issue, branch or commit in the transcripts of your Claude and Codex sessions
-      and makes one small model call. If a session you can message holds the
+      and asks a small model to pick the destination. Auto mode reuses WhatsApp's
+      cached backend when available, then tries the installed harnesses in order
+      (Claude, Codex, Antigravity). If a session you can message holds the
       object, the batch goes to it as a `routed:<name>` event (marked untrusted
       like any GitHub event) and nothing starts; a stopped or hibernated owner is
       woken. No claim is needed for this. When the owner cannot be messaged, or
       only an earlier session touched the object, the new worker's prompt lists
       those transcripts under `EARLIER WORK ON THESE EVENTS' OBJECT`: read the end
       of each file (`tail -c 20000 FILE`) before acting, and do not edit that
-      session's worktree. Any router failure simply starts a session. The router
+      session's worktree. If routing fails, the watch starts a session. The router
       uses `AGENT_BOX_ROUTER_BACKEND` and `AGENT_BOX_ROUTER_MODEL`.
 
       ## Working as a hook-* session
@@ -1819,7 +1821,8 @@ let
 
       A self-chat has no threads, so a router chooses the session for each
       message. `agent-box-whatsapp route` asks local-router (a small model through
-      the first signed-in harness, Claude Haiku first) whether the message continues
+      the first harness to pass a live probe: Claude Haiku, Codex Luna, then
+      Antigravity's Gemini 4 Hydrogen Low) whether the message continues
       one of the sessions the router started, starts a new topic, or starts a new
       topic that needs facts from older ones. A new topic starts a new session, with
       the profile selected in Connections or the box's default profile; its kickoff
@@ -1829,9 +1832,11 @@ let
       `reply` command it names. The router never chooses a session you started
       yourself, and the chat shows no route notice unless `LOCAL_WHATSAPP_DEBUG`
       contains the `router` token, `1`, or `*`.
-      `AGENT_BOX_ROUTER_BACKEND` (`auto`, `claude`, `codex`, `anthropic`, `openai`,
-      `none`) and `AGENT_BOX_ROUTER_MODEL` in the env store override the model;
+      `AGENT_BOX_ROUTER_BACKEND` (`auto`, `claude`, `codex`, `agy`, `anthropic`,
+      `openai`, `none`) and `AGENT_BOX_ROUTER_MODEL` in the env store override the model;
       `AGENT_BOX_WHATSAPP_ROUTER=off` turns routing off.
+      Antigravity can make the routing decision. WhatsApp worker sessions use
+      Claude Code or Codex.
 
       To pin one session instead, send `@agent /sessions` to list Claude and Codex
       sessions, then `@agent /target NAME`. `@agent /target auto` removes the pin
@@ -12508,9 +12513,10 @@ FILES = {
     "package.json": "c7c62166105173f9863676029bf9d4dc49ea0f67a86de50a306029317cf68245",
     "package-lock.json": "90d22fc38b86ae7f3588505408e175e332145736a11b9da22c2dceb457747e21",
 }
-# local-router's single file, fetched with the bridge at the same REV. The
-# route subcommand loads it from the runtime directory.
-ROUTER_FILE = ("local-router/router.py", "285338d85139eacf22e2de8e5053367cfbfe04f5877022bffbc37163494dfc79")
+# The route subcommand loads this from the runtime directory. Keep the router
+# pin in sync with watch-route.py so both consumers use the same backends.
+ROUTER_REV = "3097d6c09fc6be3b47be308bd8ffb9f5c09fd32d"
+ROUTER_FILE = ("local-router/router.py", "6a6c624f36a4a4d361d049743d203e5a4b407c50c99c1e0ef24acc297ecc0c1b")
 HOME = Path.home()
 RUNTIME = HOME / ".local/share/local-whatsapp"
 STATE = HOME / ".local/state/local-whatsapp"
@@ -12584,7 +12590,7 @@ def install():
                 raise RuntimeError("WhatsApp source integrity check failed for " + name)
             (stage / name).write_bytes(content)
         path, expected = ROUTER_FILE
-        with urlopen(f"https://raw.githubusercontent.com/defangdevs/local-channels/{REV}/{path}",
+        with urlopen(f"https://raw.githubusercontent.com/defangdevs/local-channels/{ROUTER_REV}/{path}",
                      timeout=30) as response:
             content = response.read(2_000_001)
         if len(content) > 2_000_000 or hashlib.sha256(content).hexdigest() != expected:
@@ -12786,8 +12792,8 @@ def shlex_quote(text):
 # - NEW / NEW_LINKS: start a session (origin webhook, so it takes a hook slot
 #   and can hibernate like any event-started worker) whose kickoff prompt IS
 #   the message, plus the linked sessions for NEW_LINKS.
-# - Backend: AGENT_BOX_ROUTER_BACKEND (auto by default: the first signed-in
-#   harness, Claude/Haiku first) and AGENT_BOX_ROUTER_MODEL. The probe result
+# - Backend: AGENT_BOX_ROUTER_BACKEND (auto probes Claude/Haiku, Codex/Luna,
+#   then Antigravity/Hydrogen Low) and AGENT_BOX_ROUTER_MODEL. The probe result
 #   is cached so a message does not pay for a probe call.
 
 ROUTE_STATE = HOME / ".local/state/agent-box/router/state.json"
@@ -12796,9 +12802,9 @@ ROUTE_HISTORY_MAX = 40      # messages kept per session
 ROUTE_SESSIONS_MAX = 40     # sessions remembered
 ROUTE_BACKEND_TTL = 24 * 3600
 ROUTE_NO_BACKEND_TTL = 600
-# Per-call limits for discovery and routing: two probes (40 + 60 s) and one
+# Per-call limits for discovery and routing: three probes (40 + 60 + 15 s) and one
 # routing call stay inside the bridge's 180 s route deadline.
-PROBE_LIMITS = {"claude": {"timeout": 40}, "codex": {"timeout": 60}}
+PROBE_LIMITS = {"claude": {"timeout": 40}, "codex": {"timeout": 60}, "agy": {"timeout": 15}}
 ROUTE_DECISIONS_MAX = 300   # message ids remembered for replay
 ROUTE_UNLINK_WAIT = 200     # longer than the bridge's 180 s route deadline
 INBOX_TTL_HOURS = "8"       # local-webhook's longest session TTL; renewed on every delivery
@@ -12870,7 +12876,7 @@ def router_backend(router):
         # nothing answers.
         found = None
         for name in router.DEFAULT_ORDER:
-            if name in ("claude", "codex") and not shutil.which(name):
+            if name in PROBE_LIMITS and not shutil.which(name):
                 continue
             if router.probe(make(name)):
                 found = name
@@ -13338,7 +13344,7 @@ interactive session (Claude or Codex) often works a PR without ever claiming it,
 and a claim lapses after a couple of hours while the PR lives on. The event then
 starts a worker that finds the owner, cannot reach it, and stalls (agent-box#1056).
 
-One call per batch, from agent-box-webhook-spawn, before any session or claim is
+One decision per batch, from agent-box-webhook-spawn, before any session or claim is
 created: the batch as JSON on stdin, one JSON decision on stdout.
 
   CONTINUE   deliver the batch to SESSION (woken first if it is stopped or
@@ -13379,8 +13385,8 @@ import time
 from urllib.request import urlopen
 
 
-REV = "1d352170c148a30e9bc52899cc22bbc7dd35c740"
-ROUTER_FILE = ("local-router/router.py", "285338d85139eacf22e2de8e5053367cfbfe04f5877022bffbc37163494dfc79")
+REV = "3097d6c09fc6be3b47be308bd8ffb9f5c09fd32d"
+ROUTER_FILE = ("local-router/router.py", "6a6c624f36a4a4d361d049743d203e5a4b407c50c99c1e0ef24acc297ecc0c1b")
 HOME = Path.home()
 RUNTIME = HOME / ".local/share/agent-box/watch-route"
 STATE = HOME / ".local/state/agent-box/watch-route"
@@ -13403,7 +13409,7 @@ RECENT_HOURS = 6            # a session this fresh that touched the repo is a ca
 LINK_DAYS = 3               # how far back a transcript can be linked
 MAX_CANDIDATES = 8
 MAX_LINKS = 3
-ROUTE_TIMEOUT = 45          # one model call; the receiver allows a spawn 600 s
+ROUTE_TIMEOUT = 45          # per backend; the receiver allows a spawn 600 s
 SCAN_LIMIT = 400            # transcript files examined per call
 MAX_TEXT = 20000            # one routed message; a longer batch starts a worker instead
 INBOX_TTL_HOURS = "8"       # local-webhook's longest session TTL; renewed on delivery
@@ -13433,7 +13439,7 @@ Answer: {{"action": "CONTINUE|NEW|NEW_LINKS", "thread": "<letter or null>", "lin
 
 
 # The receiver unit's PATH carries none of the profile, and the model call is a
-# harness CLI (claude, codex) installed in the user's profile.
+# harness CLI (claude, codex, agy) installed in the user's profile.
 # agent-box-webhook starts python3 by bare name, so this interpreter's own
 # directory goes first: the unit's PATH may hold no python3 at all.
 os.environ["PATH"] = os.pathsep.join([os.path.dirname(os.path.realpath(sys.executable)),
@@ -13739,46 +13745,40 @@ def load_router():
     return module
 
 
-def backend_for(router):
-    """The same backend choice the WhatsApp router makes (AGENT_BOX_ROUTER_BACKEND,
-    AGENT_BOX_ROUTER_MODEL, and its cached probe), with the shorter limit used here."""
+def backends_for(router):
+    """Use the WhatsApp probe if warm, then the remaining installed harnesses."""
     name = os.environ.get("AGENT_BOX_ROUTER_BACKEND", "auto").strip().lower() or "auto"
     model = os.environ.get("AGENT_BOX_ROUTER_MODEL", "").strip()
-    if name == "none":
-        return None
+    names = (name,)
     if name == "auto":
+        names = tuple(n for n in router.DEFAULT_ORDER if shutil.which(n))
         try:
             cached = json.loads(BACKEND_CACHE.read_text())
-            name = cached.get("name") if time.time() - cached["at"] < 24 * 3600 else None
+            name = cached.get("name")
+            if name in names and time.time() - cached["at"] < 24 * 3600:
+                names = (name,) + tuple(n for n in names if n != name)
         except (OSError, ValueError, KeyError, TypeError):
-            name = None
-        if name is None:
-            # No fresh probe result: do not pay for a probe call inside a spawn.
-            # The WhatsApp router (or the next box start) records one; until then
-            # take the first harness that is installed.
-            name = next((n for n in router.DEFAULT_ORDER if shutil.which(n)), None)
-    if name not in router.BACKENDS:
-        return None
-    kwargs = {"timeout": ROUTE_TIMEOUT} if name in ("claude", "codex") else {}
-    if model:
-        kwargs["model"] = model
-    return router.BACKENDS[name](**kwargs)
+            pass
+    for name in names:
+        if name in router.BACKENDS:
+            kwargs = {"timeout": ROUTE_TIMEOUT} if name in router.DEFAULT_ORDER else {}
+            if model:
+                kwargs["model"] = model
+            yield router.BACKENDS[name](**kwargs)
 
 
 def ask(router, candidates, event):
-    """One model call. Returns the router's validated answer, or None."""
-    backend = backend_for(router)
-    if backend is None:
-        return None
+    """Try the routing prompt directly so an installed but signed-out CLI can fall through."""
     letters = dict(zip(string.ascii_uppercase, (c["id"] for c in candidates)))
     blocks = [describe(letter, c) for letter, c in zip(string.ascii_uppercase, candidates)]
     safe_event = event.replace("<<<", "<").replace(">>>", ">")[:EVENT_CHARS]
     prompt = PROMPT.format(threads="\n\n".join(blocks), event=safe_event)
-    try:
-        return router.parse_answer(backend.complete(SYSTEM, prompt), letters)
-    except Exception as error:
-        log("model call failed: %s" % str(error)[:200])
-        return None
+    for backend in backends_for(router):
+        try:
+            return router.parse_answer(backend.complete(SYSTEM, prompt), letters)
+        except Exception as error:
+            log("model call failed: %s" % str(error)[:200])
+    return None
 
 
 # ----------------------------------------------------------------- delivery
