@@ -46,6 +46,9 @@
 #   AGENT_BOX_SETTINGS_BASE      URL base path, e.g. /alice/settings
 #   AGENT_BOX_DOWNLOADS_DIR      the file drop served at /<user>/downloads/
 #                                 (empty = no drop, so the route 404s)
+#   AGENT_BOX_INTERNAL_CA_CERT   path to Caddy's published public root.crt
+#                                 when internal TLS is active (empty = ACME,
+#                                 so the card and download route are absent)
 #   AGENT_BOX_UPLOADS_DIR        destination for temporary-link uploads
 #   AGENT_BOX_RECEIVE_STATE_DIR  capability records and partial-file state
 #   AGENT_BOX_SETTINGS_PORT      dev fallback TCP port on 127.0.0.1
@@ -248,6 +251,50 @@ REBOOT_REQUIRED = "/run/reboot-required"
 # as JSON on stdin, never argv or environment, and helper output is never
 # reflected into HTTP responses.
 PASSWORD_CMD = os.environ.get("AGENT_BOX_PASSWORD_CMD", "")
+# Public root CA certificate published by caddy.service when internal TLS is
+# active (issue #1128). Read-only, public cert only -- never the private key.
+INTERNAL_CA_CERT = os.environ.get("AGENT_BOX_INTERNAL_CA_CERT", "")
+INTERNAL_CA_MAX_BYTES = 65536
+
+
+def read_internal_ca_cert():
+    """Return Caddy's published public root.crt bytes, or None if unavailable.
+
+    Opens with O_NOFOLLOW, requires a regular file bounded to 64 KiB, requires
+    PEM certificate markers, and refuses any content mentioning PRIVATE KEY so
+    a misconfiguration can never expose key material.
+    """
+    if not INTERNAL_CA_CERT:
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(INTERNAL_CA_CERT, flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+    except OSError:
+        os.close(fd)
+        return None
+    if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > INTERNAL_CA_MAX_BYTES:
+        os.close(fd)
+        return None
+    try:
+        with os.fdopen(fd, "rb") as fh:
+            data = fh.read(INTERNAL_CA_MAX_BYTES + 1)
+    except OSError:
+        return None
+    if not data or len(data) > INTERNAL_CA_MAX_BYTES:
+        return None
+    try:
+        text = data.decode("ascii")
+    except UnicodeDecodeError:
+        return None
+    if ("-----BEGIN CERTIFICATE-----" not in text
+            or "-----END CERTIFICATE-----" not in text
+            or "PRIVATE KEY" in text.upper()):
+        return None
+    return data
 # Webhook subscriptions panel (issue #227). The pinned local-webhook
 # script plus the state directory its filter files live in; both set by
 # the module only when the webhook receiver is enabled, so the panel and
@@ -5722,6 +5769,34 @@ PASSWORD_SECTION = """<section>
     </div>
   </section>"""
 
+INTERNAL_CA_SECTION = """<section>
+    <div class="sec-head">
+      <h2 id="tls-ca">Internal CA certificate<a class="heading-anchor" href="#tls-ca" aria-label="Copy link to Internal CA certificate" title="Copy link to Internal CA certificate"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M7.775 3.275a3.25 3.25 0 0 1 4.596 0l.354.354a3.25 3.25 0 0 1 0 4.596l-2.25 2.25a3.25 3.25 0 0 1-4.596 0 .75.75 0 0 1 1.06-1.06 1.75 1.75 0 0 0 2.475 0l2.25-2.25a1.75 1.75 0 0 0 0-2.475l-.354-.354a1.75 1.75 0 0 0-2.475 0L7.7 5.47a.75.75 0 1 1-1.06-1.06Zm.45 9.45a3.25 3.25 0 0 1-4.596 0l-.354-.354a3.25 3.25 0 0 1 0-4.596l2.25-2.25a3.25 3.25 0 0 1 4.596 0 .75.75 0 0 1-1.06 1.06 1.75 1.75 0 0 0-2.475 0l-2.25 2.25a1.75 1.75 0 0 0 0 2.475l.354.354a1.75 1.75 0 0 0 2.475 0L8.3 10.53a.75.75 0 1 1 1.06 1.06Z"/></svg></a></h2>
+      <a class="btn" href="{base}/internal-ca.crt" download="agent-box-root-ca.crt">Download root.crt</a>
+    </div>
+    <p class="note">This box serves HTTPS with Caddy's local CA (<code>tls internal</code>).
+    Install this public root certificate (<code>root.crt</code>, public certificate
+    only) on your laptop or phone to trust this box without browser TLS warnings.
+    On macOS/iOS, open the downloaded file and enable full trust for the root
+    certificate; on Android, install it under Settings &gt; Security &gt; Install
+    a certificate &gt; CA certificate.{status_note}</p>
+  </section>"""
+
+
+def render_internal_ca_section():
+    if not INTERNAL_CA_CERT:
+        return ""
+    status_note = ""
+    if read_internal_ca_cert() is None:
+        status_note = (
+            " The certificate is not published yet -- reload once Caddy "
+            "finishes starting."
+        )
+    return INTERNAL_CA_SECTION.format(
+        base=html.escape(BASE),
+        status_note=status_note,
+    )
+
 UPDATE_ROW = """<li>
         <span class="dz"><strong>Update agent-box</strong>
         <span class="note">Updates agent-box and its AI tools, refreshes
@@ -8087,7 +8162,9 @@ def render_page(message="", kind="ok", prefer_connect_feedback=False,
             password_section=(
                 PASSWORD_SECTION.format(base=html.escape(BASE))
                 if PASSWORD_CMD else ""
-            ) + (render_sk_section() if want("sk-section") else ""),
+            ) + (render_sk_section() if want("sk-section") else "")
+              + (render_internal_ca_section()
+                 if INTERNAL_CA_CERT and sections is None else ""),
             # Neither row is a region a partial render can keep, and each
             # asks systemd for its unit's state.
             update_row=(
@@ -10901,6 +10978,40 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         if parsed.path.rstrip("/") == BASE + "/resources":
             self._send_json(resources_payload())
+            return
+        if parsed.path == BASE + "/internal-ca.crt":
+            if not INTERNAL_CA_CERT:
+                self._send_html("<h1>404</h1>", status=404)
+                return
+            cert_bytes = read_internal_ca_cert()
+            if cert_bytes is None:
+                body = (
+                    b"Internal CA certificate is not ready yet. "
+                    b"Reload once Caddy has finished starting.\n"
+                )
+                self.send_response(503)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "application/x-x509-ca-cert")
+            self.send_header(
+                "Content-Disposition",
+                'attachment; filename="agent-box-root-ca.crt"',
+            )
+            self.send_header("Content-Length", str(len(cert_bytes)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header(
+                "Content-Security-Policy",
+                "sandbox; frame-ancestors 'none'",
+            )
+            self.end_headers()
+            self.wfile.write(cert_bytes)
             return
         # Progress feed the page long-polls after a restart/update
         # (read-only, same auth block as the page it lives under).

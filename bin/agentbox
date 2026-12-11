@@ -797,6 +797,9 @@ BOX_SCHEMA = _Obj({
     # touches a box and no public key is committed anywhere; portalJwksUrl
     # only overrides that path.
     "web": _Obj({"enable": BOOL, "rebootButton": BOOL,
+                 "tlsMode": _Scalar(
+                     '"auto" or "internal"',
+                     lambda v: isinstance(v, str) and v in ("auto", "internal")),
                  "alias": DOMAIN_SUFFIX, "aliases": STR_LIST,
                  "portalIssuer": STR, "portalJwksUrl": STR,
                  "portalRedirectUrl": STR}),
@@ -982,6 +985,18 @@ class Spec:
         self.portal_issuer = web.get("portalIssuer") or ""
         self.portal_redirect_url = web.get("portalRedirectUrl") or ""
         self.portal_jwks_url = web.get("portalJwksUrl") or ""
+        self.tls_mode = web.get("tlsMode") or "auto"
+        try:
+            _domain_ip = ipaddress.ip_address(self.domain)
+        except ValueError:
+            _domain_ip = None
+        self.domain_is_ipv4 = isinstance(_domain_ip, ipaddress.IPv4Address)
+        self.domain_is_private_ipv4 = (
+            self.domain_is_ipv4 and private_ipv4(_domain_ip)
+        )
+        self.internal_tls = (
+            self.tls_mode == "internal" or self.domain_is_private_ipv4
+        )
         self.protect_memory = bool(data.get("protectMemory", True))
         # Rootless containers for the agent users (issue #600).
         # Deliberately not a "the box has docker" switch:
@@ -2211,15 +2226,25 @@ class Renderer:
             # caddy.service and agent-web-auth-secrets.service are rendered
             # from methods on this class, so their text is reproducible; the
             # fail2ban unit carries the header and needs no witness.
-            verbatim = {
-                "caddy.service": self.caddy_unit,
-                "agent-web-auth-secrets.service": self.auth_secrets_unit,
-            }.get(unit)
-            verbatim = verbatim() if verbatim else None
-            t.gone(path, verbatim)
-            if generated_by_us(path) or (
-                    verbatim is not None and self.same_text(path, verbatim)):
+            # Accept both internal_tls variants of caddy.service so upgrading
+            # an existing box while setting web.enable=false still disables
+            # and removes the unit we installed.
+            verbatims = {
+                "caddy.service": (
+                    self.caddy_unit(internal_tls=False),
+                    self.caddy_unit(internal_tls=True),
+                ),
+                "agent-web-auth-secrets.service": (self.auth_secrets_unit(),),
+            }.get(unit, ())
+            if verbatims:
+                for v in verbatims:
+                    t.gone(path, v)
+            else:
+                t.gone(path, None)
+            if generated_by_us(path) or any(
+                    self.same_text(path, v) for v in verbatims):
                 t.disable.append(unit)
+        t.gone(self.p("/etc/agent-box/bin/caddy-publish-root-ca"))
         # The %i templates for the two web families, installed byte-for-byte
         # from the profile (shared_units) — so the profile's own copy is the
         # witness that they are still ours.
@@ -3027,7 +3052,7 @@ class Renderer:
             "RequiredBy=caddy.service\n"
         )
 
-    def caddy_unit(self):
+    def caddy_unit(self, internal_tls=None):
         """The web front door.
 
         Native-only: on NixOS this is services.caddy. It keeps the name
@@ -3038,6 +3063,8 @@ class Renderer:
         writes and the helper rewrites on a password change (the job
         agent-web-auth-secrets.service does on the NixOS side).
         """
+        if internal_tls is None:
+            internal_tls = self.spec.internal_tls
         return (
             "[Unit]\n"
             "Description=Caddy (agent-box web front door)\n"
@@ -3053,9 +3080,13 @@ class Renderer:
             # secrets (WEB_PASSWORD_HASH_*, WEB_COOKIE_SECRET_*) come from.
             f"ExecStart={self.bin}/caddy run "
             f"--config {CADDYFILE} --adapter caddyfile\n"
-            f"ExecReload={self.bin}/caddy reload "
+            + ("ExecStartPost=-/etc/agent-box/bin/caddy-publish-root-ca\n"
+               if internal_tls else "")
+            + f"ExecReload={self.bin}/caddy reload "
             f"--config {CADDYFILE} --adapter caddyfile --force\n"
-            "EnvironmentFile=/run/agent-box-web/env\n"
+            + ("ExecReload=-/etc/agent-box/bin/caddy-publish-root-ca\n"
+               if internal_tls else "")
+            + "EnvironmentFile=/run/agent-box-web/env\n"
             # Caddy puts its ACME certificates under $XDG_DATA_HOME/caddy,
             # defaulting to $HOME/.local/share — and systemd takes HOME from
             # passwd, where a system caddy user has /home/caddy. With
@@ -3260,6 +3291,10 @@ class Renderer:
                 # the tmpfiles rule below creates and ~/downloads points at.
                 ("AGENT_BOX_DOWNLOADS_DIR",
                  f"/var/lib/agent-box-downloads/{u.name}"),
+                *(
+                    [("AGENT_BOX_INTERNAL_CA_CERT", "/run/caddy/root.crt")]
+                    if self.spec.internal_tls else []
+                ),
                 # Agent profiles (issue #321, step 5). The settings page
                 # resolves a profile onto harness arguments by running this,
                 # never by mapping the keys itself — one resolver, shared
@@ -4221,7 +4256,7 @@ class Renderer:
                 except ValueError:
                     ip = None
                 ipv4 = isinstance(ip, ipaddress.IPv4Address)
-                policy = ("internal_ca" if ipv4 and private_ipv4(ip)
+                policy = ("internal_ca" if self.spec.internal_tls
                           else "acme_ip_shortlived" if ipv4
                           else "acme_alpn_only")
                 text = text.replace("@TLS_POLICY@", policy)
@@ -4306,6 +4341,34 @@ class Renderer:
         # a disabled terminal left its vhost config on disk.
         t.file(self.p(CADDYFILE),
                GENERATED_HEADER + "\n".join(parts), 0o644)
+        publish_ca = self.p("/etc/agent-box/bin/caddy-publish-root-ca")
+        if self.spec.internal_tls:
+            t.file(
+                publish_ca,
+                "#!/bin/sh\n"
+                + GENERATED_HEADER
+                + "set -eu\n"
+                'src="${XDG_DATA_HOME:-$HOME/.local/share}/caddy/pki/authorities/local/root.crt"\n'
+                'out="/run/caddy/root.crt"\n'
+                "i=0\n"
+                'while [ "$i" -lt 20 ]; do\n'
+                '  if [ -f "$src" ] && [ ! -L "$src" ] && [ -s "$src" ]; then\n'
+                '    if grep -q -- "-----BEGIN CERTIFICATE-----" "$src" \\\n'
+                '       && ! grep -qi -- "PRIVATE KEY" "$src"; then\n'
+                '      tmp="${out}.tmp.$$"\n'
+                '      install -m 0644 "$src" "$tmp"\n'
+                '      mv -f "$tmp" "$out"\n'
+                "      exit 0\n"
+                "    fi\n"
+                "  fi\n"
+                "  i=$((i + 1))\n"
+                "  sleep 0.5\n"
+                "done\n"
+                "exit 0\n",
+                0o755,
+            )
+        else:
+            t.gone(publish_ca)
 
         # The per-user password helper. It crosses sudo, so its paths are
         # compiled in here rather than read from env — an env-supplied path
@@ -4916,9 +4979,12 @@ def validate_caddyfile(text, act, profile):
     not of the config. So a box whose secrets are not projected yet is
     skipped with a note instead of failed.
 
-    HOME and the XDG variables mirror the unit's for the same reason they
-    are set there: certmagic puts its storage under $XDG_DATA_HOME, and a
-    validate run must not scatter a certificate directory into root's home.
+    HOME and the XDG variables point into the throwaway temporary directory
+    rather than root's home or /var/lib/caddy: `caddy validate` runs as root
+    during `apply` and provisions certmagic/PKI storage (0700/0600), so
+    pointing it at /var/lib/caddy would create root-owned files (for example
+    /var/lib/caddy/pki when switching to internal_ca) that the unprivileged
+    `caddy` service user could not read on reload.
     """
     caddy = Path(profile) / "bin" / "caddy"
     if not (caddy.is_file() and os.access(caddy, os.X_OK)):
@@ -4932,13 +4998,13 @@ def validate_caddyfile(text, act, profile):
                          "Caddyfile was written unchecked (its auth "
                          "placeholders have nothing to expand to yet)")
         return
-    env = dict(os.environ, HOME="/var/lib/caddy",
-               XDG_DATA_HOME="/var/lib", XDG_CONFIG_HOME="/var/lib")
-    for line in secrets.splitlines():
-        key, sep, value = line.partition("=")
-        if sep and key.strip():
-            env[key.strip()] = value
     with tempfile.TemporaryDirectory() as tmp:
+        env = dict(os.environ, HOME=tmp,
+                   XDG_DATA_HOME=tmp, XDG_CONFIG_HOME=tmp)
+        for line in secrets.splitlines():
+            key, sep, value = line.partition("=")
+            if sep and key.strip():
+                env[key.strip()] = value
         candidate = Path(tmp) / "Caddyfile"
         candidate.write_text(text)
         # Run here rather than through act.require(), which has no way to
