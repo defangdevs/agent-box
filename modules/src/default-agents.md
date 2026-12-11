@@ -116,12 +116,15 @@ your PATH, use `/run/current-system/sw/bin/systemctl`):
 
     NAME.example.com {
       import acme_alpn_only
+      import agent_box_auth_<you>   # optional: gate with your web password (Basic Auth)
       reverse_proxy 127.0.0.1:3000
     }
 
 Caddy gets a certificate on the first request if DNS for that name points at
 this box. Reverse-proxy to your process; do not `file_server` from $HOME
-(caddy cannot read it).
+(caddy cannot read it). `~/sites` snippets already run in Caddy with the box's
+`WEB_*` env, so `agent_box_auth_<you>` is a convenience wrapper that adds no
+new access.
 
 @UPDATE_SECTION@## This platform has its own upstream repo
 
