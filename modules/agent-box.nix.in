@@ -980,7 +980,7 @@ let
 
   agentRuntimePackages = lib.unique (
     eagerAgentPackages
-    ++ [ pkgs.bubblewrap pkgs.nftables pkgs.tmux pkgs.which sessionCli profileCli acpCli whatsappCli slackCli uploadCli receiveCli transcribeCli
+    ++ [ pkgs.bubblewrap pkgs.nftables pkgs.tmux pkgs.which sessionCli profileCli acpCli whatsappCli routedWorkerCli slackCli uploadCli receiveCli transcribeCli
          harnessCli secretCli secretsMcpBin secretCandidatesReport ]
     # Webhook self-service (issue #101). On PATH only when there is an endpoint
     # to talk about, so its mere presence tells an agent the feature is live.
@@ -1106,13 +1106,23 @@ let
 @@include:src/session-cli.sh@@
   '');
 
+  # Shared worker execution and the durable per-source reply queue.
+  routedWorkerLib = ''
+@@include:src/lib/routed-worker.py@@
+  '';
+  routedWorkerCli = pkgs.writers.writePython3Bin "agent-box-routed-worker" {
+    flakeIgnore = [ "E402" "E501" "E302" "E305" "W503" ];
+  } (routedWorkerLib + "\n\n" + ''
+@@include:src/routed-worker-cli.py@@
+  '');
+
   # The WhatsApp protocol client and Node dependencies are installed only
   # when this per-user CLI pairs a device. The CLI itself is Python stdlib,
   # so the base image gains no Node closure. envStoreLib is spliced in above
   # it so profile HARNESS parsing matches agent-box-profile and env-exec.py.
   whatsappCli = pkgs.writers.writePython3Bin "agent-box-whatsapp" {
     flakeIgnore = [ "E402" "F811" "E501" "E302" "E305" "W503" "W504" ];
-  } (envStoreLib + "\n\n" + ''
+  } (envStoreLib + "\n\n" + routedWorkerLib + "\n\n" + ''
 @@include:src/whatsapp-cli.py@@
   '');
 
@@ -1420,6 +1430,7 @@ GH_BIN = "${pkgs.gh}/bin/gh"
     "agent-box-session-capacity" = "${capacityCli}/bin/agent-box-session-capacity";
     "agent-box-profile" = "${profileCli}/bin/agent-box-profile";
     "agent-box-whatsapp" = "${whatsappCli}/bin/agent-box-whatsapp";
+    "agent-box-routed-worker" = "${routedWorkerCli}/bin/agent-box-routed-worker";
     "agent-box-slack" = "${slackCli}/bin/agent-box-slack";
     "agent-box-watch-route" = "${watchRouteCli}/bin/agent-box-watch-route";
     "agent-box-harness" = "${harnessCli}/bin/agent-box-harness";

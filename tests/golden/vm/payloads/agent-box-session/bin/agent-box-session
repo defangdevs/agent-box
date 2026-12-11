@@ -767,6 +767,7 @@ usage() {
   echo "       agent-box-session stop NAME"
   echo "       agent-box-session hibernate [--exclude NAME...]"
   echo "       agent-box-session restart NAME | --all"
+  echo "       agent-box-session route candidates | wake NAME ROUTE_ID"
   echo "       agent-box-session whatsapp candidates | ls | select NAME | activate NAME | wake NAME | clear"
   echo "                             | spawn PROFILE|default | NAME on|off|status"
   echo "       agent-box-session env ls | set KEY VALUE | set KEY --stdin | rm KEY"
@@ -1263,6 +1264,81 @@ gen_name() {
 }
 
 cmd="${1:-}"; shift || true
+delivery_candidates() {
+  local routed="$1"
+  if [ -s "$REGISTRY_FILE" ]; then
+    "$JQ" -c --argjson routed "$routed" '[.sessions | to_entries[] |
+      select((.value.agent == "claude" or .value.agent == "codex" or
+              ($routed and .value.agent == "agy" and (.value.routeStart | type == "string")))
+             and ((.value.agent != "claude") or
+                  ((.value.remoteControlDaemon != true) and (.value.remoteControlServer != true)))) |
+      {name: .key, harness: .value.agent, stopped: (.value.stopped == true),
+       selected: (.value.whatsapp == true), id: (.value.boxSessionId // null),
+       start: (.value.routeStart // null)}]' "$REGISTRY_FILE"
+  else
+    echo '[]'
+  fi
+}
+
+wake_delivery_session() {
+  local selected="$1" wa_verb="$2" wake_route="$3" harness stopped rc
+  valid_name "$selected" || { usage >&2; exit 2; }
+  registry_ensure
+  while :; do
+    registry_lock
+    taken "$selected" || {
+      echo "no such session: '$selected'" >&2
+      exit 2
+    }
+    harness="$("$JQ" -r --arg n "$selected" '.sessions[$n].agent // ""' "$REGISTRY_FILE")"
+    if [ -n "$wake_route" ]; then
+      [ "$harness" = agy ] && "$JQ" -e --arg n "$selected" --arg route "$wake_route" \
+          '.sessions[$n].routeStart == $route' "$REGISTRY_FILE" >/dev/null || {
+        echo "Route for '$selected' no longer matches its Antigravity worker" >&2
+        exit 2
+      }
+    elif [ "$harness" != claude ] && [ "$harness" != codex ]; then
+      echo "WhatsApp delivery to '$harness' sessions is not supported" >&2
+      exit 2
+    fi
+    if [ "$harness" = claude ] && "$JQ" -e --arg n "$selected" \
+        '(.sessions[$n].remoteControlDaemon == true or .sessions[$n].remoteControlServer == true)' "$REGISTRY_FILE" >/dev/null; then
+      echo "WhatsApp cannot target a Claude Remote Control server's app-created conversations" >&2
+      exit 2
+    fi
+    [ "$wa_verb" = wake ] || "$JQ" -e --arg n "$selected" '.sessions[$n].whatsapp == true' \
+      "$REGISTRY_FILE" >/dev/null || {
+        echo "session '$selected' is not the selected WhatsApp target" >&2
+        exit 2
+      }
+    stopped="$("$JQ" -r --arg n "$selected" '.sessions[$n].stopped == true' "$REGISTRY_FILE")"
+    if [ "$stopped" = true ]; then
+      # A stopped session is a cold conversation. If its activation is
+      # the work that needs a full box's next slot, reclaim one OTHER
+      # quiescent runtime and retry this exact target.
+      if "${AGENT_BOX_CAPACITY_BIN:-agent-box-session-capacity}" check \
+          "$REGISTRY_FILE" "$selected" >/dev/null; then
+        :
+      else
+        rc=$?
+        registry_unlock
+        if [ "$rc" = 75 ] && hibernate_one "$selected" >/dev/null; then
+          continue
+        fi
+        exit "$rc"
+      fi
+      registry_edit --arg n "$selected" \
+        '.sessions[$n] |= (del(.stopped) | del(.hibernatedAt)
+                           | del(.hibernationGeneration))'
+    fi
+    "$JQ" -cn --arg name "$selected" --arg harness "$harness" \
+      --argjson activated "$stopped" \
+      '{name: $name, harness: $harness, activated: $activated}'
+    registry_unlock
+    exit 0
+  done
+}
+
 case "$cmd" in
   capacity)
     # No registry_ensure: this is read-only, and creating an empty registry
@@ -1573,21 +1649,24 @@ case "$cmd" in
       echo "(tmux -L agent-box capture-pane -pt NAME | tail -40) or ask it."
     fi
     ;;
+  route)
+    case "${1:-}" in
+      candidates)
+        [ $# -eq 1 ] || { usage >&2; exit 2; }
+        delivery_candidates true
+        ;;
+      wake)
+        [ $# -eq 3 ] && [[ "$3" =~ ^[0-9a-f]{32}$ ]] || { usage >&2; exit 2; }
+        wake_delivery_session "$2" wake "$3"
+        ;;
+      *) usage >&2; exit 2 ;;
+    esac
+    ;;
   whatsapp)
     name="${1:-}"
     if [ "$name" = candidates ]; then
       [ $# -eq 1 ] || { usage >&2; exit 2; }
-      if [ -s "$REGISTRY_FILE" ]; then
-        "$JQ" -c '[.sessions | to_entries[] |
-          select((.value.agent == "claude" or .value.agent == "codex")
-                 and ((.value.agent != "claude") or
-                      ((.value.remoteControlDaemon != true) and (.value.remoteControlServer != true)))) |
-          {name: .key, harness: .value.agent, stopped: (.value.stopped == true),
-           selected: (.value.whatsapp == true), id: (.value.boxSessionId // null),
-           start: (.value.routeStart // null)}]' "$REGISTRY_FILE"
-      else
-        echo '[]'
-      fi
+      delivery_candidates false
       exit 0
     fi
     if [ "$name" = ls ]; then
@@ -1630,61 +1709,10 @@ case "$cmd" in
       registry_unlock
       exit 0
     fi
-    # activate wakes the selected WhatsApp target; wake does the same for any
-    # Claude or Codex session (the message router's own sessions, which are
-    # never "selected"), through the same capacity gate.
     if [ "$name" = activate ] || [ "$name" = wake ]; then
-      wa_verb="$name"
-      selected="${2:-}"
-      [ $# -eq 2 ] && valid_name "$selected" || { usage >&2; exit 2; }
-      registry_ensure
-      while :; do
-        registry_lock
-        taken "$selected" || {
-          echo "no such session: '$selected' (send @$(id -un) /sessions)" >&2
-          exit 2
-        }
-        harness="$("$JQ" -r --arg n "$selected" '.sessions[$n].agent // ""' "$REGISTRY_FILE")"
-        if [ "$harness" != claude ] && [ "$harness" != codex ]; then
-          echo "WhatsApp delivery to '$harness' sessions is not supported" >&2
-          exit 2
-        fi
-        if [ "$harness" = claude ] && "$JQ" -e --arg n "$selected" \
-            '(.sessions[$n].remoteControlDaemon == true or .sessions[$n].remoteControlServer == true)' "$REGISTRY_FILE" >/dev/null; then
-          echo "WhatsApp cannot target a Claude Remote Control server's app-created conversations" >&2
-          exit 2
-        fi
-        [ "$wa_verb" = wake ] || "$JQ" -e --arg n "$selected" '.sessions[$n].whatsapp == true' \
-          "$REGISTRY_FILE" >/dev/null || {
-            echo "session '$selected' is not the selected WhatsApp target" >&2
-            exit 2
-          }
-        stopped="$("$JQ" -r --arg n "$selected" '.sessions[$n].stopped == true' "$REGISTRY_FILE")"
-        if [ "$stopped" = true ]; then
-          # A stopped session is a cold conversation. If its activation is
-          # the work that needs a full box's next slot, reclaim one OTHER
-          # quiescent runtime and retry this exact target.
-          if "${AGENT_BOX_CAPACITY_BIN:-agent-box-session-capacity}" check \
-              "$REGISTRY_FILE" "$selected" >/dev/null; then
-            :
-          else
-            rc=$?
-            registry_unlock
-            if [ "$rc" = 75 ] && hibernate_one "$selected" >/dev/null; then
-              continue
-            fi
-            exit "$rc"
-          fi
-          registry_edit --arg n "$selected" \
-            '.sessions[$n] |= (del(.stopped) | del(.hibernatedAt)
-                               | del(.hibernationGeneration))'
-        fi
-        "$JQ" -cn --arg name "$selected" --arg harness "$harness" \
-          --argjson activated "$stopped" \
-          '{name: $name, harness: $harness, activated: $activated}'
-        registry_unlock
-        exit 0
-      done
+      [ $# -eq 2 ] || { usage >&2; exit 2; }
+      wake_delivery_session "$2" "$name" ""
+      exit 0
     fi
     if [ "$name" = clear ]; then
       [ $# -eq 1 ] || { usage >&2; exit 2; }
@@ -2002,9 +2030,12 @@ case "$cmd" in
       echo "WhatsApp cannot target a Claude daemon's app-created conversations" >&2
       exit 2
     fi
-    if { [ "$whatsapp" = true ] || [ -n "$route_start" ]; } \
-         && [ "$harness" != claude ] && [ "$harness" != codex ]; then
+    if [ "$whatsapp" = true ] && [ "$harness" != claude ] && [ "$harness" != codex ]; then
       echo "WhatsApp delivery to '$harness' sessions is not supported" >&2
+      exit 2
+    fi
+    if [ -n "$route_start" ] && [ "$harness" != claude ] && [ "$harness" != codex ] && [ "$harness" != agy ]; then
+      echo "Routed delivery to '$harness' sessions is not supported" >&2
       exit 2
     fi
     registry_ensure

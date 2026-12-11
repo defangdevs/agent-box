@@ -6,7 +6,7 @@ interactive session (Claude or Codex) often works a PR without ever claiming it,
 and a claim lapses after a couple of hours while the PR lives on. The event then
 starts a worker that finds the owner, cannot reach it, and stalls (agent-box#1056).
 
-One call per batch, from agent-box-webhook-spawn, before any session or claim is
+One decision per batch, from agent-box-webhook-spawn, before any session or claim is
 created: the batch as JSON on stdin, one JSON decision on stdout.
 
   CONTINUE   deliver the batch to SESSION (woken first if it is stopped or
@@ -47,8 +47,8 @@ import time
 from urllib.request import urlopen
 
 
-REV = "1d352170c148a30e9bc52899cc22bbc7dd35c740"
-ROUTER_FILE = ("local-router/router.py", "285338d85139eacf22e2de8e5053367cfbfe04f5877022bffbc37163494dfc79")
+REV = "1856d2fbcfed1ca335013204222e4803840ce47c"
+ROUTER_FILE = ("local-router/router.py", "6a6c624f36a4a4d361d049743d203e5a4b407c50c99c1e0ef24acc297ecc0c1b")
 HOME = Path.home()
 RUNTIME = HOME / ".local/share/agent-box/watch-route"
 STATE = HOME / ".local/state/agent-box/watch-route"
@@ -71,7 +71,7 @@ RECENT_HOURS = 6            # a session this fresh that touched the repo is a ca
 LINK_DAYS = 3               # how far back a transcript can be linked
 MAX_CANDIDATES = 8
 MAX_LINKS = 3
-ROUTE_TIMEOUT = 45          # one model call; the receiver allows a spawn 600 s
+ROUTE_TIMEOUT = 45          # per backend; the receiver allows a spawn 600 s
 SCAN_LIMIT = 400            # transcript files examined per call
 MAX_TEXT = 20000            # one routed message; a longer batch starts a worker instead
 INBOX_TTL_HOURS = "8"       # local-webhook's longest session TTL; renewed on delivery
@@ -101,7 +101,7 @@ Answer: {{"action": "CONTINUE|NEW|NEW_LINKS", "thread": "<letter or null>", "lin
 
 
 # The receiver unit's PATH carries none of the profile, and the model call is a
-# harness CLI (claude, codex) installed in the user's profile.
+# harness CLI (claude, codex, agy) installed in the user's profile.
 # agent-box-webhook starts python3 by bare name, so this interpreter's own
 # directory goes first: the unit's PATH may hold no python3 at all.
 os.environ["PATH"] = os.pathsep.join([os.path.dirname(os.path.realpath(sys.executable)),
@@ -407,46 +407,40 @@ def load_router():
     return module
 
 
-def backend_for(router):
-    """The same backend choice the WhatsApp router makes (AGENT_BOX_ROUTER_BACKEND,
-    AGENT_BOX_ROUTER_MODEL, and its cached probe), with the shorter limit used here."""
+def backends_for(router):
+    """Use the WhatsApp probe if warm, then the remaining installed harnesses."""
     name = os.environ.get("AGENT_BOX_ROUTER_BACKEND", "auto").strip().lower() or "auto"
     model = os.environ.get("AGENT_BOX_ROUTER_MODEL", "").strip()
-    if name == "none":
-        return None
+    names = (name,)
     if name == "auto":
+        names = tuple(n for n in router.DEFAULT_ORDER if shutil.which(n))
         try:
             cached = json.loads(BACKEND_CACHE.read_text())
-            name = cached.get("name") if time.time() - cached["at"] < 24 * 3600 else None
+            name = cached.get("name")
+            if name in names and time.time() - cached["at"] < 24 * 3600:
+                names = (name,) + tuple(n for n in names if n != name)
         except (OSError, ValueError, KeyError, TypeError):
-            name = None
-        if name is None:
-            # No fresh probe result: do not pay for a probe call inside a spawn.
-            # The WhatsApp router (or the next box start) records one; until then
-            # take the first harness that is installed.
-            name = next((n for n in router.DEFAULT_ORDER if shutil.which(n)), None)
-    if name not in router.BACKENDS:
-        return None
-    kwargs = {"timeout": ROUTE_TIMEOUT} if name in ("claude", "codex") else {}
-    if model:
-        kwargs["model"] = model
-    return router.BACKENDS[name](**kwargs)
+            pass
+    for name in names:
+        if name in router.BACKENDS:
+            kwargs = {"timeout": ROUTE_TIMEOUT} if name in router.DEFAULT_ORDER else {}
+            if model:
+                kwargs["model"] = model
+            yield router.BACKENDS[name](**kwargs)
 
 
 def ask(router, candidates, event):
-    """One model call. Returns the router's validated answer, or None."""
-    backend = backend_for(router)
-    if backend is None:
-        return None
+    """Try the routing prompt directly so an installed but signed-out CLI can fall through."""
     letters = dict(zip(string.ascii_uppercase, (c["id"] for c in candidates)))
     blocks = [describe(letter, c) for letter, c in zip(string.ascii_uppercase, candidates)]
     safe_event = event.replace("<<<", "<").replace(">>>", ">")[:EVENT_CHARS]
     prompt = PROMPT.format(threads="\n\n".join(blocks), event=safe_event)
-    try:
-        return router.parse_answer(backend.complete(SYSTEM, prompt), letters)
-    except Exception as error:
-        log("model call failed: %s" % str(error)[:200])
-        return None
+    for backend in backends_for(router):
+        try:
+            return router.parse_answer(backend.complete(SYSTEM, prompt), letters)
+        except Exception as error:
+            log("model call failed: %s" % str(error)[:200])
+    return None
 
 
 # ----------------------------------------------------------------- delivery

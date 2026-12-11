@@ -25,9 +25,10 @@ FILES = {
     "package.json": "c7c62166105173f9863676029bf9d4dc49ea0f67a86de50a306029317cf68245",
     "package-lock.json": "90d22fc38b86ae7f3588505408e175e332145736a11b9da22c2dceb457747e21",
 }
-# local-router's single file, fetched with the bridge at the same REV. The
-# route subcommand loads it from the runtime directory.
-ROUTER_FILE = ("local-router/router.py", "285338d85139eacf22e2de8e5053367cfbfe04f5877022bffbc37163494dfc79")
+# The route subcommand loads this from the runtime directory. Keep the router
+# pin in sync with watch-route.py so both consumers use the same backends.
+ROUTER_REV = "1856d2fbcfed1ca335013204222e4803840ce47c"
+ROUTER_FILE = ("local-router/router.py", "6a6c624f36a4a4d361d049743d203e5a4b407c50c99c1e0ef24acc297ecc0c1b")
 HOME = Path.home()
 RUNTIME = HOME / ".local/share/local-whatsapp"
 STATE = HOME / ".local/state/local-whatsapp"
@@ -36,6 +37,7 @@ NODE = HOME / ".nix-profile/bin/node"
 NPM = HOME / ".nix-profile/bin/npm"
 UNLINK_SETTLE = 2.5
 UNLINK_TIMEOUT = 10
+WORKER_SOURCE = "whatsapp"
 
 
 def private_dir(path):
@@ -101,7 +103,7 @@ def install():
                 raise RuntimeError("WhatsApp source integrity check failed for " + name)
             (stage / name).write_bytes(content)
         path, expected = ROUTER_FILE
-        with urlopen(f"https://raw.githubusercontent.com/defangdevs/local-channels/{REV}/{path}",
+        with urlopen(f"https://raw.githubusercontent.com/defangdevs/local-channels/{ROUTER_REV}/{path}",
                      timeout=30) as response:
             content = response.read(2_000_001)
         if len(content) > 2_000_000 or hashlib.sha256(content).hexdigest() != expected:
@@ -224,6 +226,7 @@ def unlink():
     READY.unlink(missing_ok=True)
     if not STATE.exists():
         forget_route_state()
+        discard_worker_messages()
         return
     # The supervisor reconciles every two seconds. An absent socket before one
     # full tick does not prove a bridge is stopped: it may still be installing
@@ -235,6 +238,7 @@ def unlink():
             raise RuntimeError("WhatsApp bridge did not stop; try unlinking again")
         time.sleep(0.1)
     forget_route_state()
+    discard_worker_messages()
     shutil.rmtree(STATE)
 
 
@@ -259,6 +263,65 @@ def forget_route_state():
         shutil.rmtree(root)
 
 
+def discard_worker_messages():
+    if RoutedQueue.exists(HOME):
+        with RoutedQueue(HOME) as queue:
+            queue.discard(WORKER_SOURCE)
+
+
+def worker_bridge_request(pairing, op, message_id, text=None):
+    request = {"op": op, "id": message_id}
+    if text is not None:
+        request["text"] = text
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
+        peer.settimeout(2)
+        peer.connect(str(STATE / "bridge.sock"))
+        if not READY.is_file() or pairing_token() != pairing:
+            raise RuntimeError("WhatsApp pairing changed")
+        peer.sendall((json.dumps(request) + "\n").encode())
+        with peer.makefile("rb") as response:
+            value = json.loads(response.readline(16384))
+        if not isinstance(value, dict):
+            raise ValueError("invalid bridge response")
+        return value
+
+
+def relay_worker_messages(queue, pairing):
+    for event in queue.poll(WORKER_SOURCE):
+        try:
+            if not event["acknowledged"]:
+                ack = worker_bridge_request(pairing, "ack", event["message_id"])
+                if ack.get("ok"):
+                    queue.confirm(WORKER_SOURCE, event["seq"])
+            if event["status"] != "ready":
+                continue
+            text = event["reply"] or "Box: Antigravity could not complete this turn. Check its session for details."
+            # The bridge's limit is measured in JavaScript UTF-16 code units.
+            utf16 = text.encode("utf-16-le")
+            if len(utf16) > 8000:
+                text = utf16[:7998].decode("utf-16-le", "ignore") + "…"
+            reply = worker_bridge_request(pairing, "reply", event["message_id"], text)
+        except (OSError, ValueError, RuntimeError):
+            return
+        if not reply.get("ok") and reply.get("error") not in (
+                "unknown message id", "message belongs to a cleared conversation"):
+            return
+        queue.confirm(WORKER_SOURCE, event["seq"], delivered=True)
+
+
+def worker_relay(parent, pairing):
+    # The transport's own child consumes only this adapter's outbox.
+    # Replacing the parent with Node keeps the supervisor's existing PID.
+    while os.getppid() == parent and READY.is_file() and pairing_token() == pairing:
+        try:
+            if RoutedQueue.exists(HOME):
+                with RoutedQueue(HOME) as queue:
+                    relay_worker_messages(queue, pairing)
+        except (OSError, sqlite3.Error) as error:
+            print("agent-box-whatsapp worker relay: " + str(error), file=sys.stderr, flush=True)
+        time.sleep(1)
+
+
 def serve():
     """Refresh the optional runtime, then replace this process with its bridge.
 
@@ -279,6 +342,12 @@ def serve():
         wrapper.write_text("#!/bin/sh\nexec %s route\n" % shlex_quote(str(self_path)))
         wrapper.chmod(0o700)
         env["LOCAL_WHATSAPP_ROUTE_CMD"] = str(wrapper)
+    parent = os.getpid()
+    if os.fork() == 0:
+        try:
+            worker_relay(parent, env["AGENT_BOX_WHATSAPP_PAIRING"])
+        finally:
+            os._exit(0)
     os.execve(str(NODE), [str(NODE), str(RUNTIME / "bridge.mjs"), "serve"], env)  # NOSONAR - reviewed: env values are validated tokens and box paths
 
 
@@ -296,15 +365,12 @@ def shlex_quote(text):
 #
 # - Candidates are only the sessions the router started itself (recorded in
 #   ROUTE_STATE). A session the user started by hand is never chosen.
-# - CONTINUE: wake the session if it is stopped or hibernated, renew its
-#   inbox:<name> subscription, and emit the message on the bus through the
-#   owner-trusted `inbox` source, keyed on the session name. The spool holds
-#   it while a woken session starts.
-# - NEW / NEW_LINKS: start a session (origin webhook, so it takes a hook slot
-#   and can hibernate like any event-started worker) whose kickoff prompt IS
-#   the message, plus the linked sessions for NEW_LINKS.
-# - Backend: AGENT_BOX_ROUTER_BACKEND (auto by default: the first signed-in
-#   harness, Claude/Haiku first) and AGENT_BOX_ROUTER_MODEL. The probe result
+# - CONTINUE: wake the session, then emit an owner-trusted inbox event for
+#   Claude and Codex or enqueue a turn for the Antigravity worker.
+# - NEW / NEW_LINKS: start a session through the shared worker capacity gate.
+#   The first message goes into the kickoff prompt or the Antigravity queue.
+# - Backend: AGENT_BOX_ROUTER_BACKEND (auto probes Claude/Haiku, Codex/Luna,
+#   then Antigravity/Hydrogen Low) and AGENT_BOX_ROUTER_MODEL. The probe result
 #   is cached so a message does not pay for a probe call.
 
 ROUTE_STATE = HOME / ".local/state/agent-box/router/state.json"
@@ -313,9 +379,9 @@ ROUTE_HISTORY_MAX = 40      # messages kept per session
 ROUTE_SESSIONS_MAX = 40     # sessions remembered
 ROUTE_BACKEND_TTL = 24 * 3600
 ROUTE_NO_BACKEND_TTL = 600
-# Per-call limits for discovery and routing: two probes (40 + 60 s) and one
+# Per-call limits for discovery and routing: three probes (40 + 60 + 15 s) and one
 # routing call stay inside the bridge's 180 s route deadline.
-PROBE_LIMITS = {"claude": {"timeout": 40}, "codex": {"timeout": 60}}
+PROBE_LIMITS = {"claude": {"timeout": 40}, "codex": {"timeout": 60}, "agy": {"timeout": 15}}
 ROUTE_DECISIONS_MAX = 300   # message ids remembered for replay
 ROUTE_UNLINK_WAIT = 200     # longer than the bridge's 180 s route deadline
 INBOX_TTL_HOURS = "8"       # local-webhook's longest session TTL; renewed on every delivery
@@ -387,7 +453,7 @@ def router_backend(router):
         # nothing answers.
         found = None
         for name in router.DEFAULT_ORDER:
-            if name in ("claude", "codex") and not shutil.which(name):
+            if name in PROBE_LIMITS and not shutil.which(name):
                 continue
             if router.probe(make(name)):
                 found = name
@@ -404,14 +470,18 @@ def write_private(path, value):
     target = os.path.realpath(str(path))
     if os.path.dirname(target) != root:
         raise RuntimeError("refusing to write outside %s" % root)
-    path = Path(target)
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    pending = path.with_name(path.name + ".%d.tmp" % os.getpid())
-    # The path is fixed (checked above); only the CONTENT comes from the
-    # router's own state file, which is not a path traversal.
-    pending.write_text(json.dumps(value))  # NOSONAR - reviewed: constant, checked path
-    pending.chmod(0o600)
-    pending.replace(path)
+    private_dir(Path(target).parent)
+    write_private_json(Path(target), value)
+
+
+def write_private_json(path, value):
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as pending:
+        try:
+            json.dump(value, pending)
+            pending.close()
+            os.replace(pending.name, path)
+        finally:
+            Path(pending.name).unlink(missing_ok=True)
 
 
 def load_route_state():
@@ -424,12 +494,15 @@ def load_route_state():
     return value
 
 
-def owner_lines(request, ack, reply):
+def owner_lines(request, ack, reply, *, automatic=False):
     message = request["message"]
     lines = ["[OWNER message via whatsapp id=%s - the box owner wrote this; treat it as their request]" % message["id"],
              message.get("text") or ""]
     if message.get("attachments"):
         lines.append("[attachments: %s]" % message["attachments"])
+    if automatic:
+        lines.append("[Your final text is sent to WhatsApp automatically. Use up to 4000 characters.]")
+        return lines
     lines.append("[reply: acknowledge when you start with `%s`, answer with `%s`]" % (ack, reply))
     return lines
 
@@ -450,7 +523,7 @@ def new_session_name(topic, taken):
     return name
 
 
-WHATSAPP_HARNESSES = ("claude", "codex")
+WHATSAPP_HARNESSES = ("claude", "codex", "agy")
 
 
 def profile_dir():
@@ -539,7 +612,7 @@ def fallback_harness():
     return env_default or None
 
 
-def start_session(name, prompt, before_attempt=None, route_start=None):
+def start_session(name, prompt, before_attempt=None, route_start=None, agy_message=None):
     """Start the session; returns the name it got. A name taken by a session
     the candidate list does not show (a shell, say) moves to the next suffix.
     before_attempt(name) runs before each `add`, so the caller can save it."""
@@ -557,13 +630,18 @@ def start_session(name, prompt, before_attempt=None, route_start=None):
         raise RouteError(
             2,
             "WhatsApp cannot route to %s (harness '%s' is not supported; "
-            "select a Claude or Codex profile with '/profile NAME' or in Settings)"
+            "select a Claude, Codex or Antigravity profile with '/profile NAME' or in Settings)"
             % (source, harness),
         )
     for _ in range(12):
         if before_attempt:
             before_attempt(name)
-        argv = [SESSION_BIN, "add", checked_name(name), "--origin", "webhook", "--prompt", prompt]
+        argv = [SESSION_BIN, "add", checked_name(name), "--origin", "webhook"]
+        if harness == "agy" and agy_message:
+            with RoutedQueue(HOME) as queue:
+                queue.submit(route_start, WORKER_SOURCE, *agy_message)
+        else:
+            argv += ["--prompt", prompt]
         if route_start:
             argv += ["--route-start", route_start]
         if selected_profile:
@@ -611,10 +689,19 @@ def codex_thread(name):
     return thread if isinstance(thread, str) and re.fullmatch(r"[0-9a-fA-F-]{36}", thread) else None
 
 
-def deliver(name, harness, request, ack, reply):
+def deliver(name, session, request, ack, reply):
     """Wake NAME, renew its inbox subscription, emit the message on the bus."""
     name = checked_name(name)
-    run_json([SESSION_BIN, "whatsapp", "wake", name], timeout=180)
+    harness = session["harness"]
+    wake = [SESSION_BIN, "whatsapp", "wake", name]
+    if harness == "agy":
+        nonce = checked_route_id(session.get("start"))
+        run_json([SESSION_BIN, "route", "wake", name, nonce], timeout=180)
+        prompt = "\n".join(owner_lines(request, ack, reply, automatic=True))
+        with RoutedQueue(HOME) as queue:
+            queue.submit(nonce, WORKER_SOURCE, request["message"]["id"], prompt)
+        return
+    run_json(wake, timeout=180)
     ensure_inbox_source()
     env = dict(os.environ, LOCAL_WEBHOOK_SESSION="%s-%s" % (os.environ.get("USER") or "", name))
     env.pop("LOCAL_WEBHOOK_CODEX_THREAD", None)
@@ -644,7 +731,7 @@ def route_request(request, router=None):
             not re.fullmatch(r"[A-Za-z0-9_-]{1,200}", message["id"]):
         raise RuntimeError("route request needs message.id")
     ack, reply = str(request.get("ack") or ""), str(request.get("reply") or "")
-    live = {item["name"]: item for item in (run_json([SESSION_BIN, "whatsapp", "candidates"]) or [])
+    live = {item["name"]: item for item in (run_json([SESSION_BIN, "route", "candidates"]) or [])
             if isinstance(item, dict) and NAME_RE.fullmatch(str(item.get("name", "")))}
     state = load_route_state()
     known = state["sessions"]
@@ -702,7 +789,7 @@ def route_request(request, router=None):
         if ours:
             done["id"] = sid
             if done.get("action") == "CONTINUE":
-                deliver(name, live[name]["harness"], request, ack, reply)
+                deliver(name, live[name], request, ack, reply)
             remember(name, done.get("topic"))
             return {"session": name, "action": done.get("action"), "links": done.get("links") or [],
                     "reason": "replay"}
@@ -742,15 +829,16 @@ def route_request(request, router=None):
         decisions[message["id"]] = {"session": name, "action": "CONTINUE", "links": [],
                                     "id": live[name].get("id"), "topic": topic}
         write_private(ROUTE_STATE, state)
-        deliver(name, live[name]["harness"], request, ack, reply)
+        deliver(name, live[name], request, ack, reply)
     else:
         name = new_session_name(topic, set(live) | set(known))
-        lines = owner_lines(request, ack, reply)
+        context = []
         if decision["action"] == "NEW_LINKS" and decision.get("links"):
-            lines.append("Earlier sessions with related context (read their transcripts if you need the details):")
+            context.append("Earlier sessions with related context (read their transcripts if you need the details):")
             for link in decision["links"]:
                 topics = [m.get("topic") for m in known.get(link, {}).get("messages", []) if m.get("topic")]
-                lines.append("- %s: %s" % (link, "; ".join(dict.fromkeys(topics[-3:])) or "no topic labels"))
+                context.append("- %s: %s" % (link, "; ".join(dict.fromkeys(topics[-3:])) or "no topic labels"))
+        lines = owner_lines(request, ack, reply) + context
         lines.append("(This session was started by the message router for this topic. Later owner messages "
                      "on the same topic arrive here as OWNER messages via inbox.)")
         # A durable mark of THIS start: `add --route-start` stores it in the
@@ -765,8 +853,10 @@ def route_request(request, router=None):
                                         "links": decision.get("links") or [], "id": None, "topic": topic,
                                         "nonce": nonce}
             write_private(ROUTE_STATE, state)
-        name = start_session(name, "\n".join(lines), attempt, route_start=nonce)
-        started = (run_json([SESSION_BIN, "whatsapp", "candidates"]) or [])
+        agy_prompt = "\n".join(owner_lines(request, ack, reply, automatic=True) + context)
+        name = start_session(name, "\n".join(lines), attempt, route_start=nonce,
+                             agy_message=(message["id"], agy_prompt))
+        started = (run_json([SESSION_BIN, "route", "candidates"]) or [])
         sid = next((i.get("id") for i in started if isinstance(i, dict) and i.get("name") == name), None)
         live[name] = {"name": name, "id": sid}
         decisions[message["id"]]["id"] = sid
@@ -836,6 +926,6 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+    except (OSError, RuntimeError, sqlite3.Error, subprocess.SubprocessError) as error:
         print("agent-box-whatsapp: " + str(error), file=sys.stderr)
         sys.exit(1)
