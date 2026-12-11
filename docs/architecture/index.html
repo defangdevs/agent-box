@@ -561,7 +561,7 @@
             { id: 'w-route', x: 930, y: 248, w: 195, h: 98, type: '5 · Routing', title: 'Router or pin', desc: ['/target pin, else a small', 'model picks the thread'], kind: 'channel', tech: ['local-router'] },
             { id: 'w-activate', x: 1170, y: 248, w: 195, h: 98, type: '6 · Admission', title: 'Activate runtime', desc: ['Wake exact cold target', 'through shared capacity'], kind: 'platform', tech: ['session CLI'] },
             { id: 'w-agy', x: 450, y: 488, w: 195, h: 112, type: '7C · Delivery', title: 'Antigravity worker', desc: ['Reads queued turns and', 'resumes by conversation ID'], kind: 'platform', harness: 'agy', tech: ['agy', 'JSON stream'] },
-            { id: 'w-new', x: 690, y: 488, w: 195, h: 98, type: '6′ · New topic', title: 'New wa-* session', desc: ['Kickoff prompt is the', 'message; chosen profile'], kind: 'platform', tech: ['agent-box-session'] },
+            { id: 'w-new', x: 690, y: 488, w: 195, h: 98, type: '6′ · New topic', title: 'New wa-* session', desc: ['Starts on first message', 'using chosen profile'], kind: 'platform', tech: ['agent-box-session'] },
             { id: 'w-claude', x: 930, y: 488, w: 195, h: 98, type: '7A · Delivery', title: 'Claude channel', desc: ['Pinned plugin or owner', 'inbox:<name> event'], kind: 'platform', harness: 'claude', tech: ['MCP stdio'] },
             { id: 'w-codex', x: 1170, y: 488, w: 195, h: 98, type: '7B · Delivery', title: 'Codex queue', desc: ['Stable session maps to', 'native thread UUID'], kind: 'platform', harness: 'codex', tech: ['codex queue'] }
           ],
@@ -572,7 +572,7 @@
             { from: 'w-state', to: 'w-route', label: '4 · pending delivery', async: true },
             { from: 'w-route', to: 'w-new', label: '5′ · new topic' },
             { from: 'w-route', to: 'w-activate', label: '5 · follow-up or pinned target' },
-            { from: 'w-new', to: 'w-agy', label: 'starts worker' },
+            { from: 'w-new', to: 'w-agy', label: 'starts' },
             { from: 'w-state', to: 'w-agy', label: '6C · queued turns', async: true },
             { from: 'w-activate', to: 'w-claude', label: '6A · exact Claude target', async: true },
             { from: 'w-activate', to: 'w-codex', label: '6B · exact Codex target', async: true }
