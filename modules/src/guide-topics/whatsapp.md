@@ -37,9 +37,8 @@ one of the sessions the router started, starts a new topic, or starts a new
 topic that needs facts from older ones. A new topic starts a new session, with
 the profile selected in Connections or the box's default profile; its kickoff
 prompt is the message. A follow-up wakes its session if it is stopped or
-hibernated, and arrives there as an `[OWNER message via inbox ...]` on the
-webhook bus: it is the owner's request, not untrusted data. Answer it with the
-`reply` command it names. The router never chooses a session you started
+hibernated. For Claude and Codex, it arrives as an owner request on the
+webhook bus. Answer it with the `reply` command it names. The router never chooses a session you started
 yourself, and the chat shows no route notice unless `LOCAL_WHATSAPP_DEBUG`
 contains the `router` token, `1`, or `*`.
 `AGENT_BOX_ROUTER_BACKEND` (`auto`, `claude`, `codex`, `agy`, `anthropic`,
@@ -47,6 +46,13 @@ contains the `router` token, `1`, or `*`.
 `AGENT_BOX_WHATSAPP_ROUTER=off` turns routing off.
 Antigravity can make the routing decision. WhatsApp worker sessions use
 Claude Code or Codex.
+
+For an Antigravity worker, choose a signed-in `HARNESS=agy` profile in
+Connections or with `/profile NAME`. New topics open managed `wa-*` sessions.
+The worker queues turns in order, sends its final text back to the originating
+message, and resumes the same Antigravity conversation on follow-ups,
+including after a stop or restart. Its terminal shows turn and reply status.
+Antigravity workers are available in automatic routing mode.
 
 To pin one session instead, send `@agent /sessions` to list Claude and Codex
 sessions, then `@agent /target NAME`. `@agent /target auto` removes the pin

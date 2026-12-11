@@ -48,7 +48,7 @@ import time
 from urllib.request import urlopen
 
 
-REV = "3097d6c09fc6be3b47be308bd8ffb9f5c09fd32d"
+REV = "1856d2fbcfed1ca335013204222e4803840ce47c"
 ROUTER_FILE = ("local-router/router.py", "6a6c624f36a4a4d361d049743d203e5a4b407c50c99c1e0ef24acc297ecc0c1b")
 HOME = Path.home()
 RUNTIME = HOME / ".local/share/agent-box/watch-route"

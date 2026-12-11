@@ -2882,7 +2882,14 @@ start_session() {
       # sibling session's, so a respawn starts a new one instead.
       [ "$skip" = true ] && cmd="$cmd --dangerously-skip-permissions"
       append_extra
-      [ -n "$prompt" ] && cmd="$cmd -i $(quote_prompt "$prompt")"
+      route_start="$($JQ -r '.routeStart // empty' <<<"$sjson")"
+      if [[ "$route_start" =~ ^[0-9a-f]{32}$ ]]; then
+        # The router supplies both the first message and follow-ups through a
+        # private queue. The worker owns the exact native conversation ID.
+        cmd="$(printf '%q' "${AGENT_BOX_WHATSAPP_BIN:?}") agy-worker $(printf '%q' "$route_start") $cmd"
+      elif [ -n "$prompt" ]; then
+        cmd="$cmd -i $(quote_prompt "$prompt")"
+      fi
       ;;
     shell)
       append_extra

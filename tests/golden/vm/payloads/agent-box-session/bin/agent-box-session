@@ -1576,10 +1576,16 @@ case "$cmd" in
   whatsapp)
     name="${1:-}"
     if [ "$name" = candidates ]; then
-      [ $# -eq 1 ] || { usage >&2; exit 2; }
+      routed=false
+      if [ $# -eq 2 ] && [ "$2" = --routed ]; then
+        routed=true
+      elif [ $# -ne 1 ]; then
+        usage >&2; exit 2
+      fi
       if [ -s "$REGISTRY_FILE" ]; then
-        "$JQ" -c '[.sessions | to_entries[] |
-          select((.value.agent == "claude" or .value.agent == "codex")
+        "$JQ" -c --argjson routed "$routed" '[.sessions | to_entries[] |
+          select((.value.agent == "claude" or .value.agent == "codex" or
+                  ($routed and .value.agent == "agy" and (.value.routeStart | type == "string")))
                  and ((.value.agent != "claude") or
                       ((.value.remoteControlDaemon != true) and (.value.remoteControlServer != true)))) |
           {name: .key, harness: .value.agent, stopped: (.value.stopped == true),
@@ -1631,12 +1637,18 @@ case "$cmd" in
       exit 0
     fi
     # activate wakes the selected WhatsApp target; wake does the same for any
-    # Claude or Codex session (the message router's own sessions, which are
-    # never "selected"), through the same capacity gate.
+    # supported session through the same capacity gate. Antigravity workers
+    # can only be woken by routed delivery.
     if [ "$name" = activate ] || [ "$name" = wake ]; then
       wa_verb="$name"
       selected="${2:-}"
-      [ $# -eq 2 ] && valid_name "$selected" || { usage >&2; exit 2; }
+      wake_route=""
+      if [ "$wa_verb" = wake ] && [ $# -eq 3 ] && [[ "$3" =~ ^[0-9a-f]{32}$ ]]; then
+        wake_route="$3"
+      elif [ $# -ne 2 ]; then
+        usage >&2; exit 2
+      fi
+      valid_name "$selected" || { usage >&2; exit 2; }
       registry_ensure
       while :; do
         registry_lock
@@ -1645,7 +1657,13 @@ case "$cmd" in
           exit 2
         }
         harness="$("$JQ" -r --arg n "$selected" '.sessions[$n].agent // ""' "$REGISTRY_FILE")"
-        if [ "$harness" != claude ] && [ "$harness" != codex ]; then
+        if [ -n "$wake_route" ]; then
+          [ "$harness" = agy ] && "$JQ" -e --arg n "$selected" --arg route "$wake_route" \
+              '.sessions[$n].routeStart == $route' "$REGISTRY_FILE" >/dev/null || {
+            echo "WhatsApp route for '$selected' no longer matches its Antigravity worker" >&2
+            exit 2
+          }
+        elif [ "$harness" != claude ] && [ "$harness" != codex ]; then
           echo "WhatsApp delivery to '$harness' sessions is not supported" >&2
           exit 2
         fi

@@ -620,7 +620,7 @@ class WhatsAppRouteTest(unittest.TestCase):
         # name appears from elsewhere.
         real_start = self.cli.start_session
 
-        def dies_before_add(name, prompt, before_attempt=None, route_start=None):
+        def dies_before_add(name, prompt, before_attempt=None, route_start=None, agy_message=None):
             before_attempt(name)
             raise KeyboardInterrupt("bridge killed")
         with mock.patch.object(self.cli, "start_session", side_effect=dies_before_add):
@@ -803,12 +803,72 @@ class WhatsAppRouteTest(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 self.cli.route_request(bad, FakeRouter({}))
 
+    def test_agy_profile_starts_and_routes_followups_once(self):
+        profiles = self.root / ".config/agent-box/profiles"
+        profiles.mkdir(parents=True)
+        (profiles / "gem.env").write_text("HARNESS=agy\nMODEL=gemini-4-hydrogen-low\n")
+        self.cli.profile("gem")
+        new = FakeRouter({"action": "NEW", "links": [], "topic": "Greece", "reason": "llm"})
+        self.assertEqual(self.cli.route_request(self.REQUEST, new)["session"], "wa-greece")
+        argv = next(c["argv"] for c in self.calls("agent-box-session") if c["argv"][0] == "add")
+        self.assertEqual(argv[2:4], ["--profile", "gem"])
+        self.assertNotIn("--prompt", argv)
+        nonce = argv[argv.index("--route-start") + 1]
+        session = {"name": "wa-greece", "harness": "agy", "id": "box-1", "start": nonce}
+        self.live([session])
+        self.assertEqual(self.cli.route_request(self.REQUEST, new)["reason"], "replay")
+        followup = dict(self.REQUEST, message={"id": "M3", "text": "And Athens?",
+                                             "attachments": "/private/athens.png"})
+        cont = FakeRouter({"action": "CONTINUE", "session": "wa-greece", "reason": "llm"})
+        self.cli.route_request(followup, cont)
+        self.cli.route_request(followup, cont)
+        queue = self.cli.agy_queue(nonce)
+        pending = sorted(queue.glob("*.pending"), key=lambda path: path.stat().st_mtime_ns)
+        messages = [json.loads(path.read_text()) for path in pending]
+        self.assertEqual([m["id"] for m in messages], ["M2", "M3"])
+        self.assertIn("/private/athens.png", messages[1]["prompt"])
+        self.assertFalse(self.calls("agent-box-webhook"))
+
+        self.cli.READY.touch()
+        unavailable = self.cli.subprocess.CompletedProcess([], 1, "", "bridge unavailable")
+        ok = self.cli.subprocess.CompletedProcess([], 0, "", "")
+        with mock.patch.object(self.cli, "agy_turn", return_value="Greece and Athens") as turn, \
+                mock.patch.object(self.cli, "agy_bridge", side_effect=[ok, unavailable, ok]) as bridge:
+            self.cli.agy_job(["agy"], queue, pending[0])
+            self.assertTrue(pending[0].exists())
+            self.cli.agy_job(["agy"], queue, pending[0])
+        turn.assert_called_once()
+        self.assertEqual(bridge.call_args_list, [mock.call("ack", "M2"),
+                         mock.call("reply", "M2", "Greece and Athens"),
+                         mock.call("reply", "M2", "Greece and Athens")])
+        self.cli.enqueue_agy(nonce, "M2", "duplicate")
+        self.assertFalse(pending[0].exists())
+
+    def test_agy_turn_uses_native_conversation_and_json_stdin(self):
+        nonce = "a" * 32
+        queue = self.cli.agy_queue(nonce)
+        self.cli.enqueue_agy(nonce, "M1", "start")
+        stub = self.root / "agy.py"
+        stub.write_text(
+            'import json, sys\n'
+            'thread = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"\n'
+            'print(json.dumps({"event": "init", "conversation_id": thread}), flush=True)\n'
+            'event = json.loads(sys.stdin.readline())\n'
+            'text = event["message"]["content"]\n'
+            'assert ("--conversation" in sys.argv) == (text != "start")\n'
+            'if text != "start": assert sys.argv[-1] == thread\n'
+            'print(json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": text}}))\n'
+        )
+        argv = [sys.executable, str(stub), "--model", "test-worker"]
+        self.assertEqual(self.cli.agy_turn(argv, queue, "start"), "start")
+        self.assertEqual(self.cli.agy_turn(argv, queue, "next\n/quit"), "next\n/quit")
+
     def test_unsupported_default_profile_is_rejected_before_spawn(self):
         profiles = self.root / ".config/agent-box/profiles"
         profiles.mkdir(parents=True)
         (profiles / ".default").write_text("gem\n")
-        (profiles / "gem.env").write_text("HARNESS=agy\nMODEL=gemini-3.1-pro\n")
-        with self.assertRaisesRegex(self.cli.RouteError, "agy.*Claude or Codex"):
+        (profiles / "gem.env").write_text("HARNESS=shell\nMODEL=gemini-3.1-pro\n")
+        with self.assertRaisesRegex(self.cli.RouteError, "shell.*Claude, Codex or Antigravity"):
             self.cli.route_request(self.REQUEST, FakeRouter(
                 {"action": "NEW", "session": None, "links": [], "topic": "Greece", "reason": "llm"}))
         self.assertEqual([c for c in self.calls("agent-box-session") if c["argv"][0] == "add"], [])
@@ -817,9 +877,9 @@ class WhatsAppRouteTest(unittest.TestCase):
     def test_unsupported_explicit_whatsapp_profile_is_rejected_before_spawn(self):
         profiles = self.root / ".config/agent-box/profiles"
         profiles.mkdir(parents=True)
-        (profiles / "gem.env").write_text("HARNESS=agy\n")
+        (profiles / "gem.env").write_text("HARNESS=shell\n")
         self.cli.profile("gem")
-        with self.assertRaisesRegex(self.cli.RouteError, "WhatsApp profile 'gem'.*agy"):
+        with self.assertRaisesRegex(self.cli.RouteError, "WhatsApp profile 'gem'.*shell"):
             self.cli.route_request(self.REQUEST, FakeRouter(
                 {"action": "NEW", "session": None, "links": [], "topic": "Greece", "reason": "llm"}))
         self.assertEqual([c for c in self.calls("agent-box-session") if c["argv"][0] == "add"], [])
@@ -854,17 +914,17 @@ class WhatsAppRouteTest(unittest.TestCase):
             {"action": "NEW", "session": None, "links": [], "topic": "Greece", "reason": "llm"}))
         self.assertEqual(out["session"], "wa-greece")
 
-        # Conversely, HARNESS=claude followed by HARNESS=agy resolves to agy.
-        (profiles / "gem.env").write_text("HARNESS=claude\nHARNESS=agy\n")
+        # Conversely, HARNESS=claude followed by HARNESS=shell resolves to shell.
+        (profiles / "gem.env").write_text("HARNESS=claude\nHARNESS=shell\n")
         self.cli.profile("gem")
-        with self.assertRaisesRegex(self.cli.RouteError, "WhatsApp profile 'gem'.*agy"):
+        with self.assertRaisesRegex(self.cli.RouteError, "WhatsApp profile 'gem'.*shell"):
             self.cli.route_request(self.REQUEST, FakeRouter(
                 {"action": "NEW", "session": None, "links": [], "topic": "Italy", "reason": "llm"}))
 
     def test_no_profile_fallback_validates_box_default_harness(self):
-        # Box default agent in env: agy is rejected before spawning.
-        with mock.patch.dict(self.cli.os.environ, {"AGENT_BOX_DEFAULT_AGENT": "agy"}):
-            with self.assertRaisesRegex(self.cli.RouteError, "box default harness.*agy"):
+        # Box default agent in env: shell is rejected before spawning.
+        with mock.patch.dict(self.cli.os.environ, {"AGENT_BOX_DEFAULT_AGENT": "shell"}):
+            with self.assertRaisesRegex(self.cli.RouteError, "box default harness.*shell"):
                 self.cli.route_request(self.REQUEST, FakeRouter(
                     {"action": "NEW", "session": None, "links": [], "topic": "Greece", "reason": "llm"}))
         self.assertEqual([c for c in self.calls("agent-box-session") if c["argv"][0] == "add"], [])
@@ -872,16 +932,16 @@ class WhatsAppRouteTest(unittest.TestCase):
         # Box default agent in generated wrapper script: also rejected, even if
         # inherited AGENT_BOX_DEFAULT_AGENT says claude (wrapper wins).
         wrapper = self.root / "bin" / "wrapped-session"
-        wrapper.write_text("#!/bin/sh\nexport AGENT_BOX_DEFAULT_AGENT='agy'\nexit 0\n")
+        wrapper.write_text("#!/bin/sh\nexport AGENT_BOX_DEFAULT_AGENT='shell'\nexit 0\n")
         wrapper.chmod(0o700)
         self.cli.SESSION_BIN = str(wrapper)
         with mock.patch.dict(self.cli.os.environ, {"AGENT_BOX_DEFAULT_AGENT": "claude"}):
-            with self.assertRaisesRegex(self.cli.RouteError, "box default harness.*agy"):
+            with self.assertRaisesRegex(self.cli.RouteError, "box default harness.*shell"):
                 self.cli.route_request(self.REQUEST, FakeRouter(
                     {"action": "NEW", "session": None, "links": [], "topic": "Greece", "reason": "llm"}))
 
         # Conversely, when the wrapper exports claude/codex, an inherited
-        # AGENT_BOX_DEFAULT_AGENT=agy must NOT block routing.
+        # AGENT_BOX_DEFAULT_AGENT=shell must NOT block routing.
         ok_wrapper = self.root / "bin" / "wrapped-session-claude"
         ok_wrapper.write_text(
             "#!/bin/sh\n"
@@ -889,7 +949,7 @@ class WhatsAppRouteTest(unittest.TestCase):
             "exec %s \"$@\"\n" % (self.root / "bin" / "agent-box-session"))
         ok_wrapper.chmod(0o700)
         self.cli.SESSION_BIN = str(ok_wrapper)
-        with mock.patch.dict(self.cli.os.environ, {"AGENT_BOX_DEFAULT_AGENT": "agy"}):
+        with mock.patch.dict(self.cli.os.environ, {"AGENT_BOX_DEFAULT_AGENT": "shell"}):
             out = self.cli.route_request(
                 dict(self.REQUEST, message=dict(self.REQUEST["message"], id="M-wrapper-wins")),
                 FakeRouter({"action": "NEW", "session": None, "links": [],
@@ -936,7 +996,7 @@ class WhatsAppRouteTest(unittest.TestCase):
     def test_trailing_space_in_default_pointer_matches_profile_cli(self):
         profiles = self.root / ".config/agent-box/profiles"
         profiles.mkdir(parents=True)
-        (profiles / "worker.env").write_text("HARNESS=agy\n")
+        (profiles / "worker.env").write_text("HARNESS=shell\n")
         # Trailing space is rejected by `agent-box-profile default`, so on a
         # Claude-default box routing must fall back to Claude instead of
         # selecting the agy `worker` profile.
@@ -982,11 +1042,11 @@ class WhatsAppRouteTest(unittest.TestCase):
                 FakeRouter({"action": "NEW", "session": None, "links": [], "topic": "Spain", "reason": "llm"}))
         self.assertEqual(out2["session"], "wa-spain")
 
-        # Valid pointer still rejects agy even through PROFILE_BIN without
+        # Valid pointer still rejects shell even through PROFILE_BIN without
         # AGENT_BOX_PROFILES_DIR set.
         (profiles / ".default").write_text("worker\n")
         with mock.patch.dict(self.cli.os.environ, env_no_dir, clear=True):
-            with self.assertRaisesRegex(self.cli.RouteError, "default profile 'worker'.*agy"):
+            with self.assertRaisesRegex(self.cli.RouteError, "default profile 'worker'.*shell"):
                 self.cli.route_request(
                     dict(self.REQUEST, message=dict(self.REQUEST["message"], id="M-valid")),
                     FakeRouter({"action": "NEW", "session": None, "links": [], "topic": "Rome", "reason": "llm"}))
