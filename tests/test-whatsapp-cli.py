@@ -844,6 +844,23 @@ class WhatsAppRouteTest(unittest.TestCase):
         self.cli.enqueue_agy(nonce, "M2", "duplicate")
         self.assertFalse(pending[0].exists())
 
+    def test_agy_box_default_profile_is_used_without_whatsapp_override(self):
+        profiles = self.root / ".config/agent-box/profiles"
+        profiles.mkdir(parents=True)
+        (profiles / "gem.env").write_text("HARNESS=agy\n")
+        (profiles / ".default").write_text("gem\n")
+        self.assertIsNone(self.cli.profile())
+        router = FakeRouter({"action": "NEW", "links": [], "topic": "Greece", "reason": "llm"})
+
+        self.assertEqual(self.cli.route_request(self.REQUEST, router)["session"], "wa-greece")
+
+        argv = next(c["argv"] for c in self.calls("agent-box-session") if c["argv"][0] == "add")
+        self.assertEqual(argv[2:4], ["--profile", "gem"])
+        self.assertNotIn("--prompt", argv)
+        nonce = argv[argv.index("--route-start") + 1]
+        [pending] = self.cli.agy_queue(nonce).glob("*.pending")
+        self.assertEqual(json.loads(pending.read_text())["id"], self.REQUEST["message"]["id"])
+
     def test_agy_turn_uses_native_conversation_and_json_stdin(self):
         nonce = "a" * 32
         queue = self.cli.agy_queue(nonce)
