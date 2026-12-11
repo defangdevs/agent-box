@@ -4959,9 +4959,12 @@ def validate_caddyfile(text, act, profile):
     not of the config. So a box whose secrets are not projected yet is
     skipped with a note instead of failed.
 
-    HOME and the XDG variables mirror the unit's for the same reason they
-    are set there: certmagic puts its storage under $XDG_DATA_HOME, and a
-    validate run must not scatter a certificate directory into root's home.
+    HOME and the XDG variables point into the throwaway temporary directory
+    rather than root's home or /var/lib/caddy: `caddy validate` runs as root
+    during `apply` and provisions certmagic/PKI storage (0700/0600), so
+    pointing it at /var/lib/caddy would create root-owned files (for example
+    /var/lib/caddy/pki when switching to internal_ca) that the unprivileged
+    `caddy` service user could not read on reload.
     """
     caddy = Path(profile) / "bin" / "caddy"
     if not (caddy.is_file() and os.access(caddy, os.X_OK)):
@@ -4975,13 +4978,13 @@ def validate_caddyfile(text, act, profile):
                          "Caddyfile was written unchecked (its auth "
                          "placeholders have nothing to expand to yet)")
         return
-    env = dict(os.environ, HOME="/var/lib/caddy",
-               XDG_DATA_HOME="/var/lib", XDG_CONFIG_HOME="/var/lib")
-    for line in secrets.splitlines():
-        key, sep, value = line.partition("=")
-        if sep and key.strip():
-            env[key.strip()] = value
     with tempfile.TemporaryDirectory() as tmp:
+        env = dict(os.environ, HOME=tmp,
+                   XDG_DATA_HOME=tmp, XDG_CONFIG_HOME=tmp)
+        for line in secrets.splitlines():
+            key, sep, value = line.partition("=")
+            if sep and key.strip():
+                env[key.strip()] = value
         candidate = Path(tmp) / "Caddyfile"
         candidate.write_text(text)
         # Run here rather than through act.require(), which has no way to
