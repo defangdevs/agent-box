@@ -154,6 +154,28 @@ let
       chmod +x $out/bin/agent-box-receive
     '';
 
+  # The read-only conversation catalog (issue #974). conversation-cli.py
+  # includes lib/codex-control.py, the control-socket client it shares with
+  # the settings daemon, so resolve the marker here like receiveCli does.
+  conversationCli = pkgs.runCommand "agent-box-conversation"
+    {
+      nativeBuildInputs = [ pkgs.python3 pkgs.python3Packages.flake8 ];
+    } ''
+      ${resolveTree}
+      python3 ${../bin/assemble-module.py} \
+        --resolve tree/modules/src/conversation-cli.py > conversation.py
+      if grep -q '@@include' conversation.py; then
+        echo "an @@include@@ marker survived resolve() in conversation-cli.py" >&2
+        exit 1
+      fi
+      flake8 --show-source \
+        --ignore E501,E302,E305,E402,W503 conversation.py
+      install -d $out/bin
+      { printf '#!%s\n' ${pkgs.python3}/bin/python3; cat conversation.py; } \
+        > $out/bin/agent-box-conversation
+      chmod +x $out/bin/agent-box-conversation
+    '';
+
   # transcribe-cli.py carries an @@include:transcribe/requirements.txt@@
   # marker (the hash-pinned wheels, which Dependabot bumps). readFile'ing it
   # shipped the marker verbatim, so every run died at pip (issue #1085).
@@ -399,6 +421,9 @@ let
     # engine on first use; nothing here is compiled.
     transcribeCli
     receiveCli
+    # Needs no env wrapper: it reads the same per-user paths and env every
+    # session already has (issue #974).
+    conversationCli
     # Secret custody (issue #922): the unprivileged CLI. Needs no env
     # wrapper - it reads AGENT_BOX_SECRET_SOCKET straight from the
     # environment env-exec.py already loaded, same as agent-box-upload's

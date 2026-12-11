@@ -3906,115 +3906,25 @@ class CodexRpcError(Exception):
         super().__init__(codex_redact(message) or "request failed")
 
 
-def _codex_recv_exact(sock, count):
-    buf = b""
-    while len(buf) < count:
-        chunk = sock.recv(count - len(buf))
-        if not chunk:
-            raise CodexRpcError("control socket closed")
-        buf += chunk
-    return buf
-
-
-def _codex_ws_send(sock, data, opcode=1):
-    data = data.encode("utf-8") if isinstance(data, str) else data
-    size = len(data)
-    head = bytes([0x80 | opcode])
-    if size < 126:
-        head += bytes([0x80 | size])
-    elif size < 65536:
-        head += bytes([0x80 | 126]) + size.to_bytes(2, "big")
-    else:
-        head += bytes([0x80 | 127]) + size.to_bytes(8, "big")
-    mask = secrets.token_bytes(4)
-    sock.sendall(head + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(data)))
-
-
-def _codex_ws_recv(sock):
-    """One complete text message; ping/pong/close handled on the way."""
-    message = b""
-    while True:
-        b0, b1 = _codex_recv_exact(sock, 2)
-        opcode, fin, size = b0 & 0x0F, b0 & 0x80, b1 & 0x7F
-        if b1 & 0x80:
-            raise CodexRpcError("control socket sent a masked frame")
-        if size == 126:
-            size = int.from_bytes(_codex_recv_exact(sock, 2), "big")
-        elif size == 127:
-            size = int.from_bytes(_codex_recv_exact(sock, 8), "big")
-        if size > 4 * 1024 * 1024:
-            raise CodexRpcError("control socket frame too large")
-        data = _codex_recv_exact(sock, size)
-        if opcode == 8:
-            raise CodexRpcError("control socket closed")
-        if opcode == 9:
-            _codex_ws_send(sock, data, opcode=10)
-            continue
-        if opcode == 10:
-            continue
-        message += data
-        if fin:
-            return message.decode("utf-8", "replace")
+@@include-verbatim:lib/codex-control.py@@
 
 
 def codex_rc_rpc(socket_path, method, params=None, timeout=10):
     """Call one experimental app-server method and return its result.
 
-    Raises CodexRpcError with a redacted message. Handshake as the daemon's
-    own client does it: initialize with experimentalApi, `initialized`, then
-    the request. One connection per call keeps this stateless; callers cache.
+    Raises CodexRpcError with a redacted message. The transport and the
+    handshake are lib/codex-control.py, shared with agent-box-conversation
+    (#974). One connection per call keeps this stateless; callers cache.
     """
-    deadline = time.monotonic() + timeout
-    conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    conn.settimeout(timeout)
     try:
-        conn.connect(socket_path)
-        key = base64.b64encode(secrets.token_bytes(16)).decode()
-        conn.sendall((
-            "GET / HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n"
-            "Connection: Upgrade\r\nSec-WebSocket-Key: %s\r\n"
-            "Sec-WebSocket-Version: 13\r\n\r\n" % key).encode())
-        buf = b""
-        while b"\r\n\r\n" not in buf:
-            chunk = conn.recv(1024)
-            if not chunk or len(buf) > 8192:
-                raise CodexRpcError("control socket refused the upgrade")
-            buf += chunk
-        head, _, rest = buf.partition(b"\r\n\r\n")
-        if b" 101" not in head.split(b"\r\n")[0] or rest:
-            raise CodexRpcError("control socket refused the upgrade")
-
-        def call(ident, name, args=None):
-            request = {"jsonrpc": "2.0", "id": ident, "method": name}
-            if args is not None:
-                request["params"] = args
-            _codex_ws_send(conn, json.dumps(request))
-            while True:
-                left = deadline - time.monotonic()
-                if left <= 0:
-                    raise CodexRpcError("timed out waiting for " + name)
-                conn.settimeout(left)
-                reply = json.loads(_codex_ws_recv(conn))
-                if not isinstance(reply, dict) or reply.get("id") != ident:
-                    continue    # a notification, not our answer
-                if "error" in reply:
-                    detail = reply["error"]
-                    raise CodexRpcError(
-                        detail.get("message") if isinstance(detail, dict)
-                        else detail)
-                return reply.get("result")
-
-        call(1, "initialize", {
-            "clientInfo": {"name": "agent-box-settings", "version": "1"},
-            "capabilities": {"experimentalApi": True}})
-        _codex_ws_send(conn, json.dumps(
-            {"jsonrpc": "2.0", "method": "initialized"}))
-        return call(2, method, params)
+        with CodexControlConnection(socket_path, timeout=timeout,
+                                    client_name="agent-box-settings") as conn:
+            return conn.call(method, params)
+    except CodexControlError as exc:
+        raise CodexRpcError(str(exc))
     except (OSError, ValueError) as exc:
         raise CodexRpcError(
             "control socket unavailable (%s)" % exc.__class__.__name__)
-    finally:
-        conn.close()
 
 
 # Everything below is guarded by _codex_lock. `rec` is the outstanding code,
@@ -4039,15 +3949,7 @@ def codex_control_socket(flow):
     proc = connect_run(flow, ["app-server", "daemon", "version"], timeout=10)
     if proc is None or proc.returncode != 0:
         return None
-    try:
-        info = json.loads(proc.stdout.strip().splitlines()[-1])
-    except (ValueError, IndexError):
-        return None
-    path = info.get("socketPath") if isinstance(info, dict) else None
-    if (isinstance(path, str) and info.get("status") == "running"
-            and os.path.exists(path)):
-        return path
-    return None
+    return codexctl_daemon_socket(proc.stdout)
 
 
 def codex_cached(slot, fetch):
