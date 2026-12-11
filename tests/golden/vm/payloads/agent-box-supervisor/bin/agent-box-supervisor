@@ -2886,10 +2886,10 @@ start_session() {
             --effort) agy_effort="$value" ;;
           esac
         done < <("$JQ" -j '(.extraArgs // [])[] + "\u0000"' <<<"$sjson")
-        cmd="env AGENT_BOX_ROUTED_AGY_BIN=$(printf '%q' "$bin")"
-        cmd="$cmd AGENT_BOX_ROUTED_AGY_MODEL=$(printf '%q' "$agy_model")"
-        cmd="$cmd AGENT_BOX_ROUTED_AGY_EFFORT=$(printf '%q' "$agy_effort")"
-        cmd="$cmd AGENT_BOX_ROUTED_AGY_SKIP=$(printf '%q' "$skip")"
+        cmd="env ROUTED_AGY_BIN=$(printf '%q' "$bin")"
+        cmd="$cmd ROUTED_AGY_MODEL=$(printf '%q' "$agy_model")"
+        cmd="$cmd ROUTED_AGY_EFFORT=$(printf '%q' "$agy_effort")"
+        cmd="$cmd ROUTED_AGY_SKIP=$(printf '%q' "$skip")"
         cmd="$cmd $(printf '%q' "${AGENT_BOX_ROUTED_WORKER_BIN:?}") run $route_start"
       else
         # -i runs the initial prompt and stays interactive. --continue can

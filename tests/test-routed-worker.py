@@ -42,9 +42,9 @@ class RoutedWorkerTest(unittest.TestCase):
         agy = self.home / "agy"
         agy.write_text("#!" + sys.executable + "\n" + STUB)
         agy.chmod(0o700)
-        self.env = {"HOME": str(self.home), "AGENT_BOX_ROUTED_AGY_BIN": str(agy),
-                    "AGENT_BOX_ROUTED_AGY_MODEL": "gemini-4-hydrogen-low",
-                    "AGENT_BOX_ROUTED_AGY_EFFORT": "low"}
+        self.env = {"HOME": str(self.home), "ROUTED_AGY_BIN": str(agy),
+                    "ROUTED_AGY_MODEL": "gemini-4-hydrogen-low",
+                    "ROUTED_AGY_EFFORT": "low"}
 
     def call(self, *args, data=None):
         return subprocess.run([sys.executable, str(self.worker), *args], env=self.env,

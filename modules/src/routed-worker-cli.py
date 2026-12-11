@@ -15,22 +15,22 @@ def agy_command():
     # The supervisor supplies the resolved executable and profile settings
     # after env-exec applies the profile environment. Request data cannot
     # name executables, add options, or change the CLI's permission mode.
-    executable = Path(os.environ["AGENT_BOX_ROUTED_AGY_BIN"])
+    executable = Path(os.environ["ROUTED_AGY_BIN"])
     if not executable.is_absolute() or executable.name != "agy":
         raise ValueError("expected the supervisor's Antigravity executable")
     command = [str(executable), "--input-format", "stream-json", "--output-format", "stream-json",
                "--disable-slash-commands"]
-    model = os.environ.get("AGENT_BOX_ROUTED_AGY_MODEL", "")
+    model = os.environ.get("ROUTED_AGY_MODEL", "")
     if model:
-        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 ._/:-]{0,199}", model):
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 ._/():-]{0,199}", model):
             raise ValueError("invalid Antigravity model")
         command.append("--model=" + model)
-    effort = os.environ.get("AGENT_BOX_ROUTED_AGY_EFFORT", "")
+    effort = os.environ.get("ROUTED_AGY_EFFORT", "")
     if effort:
         if effort not in ("low", "medium", "high", "xhigh", "max"):
             raise ValueError("invalid Antigravity effort")
         command.append("--effort=" + effort)
-    if os.environ.get("AGENT_BOX_ROUTED_AGY_SKIP") == "true":
+    if os.environ.get("ROUTED_AGY_SKIP") == "true":
         command.append("--dangerously-skip-permissions")
     return command
 
