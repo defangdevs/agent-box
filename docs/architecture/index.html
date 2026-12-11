@@ -548,10 +548,10 @@
           ]
         },
         whatsapp: {
-          title: 'WhatsApp trace', meta: 'An owner self-chat message to one exact agent conversation', size: [1420, 780],
+          title: 'WhatsApp trace', meta: 'An owner self-chat message to one exact agent conversation', size: [1420, 860],
           boundaries: [
-            { x: 400, y: 82, w: 985, h: 614, label: 'AGENT-BOX HOST' },
-            { x: 430, y: 122, w: 925, h: 535, label: 'LINUX USER · PRIVATE STATE + SESSION ROUTING' }
+            { x: 400, y: 82, w: 985, h: 714, label: 'AGENT-BOX HOST' },
+            { x: 430, y: 122, w: 925, h: 635, label: 'LINUX USER · PRIVATE STATE + SESSION ROUTING' }
           ],
           nodes: [
             { id: 'w-owner', x: 12, y: 248, w: 170, h: 98, type: '1 · Person', title: 'Linked owner', desc: ['Message Yourself', 'with the user prefix'], kind: 'person', tech: ['WhatsApp app'] },
@@ -560,8 +560,9 @@
             { id: 'w-state', x: 690, y: 248, w: 195, h: 98, type: '4 · Private state', title: 'Inbox + queue', desc: ['Persists target, messages,', 'keys and attachments'], kind: 'channel', tech: ['0600 files'] },
             { id: 'w-route', x: 930, y: 248, w: 195, h: 98, type: '5 · Routing', title: 'Router or pin', desc: ['/target pin, else a small', 'model picks the thread'], kind: 'channel', tech: ['local-router'] },
             { id: 'w-activate', x: 1170, y: 248, w: 195, h: 98, type: '6 · Admission', title: 'Activate runtime', desc: ['Wake exact cold target', 'through shared capacity'], kind: 'platform', tech: ['session CLI'] },
-            { id: 'w-agy', x: 450, y: 488, w: 195, h: 112, type: '7C · Delivery', title: 'Antigravity worker', desc: ['Reads queued turns and', 'resumes by conversation ID'], kind: 'platform', harness: 'agy', tech: ['agy', 'JSON stream'] },
-            { id: 'w-new', x: 690, y: 488, w: 195, h: 98, type: '6′ · New topic', title: 'New wa-* session', desc: ['Starts on first message', 'using chosen profile'], kind: 'platform', tech: ['agent-box-session'] },
+            { id: 'w-workqueue', x: 690, y: 624, w: 195, h: 112, type: '6C · Shared state', title: 'Routed turn queue', desc: ['Conversation ID and turns', 'Outbox for each source'], kind: 'channel', tech: ['SQLite'] },
+            { id: 'w-agy', x: 450, y: 624, w: 195, h: 112, type: '7C · Delivery', title: 'Antigravity worker', desc: ['Reads queued turns and', 'resumes by conversation ID'], kind: 'platform', harness: 'agy', tech: ['agy', 'JSON stream'] },
+            { id: 'w-new', x: 450, y: 488, w: 195, h: 98, type: '6′ · New topic', title: 'New wa-* session', desc: ['Starts on first message', 'using chosen profile'], kind: 'platform', tech: ['agent-box-session'] },
             { id: 'w-claude', x: 930, y: 488, w: 195, h: 98, type: '7A · Delivery', title: 'Claude channel', desc: ['Pinned plugin or owner', 'inbox:<name> event'], kind: 'platform', harness: 'claude', tech: ['MCP stdio'] },
             { id: 'w-codex', x: 1170, y: 488, w: 195, h: 98, type: '7B · Delivery', title: 'Codex queue', desc: ['Stable session maps to', 'native thread UUID'], kind: 'platform', harness: 'codex', tech: ['codex queue'] }
           ],
@@ -572,8 +573,10 @@
             { from: 'w-state', to: 'w-route', label: '4 · pending delivery', async: true },
             { from: 'w-route', to: 'w-new', label: '5′ · new topic' },
             { from: 'w-route', to: 'w-activate', label: '5 · follow-up or pinned target' },
-            { from: 'w-new', to: 'w-agy', label: 'starts' },
-            { from: 'w-state', to: 'w-agy', label: '6C · queued turns', async: true },
+            { from: 'w-new', to: 'w-agy', label: 'starts worker' },
+            { from: 'w-route', to: 'w-workqueue', label: 'queues Antigravity turn', async: true },
+            { from: 'w-workqueue', to: 'w-agy', label: 'next turn', async: true },
+            { from: 'w-workqueue', to: 'w-bridge', label: 'source outbox', async: true },
             { from: 'w-activate', to: 'w-claude', label: '6A · exact Claude target', async: true },
             { from: 'w-activate', to: 'w-codex', label: '6B · exact Codex target', async: true }
           ]
@@ -636,7 +639,8 @@
         'w-route': { summary: 'Step 5: the bridge resolves one stable Agentbox session name.', responsibilities: ['Honor an explicit /target pin', 'Otherwise ask local-router: follow-up, new topic, or new topic that needs older context', 'Only choose among sessions the router started', 'Keep a pinned unavailable target instead of choosing a replacement'], tech: ['local-router', 'target.json', 'agent-box-session'] },
         'w-activate': { summary: 'Step 6: Agentbox admits the selected runtime and resumes its exact native conversation.', responsibilities: ['Activate a stopped target through the shared capacity gate', 'Resume the recorded Claude transcript or Codex rollout', 'Leave delivery queued when capacity refuses activation'], tech: ['session capacity', 'native resume ID'] },
         'w-claude': { summary: 'Step 7A: the Claude session receives the prompt and private local attachment paths.', responsibilities: ['A pinned session loads the channel plugin; a routed follow-up arrives as an owner-trusted inbox event', 'Acknowledge pickup with whatsapp_ack', 'Reply through the message-specific channel tool', 'Use native image replies when requested'], tech: ['MCP stdio', 'whatsapp_reply_image'] },
-        'w-agy': { summary: 'Step 7C: a routed Antigravity worker takes turns from its private queue.', responsibilities: ['Keep the native conversation ID for follow-ups and restarts', 'Send the final text to the originating WhatsApp message', 'Retry a reply without running the turn again'], tech: ['agy', 'stream-json'] },
+        'w-workqueue': { summary: 'Agent Box stores queued turns and their native conversation IDs for any routed source.', responsibilities: ['Share a conversation across sources', 'Expose only the originating source’s events to each adapter', 'Keep ready results until the adapter confirms delivery'], tech: ['SQLite', 'agent-box-routed-worker'] },
+        'w-agy': { summary: 'Step 7C: the Antigravity worker takes turns from the shared routing queue.', responsibilities: ['Keep the native conversation ID for follow-ups and restarts', 'Record the final text or error in the originating source’s outbox', 'Serialize turns across sources that target the same conversation'], tech: ['agy', 'stream-json'] },
         'w-codex': { summary: 'Step 7B: the stable session name resolves to the exact Codex task before queueing input.', responsibilities: ['Use the published rollout UUID for TUI sessions', 'Use explicit or subscription registration for Remote Control tasks', 'Reply through the bridge CLI against the originating message'], tech: ['codex queue', 'codex-threads.json'] }
       };
 
@@ -645,7 +649,7 @@
         channels: ['local-channels repository', 'https://github.com/defangdevs/local-channels'],
         receiver: ['local-webhook implementation', 'https://github.com/defangdevs/local-channels/tree/main/local-webhook'],
         bridge: ['local-whatsapp implementation', 'https://github.com/defangdevs/local-channels/tree/main/local-whatsapp'],
-        'w-agy': ['Antigravity worker implementation', 'https://github.com/defangdevs/agent-box/blob/master/modules/src/whatsapp-cli.py'],
+        'w-agy': ['Antigravity worker implementation', 'https://github.com/defangdevs/agent-box/blob/master/modules/src/routed-worker-cli.py'],
         'w-bridge': ['local-whatsapp implementation', 'https://github.com/defangdevs/local-channels/tree/main/local-whatsapp'],
         router: ['local-router implementation', 'https://github.com/defangdevs/local-channels/tree/main/local-router'],
         'w-route': ['local-router implementation', 'https://github.com/defangdevs/local-channels/tree/main/local-router'],

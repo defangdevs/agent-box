@@ -7,7 +7,6 @@ import json
 import os
 from pathlib import Path
 import re
-import select
 import secrets
 import shlex
 import shutil
@@ -38,6 +37,7 @@ NODE = HOME / ".nix-profile/bin/node"
 NPM = HOME / ".nix-profile/bin/npm"
 UNLINK_SETTLE = 2.5
 UNLINK_TIMEOUT = 10
+WORKER_SOURCE = "whatsapp"
 
 
 def private_dir(path):
@@ -226,6 +226,7 @@ def unlink():
     READY.unlink(missing_ok=True)
     if not STATE.exists():
         forget_route_state()
+        discard_worker_messages()
         return
     # The supervisor reconciles every two seconds. An absent socket before one
     # full tick does not prove a bridge is stopped: it may still be installing
@@ -237,6 +238,7 @@ def unlink():
             raise RuntimeError("WhatsApp bridge did not stop; try unlinking again")
         time.sleep(0.1)
     forget_route_state()
+    discard_worker_messages()
     shutil.rmtree(STATE)
 
 
@@ -261,6 +263,65 @@ def forget_route_state():
         shutil.rmtree(root)
 
 
+def discard_worker_messages():
+    if RoutedQueue.exists(HOME):
+        with RoutedQueue(HOME) as queue:
+            queue.discard(WORKER_SOURCE)
+
+
+def worker_bridge_request(pairing, op, message_id, text=None):
+    request = {"op": op, "id": message_id}
+    if text is not None:
+        request["text"] = text
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
+        peer.settimeout(2)
+        peer.connect(str(STATE / "bridge.sock"))
+        if not READY.is_file() or pairing_token() != pairing:
+            raise RuntimeError("WhatsApp pairing changed")
+        peer.sendall((json.dumps(request) + "\n").encode())
+        with peer.makefile("rb") as response:
+            value = json.loads(response.readline(16384))
+        if not isinstance(value, dict):
+            raise ValueError("invalid bridge response")
+        return value
+
+
+def relay_worker_messages(queue, pairing):
+    for event in queue.poll(WORKER_SOURCE):
+        try:
+            if not event["acknowledged"]:
+                ack = worker_bridge_request(pairing, "ack", event["message_id"])
+                if ack.get("ok"):
+                    queue.confirm(WORKER_SOURCE, event["seq"])
+            if event["status"] != "ready":
+                continue
+            text = event["reply"] or "Box: Antigravity could not complete this turn. Check its session for details."
+            # The bridge's limit is measured in JavaScript UTF-16 code units.
+            utf16 = text.encode("utf-16-le")
+            if len(utf16) > 8000:
+                text = utf16[:7998].decode("utf-16-le", "ignore") + "…"
+            reply = worker_bridge_request(pairing, "reply", event["message_id"], text)
+        except (OSError, ValueError, RuntimeError):
+            return
+        if not reply.get("ok") and reply.get("error") not in (
+                "unknown message id", "message belongs to a cleared conversation"):
+            return
+        queue.confirm(WORKER_SOURCE, event["seq"], delivered=True)
+
+
+def worker_relay(parent, pairing):
+    # The transport's own child consumes only this adapter's outbox.
+    # Replacing the parent with Node keeps the supervisor's existing PID.
+    while os.getppid() == parent and READY.is_file() and pairing_token() == pairing:
+        try:
+            if RoutedQueue.exists(HOME):
+                with RoutedQueue(HOME) as queue:
+                    relay_worker_messages(queue, pairing)
+        except (OSError, sqlite3.Error) as error:
+            print("agent-box-whatsapp worker relay: " + str(error), file=sys.stderr, flush=True)
+        time.sleep(1)
+
+
 def serve():
     """Refresh the optional runtime, then replace this process with its bridge.
 
@@ -281,6 +342,12 @@ def serve():
         wrapper.write_text("#!/bin/sh\nexec %s route\n" % shlex_quote(str(self_path)))
         wrapper.chmod(0o700)
         env["LOCAL_WHATSAPP_ROUTE_CMD"] = str(wrapper)
+    parent = os.getpid()
+    if os.fork() == 0:
+        try:
+            worker_relay(parent, env["AGENT_BOX_WHATSAPP_PAIRING"])
+        finally:
+            os._exit(0)
     os.execve(str(NODE), [str(NODE), str(RUNTIME / "bridge.mjs"), "serve"], env)  # NOSONAR - reviewed: env values are validated tokens and box paths
 
 
@@ -407,13 +474,11 @@ def write_private(path, value):
     write_private_json(Path(target), value)
 
 
-def write_private_json(path, value, *, mtime_ns=None):
+def write_private_json(path, value):
     with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as pending:
         try:
             json.dump(value, pending)
             pending.close()
-            if mtime_ns is not None:
-                os.utime(pending.name, ns=(mtime_ns, mtime_ns))
             os.replace(pending.name, path)
         finally:
             Path(pending.name).unlink(missing_ok=True)
@@ -573,7 +638,8 @@ def start_session(name, prompt, before_attempt=None, route_start=None, agy_messa
             before_attempt(name)
         argv = [SESSION_BIN, "add", checked_name(name), "--origin", "webhook"]
         if harness == "agy" and agy_message:
-            enqueue_agy(route_start, *agy_message)
+            with RoutedQueue(HOME) as queue:
+                queue.submit(route_start, WORKER_SOURCE, *agy_message)
         else:
             argv += ["--prompt", prompt]
         if route_start:
@@ -595,118 +661,6 @@ def start_session(name, prompt, before_attempt=None, route_start=None, agy_messa
             continue
         raise RouteError(result.returncode, detail)
     raise RuntimeError("no free session name near %s" % base)
-
-
-def agy_queue(nonce):
-    if not isinstance(nonce, str) or not re.fullmatch(r"[0-9a-f]{32}", nonce):
-        raise RuntimeError("Antigravity worker needs a valid WhatsApp route ID")
-    return STATE / "agy" / nonce
-
-
-def enqueue_agy(nonce, message_id, prompt):
-    queue = agy_queue(nonce)
-    for directory in (STATE, queue.parent, queue):
-        private_dir(directory)
-    key = hashlib.sha256(message_id.encode()).hexdigest()
-    path = queue / (key + ".pending")
-    # The router serializes producers; the worker moves pending to done
-    # atomically. Check pending first so a replay cannot cross that rename.
-    if not path.exists() and not path.with_suffix(".done").exists():
-        write_private_json(path, {"id": message_id, "prompt": prompt})
-
-
-def agy_turn(argv, queue, prompt):
-    conversation = queue / "conversation"
-    thread = json.loads(conversation.read_text()) if conversation.is_file() else None
-    command = [*argv, "--input-format", "stream-json", "--output-format", "stream-json",
-               "--disable-slash-commands"]
-    if thread:
-        command += ["--conversation", thread]
-    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                          text=True, encoding="utf-8") as process:
-        try:
-            if not select.select([process.stdout], [], [], 60)[0]:
-                raise RuntimeError("Antigravity timed out during startup")
-            init = json.loads(process.stdout.readline())
-            native_id = init.get("conversation_id")
-            if init.get("event") != "init" or not isinstance(native_id, str) or not re.fullmatch(
-                    r"[0-9a-fA-F-]{36}", native_id) or (thread and thread != native_id):
-                raise RuntimeError("Antigravity did not open the requested conversation")
-            process.stdin.write(json.dumps({"event": "user", "message": {"content": prompt}}) + "\n")
-            process.stdin.close()
-            result = None
-            for line in process.stdout:
-                event = json.loads(line)
-                if event.get("event") == "result":
-                    result = event.get("result")
-            code = process.wait()
-        finally:
-            if process.poll() is None:
-                process.kill()
-    # A failed first turn may not have a transcript to resume. Once a
-    # conversation has worked, keep its ID even if a later turn fails.
-    if code or not result or result.get("status") != "SUCCESS":
-        detail = (result or {}).get("error") or "no successful result"
-        raise RuntimeError("Antigravity: %s" % str(detail)[:250])
-    if not thread:
-        write_private_json(conversation, native_id)
-    reply = result.get("response")
-    if not isinstance(reply, str) or not reply.strip():
-        raise RuntimeError("Antigravity returned an empty response")
-    # WhatsApp's limit is measured in JavaScript UTF-16 code units.
-    reply = reply.strip()
-    utf16 = reply.encode("utf-16-le")
-    return reply if len(utf16) <= 8000 else utf16[:7998].decode("utf-16-le", "ignore") + "…"
-
-
-def agy_bridge(verb, message_id, *args):
-    return subprocess.run([str(NODE), str(RUNTIME / "bridge.mjs"), verb, message_id, *args],
-                          env=dict(os.environ, LOCAL_WHATSAPP_STATE_DIR=str(STATE)),
-                          capture_output=True, text=True, timeout=15)
-
-
-def agy_job(argv, queue, job):
-    message = json.loads(job.read_text())
-    if "prompt" in message:
-        print("WhatsApp message %s received" % message["id"], flush=True)
-        try:
-            agy_bridge("ack", message["id"])
-        except (OSError, subprocess.SubprocessError):
-            pass  # A reaction is best-effort; it must never block the turn.
-        try:
-            reply = agy_turn(argv, queue, message["prompt"])
-        except (OSError, ValueError, RuntimeError) as error:
-            print("Antigravity turn failed: %r" % str(error), file=sys.stderr, flush=True)
-            reply = "Box: Antigravity could not complete this turn. Check its session for details."
-        message = {"id": message["id"], "reply": reply}
-        # A bridge reconnect retries the same reply without repeating tools.
-        write_private_json(job, message, mtime_ns=job.stat().st_mtime_ns)
-    if message and READY.is_file() and queue.is_dir():
-        try:
-            result = agy_bridge("reply", message["id"], message["reply"])
-        except (OSError, subprocess.SubprocessError):
-            return
-        if result.returncode and not any(reason in result.stderr for reason in (
-                "unknown message id", "message belongs to a cleared conversation")):
-            return
-        print("WhatsApp reply handled for %s" % message["id"], flush=True)
-    if job.is_file():
-        write_private_json(job, {})
-        job.replace(job.with_suffix(".done"))
-
-
-def agy_worker(nonce, argv):
-    queue = agy_queue(nonce)
-    if not READY.is_file() or not queue.is_dir():
-        return
-    print("Antigravity WhatsApp worker ready", flush=True)
-    with (queue / "worker.lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        while READY.is_file() and queue.is_dir():
-            pending = sorted(queue.glob("*.pending"), key=lambda path: path.stat().st_mtime_ns)
-            if pending:
-                agy_job(argv, queue, pending[0])
-            time.sleep(1)
 
 
 def ensure_inbox_source():
@@ -741,11 +695,11 @@ def deliver(name, session, request, ack, reply):
     harness = session["harness"]
     wake = [SESSION_BIN, "whatsapp", "wake", name]
     if harness == "agy":
-        nonce = session.get("start")
-        agy_queue(nonce)  # Validate before passing the route ID to the CLI.
-        run_json([*wake, nonce], timeout=180)
-        enqueue_agy(nonce, request["message"]["id"],
-                    "\n".join(owner_lines(request, ack, reply, automatic=True)))
+        nonce = checked_route_id(session.get("start"))
+        run_json([SESSION_BIN, "route", "wake", name, nonce], timeout=180)
+        prompt = "\n".join(owner_lines(request, ack, reply, automatic=True))
+        with RoutedQueue(HOME) as queue:
+            queue.submit(nonce, WORKER_SOURCE, request["message"]["id"], prompt)
         return
     run_json(wake, timeout=180)
     ensure_inbox_source()
@@ -777,7 +731,7 @@ def route_request(request, router=None):
             not re.fullmatch(r"[A-Za-z0-9_-]{1,200}", message["id"]):
         raise RuntimeError("route request needs message.id")
     ack, reply = str(request.get("ack") or ""), str(request.get("reply") or "")
-    live = {item["name"]: item for item in (run_json([SESSION_BIN, "whatsapp", "candidates", "--routed"]) or [])
+    live = {item["name"]: item for item in (run_json([SESSION_BIN, "route", "candidates"]) or [])
             if isinstance(item, dict) and NAME_RE.fullmatch(str(item.get("name", "")))}
     state = load_route_state()
     known = state["sessions"]
@@ -902,7 +856,7 @@ def route_request(request, router=None):
         agy_prompt = "\n".join(owner_lines(request, ack, reply, automatic=True) + context)
         name = start_session(name, "\n".join(lines), attempt, route_start=nonce,
                              agy_message=(message["id"], agy_prompt))
-        started = (run_json([SESSION_BIN, "whatsapp", "candidates", "--routed"]) or [])
+        started = (run_json([SESSION_BIN, "route", "candidates"]) or [])
         sid = next((i.get("id") for i in started if isinstance(i, dict) and i.get("name") == name), None)
         live[name] = {"name": name, "id": sid}
         decisions[message["id"]]["id"] = sid
@@ -955,9 +909,6 @@ def pair():
 
 
 def main():
-    if len(sys.argv) > 3 and sys.argv[1] == "agy-worker":
-        agy_worker(sys.argv[2], sys.argv[3:])
-        return
     if len(sys.argv) == 3 and sys.argv[1] == "profile":
         print(json.dumps({"profile": profile(sys.argv[2])}))
         return
@@ -975,6 +926,6 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+    except (OSError, RuntimeError, sqlite3.Error, subprocess.SubprocessError) as error:
         print("agent-box-whatsapp: " + str(error), file=sys.stderr)
         sys.exit(1)

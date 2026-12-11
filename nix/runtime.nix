@@ -224,6 +224,7 @@ let
   # the module's envExecWrapper does. `payload` above would wrap it in a
   # bash shebang and hand bash a python file to parse.
   envStoreLib = readSrc "lib/envstore.py";
+  routedWorkerLib = readSrc "lib/routed-worker.py";
 
   # Secret custody (issue #922). Spliced the same way: secret-cli.py,
   # secret-broker.py and secrets-mcp.py all call into
@@ -375,7 +376,10 @@ let
     } (readSrc "email-cli.py"))
     (pkgs.writers.writePython3Bin "agent-box-whatsapp" {
       flakeIgnore = [ "E402" "F811" "E501" "E302" "E305" "W503" "W504" ];
-    } (envStoreLib + "\n\n" + (readSrc "whatsapp-cli.py")))
+    } (envStoreLib + "\n\n" + routedWorkerLib + "\n\n" + (readSrc "whatsapp-cli.py")))
+    (pkgs.writers.writePython3Bin "agent-box-routed-worker" {
+      flakeIgnore = [ "E402" "E501" "E302" "E305" "W503" ];
+    } (routedWorkerLib + "\n\n" + (readSrc "routed-worker-cli.py")))
     (pkgs.writers.writePython3Bin "agent-box-slack" {
       flakeIgnore = [ "E501" "E302" "E305" ];
     } (readSrc "slack-cli.py"))

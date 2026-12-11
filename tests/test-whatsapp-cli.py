@@ -14,13 +14,14 @@ from unittest import mock
 
 
 ENVSTORE = Path(__file__).resolve().parent.parent / "modules/src/lib/envstore.py"
+WORKER = ENVSTORE.with_name("routed-worker.py")
 SOURCE = Path(__file__).resolve().parent.parent / "modules/src/whatsapp-cli.py"
 
 
 def load_cli():
     module = types.ModuleType("whatsapp_cli_under_test")
     module.__file__ = str(SOURCE)
-    code = ENVSTORE.read_text() + "\n\n" + SOURCE.read_text()
+    code = "\n\n".join(path.read_text() for path in (ENVSTORE, WORKER, SOURCE))
     exec(compile(code, str(SOURCE), "exec"), module.__dict__)
     return module
 
@@ -148,6 +149,7 @@ class WhatsAppInstallTest(unittest.TestCase):
 
         with mock.patch.object(self.cli, "install", side_effect=install), \
                 mock.patch.object(self.cli.os, "execve", side_effect=execve), \
+                mock.patch.object(self.cli.os, "fork", return_value=1), \
                 mock.patch.dict("os.environ", {"LOCAL_WHATSAPP_SESSION_BIN": "session-helper"}):
             self.cli.serve()
         self.assertEqual(["install", "exec"], calls)
@@ -164,6 +166,10 @@ class WhatsAppInstallTest(unittest.TestCase):
         (auth / "creds.json").write_text(json.dumps({"me": {"id": "linked"}}))
         (self.cli.STATE / "ready").touch()
         (self.cli.STATE / "messages.json").write_text("queued message")
+        route = "a" * 32
+        with self.cli.RoutedQueue(self.root) as queue:
+            queue.submit(route, self.cli.WORKER_SOURCE, "W1", "WhatsApp question")
+            queue.submit(route, "another-source", "A1", "Other adapter's question")
 
         with mock.patch.object(self.cli.time, "sleep"), \
                 mock.patch.object(self.cli, "bridge_connected", return_value=False):
@@ -171,6 +177,8 @@ class WhatsAppInstallTest(unittest.TestCase):
 
         self.assertFalse(self.cli.STATE.exists())
         self.assertTrue(self.cli.RUNTIME.exists())
+        with self.cli.RoutedQueue(self.root) as queue:
+            self.assertEqual(queue.next_turn(route)["prompt"], "Other adapter's question")
 
     def test_unlink_refuses_to_delete_live_bridge_state(self):
         auth = self.cli.STATE / "auth"
@@ -296,7 +304,8 @@ class WhatsAppRouteTest(unittest.TestCase):
             {"id": "M1", "role": "user", "text": "VAT rate in Cyprus?", "ts": 1794765000, "topic": "VAT rate Cyprus"}]}}})
 
     def live(self, sessions, **extra):
-        answers = {"agent-box-session whatsapp candidates": [0, json.dumps(sessions)],
+        answers = {"agent-box-session route candidates": [0, json.dumps(sessions)],
+                   "agent-box-session route wake": [0, '{"activated": true}'],
                    "agent-box-session whatsapp wake": [0, '{"activated": true}']}
         answers.update(extra)
         self.answers.write_text(json.dumps(answers))
@@ -407,7 +416,7 @@ class WhatsAppRouteTest(unittest.TestCase):
         self.cli.route_request(self.REQUEST, FakeRouter(
             {"action": "NEW", "session": None, "links": [], "topic": "Greece", "reason": "llm"}))
         argv = [c["argv"][0] for c in self.calls("agent-box-session")]
-        self.assertEqual(argv, ["whatsapp", "add", "hibernate", "add", "whatsapp"])
+        self.assertEqual(argv, ["route", "add", "hibernate", "add", "route"])
 
     def test_failed_start_records_no_session(self):
         self.live([{"name": "wa-vat", "harness": "claude", "stopped": False, "selected": False}],
@@ -541,7 +550,7 @@ class WhatsAppRouteTest(unittest.TestCase):
         real = self.cli.run_json
 
         def fake(argv, env=None, timeout=60):
-            if argv[1:3] == ["whatsapp", "candidates"]:
+            if argv[1:3] == ["route", "candidates"]:
                 added = any(c["argv"][0] == "add" for c in self.calls("agent-box-session"))
                 return after if added else before
             return real(argv, env, timeout)
@@ -568,7 +577,7 @@ class WhatsAppRouteTest(unittest.TestCase):
         real = self.cli.run_json
 
         def dies_after_add(argv, env=None, timeout=60):
-            if argv[1:3] == ["whatsapp", "candidates"] and any(
+            if argv[1:3] == ["route", "candidates"] and any(
                     c["argv"][0] == "add" and c["argv"][1] != "wa-greece" * collide
                     for c in self.calls("agent-box-session")):
                 raise KeyboardInterrupt("bridge killed")
@@ -822,27 +831,37 @@ class WhatsAppRouteTest(unittest.TestCase):
         cont = FakeRouter({"action": "CONTINUE", "session": "wa-greece", "reason": "llm"})
         self.cli.route_request(followup, cont)
         self.cli.route_request(followup, cont)
-        queue = self.cli.agy_queue(nonce)
-        pending = sorted(queue.glob("*.pending"), key=lambda path: path.stat().st_mtime_ns)
-        messages = [json.loads(path.read_text()) for path in pending]
-        self.assertEqual([m["id"] for m in messages], ["M2", "M3"])
-        self.assertIn("/private/athens.png", messages[1]["prompt"])
+        self.assertIn(["route", "wake", "wa-greece", nonce],
+                      [c["argv"] for c in self.calls("agent-box-session")])
         self.assertFalse(self.calls("agent-box-webhook"))
+        with self.cli.RoutedQueue(self.root) as queue:
+            first = queue.next_turn(nonce)
+            self.assertIn(self.REQUEST["message"]["text"], first["prompt"])
+            queue.finish(nonce, first["seq"], reply="Greece")
+            second = queue.next_turn(nonce)
+            self.assertIn("/private/athens.png", second["prompt"])
+            queue.finish(nonce, second["seq"], reply="Athens")
+            self.assertIsNone(queue.next_turn(nonce))
+            rows = queue.poll(self.cli.WORKER_SOURCE)
+        self.assertEqual([row["message_id"] for row in rows], ["M2", "M3"])
 
-        self.cli.READY.touch()
-        unavailable = self.cli.subprocess.CompletedProcess([], 1, "", "bridge unavailable")
-        ok = self.cli.subprocess.CompletedProcess([], 0, "", "")
-        with mock.patch.object(self.cli, "agy_turn", return_value="Greece and Athens") as turn, \
-                mock.patch.object(self.cli, "agy_bridge", side_effect=[ok, unavailable, ok]) as bridge:
-            self.cli.agy_job(["agy"], queue, pending[0])
-            self.assertTrue(pending[0].exists())
-            self.cli.agy_job(["agy"], queue, pending[0])
-        turn.assert_called_once()
-        self.assertEqual(bridge.call_args_list, [mock.call("ack", "M2"),
-                         mock.call("reply", "M2", "Greece and Athens"),
-                         mock.call("reply", "M2", "Greece and Athens")])
-        self.cli.enqueue_agy(nonce, "M2", "duplicate")
-        self.assertFalse(pending[0].exists())
+    def test_worker_relay_retries_whatsapp_replies_without_resubmitting_turns(self):
+        nonce = "a" * 32
+        with self.cli.RoutedQueue(self.root) as queue:
+            queue.submit(nonce, self.cli.WORKER_SOURCE, "M2", "question")
+            job = queue.next_turn(nonce)
+            queue.finish(nonce, job["seq"], reply="🙂" * 2001)
+            with mock.patch.object(self.cli, "worker_bridge_request", side_effect=[
+                    {"ok": True}, {"ok": False, "error": "reply outbox full"}, {"ok": True},
+            ]) as bridge:
+                self.cli.relay_worker_messages(queue, "pairing")
+                self.assertEqual(len(queue.poll(self.cli.WORKER_SOURCE)), 1)
+                self.cli.relay_worker_messages(queue, "pairing")
+            self.assertEqual(queue.poll(self.cli.WORKER_SOURCE), [])
+            self.assertIsNone(queue.next_turn(nonce))
+        text = "🙂" * 1999 + "…"
+        self.assertEqual(bridge.call_args_list, [mock.call("pairing", "ack", "M2"),
+                         mock.call("pairing", "reply", "M2", text), mock.call("pairing", "reply", "M2", text)])
 
     def test_agy_box_default_profile_is_used_without_whatsapp_override(self):
         profiles = self.root / ".config/agent-box/profiles"
@@ -858,27 +877,11 @@ class WhatsAppRouteTest(unittest.TestCase):
         self.assertEqual(argv[2:4], ["--profile", "gem"])
         self.assertNotIn("--prompt", argv)
         nonce = argv[argv.index("--route-start") + 1]
-        [pending] = self.cli.agy_queue(nonce).glob("*.pending")
-        self.assertEqual(json.loads(pending.read_text())["id"], self.REQUEST["message"]["id"])
-
-    def test_agy_turn_uses_native_conversation_and_json_stdin(self):
-        nonce = "a" * 32
-        queue = self.cli.agy_queue(nonce)
-        self.cli.enqueue_agy(nonce, "M1", "start")
-        stub = self.root / "agy.py"
-        stub.write_text(
-            'import json, sys\n'
-            'thread = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"\n'
-            'print(json.dumps({"event": "init", "conversation_id": thread}), flush=True)\n'
-            'event = json.loads(sys.stdin.readline())\n'
-            'text = event["message"]["content"]\n'
-            'assert ("--conversation" in sys.argv) == (text != "start")\n'
-            'if text != "start": assert sys.argv[-1] == thread\n'
-            'print(json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": text}}))\n'
-        )
-        argv = [sys.executable, str(stub), "--model", "test-worker"]
-        self.assertEqual(self.cli.agy_turn(argv, queue, "start"), "start")
-        self.assertEqual(self.cli.agy_turn(argv, queue, "next\n/quit"), "next\n/quit")
+        with self.cli.RoutedQueue(self.root) as queue:
+            job = queue.next_turn(nonce)
+            self.assertIn(self.REQUEST["message"]["text"], job["prompt"])
+            [event] = queue.poll(self.cli.WORKER_SOURCE)
+            self.assertEqual(event["message_id"], self.REQUEST["message"]["id"])
 
     def test_unsupported_default_profile_is_rejected_before_spawn(self):
         profiles = self.root / ".config/agent-box/profiles"

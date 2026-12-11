@@ -162,29 +162,37 @@ class WhatsAppSessionTest(unittest.TestCase):
                                      env=self.env, capture_output=True, text=True, timeout=10)
             self.assertEqual(2, refused.returncode, bad)
 
-    def test_route_start_rejects_unsupported_harness_including_box_default(self):
+    def test_antigravity_default_can_start_and_wake_a_routed_session(self):
         nonce = "0123456789abcdef0123456789abcdef"
-        gem_env = dict(self.env, AGENT_BOX_AGENTS="claude codex agy shell",
-                       AGENT_BOX_DEFAULT_AGENT="agy")
-        # Explicit --harness agy with --route-start is refused.
-        refused = subprocess.run(
-            ["bash", str(self.cli), "add", "wa-gem", "--harness", "agy",
-             "--origin", "webhook", "--route-start", nonce],
-            env=gem_env, capture_output=True, text=True, timeout=10)
-        self.assertEqual(2, refused.returncode, refused.stderr)
-        self.assertIn("not supported", refused.stderr)
-        # No profile + box default agy is also refused on --route-start.
-        no_default_profile = self.home / "no-default-profile"
-        no_default_profile.write_text("#!/bin/sh\nexit 0\n")
-        no_default_profile.chmod(0o700)
-        gem_env["AGENT_BOX_PROFILE_BIN"] = str(no_default_profile)
-        refused_default = subprocess.run(
-            ["bash", str(self.cli), "add", "wa-gem-def", "--origin", "webhook",
-             "--route-start", nonce],
-            env=gem_env, capture_output=True, text=True, timeout=10)
-        self.assertEqual(2, refused_default.returncode, refused_default.stderr)
-        self.assertIn("not supported", refused_default.stderr)
-        self.assertNotIn("wa-gem-def", json.loads(self.registry.read_text())["sessions"])
+        self.profile.write_text('#!/bin/sh\n'
+                                'if [ "$1" = default ]; then echo gem; else\n'
+                                '  echo \'{"harness":"agy","args":[],"warnings":[]}\'\n'
+                                'fi\n')
+        self.env["AGENT_BOX_AGENTS"] = "claude codex agy shell"
+
+        def session(*args):
+            return subprocess.run(["bash", str(self.cli), *args], env=self.env,
+                                  capture_output=True, text=True, timeout=10)
+
+        added = session("add", "agy-worker", "--origin", "webhook", "--route-start", nonce)
+        self.assertEqual(added.returncode, 0, added.stderr)
+        registry = json.loads(self.registry.read_text())
+        worker = registry["sessions"]["agy-worker"]
+        self.assertEqual(worker["agent"], "agy")
+        self.assertEqual(worker["profile"], "gem")
+        self.assertEqual(worker["routeStart"], nonce)
+        worker["stopped"] = True
+        self.registry.write_text(json.dumps(registry))
+        self.assertNotIn("agy-worker", self.run_cli("candidates").stdout)
+        self.assertIn("agy-worker", session("route", "candidates").stdout)
+        self.assertEqual(session("route", "wake", "agy-worker", "b" * 32).returncode, 2)
+        self.assertEqual(self.run_cli("select", "agy-worker").returncode, 2)
+        woke = session("route", "wake", "agy-worker", nonce)
+        self.assertEqual(woke.returncode, 0, woke.stderr)
+        self.assertTrue(json.loads(woke.stdout)["activated"])
+
+        refused = session("add", "shell-worker", "--harness", "shell", "--route-start", nonce)
+        self.assertEqual(refused.returncode, 2)
 
     def test_interrupted_route_start_is_adopted_through_the_real_session_cli(self):
         """End to end with the generated session CLI and a real registry: the
@@ -195,6 +203,7 @@ class WhatsAppSessionTest(unittest.TestCase):
         wa = types.ModuleType("wa_cli")
         wa.__file__ = str(REPO / "modules/src/whatsapp-cli.py")
         code = ((REPO / "modules/src/lib/envstore.py").read_text() + "\n\n"
+                + (REPO / "modules/src/lib/routed-worker.py").read_text() + "\n\n"
                 + (REPO / "modules/src/whatsapp-cli.py").read_text())
         exec(compile(code, wa.__file__, "exec"), wa.__dict__)
         wa.HOME = self.home
@@ -226,7 +235,7 @@ class WhatsAppSessionTest(unittest.TestCase):
 
         def dies_after_add(argv, env=None, timeout=60):
             registry = json.loads(self.registry.read_text())
-            if argv[1:3] == ["whatsapp", "candidates"] and "wa-greece" in registry["sessions"]:
+            if argv[1:3] == ["route", "candidates"] and "wa-greece" in registry["sessions"]:
                 raise KeyboardInterrupt("bridge killed right after add")
             return real(argv, env, timeout)
         env = dict(self.env, AGENT_BOX_ROUTER_BACKEND="none", USER="agent")

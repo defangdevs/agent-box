@@ -49,9 +49,10 @@ Claude Code or Codex.
 
 For an Antigravity worker, choose a signed-in `HARNESS=agy` profile in
 Connections or with `/profile NAME`. New topics open managed `wa-*` sessions.
-The worker queues turns in order, sends its final text back to the originating
-message, and resumes the same Antigravity conversation on follow-ups,
-including after a stop or restart. Its terminal shows turn and reply status.
+The shared worker queues turns in order and resumes the same Antigravity
+conversation on follow-ups,
+including after a stop or restart. The WhatsApp adapter sends the final text
+back to the originating message.
 Antigravity workers are available in automatic routing mode.
 
 To pin one session instead, send `@agent /sessions` to list Claude and Codex

@@ -1607,20 +1607,29 @@ start_session() {
       fi
       ;;
     agy)
-      # Antigravity CLI. Its --dangerously-skip-permissions is claude's
-      # flag by another CLI; -i runs the kickoff prompt and stays
-      # interactive (unlike headless -p). No resume: agy's --continue picks
-      # the most recent conversation, which in a shared cwd can be a
-      # sibling session's, so a respawn starts a new one instead.
-      [ "$skip" = true ] && cmd="$cmd --dangerously-skip-permissions"
-      append_extra
       route_start="$($JQ -r '.routeStart // empty' <<<"$sjson")"
       if [[ "$route_start" =~ ^[0-9a-f]{32}$ ]]; then
-        # The router supplies both the first message and follow-ups through a
-        # private queue. The worker owns the exact native conversation ID.
-        cmd="$(printf '%q' "${AGENT_BOX_WHATSAPP_BIN:?}") agy-worker $(printf '%q' "$route_start") $cmd"
-      elif [ -n "$prompt" ]; then
-        cmd="$cmd -i $(quote_prompt "$prompt")"
+        # Routed sessions use their saved model and effort. The worker accepts
+        # those settings individually, not a command line from a source.
+        agy_model=""; agy_effort=""
+        while IFS= read -r -d '' option && IFS= read -r -d '' value; do
+          case "$option" in
+            --model) agy_model="$value" ;;
+            --effort) agy_effort="$value" ;;
+          esac
+        done < <("$JQ" -j '(.extraArgs // [])[] + "\u0000"' <<<"$sjson")
+        cmd="env AGENT_BOX_ROUTED_AGY_BIN=$(printf '%q' "$bin")"
+        cmd="$cmd AGENT_BOX_ROUTED_AGY_MODEL=$(printf '%q' "$agy_model")"
+        cmd="$cmd AGENT_BOX_ROUTED_AGY_EFFORT=$(printf '%q' "$agy_effort")"
+        cmd="$cmd AGENT_BOX_ROUTED_AGY_SKIP=$(printf '%q' "$skip")"
+        cmd="$cmd $(printf '%q' "${AGENT_BOX_ROUTED_WORKER_BIN:?}") run $route_start"
+      else
+        # -i runs the initial prompt and stays interactive. --continue can
+        # pick a sibling's conversation in a shared cwd, so ordinary agy
+        # sessions start a new conversation on respawn.
+        [ "$skip" = true ] && cmd="$cmd --dangerously-skip-permissions"
+        append_extra
+        [ -n "$prompt" ] && cmd="$cmd -i $(quote_prompt "$prompt")"
       fi
       ;;
     shell)
