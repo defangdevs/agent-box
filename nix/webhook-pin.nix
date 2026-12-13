@@ -16,6 +16,6 @@
 # module-generated-up-to-date check fails until it matches.
 {
   repo = "defangdevs/local-channels";
-  rev = "bdf13d748771a27d394adaca4bd4acc51e1c0a7a";
-  sha256 = "sha256-a+cTDBYmq6Fp24fzkcF/NPGUVT+ebUrzWmUFuzvYQtw=";
+  rev = "2b7d30a6516c75422e9b5c7f40ec1c54788caa76";
+  sha256 = "sha256-9uxE+gQ+ERmtN78GOcfO9hiJ6N1FEKnyPlNh09GnQtQ=";
 }
