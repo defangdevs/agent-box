@@ -27249,17 +27249,6 @@ in
                       { path = "comment.body"; contains = [ "@defangdevs" ]; }
                     ];
                   }
-                  # Being requested as a reviewer (CODEOWNERS produces this) is as
-                  # direct a summons as an assignment (#1175). The reviewer leaf
-                  # keeps it to requests naming the box, not another reviewer;
-                  # the sender leaf stops the box waking itself.
-                  {
-                    all = [
-                      { path = "action"; "in" = [ "review_requested" ]; }
-                      { path = "requested_reviewer.login"; "in" = [ "defangdevs" ]; }
-                      { path = "sender.login"; notIn = [ "defangdevs" ]; }
-                    ];
-                  }
                   # A review verdict on a PR the box WROTE is the answer to
                   # work it is already waiting on, so every verdict starts a
                   # session — not the approval alone (#255). "Approved" means
