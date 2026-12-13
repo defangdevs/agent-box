@@ -3139,6 +3139,19 @@ in
                       { path = "comment.body"; contains = [ "@defangdevs" ]; }
                     ];
                   }
+                  # Being requested as a reviewer (CODEOWNERS produces this) is as
+                  # direct a summons as an assignment (#1175). "@self" is
+                  # resolved by local-webhook (>= 0.42.6) to the login the box
+                  # acts as, so this shared default names no account; with no
+                  # login known it matches nothing. The sender leaf stops the
+                  # box waking itself.
+                  {
+                    all = [
+                      { path = "action"; "in" = [ "review_requested" ]; }
+                      { path = "requested_reviewer.login"; "in" = [ "@self" ]; }
+                      { path = "sender.login"; notIn = [ "@self" ]; }
+                    ];
+                  }
                   # A review verdict on a PR the box WROTE is the answer to
                   # work it is already waiting on, so every verdict starts a
                   # session — not the approval alone (#255). "Approved" means

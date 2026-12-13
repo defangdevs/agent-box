@@ -2636,8 +2636,8 @@ let
 # module-generated-up-to-date check fails until it matches.
 {
   repo = "defangdevs/local-channels";
-  rev = "bdf13d748771a27d394adaca4bd4acc51e1c0a7a";
-  sha256 = "sha256-a+cTDBYmq6Fp24fzkcF/NPGUVT+ebUrzWmUFuzvYQtw=";
+  rev = "fd36ec6f147c72e2064b797fb6547928b75cca16";
+  sha256 = "sha256-w8aRIBY9Gt8vgkuaIETXa2kWnq1Z76xxWK+DOZNp80g=";
 }
   ;
   localWebhookScript = builtins.fetchurl {
@@ -27248,6 +27248,19 @@ in
                       { path = "action"; "in" = [ "created" "edited" ]; }
                       { path = "sender.login"; notIn = [ "defangdevs" ]; }
                       { path = "comment.body"; contains = [ "@defangdevs" ]; }
+                    ];
+                  }
+                  # Being requested as a reviewer (CODEOWNERS produces this) is as
+                  # direct a summons as an assignment (#1175). "@self" is
+                  # resolved by local-webhook (>= 0.42.6) to the login the box
+                  # acts as, so this shared default names no account; with no
+                  # login known it matches nothing. The sender leaf stops the
+                  # box waking itself.
+                  {
+                    all = [
+                      { path = "action"; "in" = [ "review_requested" ]; }
+                      { path = "requested_reviewer.login"; "in" = [ "@self" ]; }
+                      { path = "sender.login"; notIn = [ "@self" ]; }
                     ];
                   }
                   # A review verdict on a PR the box WROTE is the answer to
