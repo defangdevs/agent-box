@@ -229,6 +229,17 @@ golden.example.org {
   handle /agent/receive/* {
     respond 404
   }
+  # agent's passkey sign-in (issue #999): the page and its two JSON routes,
+  # served WITHOUT auth -- signing in is what they are for. The daemon answers
+  # 404 until a passkey has been enrolled, so a box with none exposes nothing
+  # new; the POSTs are same-origin and bounded here and again in the daemon.
+  # A path matcher, so caddy orders it ahead of a portal box's /agent/auth/*.
+  handle /agent/auth/passkey* {
+    request_body {
+      max_size 32KB
+    }
+    reverse_proxy unix//run/agent-box-settings/agent.sock
+  }
   # agent's settings page (issue #36). Same auth surface as the
   # terminal (cookie-or-basic-auth, same user name), just a different
   # upstream — the settings daemon over its user+caddy-only unix socket
@@ -505,6 +516,17 @@ golden.example.org {
   }
   handle /robot/receive/* {
     respond 404
+  }
+  # robot's passkey sign-in (issue #999): the page and its two JSON routes,
+  # served WITHOUT auth -- signing in is what they are for. The daemon answers
+  # 404 until a passkey has been enrolled, so a box with none exposes nothing
+  # new; the POSTs are same-origin and bounded here and again in the daemon.
+  # A path matcher, so caddy orders it ahead of a portal box's /robot/auth/*.
+  handle /robot/auth/passkey* {
+    request_body {
+      max_size 32KB
+    }
+    reverse_proxy unix//run/agent-box-settings/robot.sock
   }
   # robot's settings page (issue #36). Same auth surface as the
   # terminal (cookie-or-basic-auth, same user name), just a different

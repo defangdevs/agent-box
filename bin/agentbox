@@ -3293,11 +3293,13 @@ class Renderer:
                      self.spec.portal_jwks_url),
                     ("AGENT_BOX_PORTAL_USER", u.portal_user),
                     ("AGENT_BOX_PORTAL_PROJECT", u.portal_project),
-                    # Ed25519 verification shells out to openssl (the
-                    # daemon takes no third-party import) and the unit has
-                    # systemd's default PATH, so it gets an absolute path.
-                    ("AGENT_BOX_OPENSSL", f"{self.bin}/openssl"),
                 ]
+            # Signature checks shell out to openssl (the daemon takes no
+            # third-party import): Ed25519 for a portal handover and ECDSA
+            # for a passkey sign-in (issue #999), which every box can have,
+            # so this is not gated on the portal. The unit has systemd's
+            # default PATH, so it gets an absolute path.
+            settings.append(("AGENT_BOX_OPENSSL", f"{self.bin}/openssl"))
             if self.spec.webhook_enable:
                 settings.append(("AGENT_BOX_WEBHOOK_STATE_DIR",
                                  f"{u.home}/.local/state/local-webhook"))

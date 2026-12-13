@@ -438,10 +438,10 @@
           ]
         },
         containers: {
-          title: 'Container view', meta: 'Processes and private state inside one agent-box user', size: [1560, 1240],
+          title: 'Container view', meta: 'Processes and private state inside one agent-box user', size: [1560, 1400],
           boundaries: [
-            { x: 220, y: 15, w: 1170, h: 1210, label: 'AGENT-BOX HOST' },
-            { x: 470, y: 170, w: 870, h: 880, label: 'LINUX USER · TRUST BOUNDARY (SHARED HOME + TMUX)' }
+            { x: 220, y: 15, w: 1170, h: 1370, label: 'AGENT-BOX HOST' },
+            { x: 225, y: 170, w: 1115, h: 880, label: 'LINUX USER · TRUST BOUNDARY (SHARED HOME + TMUX)' }
           ],
           nodes: [
             { id: 'browser', x: 10, y: 40, w: 190, h: 98, type: 'Person / browser', title: 'Web workspace', desc: ['Terminal, settings,', 'uploads + downloads'], kind: 'person', tech: ['HTTPS'] },
@@ -450,8 +450,9 @@
             { id: 'slack2', x: 10, y: 740, w: 190, h: 98, type: 'External system', title: 'Slack', desc: ['Workspace events', 'and file API'], kind: 'external', tech: ['Socket Mode'] },
             { id: 'buzz2', x: 10, y: 920, w: 190, h: 98, type: 'External system', title: 'Buzz', desc: ['Remote ACP client'], kind: 'external', tech: ['SSH'] },
             { id: 'mail2', x: 10, y: 1090, w: 190, h: 98, type: 'External system', title: 'Mail sender', desc: ['Mail to a purpose', 'address'], kind: 'external', tech: ['SMTP'] },
-            { id: 'caddy', x: 500, y: 40, w: 510, h: 92, type: 'Container', title: 'Caddy', desc: ['TLS, basic auth or portal session, reverse proxy'], kind: 'platform', tech: ['Caddy', 'forward_auth'] },
-            { id: 'reboot', x: 235, y: 380, w: 210, h: 105, type: 'Root service', title: 'Reboot helper', desc: ['sysrq reboot that needs', 'nothing from the disk'], kind: 'platform', tech: ['root', 'mlock'] },
+            { id: 'caddy', x: 500, y: 40, w: 510, h: 92, type: 'Container', title: 'Caddy', desc: ['TLS, password, passkey or portal session, reverse proxy'], kind: 'platform', tech: ['Caddy', 'forward_auth'] },
+            { id: 'websessions', x: 245, y: 200, w: 210, h: 105, type: 'Data store', title: 'Web sign-in state', desc: ['Passkeys and portal or', 'passkey session records'], kind: 'platform', tech: ['web-sessions/', 'JSON, 0700 dir'] },
+            { id: 'reboot', x: 245, y: 1250, w: 210, h: 105, type: 'Root service', title: 'Reboot helper', desc: ['sysrq reboot that needs', 'nothing from the disk'], kind: 'platform', tech: ['root', 'mlock'] },
             { id: 'settings', x: 500, y: 200, w: 220, h: 105, type: 'Container', title: 'Settings daemon', desc: ['Sessions, profiles, secrets,', 'connections + resources'], kind: 'platform', tech: ['Python', 'SSE'] },
             { id: 'supervisor', x: 500, y: 380, w: 220, h: 105, type: 'Container', title: 'Session supervisor', desc: ['Lifecycles, capacity,', 'hibernation + bridges'], kind: 'platform', tech: ['Shell', 'tmux'] },
             { id: 'bridge', x: 500, y: 560, w: 220, h: 105, type: 'Container', title: 'WhatsApp bridge', desc: ['Authorizes self-chat,', 'acks, retries + media'], kind: 'channel', tech: ['Node.js', 'local-whatsapp'] },
@@ -474,7 +475,8 @@
           ],
           rels: [
             { from: 'browser', to: 'caddy', label: 'HTTPS' },
-            { from: 'caddy', to: 'settings', label: 'settings routes' },
+            { from: 'caddy', to: 'settings', label: 'settings routes; verifies sessions' },
+            { from: 'settings', to: 'websessions', label: 'passkeys, sessions' },
             { from: 'sender2', to: 'caddy', label: 'POST /<user>/webhook/<source>', async: true },
             { from: 'caddy', to: 'receiver', label: 'Unix socket' },
             { from: 'settings', to: 'supervisor', label: 'create / stop / restart' },
@@ -603,9 +605,11 @@
         model: { summary: 'The external model service used by the selected coding-agent harness.', responsibilities: ['Interprets the task and event data', 'Calls tools exposed by the harness', 'Returns agent output to the persistent session'], tech: ['Claude', 'OpenAI'] },
         github: { summary: 'The external systems the agent reads and changes while doing development work.', responsibilities: ['Hosts code and reviews', 'Emits CI, issue, PR, and comment events', 'Accepts authenticated changes from the agent'], tech: ['GitHub API', 'Git', 'CI'] },
         browser: { summary: 'The operator-facing workspace for terminals, settings, sessions, secrets, connections, and webhooks.', responsibilities: ['Embeds the terminal and the session grid', 'Calls settings routes and receives live resource readings over SSE', 'Serves ~/downloads and resumable one-file upload links'], tech: ['HTML', 'ttyd', 'HTTP'] },
-        caddy: { summary: 'The only public web edge on the box.', responsibilities: ['Terminates TLS (internal CA for a private IPv4)', 'Authenticates operator routes by password or portal handover', 'Routes webhook ingress to a per-user Unix socket', 'Imports user ~/sites snippets; strips identifying headers'], tech: ['Caddy', 'TLS', 'Unix sockets'] },
+        caddy: { summary: 'The only public web edge on the box.', responsibilities: ['Terminates TLS (internal CA for a private IPv4)', 'Authenticates operator routes by password, a passkey session or portal handover; asks the settings daemon to verify a session cookie',
+            'Leaves only /<user>/auth/passkey/ open, which answers 404 until a passkey exists', 'Routes webhook ingress to a per-user Unix socket', 'Imports user ~/sites snippets; strips identifying headers'], tech: ['Caddy', 'TLS', 'Unix sockets'] },
         settings: { summary: 'The per-user control plane for the box.', responsibilities: ['Renders sessions, profiles, automations and host resources', 'Pairs or unlinks WhatsApp; registers mail addresses', 'Writes the env store and invokes scoped lifecycle operations',
-            'Keeps a profile\'s harness environment (the profile file) apart from its secrets for tools (the broker); a name is one or the other', 'Falls back to the reboot helper when the normal reboot fails or hangs'], tech: ['Python HTTP server', 'JSON state'] },
+            'Keeps a profile\'s harness environment (the profile file) apart from its secrets for tools (the broker); a name is one or the other', 'Falls back to the reboot helper when the normal reboot fails or hangs', 'Verifies passkey sign-ins (WebAuthn ES256, through openssl) and answers Caddy\'s session check'], tech: ['Python HTTP server', 'JSON state'] },
+        websessions: { summary: 'The settings daemon\'s private record of who may use the web workspace without the password.', responsibilities: ['Holds enrolled passkeys: public key, the DNS name each was enrolled on, sign count and label', 'Holds one record per session cookie: a portal handover lasts a day, a passkey sign-in 30 days and only while its passkey exists', 'A passkey is added only on a password sign-in; removing one, changing the password or a portal transfer ends its sessions', 'Spent sign-in challenges are kept until they expire, so none is accepted twice'], tech: ['passkeys.json', 'sessions/<sha256>.json', 'HMAC challenges'] },
         supervisor: { summary: 'Maintains agent runtimes and the user-owned channel daemons.', responsibilities: ['Starts the chosen harness or profile; gives each session its own TMPDIR', 'Reserves hook capacity; hibernates an idle hook to make room and resumes it exactly', 'Supervises the WhatsApp bridge and Slack daemon without spending a session slot'], tech: ['Shell', 'tmux', 'systemd'] },
         receiver: { summary: 'The single ingress owner in agent-box daemon mode.', responsibilities: ['Adopts the systemd-activated socket', 'Verifies the raw request body before parsing', 'Broadcasts a normalized envelope to every live peer', 'Retains full untrusted content for 24 hours and adds GitHub pickup reactions'], tech: ['webhook.py', 'Python http.server', 'socket activation'] },
         state: { summary: 'Shared per-user runtime state for sources, routing, subscriptions, and peers.', responsibilities: ['Keeps source configuration and 0600 secrets', 'Stores one filter per session (claims + events policy) plus named standing watches', 'Tracks live peer sockets, spawn leases and retained content'], tech: ['sources.json', 'filter.<session>.json', 'instances/*.sock'] },
@@ -645,6 +649,7 @@
         'w-route': ['local-router implementation', 'https://github.com/defangdevs/local-channels/tree/main/local-router'],
         slackd: ['local-slack implementation', 'https://github.com/defangdevs/local-channels/tree/main/local-slack'],
         reboot: ['PR #1055: reboot helper', 'https://github.com/defangdevs/agent-box/pull/1055'],
+        websessions: ['settings-daemon.py', 'https://github.com/defangdevs/agent-box/blob/master/modules/src/settings-daemon.py'],
         skagent: ['sk-agent.py', 'https://github.com/defangdevs/agent-box/blob/master/modules/src/sk-agent.py'],
         broker: ['secret-broker.py', 'https://github.com/defangdevs/agent-box/blob/master/modules/src/secret-broker.py'],
         secretsmcp: ['secrets-mcp.py', 'https://github.com/defangdevs/agent-box/blob/master/modules/src/secrets-mcp.py'],

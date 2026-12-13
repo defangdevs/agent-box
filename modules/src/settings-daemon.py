@@ -5733,6 +5733,61 @@ def render_sk_section():
     return SK_SECTION.replace("{base}", html.escape(BASE))
 
 
+def passkey_date(ts):
+    if not ts:
+        return "never"
+    return time.strftime("%Y-%m-%d", time.localtime(ts))
+
+
+def render_passkey_section():
+    """Passkeys for signing in to this box (issue #999). Rendered on the
+    server; settings.js runs the WebAuthn ceremonies and reloads."""
+    if not WEB_SESSION_DIR:
+        return ""
+    in_session = bool(getattr(_request_local, "session_cookie", False))
+    rows = []
+    for cred in passkey_load()["credentials"]:
+        rows.append(
+            '<li><span class="dz"><strong>%s</strong><span class="note">%s &middot; '
+            'added %s &middot; last used %s</span></span>'
+            '<button type="button" class="btn danger-btn" data-passkey-remove="%s">'
+            'Remove</button></li>' % (
+                html.escape(cred["label"]), html.escape(cred["rp_id"]),
+                passkey_date(cred.get("created")), passkey_date(cred.get("last_used")),
+                html.escape(cred["id"], quote=True)))
+    link = TERM_BASE + "/auth/passkey/"
+    if in_session:
+        status = ('<p class="note">You are signed in with a passkey or a portal link. '
+                  'Adding a passkey takes the box password: sign out, then sign in with '
+                  'the password. <button type="button" class="btn" data-passkey-signout>'
+                  'Sign out</button></p>')
+        add = ""
+    else:
+        status = ""
+        add = '<button type="button" class="btn" data-passkey-add hidden>Add passkey</button>'
+    return PASSKEY_SECTION.format(
+        base=html.escape(BASE, quote=True), add=add, status=status,
+        rows="".join(rows) or '<li><span class="note">No passkeys yet.</span></li>',
+        link=html.escape(link, quote=True))
+
+
+PASSKEY_SECTION = """<section id="passkey-section" data-passkey-base="{base}/passkeys">
+    <div class="sec-head">
+      <h2 id="passkeys">Passkeys</h2>
+      {add}
+    </div>
+    <p class="note">Sign in to this box with Face ID, Touch ID, Windows Hello,
+    a phone or a security key instead of the password. The password keeps
+    working and is how you get back in if a device is lost. Sign in with a
+    passkey at <a href="{link}">{link}</a>; passkeys work on the box's DNS
+    name only, not on an IP address.</p>
+    {status}
+    <ul class="tbl" id="passkey-rows">{rows}</ul>
+    <span class="note" id="passkey-status" role="status" aria-live="polite"></span>
+  </section>
+"""
+
+
 PASSWORD_SECTION = """<section>
     <div class="sec-head">
       <h2 id="account">Account<a class="heading-anchor" href="#account" aria-label="Copy link to Account" title="Copy link to Account"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M7.775 3.275a3.25 3.25 0 0 1 4.596 0l.354.354a3.25 3.25 0 0 1 0 4.596l-2.25 2.25a3.25 3.25 0 0 1-4.596 0 .75.75 0 0 1 1.06-1.06 1.75 1.75 0 0 0 2.475 0l2.25-2.25a1.75 1.75 0 0 0 0-2.475l-.354-.354a1.75 1.75 0 0 0-2.475 0L7.7 5.47a.75.75 0 1 1-1.06-1.06Zm.45 9.45a3.25 3.25 0 0 1-4.596 0l-.354-.354a3.25 3.25 0 0 1 0-4.596l2.25-2.25a3.25 3.25 0 0 1 4.596 0 .75.75 0 0 1-1.06 1.06 1.75 1.75 0 0 0-2.475 0l-2.25 2.25a1.75 1.75 0 0 0 0 2.475l.354.354a1.75 1.75 0 0 0 2.475 0L8.3 10.53a.75.75 0 1 1 1.06 1.06Z"/></svg></a></h2>
@@ -8128,7 +8183,8 @@ def render_page(message="", kind="ok", prefer_connect_feedback=False,
             password_section=(
                 PASSWORD_SECTION.format(base=html.escape(BASE))
                 if PASSWORD_CMD else ""
-            ) + (render_sk_section() if want("sk-section") else ""),
+            ) + (render_sk_section() if want("sk-section") else "")
+            + (render_passkey_section() if want("passkey-section") else ""),
             # Neither row is a region a partial render can keep, and each
             # asks systemd for its unit's state.
             update_row=(
@@ -8610,7 +8666,7 @@ def portal_prune(now=None):
     when it is read, so this only bounds the directory.
     """
     now = int(time.time()) if now is None else now
-    for kind in ("sessions", "spent", "transfer-spent"):
+    for kind in ("sessions", "spent", "transfer-spent", "passkey-spent"):
         try:
             names = os.listdir(portal_dir(kind))
         except OSError:
@@ -8689,7 +8745,19 @@ def portal_session_ok(value):
             record = json.load(handle)
         expires = int(record.get("expires", 0))
         sub = record.get("sub")
+        kind = record.get("kind")
     except (OSError, ValueError, TypeError, AttributeError):
+        return False
+    if kind == "passkey":
+        # A passkey session (issue #999) lives only while its passkey does:
+        # removing the passkey ends it, whatever the cookie says.
+        if expires > int(time.time()) and passkey_find(
+                passkey_load(), str(record.get("credential") or "")):
+            return True
+        with contextlib.suppress(OSError):
+            os.unlink(portal_record_path("sessions", value))
+        return False
+    if not portal_handoff_enabled():
         return False
     if expires <= int(time.time()) or sub != portal_user_current():
         with contextlib.suppress(OSError):
@@ -8711,6 +8779,502 @@ def portal_cookie_value(header):
         if key == name:
             return value
     return ""
+
+
+# --- Passkey sign-in (issue #999) -----------------------------------------
+# A passkey is a second way in, never the only one: the box password still
+# works everywhere and is the recovery path. A passkey sign-in mints the SAME
+# host-only __Host-agent_box_session_<user> cookie a portal handover does, so
+# every forward_auth branch caddy already has (settings, downloads, the
+# workspace, the terminal WebSocket) admits it with no route of its own; the
+# record says which kind it is, and _portal_verify judges each by its own
+# rules.
+#
+# Verification is done here, with openssl for the one signature check, and no
+# third-party WebAuthn library: this daemon takes no third-party import (see
+# the module header), the same reason portal_signature_ok shells out. The
+# ceremony is deliberately the narrow one -- ES256 only, attestation "none",
+# user verification REQUIRED -- so what is checked is short enough to read:
+#
+#   clientDataJSON  type, a challenge this daemon issued (HMAC, unexpired,
+#                   single-use), origin == https://<rp_id>, not crossOrigin
+#   authenticatorData  rpIdHash == sha256(rp_id), UP and UV flags set, and a
+#                   sign count that never goes backwards once it is non-zero
+#   signature       ECDSA P-256 over authenticatorData || sha256(clientData)
+#
+# The RP ID is the host name the passkey was ENROLLED on, proven at enrollment
+# (the browser's own origin and rpIdHash have to match it) and stored with the
+# credential; sign-in checks against that stored value, never against the
+# request's Host header. An IP-literal host cannot have passkeys (WebAuthn
+# forbids it), and a passkey enrolled on one name does not work on another.
+PASSKEY_SESSION_TTL = 30 * 86400   # like the password cookie's Max-Age
+PASSKEY_CHALLENGE_TTL = 300
+PASSKEY_MAX = 20
+PASSKEY_BODY_MAX = 16 * 1024
+PASSKEY_ES256 = -7
+PASSKEY_P256_SPKI = bytes.fromhex(
+    "3059301306072a8648ce3d020106082a8648ce3d030107034200")
+PASSKEY_LABEL_RE = re.compile(r"[^\x00-\x1f\x7f]{1,64}")
+PASSKEY_HOST_RE = re.compile(
+    r"(?=.{1,253}\Z)[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+    r"(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*")
+_PASSKEY_THREAD_LOCK = threading.Lock()
+
+
+class PasskeyError(ValueError):
+    """A passkey ceremony was refused. The message is for the operator's
+    journal; an unauthenticated caller only ever gets one generic answer."""
+
+
+def passkey_b64u(data):
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def passkey_unb64u(text, limit=8192):
+    if not isinstance(text, str) or len(text) > limit or \
+            not re.fullmatch(r"[A-Za-z0-9_-]*", text):
+        raise PasskeyError("not base64url")
+    return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+
+
+def passkey_rp_id(host):
+    """The relying-party id for a request's Host header, or "" when the host
+    cannot carry passkeys (an IP literal, or not a plain DNS name)."""
+    host = (host or "").strip().lower()
+    if host.startswith("["):
+        return ""
+    host = host.rsplit(":", 1)[0] if host.count(":") == 1 else host
+    if not PASSKEY_HOST_RE.fullmatch(host) or \
+            re.fullmatch(r"[0-9.]+", host):
+        return ""
+    return host
+
+
+def passkey_origin_ok(origin, rp_id):
+    if origin == "https://" + rp_id:
+        return True
+    # A browser treats http://localhost as a secure context and lets it use
+    # WebAuthn; allowing it keeps a local rig and the tests honest. No box
+    # is served as "localhost", and the rp_id is bound at enrollment.
+    return rp_id == "localhost" and bool(
+        re.fullmatch(r"http://localhost(:[0-9]{1,5})?", origin or ""))
+
+
+def passkey_store_path():
+    return os.path.join(WEB_SESSION_DIR, "passkeys.json")
+
+
+@contextlib.contextmanager
+def passkey_lock():
+    """Serialize a read-modify-write of the passkey store (threads in this
+    daemon, and a second daemon process during a restart)."""
+    os.makedirs(WEB_SESSION_DIR, mode=0o700, exist_ok=True)
+    with _PASSKEY_THREAD_LOCK, open(passkey_store_path() + ".lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def passkey_load():
+    """{"user": handle, "credentials": [...]}; empty when there is no store.
+    An unreadable store reads as empty, which fails CLOSED: no passkey can
+    sign in, and the password still works."""
+    empty = {"user": "", "credentials": []}
+    if not WEB_SESSION_DIR:
+        return empty
+    try:
+        with open(passkey_store_path()) as handle:
+            doc = json.load(handle)
+    except FileNotFoundError:
+        return empty
+    except (OSError, ValueError):
+        sys.stderr.write("agent-box-settings: passkey store unreadable\n")
+        return empty
+    if not isinstance(doc, dict):
+        return empty
+    creds = [c for c in doc.get("credentials") or []
+             if isinstance(c, dict)
+             and all(isinstance(c.get(k), str) for k in ("id", "spki", "rp_id", "label"))
+             and isinstance(c.get("sign_count", 0), int)]
+    user = doc.get("user")
+    return {"user": user if isinstance(user, str) else "", "credentials": creds}
+
+
+def passkey_save(doc):
+    os.makedirs(WEB_SESSION_DIR, mode=0o700, exist_ok=True)
+    portal_write_json_atomic(passkey_store_path(), doc, ".passkeys.")
+
+
+def passkey_find(doc, credential_id):
+    for cred in doc["credentials"]:
+        if hmac.compare_digest(cred["id"], credential_id):
+            return cred
+    return None
+
+
+def passkey_enabled():
+    """Whether the unauthenticated sign-in routes answer at all: only once a
+    passkey exists, so a box with none exposes nothing new."""
+    return bool(WEB_SESSION_DIR and passkey_load()["credentials"])
+
+
+def passkey_hmac_key():
+    """The per-user key challenges are signed with, created on first use.
+    O_EXCL settles two first uses racing: the loser reads the winner's."""
+    path = os.path.join(portal_dir("passkey"), "challenge.key")
+    for _ in range(2):
+        try:
+            with open(path, "rb") as handle:
+                key = handle.read()
+            if len(key) == 32:
+                return key
+        except FileNotFoundError:
+            pass
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            time.sleep(0.05)
+            continue
+        key = secrets.token_bytes(32)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(key)
+            handle.flush()
+            os.fsync(handle.fileno())
+        return key
+    raise PasskeyError("cannot read the challenge key")
+
+
+def passkey_challenge_new(purpose):
+    """A stateless challenge: 16 random bytes, an expiry and an HMAC over
+    both and the purpose. Issuing one writes nothing to disk, so the
+    unauthenticated options route cannot be used to fill it."""
+    body = secrets.token_bytes(16) + (
+        int(time.time()) + PASSKEY_CHALLENGE_TTL).to_bytes(8, "big")
+    mac = hmac.new(passkey_hmac_key(), purpose.encode() + b"\0" + body,
+                   hashlib.sha256).digest()[:16]
+    return passkey_b64u(body + mac)
+
+
+def passkey_challenge_check(challenge, purpose):
+    """The raw challenge if this daemon issued it for `purpose` and it has
+    not expired; spending it is a separate step, done only after the
+    signature verified (see passkey_challenge_spend)."""
+    raw = passkey_unb64u(challenge, limit=128)
+    if len(raw) != 40:
+        raise PasskeyError("challenge has the wrong length")
+    body, mac = raw[:24], raw[24:]
+    want = hmac.new(passkey_hmac_key(), purpose.encode() + b"\0" + body,
+                    hashlib.sha256).digest()[:16]
+    if not hmac.compare_digest(mac, want):
+        raise PasskeyError("challenge was not issued here for this purpose")
+    if int.from_bytes(body[16:24], "big") < int(time.time()):
+        raise PasskeyError("challenge expired")
+    return raw
+
+
+def passkey_challenge_spend(raw):
+    """Single use: O_EXCL on a record named for the challenge, the same
+    mechanism as portal_spend_jti. False if it was used before."""
+    return portal_spend_jti(passkey_b64u(raw),
+                            int.from_bytes(raw[16:24], "big"), "passkey-spent")
+
+
+def passkey_client_data(raw, kind, purpose, rp_id):
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        raise PasskeyError("clientDataJSON is not JSON")
+    if not isinstance(data, dict):
+        raise PasskeyError("clientDataJSON is not an object")
+    if data.get("type") != kind:
+        raise PasskeyError("clientDataJSON type is not %s" % kind)
+    if data.get("crossOrigin") is True:
+        raise PasskeyError("cross-origin ceremony")
+    if not passkey_origin_ok(data.get("origin"), rp_id):
+        raise PasskeyError("origin does not match the passkey's host")
+    return passkey_challenge_check(data.get("challenge"), purpose)
+
+
+def passkey_auth_data(auth, rp_id, attested=False):
+    """(sign_count, credential_id or None) from authenticatorData, after the
+    rpIdHash and the user-presence and user-verification flags."""
+    if len(auth) < 37:
+        raise PasskeyError("authenticatorData too short")
+    if not hmac.compare_digest(auth[:32], hashlib.sha256(rp_id.encode()).digest()):
+        raise PasskeyError("rpIdHash does not match the passkey's host")
+    flags = auth[32]
+    if not flags & 0x01:
+        raise PasskeyError("user presence flag not set")
+    if not flags & 0x04:
+        raise PasskeyError("user verification flag not set")
+    count = int.from_bytes(auth[33:37], "big")
+    if not attested:
+        return count, None
+    if not flags & 0x40 or len(auth) < 55:
+        raise PasskeyError("no attested credential data")
+    length = int.from_bytes(auth[53:55], "big")
+    credential = auth[55:55 + length]
+    if not 1 <= length <= 1023 or len(credential) != length:
+        raise PasskeyError("malformed credential id")
+    return count, credential
+
+
+def passkey_signature_ok(spki, message, signature):
+    """ECDSA P-256 / SHA-256 through openssl, as portal_signature_ok does for
+    Ed25519. A DER P-256 signature is at most 72 bytes."""
+    if not 8 <= len(signature) <= 72:
+        return False
+    pem = ("-----BEGIN PUBLIC KEY-----\n"
+           + base64.encodebytes(spki).decode("ascii")
+           + "-----END PUBLIC KEY-----\n")
+    with tempfile.TemporaryDirectory(prefix="passkey.", dir=portal_dir("verify")) as work:
+        paths = {name: os.path.join(work, name) for name in ("key.pem", "msg", "sig")}
+        for name, data in (("key.pem", pem.encode()), ("msg", message), ("sig", signature)):
+            with open(paths[name], "wb") as handle:
+                handle.write(data)
+        try:
+            done = subprocess.run(
+                [OPENSSL, "dgst", "-sha256", "-verify", paths["key.pem"],
+                 "-signature", paths["sig"], paths["msg"]],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                timeout=10, check=False)
+        except (OSError, subprocess.SubprocessError):
+            return False
+    return done.returncode == 0
+
+
+def passkey_register(body, host):
+    """Verify a navigator.credentials.create() result and store it. Called
+    only from an authenticated settings request; returns the new entry."""
+    rp_id = passkey_rp_id(host)
+    if not rp_id:
+        raise PasskeyError("passkeys need the box's DNS name, not an IP address")
+    label = body.get("label")
+    if not isinstance(label, str) or not PASSKEY_LABEL_RE.fullmatch(label.strip()):
+        raise PasskeyError("give the passkey a name (up to 64 characters)")
+    if body.get("alg") != PASSKEY_ES256:
+        raise PasskeyError("only ES256 passkeys are supported")
+    credential = passkey_unb64u(body.get("id"), limit=1400)
+    client = passkey_unb64u(body.get("clientDataJSON"))
+    auth = passkey_unb64u(body.get("authenticatorData"))
+    spki = passkey_unb64u(body.get("spki"), limit=200)
+    if len(spki) != 91 or not spki.startswith(PASSKEY_P256_SPKI) or spki[26] != 4:
+        raise PasskeyError("not a P-256 public key")
+    raw = passkey_client_data(client, "webauthn.create", "register", rp_id)
+    count, attested = passkey_auth_data(auth, rp_id, attested=True)
+    if not hmac.compare_digest(attested, credential):
+        raise PasskeyError("credential id does not match the authenticator data")
+    with passkey_lock():
+        doc = passkey_load()
+        if len(doc["credentials"]) >= PASSKEY_MAX:
+            raise PasskeyError("this box already has %d passkeys" % PASSKEY_MAX)
+        if passkey_find(doc, passkey_b64u(credential)):
+            raise PasskeyError("that passkey is already registered")
+        if not passkey_challenge_spend(raw):
+            raise PasskeyError("challenge already used")
+        entry = {"id": passkey_b64u(credential), "spki": passkey_b64u(spki), "rp_id": rp_id,
+                 "label": label.strip(), "created": int(time.time()), "last_used": 0,
+                 "sign_count": count}
+        doc["credentials"].append(entry)
+        passkey_save(doc)
+    return entry
+
+
+def passkey_user_handle():
+    """The WebAuthn user.id for this linux user: opaque, random, stored with
+    the credentials, and the same for every passkey this user enrolls.
+    Created (and saved) the first time enrollment options are asked for."""
+    with passkey_lock():
+        doc = passkey_load()
+        if not doc["user"]:
+            doc["user"] = passkey_b64u(secrets.token_bytes(16))
+            passkey_save(doc)
+        return doc["user"]
+
+
+def passkey_authenticate(body):
+    """Verify a navigator.credentials.get() result. Returns the credential
+    id on success; raises PasskeyError otherwise."""
+    credential = passkey_b64u(passkey_unb64u(body.get("id"), limit=1400))
+    client = passkey_unb64u(body.get("clientDataJSON"))
+    auth = passkey_unb64u(body.get("authenticatorData"))
+    signature = passkey_unb64u(body.get("signature"), limit=200)
+    handle = body.get("userHandle")
+    doc = passkey_load()
+    cred = passkey_find(doc, credential)
+    if cred is None:
+        raise PasskeyError("unknown credential")
+    if handle not in (None, "") and not hmac.compare_digest(str(handle), doc["user"]):
+        raise PasskeyError("user handle belongs to another account")
+    raw = passkey_client_data(client, "webauthn.get", "login", cred["rp_id"])
+    count, _ = passkey_auth_data(auth, cred["rp_id"])
+    message = auth + hashlib.sha256(client).digest()
+    if not passkey_signature_ok(passkey_unb64u(cred["spki"]), message, signature):
+        raise PasskeyError("signature does not verify")
+    with passkey_lock():
+        doc = passkey_load()
+        cred = passkey_find(doc, credential)
+        if cred is None:
+            raise PasskeyError("passkey removed meanwhile")
+        stored = cred.get("sign_count", 0)
+        if (count or stored) and count <= stored:
+            raise PasskeyError("sign count went backwards: a cloned authenticator?")
+        # Replay last, so a refused assertion never burns its challenge.
+        if not passkey_challenge_spend(raw):
+            raise PasskeyError("challenge already used")
+        cred.update(sign_count=count, last_used=int(time.time()))
+        passkey_save(doc)
+    return credential
+
+
+def passkey_remove(credential_id):
+    with passkey_lock():
+        doc = passkey_load()
+        kept = [c for c in doc["credentials"] if c["id"] != credential_id]
+        if len(kept) == len(doc["credentials"]):
+            return False
+        doc["credentials"] = kept
+        passkey_save(doc)
+    passkey_revoke_sessions(credential_id)
+    return True
+
+
+def passkey_remove_all():
+    """Forget every passkey and end their sessions: a portal transfer hands
+    this box to another owner (#774), whose box the old owner's passkeys
+    must not open."""
+    with passkey_lock():
+        doc = passkey_load()
+        if doc["credentials"]:
+            passkey_save({"user": "", "credentials": []})
+    passkey_revoke_sessions(None)
+
+
+# The passkey sign-in page (issue #999), served WITHOUT auth at
+# /<user>/auth/passkey/ once a passkey exists. Inline script and style under
+# a nonce CSP, like the receive page; it talks only to its own two JSON
+# routes. "next" is where to go afterwards, kept inside this user's tree.
+PASSKEY_PAGE = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex"><title>Sign in - Agent Box</title>
+<style nonce="@NONCE@">
+body{margin:0;min-height:100vh;background:#0d1117;color:#e6edf3;font:15px/1.5 -apple-system,BlinkMacSystemFont,system-ui,sans-serif}
+main{max-width:420px;margin:0 auto;padding:12vh 20px 48px}
+section{padding:24px;border:1px solid #30363d;border-radius:10px;background:#161b22}
+p{margin:0 0 4px;color:#8b949e;font-size:13px}h1{margin:0 0 16px;font-size:22px;font-weight:600}
+button{width:100%;padding:12px;border:0;border-radius:8px;background:#238636;color:#fff;font:inherit;font-weight:600;cursor:pointer}
+button[disabled]{opacity:.6;cursor:default}#status{min-height:1.5em;margin-top:14px;color:#8b949e}
+#status.err{color:#f85149}a{color:#58a6ff}
+</style></head><body><main><section>
+<p>Agent Box &middot; @USER@</p><h1>Sign in</h1>
+<button id="go" type="button">Continue with passkey</button>
+<div id="status" role="status" aria-live="polite"></div>
+<p style="margin-top:18px">No passkey on this device? <a href="@HOME@">Sign in with the box password</a>.</p>
+</section></main>
+<script nonce="@NONCE@">
+(function () {
+  "use strict";
+  var api = "@API@", next = "@NEXT@";
+  var go = document.getElementById("go"), status = document.getElementById("status");
+  function say(text, bad) { status.textContent = text; status.className = bad ? "err" : ""; }
+  function b64u(buf) {
+    var bytes = new Uint8Array(buf), text = "";
+    for (var i = 0; i < bytes.length; i++) text += String.fromCharCode(bytes[i]);
+    return btoa(text).replace(/\\+/g, "-").replace(/\\//g, "_").replace(/=+$/, "");
+  }
+  function unb64u(text) {
+    var pad = text.replace(/-/g, "+").replace(/_/g, "/");
+    while (pad.length % 4) pad += "=";
+    var raw = atob(pad), out = new Uint8Array(raw.length);
+    for (var i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i);
+    return out;
+  }
+  function post(path, body) {
+    return fetch(api + path, {method: "POST", credentials: "same-origin",
+      headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)})
+      .then(function (r) { return r.json().catch(function () { return {ok: false}; }); });
+  }
+  if (!window.PublicKeyCredential || !navigator.credentials) {
+    go.disabled = true;
+    say("This browser cannot use passkeys.", true);
+    return;
+  }
+  go.addEventListener("click", function () {
+    go.disabled = true;
+    say("Waiting for your passkey...");
+    post("options", {}).then(function (options) {
+      if (!options.ok) throw new Error(options.reason || "unavailable");
+      // No allowCredentials: the device offers the passkeys it holds for
+      // this site, and the box finds the account from the one chosen.
+      return navigator.credentials.get({publicKey: {challenge: unb64u(options.challenge),
+        rpId: location.hostname, userVerification: "required", allowCredentials: [],
+        timeout: 120000}});
+    }).then(function (cred) {
+      var r = cred.response;
+      return post("login", {id: b64u(cred.rawId), clientDataJSON: b64u(r.clientDataJSON),
+        authenticatorData: b64u(r.authenticatorData), signature: b64u(r.signature),
+        userHandle: r.userHandle ? b64u(r.userHandle) : null});
+    }).then(function (result) {
+      if (!result.ok) throw new Error(result.reason || "refused");
+      say("Signed in.");
+      location.replace(next);
+    }).catch(function (error) {
+      go.disabled = false;
+      // Cancelling is not a failure worth alarming anyone over, and it
+      // never creates anything: sign-in only ever reads passkeys.
+      if (error && error.name === "NotAllowedError") say("Cancelled. Try again, or use the box password.");
+      else say("That did not work: " + (error && error.message || "unknown error"), true);
+    });
+  });
+})();
+</script></body></html>
+"""
+
+
+def passkey_next(raw):
+    """A safe place to go after sign-in: a path inside this user's tree."""
+    if (isinstance(raw, str) and raw.startswith(TERM_HOME) and len(raw) <= 2048
+            and "//" not in raw and "\\" not in raw
+            and not re.search(r"[\x00-\x20<>\"']", raw)):
+        return raw
+    return TERM_HOME
+
+
+def passkey_page(nonce, next_path):
+    user = os.environ.get("AGENT_BOX_SETTINGS_USER", "agent")
+    return (PASSKEY_PAGE.replace("@NONCE@", nonce)
+            .replace("@USER@", html.escape(user))
+            .replace("@HOME@", html.escape(TERM_HOME, quote=True))
+            .replace("@API@", json.dumps(TERM_BASE + "/auth/passkey/")[1:-1])
+            .replace("@NEXT@", json.dumps(next_path)[1:-1]))
+
+
+def passkey_session_new(credential_id):
+    value = secrets.token_urlsafe(32)
+    now = int(time.time())
+    portal_write_json_atomic(portal_record_path("sessions", value), {
+        "kind": "passkey", "credential": credential_id,
+        "created": now, "expires": now + PASSKEY_SESSION_TTL}, ".session.")
+    return value
+
+
+def passkey_revoke_sessions(credential_id):
+    """End the passkey sessions of one credential, or of all (None)."""
+    try:
+        names = os.listdir(portal_dir("sessions"))
+    except OSError:
+        return
+    for name in names:
+        path = os.path.join(portal_dir("sessions"), name)
+        try:
+            with open(path) as handle:
+                record = json.load(handle)
+        except (OSError, ValueError):
+            continue
+        if isinstance(record, dict) and record.get("kind") == "passkey" and (
+                credential_id is None or record.get("credential") == credential_id):
+            with contextlib.suppress(OSError):
+                os.unlink(path)
 
 
 # --- Compare-and-swap the portalUser identity (issue #774) ------------
@@ -10741,6 +11305,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 # of `from`'s sessions live under an identity that can no
                 # longer mint new ones but never had its old ones cut off.
                 portal_revoke_sessions(from_sub)
+                # The box changes hands: the previous owner's passkeys
+                # must not open it (issue #999).
+                passkey_remove_all()
                 portal_identity_write(to_sub, request_id)
                 # Marked AFTER the write: a crash between the two leaves
                 # the idempotent branch above to finish the mark on retry,
@@ -10779,7 +11346,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         HttpOnly cookie it already holds is live, which any other route
         would have told it too.
         """
-        if portal_handoff_enabled() and portal_session_ok(
+        # Each session record is judged by its own kind: a portal one only
+        # while handover is provisioned, a passkey one (issue #999) only
+        # while its passkey exists.
+        if portal_session_ok(
                 portal_cookie_value(self.headers.get("Cookie", ""))):
             self.send_response(204)
             self.send_header("Content-Length", "0")
@@ -10811,6 +11381,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
         without each passing it along."""
         _request_local.sections = parse_sections(
             self.headers.get(SECTIONS_HEADER))
+        # Whether caddy admitted this request on a session cookie (a portal
+        # handover or a passkey) rather than the password (issue #999).
+        _request_local.session_cookie = bool(
+            portal_cookie_value(self.headers.get("Cookie", "")))
 
     def do_GET(self):
         self._note_sections()
@@ -10836,6 +11410,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
         # HOME mode, on BASE, or on anything the page renders.
         if parsed.path.rstrip("/") == TERM_BASE + "/auth/verify":
             self._portal_verify()
+            return
+        if parsed.path.rstrip("/") == TERM_BASE + "/auth/passkey":
+            # The passkey sign-in page (issue #999), unauthenticated.
+            if not parsed.path.endswith("/"):
+                self._redirect(page=parsed.path + "/" + (
+                    "?" + parsed.query if parsed.query else ""))
+            else:
+                self._passkey_login_page(params)
             return
         if parsed.path.rstrip("/") == TERM_BASE + "/auth/handoff":
             # POST-only by contract: a token in a query string lands in the
@@ -11055,6 +11637,152 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         self.send_error(501, "Unsupported method (HEAD)")
 
+    def _passkey_body(self):
+        """A bounded JSON object body, or None after answering."""
+        try:
+            declared = int(self.headers.get("Content-Length", "0") or "0")
+        except ValueError:
+            declared = -1
+        if declared < 0 or declared > PASSKEY_BODY_MAX:
+            self.close_connection = True
+            self._send_json({"ok": False, "reason": "too large"},
+                            status=400 if declared < 0 else 413)
+            return None
+        try:
+            doc = json.loads(self.rfile.read(declared) if declared else b"{}")
+        except ValueError:
+            doc = None
+        if not isinstance(doc, dict):
+            self._send_json({"ok": False, "reason": "bad request"}, status=400)
+            return None
+        return doc
+
+    def _passkey_login_page(self, query):
+        """GET /<user>/auth/passkey/ -- unauthenticated, 404 until a passkey
+        exists, so a box without one exposes no new page."""
+        if not passkey_enabled():
+            self._send_html("<h1>404</h1>", status=404)
+            return
+        nonce = secrets.token_urlsafe(18)
+        data = passkey_page(nonce, passkey_next(query.get("next", [""])[0])).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'none'; script-src 'nonce-%s'; style-src 'nonce-%s'; "
+            "connect-src 'self'; base-uri 'none'; form-action 'none'; "
+            "frame-ancestors 'none'" % (nonce, nonce))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _passkey_public_post(self, action):
+        """POST /<user>/auth/passkey/{options,login}: unauthenticated, but
+        same-origin (the caller is the sign-in page or the chat app). One
+        answer for every way a sign-in can fail, as on the handover route."""
+        if not passkey_enabled():
+            self._read_form()
+            self._send_json({"ok": False, "reason": "not found"}, status=404)
+            return
+        body = self._passkey_body()
+        if body is None:
+            return
+        if action == "options":
+            self._send_json({"ok": True, "challenge": passkey_challenge_new("login")})
+            return
+        if action != "login":
+            self._send_json({"ok": False, "reason": "not found"}, status=404)
+            return
+        try:
+            credential = passkey_authenticate(body)
+        except PasskeyError as exc:
+            sys.stderr.write("agent-box-settings: passkey sign-in refused: %s\n" % exc)
+            self._send_json({"ok": False, "reason": "that passkey did not sign in"}, status=401)
+            return
+        except Exception:
+            sys.stderr.write("agent-box-settings: passkey sign-in failed unexpectedly; refusing\n")
+            self._send_json({"ok": False, "reason": "that passkey did not sign in"}, status=401)
+            return
+        portal_prune()
+        value = passkey_session_new(credential)
+        data = json.dumps({"ok": True}).encode("utf-8")
+        self.send_response(200)
+        # Same attributes as the handover's cookie: host-only (__Host-, no
+        # Domain), HttpOnly, Secure, Lax. Max-Age is a hint; the record
+        # decides expiry and removing the passkey ends the session.
+        self.send_header(
+            "Set-Cookie",
+            "%s=%s; Path=/; Max-Age=%d; HttpOnly; Secure; SameSite=Lax"
+            % (portal_cookie_name(), value, PASSKEY_SESSION_TTL))
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _passkey_settings_post(self, action):
+        """POST <base>/passkeys/{options,add,remove,signout}: authenticated
+        (caddy) and same-origin (checked before this is called)."""
+        if not WEB_SESSION_DIR:
+            # No state directory to keep passkeys or sessions in; the
+            # section is not rendered either. Never fall back to cwd.
+            self._send_json({"ok": False, "reason": "passkeys are not available on this box"},
+                            status=503)
+            return
+        body = self._passkey_body()
+        if body is None:
+            return
+        session = portal_cookie_value(self.headers.get("Cookie", ""))
+        if action == "signout":
+            if session:
+                with contextlib.suppress(OSError):
+                    os.unlink(portal_record_path("sessions", session))
+            data = json.dumps({"ok": True, "next": TERM_HOME}).encode("utf-8")
+            self.send_response(200)
+            self.send_header(
+                "Set-Cookie",
+                "%s=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax" % portal_cookie_name())
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
+        if action == "remove":
+            ok = isinstance(body.get("id"), str) and passkey_remove(body["id"])
+            self._send_json({"ok": ok} if ok else {"ok": False, "reason": "no such passkey"},
+                            status=200 if ok else 404)
+            return
+        # Adding a passkey is a permanent way in, so it takes the box
+        # PASSWORD: caddy routes a request carrying a session cookie through
+        # that session first, so a request with none here came in on the
+        # password (or the password's own cookie). A stolen session cookie
+        # can therefore never be turned into a passkey.
+        if session:
+            self._send_json({"ok": False, "reason": "sign out of this passkey session and sign in "
+                             "with the box password to add a passkey"}, status=403)
+            return
+        try:
+            if action == "options":
+                rp_id = passkey_rp_id(self.headers.get("Host", ""))
+                if not rp_id:
+                    raise PasskeyError("passkeys need the box's DNS name, not an IP address")
+                doc = passkey_load()
+                self._send_json({
+                    "ok": True, "challenge": passkey_challenge_new("register"),
+                    "rp_id": rp_id, "user": passkey_user_handle(),
+                    "name": os.environ.get("AGENT_BOX_SETTINGS_USER", "agent"),
+                    "exclude": [c["id"] for c in doc["credentials"]]})
+            elif action == "add":
+                entry = passkey_register(body, self.headers.get("Host", ""))
+                self._send_json({"ok": True, "id": entry["id"]})
+            else:
+                self._send_json({"ok": False, "reason": "not found"}, status=404)
+        except PasskeyError as exc:
+            self._send_json({"ok": False, "reason": str(exc)}, status=400)
+
     def _sk_post(self, path):
         """JSON routes for security keys (issue #1117). Same-origin only."""
         try:
@@ -11241,6 +11969,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     BASE + "/sk/answer"):
             self._sk_post(path)
             return
+        # Passkeys (issue #999). The sign-in pair is unauthenticated at
+        # caddy, and is still same-origin: only its own page calls it.
+        if path.startswith(TERM_BASE + "/auth/passkey/"):
+            self._passkey_public_post(path[len(TERM_BASE + "/auth/passkey/"):])
+            return
+        if path.startswith(BASE + "/passkeys/"):
+            self._passkey_settings_post(path[len(BASE + "/passkeys/"):])
+            return
         form = self._read_form()
         if path == BASE + "/password" and PASSWORD_CMD:
             previous = form.get("previous_password", [""])[0]
@@ -11281,6 +12017,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     status=500,
                 )
                 return
+            # "Signed out on every device" covers passkey sign-ins too; the
+            # passkeys themselves stay, and sign in again (issue #999).
+            passkey_revoke_sessions(None)
             self._redirect("ok=password_changed")
         elif path == BASE + "/set":
             key = (form.get("key", [""])[0]).strip()

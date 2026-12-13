@@ -4847,11 +4847,13 @@ in
                 + "AGENT_BOX_PORTAL_USER=${cfg.users.${name}.web.portalUser}\n"
                 + lib.optionalString (cfg.users.${name}.web.portalProject != "")
                     "AGENT_BOX_PORTAL_PROJECT=${cfg.users.${name}.web.portalProject}\n"
-                # Ed25519 verification shells out to openssl (the daemon
-                # takes no third-party import), and this unit has no PATH
-                # of its own, so it is given the absolute path.
-                + "AGENT_BOX_OPENSSL=${pkgs.openssl}/bin/openssl\n"
-              );
+              )
+            # Signature checks shell out to openssl (the daemon takes no
+            # third-party import): Ed25519 for a portal handover and ECDSA
+            # for a passkey sign-in (issue #999), which every box can have,
+            # so this is not gated on the portal. The unit has no PATH of
+            # its own, so it is given the absolute path.
+            + "AGENT_BOX_OPENSSL=${pkgs.openssl}/bin/openssl\n";
         }) terminalUsers)
         // lib.optionalAttrs webhookEnabled (lib.listToAttrs (map (name: lib.nameValuePair "agent-box/units/agent-box-webhook-${name}.env" {
           text = "LOCAL_WEBHOOK_STATE_DIR=${webhookStateDirOf name}\n"

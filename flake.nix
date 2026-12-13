@@ -2826,6 +2826,30 @@ open(sys.argv[3], "w").write(header + yaml.safe_dump(data, sort_keys=True))' \
               cp log "$out"
             '';
 
+          # Passkey sign-in (issue #999): enrollment, sign-in and every
+          # refusal the issue's acceptance criteria name (replay, origin, RP
+          # ID, user verification, signature, sign count, another user's
+          # credential), each with real P-256 signatures from openssl, against
+          # the GOLDEN PAYLOAD served over HTTP.
+          passkey =
+            pkgs.runCommand "agent-box-passkey"
+              {
+                nativeBuildInputs = [ pkgs.python3 pkgs.openssl ];
+                daemon = ./tests/golden/web/payloads/agent-box-settings/bin/agent-box-settings;
+                tests = ./tests/test-passkey.py;
+              } ''
+              install -d repo/tests/golden/web/payloads/agent-box-settings/bin
+              cp "$daemon" \
+                repo/tests/golden/web/payloads/agent-box-settings/bin/agent-box-settings
+              cp "$tests" repo/tests/test-passkey.py
+              python3 repo/tests/test-passkey.py > log 2>&1 || {
+                cat log
+                exit 1
+              }
+              cat log
+              cp log "$out"
+            '';
+
           # Issue #425: a box with no webhook panel used to render an
           # empty string, so its operator could not tell a feature that is
           # off from one that is wired up wrong — which is how #425 was
