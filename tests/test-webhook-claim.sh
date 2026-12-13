@@ -363,6 +363,28 @@ else
      "argv: $out"
 fi
 
+# #1175: the default --when carries a review_requested clause scoped to the
+# box's own login (requested_reviewer, not any reviewer; sender is not self),
+# and the no-login fallback must not carry one (it cannot name the box).
+when_json=$(LOCAL_WEBHOOK_SELF=boxlogin run defangdevs/agent-box --deliver-to subagent \
+  | awk '/^--when$/{getline; print; exit}')
+if printf '%s' "$when_json" | jq -e --arg s boxlogin '
+     any(.any[]?; (.all // []) as $a
+       | ($a | any(.path == "action" and .in == ["review_requested"]))
+       and ($a | any(.path == "requested_reviewer.login" and .in == [$s]))
+       and ($a | any(.path == "sender.login" and .notIn == [$s])))' >/dev/null 2>&1; then
+  ok "default --when has a review_requested clause scoped to the box (#1175)"
+else
+  no "default --when has a review_requested clause scoped to the box (#1175)" "when: $when_json"
+fi
+when_json=$(LOCAL_WEBHOOK_SELF= run defangdevs/agent-box --deliver-to subagent \
+  | awk '/^--when$/{getline; print; exit}')
+if printf '%s' "$when_json" | grep -q review_requested; then
+  no "no-login default --when has no review_requested clause (#1175)" "when: $when_json"
+else
+  ok "no-login default --when has no review_requested clause (#1175)"
+fi
+
 # =======================================================================
 # issue #706: a claim is object scope, and scope is not an event policy
 # =======================================================================
