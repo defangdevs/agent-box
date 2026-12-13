@@ -173,6 +173,10 @@ class ConnectInstallScriptTest(HermeticHome):
         super().setUp()
         self.nix = fake_nix(self.tmp.name)
         self.daemon.CONNECT_NIX_FALLBACKS = (self.nix,)
+        self.flock = fake_nix(self.tmp.name).replace("/nix", "/flock")
+        pathlib.Path(self.flock).write_text("#!/bin/sh\nexit 0\n")
+        os.chmod(self.flock, 0o755)
+        self.daemon.CONNECT_FLOCK_FALLBACKS = (self.flock,)
         self.daemon.CONNECT_NIXPKGS = "https://example.invalid/nixpkgs.tar.xz"
         self.daemon.tmux_server_up = lambda: True
         self.daemon.live_sessions = lambda: set()
@@ -204,6 +208,13 @@ class ConnectInstallScriptTest(HermeticHome):
         self.assertNotIn("--profile", script)
         self.assertIn("flock", script)
         self.assertIn("install.lock", script)
+
+    def test_no_flock_fails_the_card_instead_of_running_unlocked(self):
+        self.daemon.CONNECT_FLOCK_FALLBACKS = ()
+        # A host with util-linux in /usr/bin must not satisfy this case.
+        self.daemon.connect_server_path = lambda: "/nonexistent"
+        self.daemon.connect_start(self.flow())
+        self.assertEqual(self.calls, [], "no install may start without flock")
 
     def test_a_failed_install_still_reaches_the_exit_marker(self):
         """The whole point: no `exit` between the install and the marker.

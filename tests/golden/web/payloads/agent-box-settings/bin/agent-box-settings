@@ -3610,6 +3610,16 @@ CONNECT_NIX_FALLBACKS = (
     "~/.nix-profile/bin/nix",
 )
 
+# Where connect_flock_bin looks after the pane PATH (issue #1182). The
+# daemon's own PATH carries no util-linux on NixOS, so name the system
+# locations; tests replace the tuple with a stub.
+CONNECT_FLOCK_FALLBACKS = (
+    "/run/current-system/sw/bin/flock",
+    "/usr/bin/flock",
+    "/bin/flock",
+    "/nix/var/nix/profiles/default/bin/flock",
+)
+
 CONNECT_BINS = {}
 for _pair in os.environ.get("AGENT_BOX_CONNECT_BINS", "").split():
     if "=" in _pair:
@@ -5480,12 +5490,9 @@ def connect_flock_bin(server_path=None):
     locations too. None fails the card: an unlocked add could race the
     supervisor's profile repair, which is the bug the lock exists to stop.
     """
-    dirs = [d for d in (server_path or "").split(os.pathsep) if d]
-    dirs += ["/run/current-system/sw/bin", "/usr/bin", "/bin",
-             "/nix/var/nix/profiles/default/bin"]
-    found = shutil.which("flock")
-    candidates = ([found] if found else []) + [
-        os.path.join(d, "flock") for d in dirs]
+    candidates = [os.path.join(d, "flock")
+                  for d in (server_path or "").split(os.pathsep) if d]
+    candidates += list(CONNECT_FLOCK_FALLBACKS)
     for cand in candidates:
         if os.path.isfile(cand) and os.access(cand, os.X_OK):
             return cand
