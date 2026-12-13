@@ -54,8 +54,16 @@ def ensure_node():
     print("Installing optional Node runtime for WhatsApp; this may take a few minutes.", flush=True)
     # No --profile: passing ~/.nix-profile makes Nix treat it as a profile
     # base name and detaches it from the state-dir profile (issue #1182).
-    subprocess.run([nix, "profile", "add", "nixpkgs#nodejs_22"],
-                   check=True, timeout=900)
+    # Same lock as harness installs and the profile repair in
+    # lib/agents.sh, so the repair cannot swap the profile under this add.
+    lock_path = HOME / ".local/state/agent-box/jit/install.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock_path, "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if NODE.is_file() and NPM.is_file():
+            return
+        subprocess.run([nix, "profile", "add", "nixpkgs#nodejs_22"],
+                       check=True, timeout=900)
     if not NODE.is_file() or not NPM.is_file():
         raise RuntimeError("Node installation finished without node and npm")
 

@@ -651,6 +651,7 @@ unset NIX_ADD_FAIL
 
 # --- a detached ~/.nix-profile is re-attached (issue #1182) --------------
 setup repair
+unset XDG_STATE_HOME   # the fixture asserts on the scratch $HOME path
 rm -rf "$HOME/.nix-profile"
 mkdir -p "$HOME/.local/state/nix/profiles"
 fakestore=$work/nix/store/abc-profile; mkdir -p "$fakestore"
@@ -673,6 +674,26 @@ ln -s "$work/elsewhere" "$HOME/.nix-profile"
 repair_nix_profile 2>/dev/null
 is "repair leaves a custom ~/.nix-profile link alone" \
    "$work/elsewhere" "$(readlink "$HOME/.nix-profile")"
+
+# 09 is decimal, a directory name is skipped, a custom-link name is not ours.
+setup repairdec
+unset XDG_STATE_HOME
+rm -rf "$HOME/.nix-profile"
+mkdir -p "$HOME/.local/state/nix/profiles/profile-10-link"
+ln -s /nix/store/old "$HOME/.local/state/nix/profiles/profile-09-link"
+ln -s "$fakestore" "$HOME/.nix-profile-3-link"
+ln -s .nix-profile-3-link "$HOME/.nix-profile"
+repair_nix_profile 2>/dev/null
+is "repair: 09 is decimal and an occupied directory name is skipped" \
+   "profile-11-link" "$(readlink "$HOME/.local/state/nix/profiles/profile")"
+setup repaircustom
+unset XDG_STATE_HOME
+rm -rf "$HOME/.nix-profile"; mkdir -p "$work/elsewhere2"
+ln -s "$work/elsewhere2" "$HOME/.nix-profile-custom-link"
+ln -s .nix-profile-custom-link "$HOME/.nix-profile"
+repair_nix_profile 2>/dev/null
+is "repair leaves .nix-profile-custom-link alone" \
+   ".nix-profile-custom-link" "$(readlink "$HOME/.nix-profile")"
 
 # --- the closed set is named in exactly one place -----------------------
 setup names

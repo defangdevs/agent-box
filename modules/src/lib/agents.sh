@@ -152,6 +152,19 @@ agent_nix_bin() {
   printf '%s' "$_anb"
 }
 
+# True when $1 is exactly the detached shape: [$HOME/].nix-profile-<N>-link
+# with a nonempty decimal N (no slash, no ".nix-profile-custom-link").
+_rp_detached() {
+  _rp_x="${1#"$HOME"/}"
+  case "$_rp_x" in
+    (.nix-profile-*-link) ;;
+    (*) return 1 ;;
+  esac
+  _rp_x="${_rp_x#.nix-profile-}"; _rp_x="${_rp_x%-link}"
+  case "$_rp_x" in (""|*[!0-9]*) return 1 ;; esac
+  return 0
+}
+
 repair_nix_profile() {
   # Re-attach a detached ~/.nix-profile to the user's state-dir profile
   # (issue #1182).
@@ -173,25 +186,21 @@ repair_nix_profile() {
   _rp_link="$HOME/.nix-profile"
   [ -L "$_rp_link" ] || return 0
   _rp_t="$(readlink "$_rp_link")" || return 0
-  case "$_rp_t" in
-    (.nix-profile-*-link|"$HOME"/.nix-profile-*-link) ;;
-    (*) return 0 ;;
-  esac
+  _rp_detached "$_rp_t" || return 0
   _rp_dir="${XDG_STATE_HOME:-$HOME/.local/state}/nix/profiles"
   mkdir -p "$_rp_dir" "$(dirname "$_jit_lock")" || return 1
   # Same lock as harness installs: a concurrent `nix profile` write must
-  # not race the swap. Bounded for the same reason as in agent_install.
+  # not race the swap. NOT a waiting lock: this is best-effort and runs
+  # before every session start, so a busy lock (a long install) must not
+  # stall a session whose harness is already there. The next start retries.
   exec 8>>"$_jit_lock"
-  if ! "${AGENT_BOX_FLOCK_BIN:?}" -w "${AGENT_BOX_JIT_LOCK_WAIT_S:-900}" 8; then
+  if ! "${AGENT_BOX_FLOCK_BIN:?}" -n 8; then
     exec 8>&-
     return 1
   fi
   # Re-check under the lock: another session may have repaired it.
   _rp_t="$(readlink "$_rp_link")" || { exec 8>&-; return 0; }
-  case "$_rp_t" in
-    (.nix-profile-*-link|"$HOME"/.nix-profile-*-link) ;;
-    (*) exec 8>&-; return 0 ;;
-  esac
+  _rp_detached "$_rp_t" || { exec 8>&-; return 0; }
   _rp_cur="$(readlink -f "$_rp_link")" || { exec 8>&-; return 1; }
   [ -d "$_rp_cur" ] || { exec 8>&-; return 1; }
   _rp_n=0
@@ -199,10 +208,18 @@ repair_nix_profile() {
     [ -L "$_rp_g" ] || continue
     _rp_i="${_rp_g##*/profile-}"; _rp_i="${_rp_i%-link}"
     case "$_rp_i" in (""|*[!0-9]*) continue ;; esac
+    # Base 10 (09 is not octal) and bounded, so $(( )) cannot overflow.
+    [ "${#_rp_i}" -le 15 ] || { exec 8>&-; return 1; }
+    _rp_i=$((10#$_rp_i))
     [ "$_rp_i" -gt "$_rp_n" ] && _rp_n=$_rp_i
   done
   _rp_n=$((_rp_n + 1))
-  if ln -s "$_rp_cur" "$_rp_dir/profile-$_rp_n-link" \
+  # Never reuse an occupied name (a stray directory is not a generation).
+  while [ -e "$_rp_dir/profile-$_rp_n-link" ] \
+        || [ -L "$_rp_dir/profile-$_rp_n-link" ]; do
+    _rp_n=$((_rp_n + 1))
+  done
+  if ln -sT "$_rp_cur" "$_rp_dir/profile-$_rp_n-link" \
      && ln -s "profile-$_rp_n-link" "$_rp_dir/profile.new.$$" \
      && mv -Tf "$_rp_dir/profile.new.$$" "$_rp_dir/profile" \
      && ln -s "$_rp_dir/profile" "$_rp_link.new.$$" \
