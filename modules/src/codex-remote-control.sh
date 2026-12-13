@@ -299,8 +299,21 @@ EOF
 # Daemon-start chatter is a JSON blob that means nothing to a human; keep it
 # in the log the failure path points at rather than as the pane's first
 # impression.
-"$codex" app-server daemon start "$@" >/dev/null || { daemon_failed "start"; stop; exit 1; }
-"$codex" app-server daemon enable-remote-control >/dev/null \
+# A daemon command can lose its websocket once in a while ("Connection reset
+# without closing handshake", issue #1186) with nothing wrong underneath. Try
+# a few times before turning the pane into a post-mortem shell; a real fault
+# fails every attempt and still lands in daemon_failed.
+daemon_try() {
+  local attempt=1
+  while ! "$codex" app-server daemon "$@" >/dev/null; do
+    [ "$attempt" -lt 3 ] || return 1
+    printf '%s\n' "  agent-box: codex daemon $1 failed (try $attempt of 3); retrying." >&2
+    attempt=$((attempt + 1))
+    sleep 3
+  done
+}
+daemon_try start "$@" || { daemon_failed "start"; stop; exit 1; }
+daemon_try enable-remote-control \
   || { daemon_failed "enable remote control"; stop; exit 1; }
 wake_task() {
   [ -n "$wake_thread" ] && [ -n "$wake_prompt" ] || return 0
