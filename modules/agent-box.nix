@@ -33925,6 +33925,26 @@ def connect_state(flow, keys=None, tmux_state=None):
     }
 
 
+def connect_flock_bin(server_path=None):
+    """The flock an install runs under, or None (issue #1182).
+
+    The settings daemon's own PATH is not the pane's and, on NixOS, does not
+    carry util-linux, so look in the pane's PATH and the standard system
+    locations too. None fails the card: an unlocked add could race the
+    supervisor's profile repair, which is the bug the lock exists to stop.
+    """
+    dirs = [d for d in (server_path or "").split(os.pathsep) if d]
+    dirs += ["/run/current-system/sw/bin", "/usr/bin", "/bin",
+             "/nix/var/nix/profiles/default/bin"]
+    found = shutil.which("flock")
+    candidates = ([found] if found else []) + [
+        os.path.join(d, "flock") for d in dirs]
+    for cand in candidates:
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
 def connect_nix_bin(server_path=None):
     """The nix an install runs with, resolved at USE (issue #544).
 
@@ -34093,9 +34113,15 @@ def connect_start(flow):
         home = os.path.expanduser("~")
         lock = os.path.join(home, ".local", "state", "agent-box", "jit",
                             "install.lock")
-        flock_bin = shutil.which("flock")
-        locked = ("%s %s " % (shlex.quote(flock_bin), shlex.quote(lock))
-                  if flock_bin else "")
+        flock_bin = connect_flock_bin(server_path)
+        if not flock_bin:
+            state = connect_state(flow)
+            state["state"] = "failed"
+            state["error"] = ("%s is not installed, and flock was not found "
+                              "on this box to serialize the install with."
+                              % flow["label"])
+            return state
+        locked = "%s %s " % (shlex.quote(flock_bin), shlex.quote(lock))
         prelude = (
             "mkdir -p %s; echo '[agent-box] fetching %s — first use on this "
             "box, this can take a few minutes'; NIXPKGS_ALLOW_UNFREE=1 %s%s "

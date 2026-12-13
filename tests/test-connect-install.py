@@ -198,6 +198,13 @@ class ConnectInstallScriptTest(HermeticHome):
         script = self.script()
         self.assertIn(self.nix + " profile add", script)
 
+    def test_the_install_runs_under_the_install_lock_without_profile_flag(self):
+        """#1182: no --profile ~/.nix-profile, and the add holds install.lock."""
+        script = self.script()
+        self.assertNotIn("--profile", script)
+        self.assertIn("flock", script)
+        self.assertIn("install.lock", script)
+
     def test_a_failed_install_still_reaches_the_exit_marker(self):
         """The whole point: no `exit` between the install and the marker.
 
