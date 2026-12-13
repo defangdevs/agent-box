@@ -296,7 +296,8 @@
       }
       .rail .eyebrow, .rail .rule, .rail .legend { display: none; }
       .nav-stack { display: flex; gap: 7px; min-width: max-content; }
-      .nav-button { min-height: 54px; width: 178px; }
+      .nav-button { height: 54px; min-height: 0; width: max-content; align-items: center; padding: 7px 11px; }
+      .nav-copy span { display: none; }
       main { grid-row: 3; }
       .canvas-toolbar { top: 10px; left: 10px; right: 10px; }
       .filter-button { font-size: .68rem; padding: 5px; }
@@ -305,7 +306,7 @@
       .icon-button { width: 32px; height: 32px; }
       .zoom-readout { display: none; }
       #diagram { height: calc(100% - 56px); margin-top: 52px; }
-      .inspector { top: 66px; }
+      .inspector { top: 140px; }
       .empty-hint { display: none; }
     }
 
