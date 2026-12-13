@@ -651,6 +651,7 @@ unset NIX_ADD_FAIL
 
 # --- a detached ~/.nix-profile is re-attached (issue #1182) --------------
 setup repair
+unset XDG_STATE_HOME
 unset XDG_STATE_HOME   # the fixture asserts on the scratch $HOME path
 rm -rf "$HOME/.nix-profile"
 mkdir -p "$HOME/.local/state/nix/profiles"
