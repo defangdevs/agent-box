@@ -99,7 +99,7 @@ bursts coalesce into one. Watches are shared, never expire by default, and
 - A watch must carry `--when`/`--drop` rules (JSON predicates over payload
   paths; see `agent-box-webhook --help`). For a GitHub topic with no rules,
   `subscribe` fills in a default: opened/reopened issues and PRs, an
-  assignment or `@mention` of this box, a review verdict on a PR this box
+  assignment, `@mention` or review request of this box, a review verdict on a PR this box
   opened, and terminal CI failure. A non-GitHub source gets no default.
 - Watches on this box's own repos may be governed by the box configuration
   (`services.agent-box.webhook.watchPolicy`) and re-applied when the receiver
