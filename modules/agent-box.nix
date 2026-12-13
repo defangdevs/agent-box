@@ -9562,18 +9562,24 @@ EOF
 # without closing handshake", issue #1186) with nothing wrong underneath. Try
 # a few times before turning the pane into a post-mortem shell; a real fault
 # fails every attempt and still lands in daemon_failed.
-daemon_try() {
-  local attempt=1
-  while ! "$codex" app-server daemon "$@" >/dev/null; do
-    [ "$attempt" -lt 3 ] || return 1
-    printf '%s\n' "  agent-box: codex daemon $1 failed (try $attempt of 3); retrying." >&2
-    attempt=$((attempt + 1))
-    sleep 3
-  done
+# Start and enable are ONE startup operation: enabling remote control stops
+# the daemon and respawns it, so a retry of enablement alone can see the saved
+# setting already true, report success and leave no daemon running. A retry
+# therefore begins again at start.
+daemon_step=start
+daemon_startup() {
+  daemon_step=start
+  "$codex" app-server daemon start "$@" >/dev/null || return 1
+  daemon_step="enable remote control"
+  "$codex" app-server daemon enable-remote-control >/dev/null
 }
-daemon_try start "$@" || { daemon_failed "start"; stop; exit 1; }
-daemon_try enable-remote-control \
-  || { daemon_failed "enable remote control"; stop; exit 1; }
+daemon_attempt=1
+while ! daemon_startup "$@"; do
+  [ "$daemon_attempt" -lt 3 ] || { daemon_failed "$daemon_step"; stop; exit 1; }
+  printf '%s\n' "  agent-box: codex daemon $daemon_step failed (try $daemon_attempt of 3); retrying." >&2
+  daemon_attempt=$((daemon_attempt + 1))
+  sleep 3
+done
 wake_task() {
   [ -n "$wake_thread" ] && [ -n "$wake_prompt" ] || return 0
   if "$codex" queue --thread "$wake_thread" --message "$wake_prompt" >/dev/null 2>&1; then
