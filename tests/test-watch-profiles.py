@@ -446,13 +446,17 @@ class Watches(unittest.TestCase):
         self.assertIn('codex peer unavailable', p.stderr)
         self.assertFalse((self.state / 'filter.test-codex.json').exists())
 
-    def test_codex_claim_does_not_report_success_if_peer_fails_after_preflight(self):
+    def _fake_codex_claim(self, *args, status='ok', **extra_env):
+        """Run the claim wrapper against a fake webhook.py and a live fake peer.
+
+        The fake logs every thread ensure_codex_peer is asked to serve in FAKE_LOG.
+        """
         instances = self.state / 'instances'
         instances.mkdir(exist_ok=True)
         code = ("import os,socket,time; s=socket.socket(socket.AF_UNIX); "
                 "d=os.open(os.environ['LOCAL_WEBHOOK_STATE_DIR']+'/instances',os.O_RDONLY); "
                 "s.bind('/proc/self/fd/%d/test-codex.%d.sock' % (d,os.getpid())); "
-                "s.listen(8); print('ready',flush=True); time.sleep(30)")
+                "s.listen(64); print('ready',flush=True); time.sleep(30)")
         peer = subprocess.Popen([sys.executable, '-c', code], env=self.env,
                                 stdout=subprocess.PIPE, text=True)
         self.addCleanup(peer.stdout.close)
@@ -463,25 +467,100 @@ class Watches(unittest.TestCase):
         self.addCleanup(stop_peer)
         self.assertEqual(peer.stdout.readline().strip(), 'ready')
         fake = self.root / 'fake-webhook.py'
+        log = self.root / 'fake.log'
+        log.unlink(missing_ok=True)
         fake.write_text("""import os, sys
 FILTER_KEY = 'test-codex'
 INSTANCE_DIR = os.path.join(os.environ['LOCAL_WEBHOOK_STATE_DIR'], 'instances')
-def codex_thread_from_env(): return os.environ['CODEX_THREAD_ID']
-def ensure_codex_peer(thread): return {'state': 'running', 'pid': int(os.environ['FAKE_PEER_PID'])}
+def log(*a):
+    open(os.environ['FAKE_LOG'], 'a').write(' '.join(a) + '\\n')
+def read_codex_peer(key): return None
+def ensure_codex_peer(thread):
+    log('ensure', thread)
+    return {'state': 'running', 'pid': int(os.environ['FAKE_PEER_PID'])}
+def codex_peer_status(key=None):
+    return {'alive': os.environ['FAKE_STATUS'] == 'ok', 'pid': int(os.environ['FAKE_PEER_PID']),
+            'thread': os.environ['FAKE_PEER_THREAD']}
 if __name__ == '__main__':
+    log('delegate', *sys.argv[1:])
     print('subscribed')
-    print('local-webhook: WARNING - subscribed, but codex delivery is NOT wired: failed', file=sys.stderr)
+    if os.environ['FAKE_STATUS'] == 'warn':
+        print('local-webhook: WARNING - subscribed, but codex delivery is NOT wired: failed', file=sys.stderr)
 """)
         env = dict(self.env, LOCAL_WEBHOOK_SESSION='test-codex',
-                   CODEX_THREAD_ID='11111111-2222-3333-4444-555555555555',
-                   AGENT_BOX_WEBHOOK_SCRIPT=str(fake), FAKE_PEER_PID=str(peer.pid))
-        p = subprocess.run(['bash', str(REPO / 'modules/src/webhook-cli.sh'),
-                            'subscribe', 'owner/repo', '--claim', '7',
-                            '--events', 'actionable'], env=env,
-                           capture_output=True, text=True, timeout=15)
+                   AGENT_BOX_WEBHOOK_SCRIPT=str(fake), FAKE_PEER_PID=str(peer.pid),
+                   FAKE_STATUS=status, FAKE_LOG=str(log),
+                   FAKE_PEER_THREAD='11111111-2222-3333-4444-555555555555')
+        for name in ('CODEX_THREAD_ID', 'CODEX_SESSION_ID', 'LOCAL_WEBHOOK_CODEX_THREAD',
+                     'LOCAL_WEBHOOK_CLAUDE_DELIVERY'):
+            env.pop(name, None)
+        env.update(extra_env)
+        p = subprocess.run(['bash', str(REPO / 'modules/src/webhook-cli.sh'), 'subscribe',
+                            *args], env=env, capture_output=True, text=True, timeout=15)
+        stop_peer()    # one live peer per call: a second would share the key
+        return p, (log.read_text() if log.exists() else '')
+
+    CLAIM = ('--claim', '7', '--events', 'actionable')
+
+    def test_codex_claim_does_not_report_success_if_peer_fails_after_preflight(self):
+        p, _ = self._fake_codex_claim('owner/repo', *self.CLAIM, status='warn',
+                                      CODEX_THREAD_ID='11111111-2222-3333-4444-555555555555')
         self.assertNotEqual(p.returncode, 0)
         self.assertNotIn('subscribed', p.stdout)
         self.assertIn('claim was stored but its Codex peer failed', p.stderr)
+
+    def test_codex_claim_checks_the_peer_again_after_the_write(self):
+        # The delegate exits zero, but the peer is gone by the time it returns.
+        p, _ = self._fake_codex_claim('owner/repo', *self.CLAIM, status='dead',
+                                      CODEX_THREAD_ID='11111111-2222-3333-4444-555555555555')
+        self.assertNotEqual(p.returncode, 0)
+        self.assertNotIn('subscribed', p.stdout)
+        self.assertIn('Codex peer is not reachable', p.stderr)
+        p, _ = self._fake_codex_claim('owner/repo', *self.CLAIM,
+                                      CODEX_THREAD_ID='11111111-2222-3333-4444-555555555555')
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn('subscribed', p.stdout)
+
+    def test_codex_claim_does_not_touch_the_peer_for_a_malformed_topic(self):
+        p, log = self._fake_codex_claim('github:', *self.CLAIM,
+                                        CODEX_THREAD_ID='11111111-2222-3333-4444-555555555555')
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn('invalid topic', p.stderr)
+        self.assertNotIn('ensure', log)
+
+    def test_codex_claim_checks_the_thread_the_delegate_will_use(self):
+        # --codex-thread wins over the inherited thread; with no environment
+        # thread at all it still selects the Codex path.
+        p, log = self._fake_codex_claim(
+            'owner/repo', *self.CLAIM, '--codex-thread', 'other-task',
+            CODEX_THREAD_ID='11111111-2222-3333-4444-555555555555', FAKE_PEER_THREAD='other-task')
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn('ensure other-task', log)
+        self.assertNotIn('ensure 1111', log)
+        p, log = self._fake_codex_claim('owner/repo', *self.CLAIM, '--codex-thread=bare-task',
+                                        FAKE_PEER_THREAD='bare-task')
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn('ensure bare-task', log)
+        # --no-codex-peer starts nothing, so the ordinary peer rule applies:
+        # the fixture's live socket satisfies it, and no peer is started.
+        p, log = self._fake_codex_claim('owner/repo', *self.CLAIM, '--no-codex-peer',
+                                        CODEX_THREAD_ID='11111111-2222-3333-4444-555555555555')
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertNotIn('ensure', log)
+        p, log = self._fake_codex_claim('owner/repo', *self.CLAIM, '--no-codex-peer',
+                                        CODEX_THREAD_ID='11111111-2222-3333-4444-555555555555',
+                                        LOCAL_WEBHOOK_SESSION='nobody-here')
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn('live session peer', p.stderr)
+
+    def test_session_delivery_is_checked_in_every_spelling(self):
+        for spelling in ('session', 'SESSION', ' Session '):
+            p, log = self._fake_codex_claim('owner/repo', *self.CLAIM, '--deliver-to', spelling,
+                                            LOCAL_WEBHOOK_SESSION='nobody-here')
+            self.assertNotEqual(p.returncode, 0, spelling)
+            self.assertIn('live session peer', p.stderr, spelling)
+            self.assertEqual(log, '', spelling)
+
     def test_daemon_claim_resolves_peer_id_from_the_calling_child(self):
         # The SDK child gives Bash and its MCP peer different IDs. Run the
         # CLI and a socket-owning fake peer under the same real parent process.
@@ -494,7 +573,7 @@ state = pathlib.Path(os.environ['LOCAL_WEBHOOK_STATE_DIR'])
 inst = state / 'instances'; inst.mkdir(exist_ok=True)
 config = pathlib.Path(os.environ['HOME']) / '.claude' / 'sessions'; config.mkdir(parents=True)
 with tempfile.TemporaryDirectory(prefix='wh-') as short:
-    target = socket.socket(socket.AF_UNIX); target.bind(short + '/inbox')
+    target = socket.socket(socket.AF_UNIX); target.bind(short + '/inbox'); target.listen(8)
     fields = open('/proc/%d/stat' % os.getpid()).read().rpartition(')')[2].split()
     (config / ('%d.json' % os.getpid())).write_text(json.dumps({'pid': os.getpid(),
         'sessionId': os.environ['CLAUDE_CODE_SESSION_ID'], 'procStart': fields[19],
@@ -514,7 +593,14 @@ with tempfile.TemporaryDirectory(prefix='wh-') as short:
                      LOCAL_WEBHOOK_CLAUDE_TARGET=short + '/wrong'), stdout=subprocess.PIPE, text=True)
         assert peer.stdout.readline().strip() == 'ready'
         wrong = subprocess.run(cmd, env=os.environ, capture_output=True, text=True)
-        print(json.dumps({'good': good.returncode, 'bad': bad.returncode,
+        # A bound but closed inbox has no listener: the claim must be refused.
+        peer.terminate(); peer.wait(); peer.stdout.close()
+        peer = subprocess.Popen([sys.executable, '-c', code],
+            env=dict(os.environ, CLAUDE_CODE_SESSION_ID=sys.argv[2]), stdout=subprocess.PIPE, text=True)
+        assert peer.stdout.readline().strip() == 'ready'
+        target.close()
+        dead = subprocess.run(cmd, env=os.environ, capture_output=True, text=True)
+        print(json.dumps({'good': good.returncode, 'bad': bad.returncode, 'dead': dead.returncode,
                           'wrong': wrong.returncode, 'error': bad.stderr}))
     finally:
         if peer.poll() is None: peer.terminate(); peer.wait()
@@ -523,6 +609,8 @@ with tempfile.TemporaryDirectory(prefix='wh-') as short:
         env = dict(self.env, LOCAL_WEBHOOK_SESSION=user + '-rc',
                    LOCAL_WEBHOOK_CLAUDE_DELIVERY='send', CLAUDE_CODE_SESSION_ID=native)
         env.pop('CODEX_THREAD_ID', None)
+        # Records live under the fixture's home whatever the developer exports.
+        env['CLAUDE_CONFIG_DIR'] = str(self.root / '.claude')
         result = subprocess.run([sys.executable, str(owner),
                                  str(REPO / 'modules/src/webhook-cli.sh'), peer_id],
                                 env=env, capture_output=True, text=True, timeout=30, check=True)
@@ -530,6 +618,7 @@ with tempfile.TemporaryDirectory(prefix='wh-') as short:
         self.assertEqual(values['good'], 0, values)
         self.assertNotEqual(values['bad'], 0, values)
         self.assertNotEqual(values['wrong'], 0, values)
+        self.assertNotEqual(values['dead'], 0, values)
         self.assertIn('cannot verify', values['error'])
         self.assertTrue((self.state / ('filter.%s-rc.c40e5c05c.json' % user)).is_file())
         self.assertFalse((self.state / ('filter.%s-rc.c6b4809ba.json' % user)).exists())

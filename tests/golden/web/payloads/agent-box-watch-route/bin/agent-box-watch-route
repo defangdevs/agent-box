@@ -33,7 +33,6 @@ uses. The receiving session sees it labelled untrusted, like any GitHub event.
 """
 
 import fcntl
-import glob
 import hashlib
 import importlib.util
 import json
@@ -42,6 +41,7 @@ import stat
 from pathlib import Path
 import re
 import shutil
+import socket
 import string
 import subprocess
 import sys
@@ -267,17 +267,20 @@ def transcript_of(name, harness, entry):
             native = None
     if not isinstance(native, str) or not re.fullmatch(r"[0-9a-fA-F-]{36}", native):
         return None
-    pattern = (str(CLAUDE_PROJECTS / "*" / (native + ".jsonl")) if harness == "claude"
-               else str(CODEX_SESSIONS / "**" / ("rollout-*-" + native + ".jsonl")))
-    hits = glob.glob(pattern, recursive=True)
-    return Path(hits[0]) if hits else None
+    # Path.glob treats the base directory literally, so a configured directory
+    # named like "claude[work]" still resolves.
+    if harness == "claude":
+        hits = list(CLAUDE_PROJECTS.glob("*/" + native + ".jsonl"))
+    else:
+        hits = list(CODEX_SESSIONS.glob("**/rollout-*-" + native + ".jsonl"))
+    return hits[0] if hits else None
 
 
 def recent_transcripts():
     """Transcript files of any harness touched in the last LINK_DAYS, newest first."""
     cutoff = time.time() - LINK_DAYS * 86400
-    files = glob.glob(str(CLAUDE_PROJECTS / "*" / "*.jsonl")) + \
-        glob.glob(str(CODEX_SESSIONS / "**" / "rollout-*.jsonl"), recursive=True)
+    files = [str(f) for f in CLAUDE_PROJECTS.glob("*/*.jsonl")] + \
+        [str(f) for f in CODEX_SESSIONS.glob("**/rollout-*.jsonl")]
     found = []
     for f in files:
         try:
@@ -302,6 +305,20 @@ def registry():
     except (OSError, ValueError, KeyError, TypeError):
         return {}
     return value if isinstance(value, dict) else {}
+
+
+def accepts_connections(path):
+    """True when a process listens on the Unix socket. A bound-only socket file
+    is not a recipient. Bounded: a stuck peer must not stall routing."""
+    probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        probe.settimeout(1)
+        probe.connect(str(path))
+        return True
+    except OSError:
+        return False
+    finally:
+        probe.close()
 
 
 def claude_target_matches(env, target):
@@ -334,7 +351,7 @@ def claude_daemon_children(name):
             fields = (proc / "stat").read_text().rpartition(")")[2].split()
             if str(data.get("procStart")) != fields[19]:
                 continue
-            paths = glob.glob(str(CLAUDE_PROJECTS / "*" / (native + ".jsonl")))
+            paths = [str(f) for f in CLAUDE_PROJECTS.glob("*/" + native + ".jsonl")]
             if len(paths) != 1:
                 continue
             peers = []
@@ -354,13 +371,14 @@ def claude_daemon_children(name):
                              env.get(b"LOCAL_WEBHOOK_SESSION", b"").decode() == prefix[:-2],
                              claude_target_matches(env, target_socket),
                              suffix == key[-8:]]
+                    valid.append(all(valid) and accepts_connections(sock))
                     if all(valid):
                         peers.append((key, str(sock), peer_pid, env[b"CLAUDE_CODE_SESSION_ID"].decode()))
                 except (OSError, ValueError, UnicodeError):
                     continue
             if len(peers) == 1:
                 key, peer_socket, peer_pid, peer_native = peers[0]
-                children.append({"id": name + "-c" + native, "parent": name, "native": native,
+                children.append({"id": name + ".c" + native, "parent": name, "native": native,
                                  "peer_key": key, "peer_socket": peer_socket, "peer_pid": peer_pid,
                                  "pid": pid, "proc_start": fields[19], "path": paths[0],
                                  "peer_native": peer_native, "target_socket": target_socket})
@@ -370,7 +388,7 @@ def claude_daemon_children(name):
     # The receiver shares one inbox for every live peer with the key, even
     # when the other peer has no discoverable transcript or session record.
     def unique_peer(child):
-        count = 0
+        live = []
         pattern = re.compile(re.escape(child["peer_key"]) + r"\.([0-9]+)\.sock")
         for sock in WEBHOOK_INSTANCES.glob("*.sock"):
             match = pattern.fullmatch(sock.name)
@@ -379,10 +397,12 @@ def claude_daemon_children(name):
             try:
                 os.kill(int(match.group(1)), 0)
                 if stat.S_ISSOCK(sock.stat().st_mode):
-                    count += 1
+                    live.append(str(sock))
             except OSError:
                 continue
-        return count == 1
+        # The one live socket must be the peer validated above, not a
+        # same-key replacement that appeared in between.
+        return live == [child["peer_socket"]]
     return [c for c in children if unique_peer(c)]
 
 

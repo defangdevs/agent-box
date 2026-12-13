@@ -76,7 +76,7 @@ bash "$SCRIPT" unsubscribe defangdevs/agent-box >/dev/null 2>"$work/err"
 [ ! -e "$wake_file" ] \
   && ok "the last unsubscribe removes the Codex restart target" \
   || no "the last unsubscribe removes the Codex restart target"
-unset CODEX_THREAD_ID CODEX_SESSION_ID LOCAL_WEBHOOK_SESSION
+unset CODEX_THREAD_ID CODEX_SESSION_ID LOCAL_WEBHOOK_SESSION LOCAL_WEBHOOK_CODEX_THREAD LOCAL_WEBHOOK_CLAUDE_DELIVERY
 # Claims require a live peer. A socket-owning process provides one without a
 # real receiver or network, leaving these tests focused on predicate shapes.
 export LOCAL_WEBHOOK_SESSION=claim-test
@@ -93,14 +93,18 @@ s=socket.socket(socket.AF_UNIX)
 d=os.open(os.environ["LOCAL_WEBHOOK_STATE_DIR"]+"/instances",os.O_RDONLY)
 s.bind("/proc/self/fd/%d/claim-test.%d.sock" % (d,os.getpid()))
 s.listen(16)
+print("ready",flush=True)
 while True:
- c,_=s.accept(); c.close()' &
+ c,_=s.accept(); c.close()' >"$work/peer-ready" &
 claim_test_peer_pid=$!
 trap 'kill "$claim_test_peer_pid" 2>/dev/null || true; wait "$claim_test_peer_pid" 2>/dev/null || true; rm -rf "$work"' EXIT
-for _ in {1..100}; do
-  [ -S "$LOCAL_WEBHOOK_STATE_DIR/instances/claim-test.$claim_test_peer_pid.sock" ] && break
+# bind() creates the socket file before listen() makes it connectable: wait
+# for the fixture's own signal, bounded, not for the file.
+for _ in {1..250}; do
+  grep -q ready "$work/peer-ready" 2>/dev/null && break
   sleep .02
 done
+grep -q ready "$work/peer-ready" || exit 1
 [ -S "$LOCAL_WEBHOOK_STATE_DIR/instances/claim-test.$claim_test_peer_pid.sock" ] || exit 1
 # The --include value the wrapper built, or empty.
 include_of() {

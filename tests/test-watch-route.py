@@ -10,6 +10,7 @@ never reach a session it cannot reach, and never deliver as the owner.
 import importlib.util
 import json
 import os
+import socket
 import subprocess
 from pathlib import Path
 import sys
@@ -156,7 +157,7 @@ class WatchRouteTest(unittest.TestCase):
                               "print(p.pid, flush=True); time.sleep(30)")
             peer_program = ("import os,socket,time; s=socket.socket(socket.AF_UNIX); "
                             "s.bind(os.environ['INSTANCES'] + '/agent-daemon.c12345678.' + str(os.getpid()) + '.sock'); "
-                            "time.sleep(30)")
+                            "os.environ.get('BOUND_ONLY') or s.listen(64); time.sleep(30)")
             # Symlink keeps the peer socket path under the kernel's limit.
             short_instances = Path(short) / "i"
             short_instances.symlink_to(instances, target_is_directory=True)
@@ -179,8 +180,9 @@ class WatchRouteTest(unittest.TestCase):
                     pass
             self.addCleanup(stop_peer)
             peer_socket = instances / ("agent-daemon.c12345678.%d.sock" % peer_pid)
-            for _ in range(100):
-                if peer_socket.exists():
+            for _ in range(200):
+                # listen() follows bind(): wait until the socket accepts.
+                if peer_socket.exists() and self.wr.accepts_connections(short_instances / peer_socket.name):
                     break
                 time.sleep(0.01)
             fields = Path("/proc/%d/stat" % parent.pid).read_text().rpartition(")")[2].split()
@@ -189,7 +191,9 @@ class WatchRouteTest(unittest.TestCase):
             (sessions / (str(parent.pid) + ".json")).write_text(json.dumps({
                 "pid": parent.pid, "procStart": fields[19], "sessionId": CLAUDE_ID,
                 "entrypoint": "sdk-cli", "tmux": "daemon:@1.%1", "messagingSocketPath": str(target)}))
-            with mock.patch.dict(os.environ, {"USER": "agent"}):
+            # Connecting needs the short path too: AF_UNIX paths are bounded.
+            with mock.patch.dict(os.environ, {"USER": "agent"}), \
+                    mock.patch.object(self.wr, "WEBHOOK_INSTANCES", short_instances):
                 children = self.wr.claude_daemon_children("daemon")
                 self.assertEqual(len(children), 1)
                 self.assertEqual(children[0]["peer_key"], "agent-daemon.c12345678")
@@ -197,7 +201,7 @@ class WatchRouteTest(unittest.TestCase):
                 # can consume the shared inbox; it must block this route.
                 collision = subprocess.Popen([sys.executable, "-c", peer_program], env=env)
                 try:
-                    collision_path = instances / ("agent-daemon.c12345678.%d.sock" % collision.pid)
+                    collision_path = short_instances / ("agent-daemon.c12345678.%d.sock" % collision.pid)
                     for _ in range(100):
                         if collision_path.exists():
                             break
@@ -210,6 +214,43 @@ class WatchRouteTest(unittest.TestCase):
                 self.assertEqual(len(self.wr.claude_daemon_children("daemon")), 1)
                 peer_socket.unlink()
                 self.assertEqual(self.wr.claude_daemon_children("daemon"), [])
+                # A peer that bound but never listened is not a recipient.
+                bound = subprocess.Popen([sys.executable, "-c", peer_program], env=dict(env, BOUND_ONLY="1"))
+                try:
+                    stop_peer()
+                    for _ in range(200):
+                        if list(short_instances.glob("*.%d.sock" % bound.pid)):
+                            break
+                        time.sleep(0.01)
+                    self.assertEqual(self.wr.claude_daemon_children("daemon"), [])
+                finally:
+                    bound.terminate()
+                    bound.wait(timeout=5)
+
+    def test_bound_socket_without_listener_does_not_accept(self):
+        with tempfile.TemporaryDirectory(prefix="wr-", dir="/tmp") as short:
+            path = Path(short) / "s.sock"
+            bound = socket.socket(socket.AF_UNIX)
+            self.addCleanup(bound.close)
+            bound.bind(str(path))
+            self.assertFalse(self.wr.accepts_connections(path))
+            bound.listen(1)
+            self.assertTrue(self.wr.accepts_connections(path))
+
+    def test_child_ids_cannot_collide_with_session_names(self):
+        child_id = "daemon.c" + CLAUDE_ID
+        self.assertIsNone(self.wr.NAME_RE.fullmatch(child_id))
+
+    def test_claude_config_directory_is_a_literal_path(self):
+        odd = self.home / "claude[work]"
+        transcript = odd / "projects" / "proj" / (CLAUDE_ID + ".jsonl")
+        transcript.parent.mkdir(parents=True)
+        transcript.write_text("{}\n")
+        with mock.patch.object(self.wr, "CLAUDE_PROJECTS", odd / "projects"), \
+                mock.patch.object(self.wr, "SESSION_STATE", self.home / "state"):
+            (self.home / "state").mkdir()
+            (self.home / "state" / "s.json").write_text(json.dumps({"nativeSessionId": CLAUDE_ID}))
+            self.assertEqual(self.wr.transcript_of("s", "claude", {}), transcript)
 
     def test_two_daemon_children_have_independent_routes(self):
         self.register("daemon", remoteControlDaemon=True)
@@ -218,7 +259,7 @@ class WatchRouteTest(unittest.TestCase):
         children = []
         for n, (native, path) in enumerate(zip((CLAUDE_ID, HOOK_ID), paths)):
             token = str(n + 1) * 8
-            children.append({"id": "daemon-c" + native, "parent": "daemon", "native": native,
+            children.append({"id": "daemon.c" + native, "parent": "daemon", "native": native,
                              "peer_key": "agent-daemon.c" + token, "peer_native": token,
                              "peer_pid": str(42 + n), "pid": 41 + n, "proc_start": "10",
                              "peer_socket": "/peer" + token, "target_socket": "/target" + token,
@@ -243,7 +284,7 @@ class WatchRouteTest(unittest.TestCase):
     def test_daemon_child_is_selected_and_subscribed_using_its_exact_peer(self):
         path = self.claude_transcript(CLAUDE_ID, [claude_line("user", "work on PR #42 in widgets")])
         self.register("daemon", remoteControlDaemon=True)
-        child = {"id": "daemon-c" + CLAUDE_ID, "parent": "daemon", "native": CLAUDE_ID,
+        child = {"id": "daemon.c" + CLAUDE_ID, "parent": "daemon", "native": CLAUDE_ID,
                  "peer_key": "agent-daemon.c12345678", "peer_native": "12345678-0000-0000-0000-000000000000",
                  "peer_pid": "42", "pid": 41, "proc_start": "10", "peer_socket": "/peer",
                  "target_socket": "/target", "path": str(path)}
@@ -269,7 +310,7 @@ class WatchRouteTest(unittest.TestCase):
     def test_daemon_child_changed_before_delivery_fails_closed(self):
         path = self.claude_transcript(CLAUDE_ID, [claude_line("user", "work on PR #42 in widgets")])
         self.register("daemon", remoteControlDaemon=True)
-        child = {"id": "daemon-c" + CLAUDE_ID, "parent": "daemon", "native": CLAUDE_ID,
+        child = {"id": "daemon.c" + CLAUDE_ID, "parent": "daemon", "native": CLAUDE_ID,
                  "peer_key": "agent-daemon.c12345678", "peer_native": "12345678-0000-0000-0000-000000000000",
                  "peer_pid": "42", "pid": 41, "proc_start": "10", "peer_socket": "/peer",
                  "target_socket": "/target", "path": str(path)}
