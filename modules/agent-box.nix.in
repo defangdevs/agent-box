@@ -1431,6 +1431,7 @@ GH_BIN = "${pkgs.gh}/bin/gh"
     "agent-box-secret-broker" = "${secretBrokerBin}/bin/agent-box-secret-broker";
     "agent-box-sk-agent" = "${skAgentBin}/bin/agent-box-sk-agent";
     "agent-box-secret-worker" = "${secretWorkerBin}/bin/agent-box-secret-worker";
+    "agent-box-claude-session-start-hook" = "${claudeSessionStartHook}";
   };
   # Resolve one manifest entry to the value this backend binds it to. An
   # unknown kind or program is a hard error at eval time (the whole point of

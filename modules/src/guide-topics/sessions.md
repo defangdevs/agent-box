@@ -42,7 +42,7 @@ takes the code Google shows, or from inside the session's own terminal. A
 bare `GEMINI_API_KEY` does nothing: agy also needs `"modelProvider":
 "gemini"` in `~/.gemini/antigravity-cli/settings.json`. Sign out with
 `/logout` inside agy. It has no Remote Control, WhatsApp or webhook channel,
-and a respawn starts a new conversation. A profile's MODEL maps to `--model`
+and a respawn resumes the session's tracked conversation via `--conversation`. A profile's MODEL maps to `--model`
 and EFFORT to `--effort`; SYSTEM_PROMPT is ignored. agy reads
 `AGENTS.md`/`GEMINI.md` from the working directory up to the repository
 root, plus `~/.gemini/GEMINI.md`, which is seeded as a link to the box guide.
