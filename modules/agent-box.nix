@@ -12539,8 +12539,18 @@ def ensure_node():
     if not Path(nix).is_file():
         raise RuntimeError("Nix is unavailable; cannot install optional Node runtime")
     print("Installing optional Node runtime for WhatsApp; this may take a few minutes.", flush=True)
-    subprocess.run([nix, "profile", "add", "--profile", str(HOME / ".nix-profile"),
-                    "nixpkgs#nodejs_22"], check=True, timeout=900)
+    # No --profile: passing ~/.nix-profile makes Nix treat it as a profile
+    # base name and detaches it from the state-dir profile (issue #1182).
+    # Same lock as harness installs and the profile repair in
+    # lib/agents.sh, so the repair cannot swap the profile under this add.
+    lock_path = HOME / ".local/state/agent-box/jit/install.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock_path, "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if NODE.is_file() and NPM.is_file():
+            return
+        subprocess.run([nix, "profile", "add", "nixpkgs#nodejs_22"],
+                       check=True, timeout=900)
     if not NODE.is_file() or not NPM.is_file():
         raise RuntimeError("Node installation finished without node and npm")
 
@@ -14768,6 +14778,88 @@ agent_nix_bin() {
   fi
   [ -n "$_anb" ] || return 1
   printf '%s' "$_anb"
+}
+
+# True when $1 is exactly the detached shape: [$HOME/].nix-profile-<N>-link
+# with a nonempty decimal N (no slash, no ".nix-profile-custom-link").
+_rp_detached() {
+  _rp_x="''${1#"$HOME"/}"
+  case "$_rp_x" in
+    (.nix-profile-*-link) ;;
+    (*) return 1 ;;
+  esac
+  _rp_x="''${_rp_x#.nix-profile-}"; _rp_x="''${_rp_x%-link}"
+  case "$_rp_x" in (""|*[!0-9]*) return 1 ;; esac
+  return 0
+}
+
+repair_nix_profile() {
+  # Re-attach a detached ~/.nix-profile to the user's state-dir profile
+  # (issue #1182).
+  #
+  # `nix profile add --profile ~/.nix-profile` (the WhatsApp Node install
+  # used to pass it) makes Nix treat ~/.nix-profile as the profile BASE
+  # NAME: it writes ~/.nix-profile-N-link generations and points
+  # ~/.nix-profile at them. Every later plain `nix profile add` then
+  # resolves the default profile one hop from ~/.nix-profile and nests
+  # again as ~/.nix-profile-1-link-N-link. The state-dir profile is
+  # orphaned and each generation pins an old codex/claude-code build.
+  #
+  # Only the exact detached shape is touched (a relative link named
+  # .nix-profile-N-link); any other layout is the user's own and is left
+  # alone. The current generation's store profile becomes the next
+  # generation of the state-dir profile, so installed packages are kept
+  # without re-adding anything. Old ~/.nix-profile-*-link generations are
+  # not deleted here. Idempotent: a repaired link no longer matches.
+  _rp_link="$HOME/.nix-profile"
+  [ -L "$_rp_link" ] || return 0
+  _rp_t="$(readlink "$_rp_link")" || return 0
+  _rp_detached "$_rp_t" || return 0
+  _rp_dir="''${XDG_STATE_HOME:-$HOME/.local/state}/nix/profiles"
+  mkdir -p "$_rp_dir" "$(dirname "$_jit_lock")" || return 1
+  # Same lock as harness installs: a concurrent `nix profile` write must
+  # not race the swap. NOT a waiting lock: this is best-effort and runs
+  # before every session start, so a busy lock (a long install) must not
+  # stall a session whose harness is already there. The next start retries.
+  exec 8>>"$_jit_lock"
+  if ! "''${AGENT_BOX_FLOCK_BIN:?}" -n 8; then
+    exec 8>&-
+    return 1
+  fi
+  # Re-check under the lock: another session may have repaired it.
+  _rp_t="$(readlink "$_rp_link")" || { exec 8>&-; return 0; }
+  _rp_detached "$_rp_t" || { exec 8>&-; return 0; }
+  _rp_cur="$(readlink -f "$_rp_link")" || { exec 8>&-; return 1; }
+  [ -d "$_rp_cur" ] || { exec 8>&-; return 1; }
+  _rp_n=0
+  for _rp_g in "$_rp_dir"/profile-*-link; do
+    [ -L "$_rp_g" ] || continue
+    _rp_i="''${_rp_g##*/profile-}"; _rp_i="''${_rp_i%-link}"
+    case "$_rp_i" in (""|*[!0-9]*) continue ;; esac
+    # Base 10 (09 is not octal) and bounded, so $(( )) cannot overflow.
+    [ "''${#_rp_i}" -le 15 ] || { exec 8>&-; return 1; }
+    _rp_i=$((10#$_rp_i))
+    [ "$_rp_i" -gt "$_rp_n" ] && _rp_n=$_rp_i
+  done
+  _rp_n=$((_rp_n + 1))
+  # Never reuse an occupied name (a stray directory is not a generation).
+  while [ -e "$_rp_dir/profile-$_rp_n-link" ] \
+        || [ -L "$_rp_dir/profile-$_rp_n-link" ]; do
+    _rp_n=$((_rp_n + 1))
+  done
+  if ln -sT "$_rp_cur" "$_rp_dir/profile-$_rp_n-link" \
+     && ln -s "profile-$_rp_n-link" "$_rp_dir/profile.new.$$" \
+     && mv -Tf "$_rp_dir/profile.new.$$" "$_rp_dir/profile" \
+     && ln -s "$_rp_dir/profile" "$_rp_link.new.$$" \
+     && mv -Tf "$_rp_link.new.$$" "$_rp_link"; then
+    exec 8>&-
+    echo "session: re-attached ~/.nix-profile to $_rp_dir/profile" \
+         "(generation $_rp_n, issue #1182)" >&2
+    return 0
+  fi
+  rm -f "$_rp_dir/profile.new.$$" "$_rp_link.new.$$"
+  exec 8>&-
+  return 1
 }
 
 agent_install() {
@@ -24000,6 +24092,88 @@ esac
       printf '%s' "$_anb"
     }
 
+    # True when $1 is exactly the detached shape: [$HOME/].nix-profile-<N>-link
+    # with a nonempty decimal N (no slash, no ".nix-profile-custom-link").
+    _rp_detached() {
+      _rp_x="''${1#"$HOME"/}"
+      case "$_rp_x" in
+        (.nix-profile-*-link) ;;
+        (*) return 1 ;;
+      esac
+      _rp_x="''${_rp_x#.nix-profile-}"; _rp_x="''${_rp_x%-link}"
+      case "$_rp_x" in (""|*[!0-9]*) return 1 ;; esac
+      return 0
+    }
+
+    repair_nix_profile() {
+      # Re-attach a detached ~/.nix-profile to the user's state-dir profile
+      # (issue #1182).
+      #
+      # `nix profile add --profile ~/.nix-profile` (the WhatsApp Node install
+      # used to pass it) makes Nix treat ~/.nix-profile as the profile BASE
+      # NAME: it writes ~/.nix-profile-N-link generations and points
+      # ~/.nix-profile at them. Every later plain `nix profile add` then
+      # resolves the default profile one hop from ~/.nix-profile and nests
+      # again as ~/.nix-profile-1-link-N-link. The state-dir profile is
+      # orphaned and each generation pins an old codex/claude-code build.
+      #
+      # Only the exact detached shape is touched (a relative link named
+      # .nix-profile-N-link); any other layout is the user's own and is left
+      # alone. The current generation's store profile becomes the next
+      # generation of the state-dir profile, so installed packages are kept
+      # without re-adding anything. Old ~/.nix-profile-*-link generations are
+      # not deleted here. Idempotent: a repaired link no longer matches.
+      _rp_link="$HOME/.nix-profile"
+      [ -L "$_rp_link" ] || return 0
+      _rp_t="$(readlink "$_rp_link")" || return 0
+      _rp_detached "$_rp_t" || return 0
+      _rp_dir="''${XDG_STATE_HOME:-$HOME/.local/state}/nix/profiles"
+      mkdir -p "$_rp_dir" "$(dirname "$_jit_lock")" || return 1
+      # Same lock as harness installs: a concurrent `nix profile` write must
+      # not race the swap. NOT a waiting lock: this is best-effort and runs
+      # before every session start, so a busy lock (a long install) must not
+      # stall a session whose harness is already there. The next start retries.
+      exec 8>>"$_jit_lock"
+      if ! "''${AGENT_BOX_FLOCK_BIN:?}" -n 8; then
+        exec 8>&-
+        return 1
+      fi
+      # Re-check under the lock: another session may have repaired it.
+      _rp_t="$(readlink "$_rp_link")" || { exec 8>&-; return 0; }
+      _rp_detached "$_rp_t" || { exec 8>&-; return 0; }
+      _rp_cur="$(readlink -f "$_rp_link")" || { exec 8>&-; return 1; }
+      [ -d "$_rp_cur" ] || { exec 8>&-; return 1; }
+      _rp_n=0
+      for _rp_g in "$_rp_dir"/profile-*-link; do
+        [ -L "$_rp_g" ] || continue
+        _rp_i="''${_rp_g##*/profile-}"; _rp_i="''${_rp_i%-link}"
+        case "$_rp_i" in (""|*[!0-9]*) continue ;; esac
+        # Base 10 (09 is not octal) and bounded, so $(( )) cannot overflow.
+        [ "''${#_rp_i}" -le 15 ] || { exec 8>&-; return 1; }
+        _rp_i=$((10#$_rp_i))
+        [ "$_rp_i" -gt "$_rp_n" ] && _rp_n=$_rp_i
+      done
+      _rp_n=$((_rp_n + 1))
+      # Never reuse an occupied name (a stray directory is not a generation).
+      while [ -e "$_rp_dir/profile-$_rp_n-link" ] \
+            || [ -L "$_rp_dir/profile-$_rp_n-link" ]; do
+        _rp_n=$((_rp_n + 1))
+      done
+      if ln -sT "$_rp_cur" "$_rp_dir/profile-$_rp_n-link" \
+         && ln -s "profile-$_rp_n-link" "$_rp_dir/profile.new.$$" \
+         && mv -Tf "$_rp_dir/profile.new.$$" "$_rp_dir/profile" \
+         && ln -s "$_rp_dir/profile" "$_rp_link.new.$$" \
+         && mv -Tf "$_rp_link.new.$$" "$_rp_link"; then
+        exec 8>&-
+        echo "session: re-attached ~/.nix-profile to $_rp_dir/profile" \
+             "(generation $_rp_n, issue #1182)" >&2
+        return 0
+      fi
+      rm -f "$_rp_dir/profile.new.$$" "$_rp_link.new.$$"
+      exec 8>&-
+      return 1
+    }
+
     agent_install() {
       # agent_install NAME — fetch a harness into the user's own profile
       # (issue #416).
@@ -24958,6 +25132,7 @@ esac
       sjson="$($JQ -c --arg s "$sname" '.sessions[$s] // empty' "$REGISTRY_FILE")" || return 0
       [ -n "$sjson" ] || return 0
       agent="$($JQ -r '.agent // empty' <<<"$sjson")"
+      repair_nix_profile || true
       if ! bin="$(agent_bin "$agent")"; then
         # Not in the closure and not in the profile yet: fetch it now (issue
         # #416). This is the JIT half of the lazy-harness model — the box
@@ -31888,6 +32063,16 @@ CONNECT_NIX_FALLBACKS = (
     "~/.nix-profile/bin/nix",
 )
 
+# Where connect_flock_bin looks after the pane PATH (issue #1182). The
+# daemon's own PATH carries no util-linux on NixOS, so name the system
+# locations; tests replace the tuple with a stub.
+CONNECT_FLOCK_FALLBACKS = (
+    "/run/current-system/sw/bin/flock",
+    "/usr/bin/flock",
+    "/bin/flock",
+    "/nix/var/nix/profiles/default/bin/flock",
+)
+
 CONNECT_BINS = {}
 for _pair in os.environ.get("AGENT_BOX_CONNECT_BINS", "").split():
     if "=" in _pair:
@@ -33750,6 +33935,23 @@ def connect_state(flow, keys=None, tmux_state=None):
     }
 
 
+def connect_flock_bin(server_path=None):
+    """The flock an install runs under, or None (issue #1182).
+
+    The settings daemon's own PATH is not the pane's and, on NixOS, does not
+    carry util-linux, so look in the pane's PATH and the standard system
+    locations too. None fails the card: an unlocked add could race the
+    supervisor's profile repair, which is the bug the lock exists to stop.
+    """
+    candidates = [os.path.join(d, "flock")
+                  for d in (server_path or "").split(os.pathsep) if d]
+    candidates += list(CONNECT_FLOCK_FALLBACKS)
+    for cand in candidates:
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
 def connect_nix_bin(server_path=None):
     """The nix an install runs with, resolved at USE (issue #544).
 
@@ -33900,10 +34102,12 @@ def connect_start(flow):
             source = ["%s#%s" % (CONNECT_NIXPKGS, flow["attr"])]
         binary = os.path.join(
             os.path.expanduser("~"), ".nix-profile", "bin", flow["binary"])
-        # --profile names the profile explicitly for the same reason the
-        # path above does: ~/.nix-profile is what a session's PATH already
-        # looks in, so an install landing anywhere else would succeed and
-        # still leave the card saying "not installed".
+        # No --profile: naming ~/.nix-profile makes Nix treat it as a profile
+        # BASE NAME and detach it from the state-dir profile (issue #1182).
+        # A plain add follows ~/.nix-profile to the user's profile, which is
+        # what the binary path above and a session's PATH look in. The add
+        # runs under the harness install lock so the supervisor's profile
+        # repair (lib/agents.sh) cannot swap the profile under it.
         # Chained with && and NOT "|| exit 1", which is what the card was
         # really hiding behind (issue #544): `exit` leaves the whole shell,
         # so a failed install skipped the exit marker AND the linger sleep
@@ -33913,14 +34117,26 @@ def connect_start(flow):
         # cause, looked exactly like the button doing nothing. Falling
         # through to the marker instead lets $? carry the install's own
         # status, so the card reaches "failed" and shows connect_error().
+        home = os.path.expanduser("~")
+        lock = os.path.join(home, ".local", "state", "agent-box", "jit",
+                            "install.lock")
+        flock_bin = connect_flock_bin(server_path)
+        if not flock_bin:
+            state = connect_state(flow)
+            state["state"] = "failed"
+            state["error"] = ("%s is not installed, and flock was not found "
+                              "on this box to serialize the install with."
+                              % flow["label"])
+            return state
+        locked = "%s %s " % (shlex.quote(flock_bin), shlex.quote(lock))
         prelude = (
-            "echo '[agent-box] fetching %s — first use on this box, this "
-            "can take a few minutes'; NIXPKGS_ALLOW_UNFREE=1 %s profile add "
-            "--impure --profile %s %s && " % (
+            "mkdir -p %s; echo '[agent-box] fetching %s — first use on this "
+            "box, this can take a few minutes'; NIXPKGS_ALLOW_UNFREE=1 %s%s "
+            "profile add --impure %s && " % (
+                shlex.quote(os.path.dirname(lock)),
                 flow["label"],
+                locked,
                 shlex.quote(nix_bin),
-                shlex.quote(os.path.join(os.path.expanduser("~"),
-                                         ".nix-profile")),
                 " ".join(shlex.quote(a) for a in source)))
     inner = " ".join(shlex.quote(a) for a in [binary] + flow["start"])
     if flow_id == "whatsapp":

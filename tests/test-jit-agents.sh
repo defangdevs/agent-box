@@ -649,6 +649,53 @@ else
 fi
 unset NIX_ADD_FAIL
 
+# --- a detached ~/.nix-profile is re-attached (issue #1182) --------------
+setup repair
+unset XDG_STATE_HOME
+unset XDG_STATE_HOME   # the fixture asserts on the scratch $HOME path
+rm -rf "$HOME/.nix-profile"
+mkdir -p "$HOME/.local/state/nix/profiles"
+fakestore=$work/nix/store/abc-profile; mkdir -p "$fakestore"
+ln -s "$fakestore" "$HOME/.nix-profile-2-link"
+ln -s .nix-profile-2-link "$HOME/.nix-profile"
+ln -s /nix/store/old-profile "$HOME/.local/state/nix/profiles/profile-13-link"
+repair_nix_profile 2>/dev/null
+is "repair: ~/.nix-profile points at the state-dir profile" \
+   "$HOME/.local/state/nix/profiles/profile" "$(readlink "$HOME/.nix-profile")"
+is "repair: a new generation follows the highest existing one" \
+   "profile-14-link" "$(readlink "$HOME/.local/state/nix/profiles/profile")"
+is "repair: the generation keeps the old profile's contents" \
+   "$fakestore" "$(readlink "$HOME/.local/state/nix/profiles/profile-14-link")"
+before=$(readlink "$HOME/.local/state/nix/profiles/profile")
+repair_nix_profile 2>/dev/null
+is "repair is idempotent" "$before" "$(readlink "$HOME/.local/state/nix/profiles/profile")"
+setup repairother
+rm -rf "$HOME/.nix-profile"; mkdir -p "$work/elsewhere"
+ln -s "$work/elsewhere" "$HOME/.nix-profile"
+repair_nix_profile 2>/dev/null
+is "repair leaves a custom ~/.nix-profile link alone" \
+   "$work/elsewhere" "$(readlink "$HOME/.nix-profile")"
+
+# 09 is decimal, a directory name is skipped, a custom-link name is not ours.
+setup repairdec
+unset XDG_STATE_HOME
+rm -rf "$HOME/.nix-profile"
+mkdir -p "$HOME/.local/state/nix/profiles/profile-10-link"
+ln -s /nix/store/old "$HOME/.local/state/nix/profiles/profile-09-link"
+ln -s "$fakestore" "$HOME/.nix-profile-3-link"
+ln -s .nix-profile-3-link "$HOME/.nix-profile"
+repair_nix_profile 2>/dev/null
+is "repair: 09 is decimal and an occupied directory name is skipped" \
+   "profile-11-link" "$(readlink "$HOME/.local/state/nix/profiles/profile")"
+setup repaircustom
+unset XDG_STATE_HOME
+rm -rf "$HOME/.nix-profile"; mkdir -p "$work/elsewhere2"
+ln -s "$work/elsewhere2" "$HOME/.nix-profile-custom-link"
+ln -s .nix-profile-custom-link "$HOME/.nix-profile"
+repair_nix_profile 2>/dev/null
+is "repair leaves .nix-profile-custom-link alone" \
+   ".nix-profile-custom-link" "$(readlink "$HOME/.nix-profile")"
+
 # --- the closed set is named in exactly one place -----------------------
 setup names
 for n in $(agent_names); do
