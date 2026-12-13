@@ -360,6 +360,16 @@ class WhatsAppRouteTest(unittest.TestCase):
                 self.cli.route_request(request, router)
                 self.assertEqual(router.calls[0]["message"].get("reply_to"), expected)
 
+    def test_quote_resolves_when_session_history_is_missing(self):
+        self.live([{"name": "wa-vat", "id": "v1", "harness": "claude", "stopped": False}])
+        self.cli.write_private(self.cli.ROUTE_STATE, {"current": None, "sessions": {},
+                               "decisions": {"M1": {"session": "wa-vat", "id": "v1"}}})
+        router = FakeRouter({"action": "CONTINUE", "session": "wa-vat", "links": [], "reason": "reply-hint"})
+        request = dict(self.REQUEST, message=dict(self.REQUEST["message"], reply_to_message="M1"))
+        self.cli.route_request(request, router)
+        self.assertEqual(router.calls[0]["message"].get("reply_to"), "wa-vat")
+        self.assertEqual([s["id"] for s in router.calls[0]["sessions"]], ["wa-vat"])
+
     def test_existing_owner_source_is_not_set_up_again(self):
         sources = self.root / ".local/state/local-webhook/sources.json"
         sources.parent.mkdir(parents=True)

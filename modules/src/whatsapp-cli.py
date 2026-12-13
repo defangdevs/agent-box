@@ -737,8 +737,13 @@ def route_request(request, router=None):
     previous = decisions.get(quoted) if isinstance(quoted, str) else None
     if isinstance(previous, dict):
         name, sid = previous.get("session"), previous.get("id")
-        if isinstance(name, str) and name in known and sid and live[name].get("id") == sid:
+        if isinstance(name, str) and sid and live.get(name, {}).get("id") == sid:
             route_message["reply_to"] = name
+            # The bounded topic history may have dropped this session (or the
+            # state was rebuilt). The quote binding is enough: offer the
+            # router a bare entry for the call only, never saved as history.
+            if name not in known:
+                sessions.append({"id": name, "messages": []})
     decision = router.route(route_message, sessions, current, backend=router_backend(router))
     if decision.get("reason") == "fallback" and decision.get("error"):
         try:
