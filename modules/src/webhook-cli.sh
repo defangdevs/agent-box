@@ -178,7 +178,7 @@ Two delivery shapes:
                          GitHub topic (github:owner/repo, or the bare
                          owner/repo shorthand) with neither flag gets a
                          DEFAULT --when filled in here — opened/reopened
-                         issues and PRs, an assignment or @mention naming
+                         issues and PRs, an assignment, @mention or review request naming
                          this box, a review verdict on a PR it wrote, and
                          terminal CI failure — the same vocabulary
                          services.agent-box.webhook.watchPolicy's own default
@@ -592,7 +592,7 @@ sessionLimit in the box configuration."
 # (`agent-box-webhook subscribe OWNER/REPO --deliver-to subagent --note ...`),
 # so fill in a default --when here for a GitHub topic left rule-less — the
 # same vocabulary services.agent-box.webhook.watchPolicy's own default uses
-# (opened/reopened, assignment, @mention, a review verdict on our own PR,
+# (opened/reopened, assignment, @mention, review request, a review verdict on our own PR,
 # terminal CI failure), scoped to this box's login when it is known. A
 # non-GitHub topic (a source this vocabulary cannot describe) gets nothing
 # here and falls through to webhook.py's own refusal and its own message.
@@ -607,6 +607,8 @@ default_subagent_when() {
                {path:"sender.login", notIn:[$self]}]},
         {all: [{path:"action", "in":["created","edited"]}, {path:"sender.login", notIn:[$self]},
                {path:"comment.body", contains:["@" + $self]}]},
+        {all: [{path:"action", "in":["review_requested"]}, {path:"requested_reviewer.login", "in":[$self]},
+               {path:"sender.login", notIn:[$self]}]},
         {all: [{path:"action", "in":["submitted"]},
                {path:"review.state", "in":["approved","changes_requested","commented"]},
                {path:"pull_request.user.login", "in":[$self]}, {path:"sender.login", notIn:[$self]}]},
