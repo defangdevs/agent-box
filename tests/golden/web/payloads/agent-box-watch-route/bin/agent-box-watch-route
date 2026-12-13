@@ -310,10 +310,18 @@ def registry():
 def accepts_connections(path):
     """True when a process listens on the Unix socket. A bound-only socket file
     is not a recipient. Bounded: a stuck peer must not stall routing."""
+    # Connect through a directory fd: a long path (a 60-character daemon name
+    # under the default state directory) exceeds the AF_UNIX limit, and the
+    # peer itself binds and connects this way.
+    path = str(path)
     probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
-        probe.settimeout(1)
-        probe.connect(str(path))
+        fd = os.open(os.path.dirname(path), os.O_RDONLY)
+        try:
+            probe.settimeout(1)
+            probe.connect("/proc/self/fd/%d/%s" % (fd, os.path.basename(path)))
+        finally:
+            os.close(fd)
         return True
     except OSError:
         return False
@@ -346,6 +354,8 @@ def claude_daemon_children(name):
                 continue
             target_socket = data.get("messagingSocketPath", "")
             if not target_socket or not stat.S_ISSOCK(os.stat(target_socket).st_mode):
+                continue
+            if not accepts_connections(target_socket):
                 continue
             proc = Path("/proc") / str(pid)
             fields = (proc / "stat").read_text().rpartition(")")[2].split()
@@ -395,8 +405,9 @@ def claude_daemon_children(name):
             if not match:
                 continue
             try:
-                os.kill(int(match.group(1)), 0)
-                if stat.S_ISSOCK(sock.stat().st_mode):
+                # A zombie holds no listener, so it is not a live peer.
+                state = (Path("/proc") / match.group(1) / "stat").read_text().rpartition(")")[2].split()[0]
+                if state != "Z" and stat.S_ISSOCK(sock.stat().st_mode):
                     live.append(str(sock))
             except OSError:
                 continue

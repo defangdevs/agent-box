@@ -13512,8 +13512,9 @@ def claude_daemon_children(name):
             if data.get("entrypoint") != "sdk-cli":
                 continue
             target_socket = data.get("messagingSocketPath", "")
-            if (not target_socket or not stat.S_ISSOCK(os.stat(target_socket).st_mode)
-                    or not accepts_connections(target_socket)):
+            if not target_socket or not stat.S_ISSOCK(os.stat(target_socket).st_mode):
+                continue
+            if not accepts_connections(target_socket):
                 continue
             proc = Path("/proc") / str(pid)
             fields = (proc / "stat").read_text().rpartition(")")[2].split()
