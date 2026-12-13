@@ -1692,7 +1692,7 @@ let
       - A watch must carry `--when`/`--drop` rules (JSON predicates over payload
         paths; see `agent-box-webhook --help`). For a GitHub topic with no rules,
         `subscribe` fills in a default: opened/reopened issues and PRs, an
-        assignment or `@mention` of this box, a review verdict on a PR this box
+        assignment, `@mention` or review request of this box, a review verdict on a PR this box
         opened, and terminal CI failure. A non-GitHub source gets no default.
       - Watches on this box's own repos may be governed by the box configuration
         (`services.agent-box.webhook.watchPolicy`) and re-applied when the receiver
@@ -15488,7 +15488,7 @@ _hc_main "$@"
                              GitHub topic (github:owner/repo, or the bare
                              owner/repo shorthand) with neither flag gets a
                              DEFAULT --when filled in here — opened/reopened
-                             issues and PRs, an assignment or @mention naming
+                             issues and PRs, an assignment, @mention or review request naming
                              this box, a review verdict on a PR it wrote, and
                              terminal CI failure — the same vocabulary
                              services.agent-box.webhook.watchPolicy's own default
@@ -15902,7 +15902,7 @@ _hc_main "$@"
     # (`agent-box-webhook subscribe OWNER/REPO --deliver-to subagent --note ...`),
     # so fill in a default --when here for a GitHub topic left rule-less — the
     # same vocabulary services.agent-box.webhook.watchPolicy's own default uses
-    # (opened/reopened, assignment, @mention, a review verdict on our own PR,
+    # (opened/reopened, assignment, @mention, review request, a review verdict on our own PR,
     # terminal CI failure), scoped to this box's login when it is known. A
     # non-GitHub topic (a source this vocabulary cannot describe) gets nothing
     # here and falls through to webhook.py's own refusal and its own message.
@@ -15917,6 +15917,8 @@ _hc_main "$@"
                    {path:"sender.login", notIn:[$self]}]},
             {all: [{path:"action", "in":["created","edited"]}, {path:"sender.login", notIn:[$self]},
                    {path:"comment.body", contains:["@" + $self]}]},
+            {all: [{path:"action", "in":["review_requested"]}, {path:"requested_reviewer.login", "in":[$self]},
+                   {path:"sender.login", notIn:[$self]}]},
             {all: [{path:"action", "in":["submitted"]},
                    {path:"review.state", "in":["approved","changes_requested","commented"]},
                    {path:"pull_request.user.login", "in":[$self]}, {path:"sender.login", notIn:[$self]}]},
