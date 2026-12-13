@@ -981,6 +981,7 @@ let
   agentRuntimePackages = lib.unique (
     eagerAgentPackages
     ++ [ pkgs.bubblewrap pkgs.nftables pkgs.tmux pkgs.which sessionCli profileCli acpCli whatsappCli slackCli uploadCli receiveCli transcribeCli
+         conversationCli
          harnessCli secretCli secretsMcpBin secretCandidatesReport ]
     # Webhook self-service (issue #101). On PATH only when there is an endpoint
     # to talk about, so its mere presence tells an agent the feature is live.
@@ -1234,6 +1235,17 @@ GH_BIN = "${pkgs.gh}/bin/gh"
     flakeIgnore = [ "E501" "E302" "E305" "E402" "F811" ];
   } ''
 @@include:src/receive-cli.py@@
+  '';
+
+  # Read-only conversation catalog (issue #974): stable conversation
+  # addresses for Claude and Codex conversations, daemon children included,
+  # through a CLI and an MCP stdio facade on one backend. Not webhook-gated:
+  # discovery is useful on any box. Its Codex control-socket client is
+  # lib/codex-control.py, the same one the settings daemon pairs with.
+  conversationCli = pkgs.writers.writePython3Bin "agent-box-conversation" {
+    flakeIgnore = [ "E501" "E302" "E305" "E402" "W503" ];
+  } ''
+@@include:src/conversation-cli.py@@
   '';
 
   # Speech to text for voice notes (issue #970): the audio is decoded on the

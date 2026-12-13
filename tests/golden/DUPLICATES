@@ -32,6 +32,7 @@ web/payloads/agent-box-agent-mark-stopped -> vm/payloads/agent-box-agent-mark-st
 web/payloads/agent-box-claude-hook-settings.json -> vm/payloads/agent-box-claude-hook-settings.json
 web/payloads/agent-box-claude-session-start-hook -> vm/payloads/agent-box-claude-session-start-hook
 web/payloads/agent-box-codex-remote-control -> vm/payloads/agent-box-codex-remote-control
+web/payloads/agent-box-conversation/bin/agent-box-conversation -> vm/payloads/agent-box-conversation/bin/agent-box-conversation
 web/payloads/agent-box-cve-2026-98432.conf -> vm/etc/sysctl.d/60-agent-box-cve-2026-98432.conf
 web/payloads/agent-box-cve-2026-98432.nft -> vm/etc/agent-box/cve-2026-98432.nft
 web/payloads/agent-box-defang-cli-expr.nix -> vm/payloads/agent-box-defang-cli-expr.nix
