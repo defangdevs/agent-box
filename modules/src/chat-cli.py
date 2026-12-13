@@ -1,0 +1,219 @@
+"""agent-box-chat: the web chat channel (the installable app at /<user>/settings/chat/).
+
+The settings daemon accepts an owner message by appending it to the chat log
+(lib/chat-store.py, spliced above this file) and answers 202 straight away.
+Everything after that happens here, outside the web request:
+
+  serve      the routing worker, run by the session supervisor beside the
+             WhatsApp bridge. It hands each accepted message, oldest first and
+             one at a time, to the SAME router the WhatsApp bridge uses
+             (`agent-box-whatsapp route`, channel "web"), so both entry points
+             share one set of routed sessions. A failed route is retried; a
+             later message never overtakes an earlier one. Nothing is dropped
+             unless the owner cancels it in the app.
+  reply ID   what the chosen session runs to answer message ID: the text (the
+             remaining arguments, or stdin with "-" or none) is appended as an
+             answer that quotes ID, and the open app shows it at once.
+  ack ID     what the session runs when it starts on message ID.
+  status     the log's counts, as JSON.
+
+The session learns the exact `reply` and `ack` command lines from the message
+itself (the router puts them in the kickoff prompt or the inbox delivery), so
+no session needs to know this channel exists in advance.
+"""
+
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+
+ROUTE_TIMEOUT = 180        # one model call plus, for a new topic, a session start
+RETRY_AFTER = 30           # after a failed route, as the WhatsApp bridge does
+IDLE_TICK = 1.0
+RECENT = 50                # answers handed to the router as history
+CHAT_BIN = "agent-box-chat"
+
+
+def route_bin():
+    configured = os.environ.get("AGENT_BOX_WHATSAPP_BIN", "").strip()
+    if configured and os.path.isabs(configured) and os.access(configured, os.X_OK):
+        return configured
+    found = shutil.which("agent-box-whatsapp")
+    if not found:
+        raise ChatError("agent-box-whatsapp (the message router) is not on PATH")
+    return found
+
+
+def find(messages, mid):
+    for message in messages:
+        if message["id"] == mid:
+            return message
+    return None
+
+
+def answer_parent(messages, mid):
+    """The owner message an answer id belongs to (a quote of an answer routes
+    like a quote of the question it answered)."""
+    for message in messages:
+        if any(a["id"] == mid for a in message.get("answers") or []):
+            return message["id"]
+    return None
+
+
+def route_request(messages, message):
+    quoted = message.get("re")
+    if isinstance(quoted, str) and quoted.startswith("o"):
+        quoted = answer_parent(messages, quoted)
+    recent = []
+    for earlier in messages:
+        if earlier["id"] == message["id"]:
+            break
+        if earlier["state"] == "routed" and earlier.get("answers"):
+            recent.append({"id": earlier["id"], "session": earlier["session"],
+                           "reply": earlier["answers"][-1]["text"][:2000]})
+    return {
+        "channel": "web",
+        "message": {"id": message["id"], "text": message["text"], "ts": message.get("at"),
+                    "attachments": "",
+                    "reply_to_message": quoted if isinstance(quoted, str) and quoted.startswith("w") else None},
+        "reply": "%s reply %s" % (CHAT_BIN, message["id"]),
+        "ack": "%s ack %s" % (CHAT_BIN, message["id"]),
+        "recent": recent[-RECENT:],
+    }
+
+
+def run_route(request):
+    """One route call in its own process group; (session, action) or raises
+    ChatError with what went wrong."""
+    import json
+    proc = subprocess.Popen([route_bin(), "route"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True, start_new_session=True)
+    try:
+        out, err = proc.communicate(json.dumps(request), timeout=ROUTE_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        proc.communicate()
+        raise ChatError("the router took longer than %d s" % ROUTE_TIMEOUT)
+    if proc.returncode != 0:
+        detail = (err or out or "").strip().splitlines()
+        raise ChatError((detail[-1] if detail else "exit %d" % proc.returncode)[-300:])
+    try:
+        answer = json.loads(out)
+    except ValueError:
+        raise ChatError("the router answered something that is not JSON")
+    session = answer.get("session") if isinstance(answer, dict) else None
+    if not isinstance(session, str) or not session:
+        raise ChatError("the router chose no session")
+    return session, str(answer.get("action") or "")
+
+
+def serve_once(state):
+    """Route the oldest pending message, if any. Returns seconds to sleep."""
+    fingerprint = chat_fingerprint()
+    now = time.monotonic()
+    if fingerprint == state.get("fingerprint") and now < state.get("retry_at", 0):
+        return IDLE_TICK
+    state["fingerprint"] = fingerprint
+    messages = chat_fold(chat_read(0)[2])
+    pending = next((m for m in messages if m["state"] == "pending"), None)
+    if pending is None:
+        state["retry_at"] = float("inf")
+        return IDLE_TICK
+    if pending["id"] == state.get("failed") and now < state.get("retry_at", 0):
+        return IDLE_TICK
+    try:
+        session, action = run_route(route_request(messages, pending))
+    except (ChatError, OSError, subprocess.SubprocessError) as error:
+        detail = str(error) or error.__class__.__name__
+        print("agent-box-chat: route %s failed: %s" % (pending["id"], detail), file=sys.stderr, flush=True)
+        if pending.get("error") != detail:
+            chat_append({"t": "wait", "id": pending["id"], "error": detail})
+        state["failed"] = pending["id"]
+        state["retry_at"] = time.monotonic() + RETRY_AFTER
+        state["fingerprint"] = chat_fingerprint()
+        return IDLE_TICK
+    chat_append({"t": "routed", "id": pending["id"], "session": session, "action": action})
+    state.pop("failed", None)
+    state["retry_at"] = 0
+    return 0
+
+
+def serve():
+    state = {}
+    while True:
+        try:
+            delay = serve_once(state)
+        except (ChatError, OSError) as error:
+            print("agent-box-chat: %s" % error, file=sys.stderr, flush=True)
+            delay = RETRY_AFTER
+        if delay:
+            time.sleep(delay)
+
+
+def owner_message(mid):
+    if not chat_valid_id(mid) or not mid.startswith("w"):
+        raise ChatError("not a chat message id: %r" % (mid,))
+    message = find(chat_fold(chat_read(0)[2]), mid)
+    if message is None:
+        raise ChatError("no chat message %s" % mid)
+    return message
+
+
+def reply(mid, words):
+    owner_message(mid)
+    text = " ".join(words) if words and words != ["-"] else sys.stdin.read(CHAT_REPLY_MAX + 1)
+    text = text.strip()
+    if not text:
+        raise ChatError("nothing to reply: give the text as arguments or on stdin")
+    if len(text) > CHAT_REPLY_MAX:
+        raise ChatError("reply longer than %d characters" % CHAT_REPLY_MAX)
+    chat_append({"t": "out", "id": chat_new_id("o"), "re": mid, "text": text})
+    print("replied to %s" % mid)
+
+
+def ack(mid):
+    message = owner_message(mid)
+    if not message["acked"]:
+        chat_append({"t": "ack", "id": mid})
+    print("acknowledged %s" % mid)
+
+
+def status():
+    import json
+    epoch, size, records = chat_read(0)
+    messages = chat_fold(records)
+    counts = {}
+    for message in messages:
+        counts[message["state"]] = counts.get(message["state"], 0) + 1
+    print(json.dumps({"epoch": epoch, "bytes": size, "messages": len(messages), "states": counts}))
+
+
+USAGE = "usage: agent-box-chat reply ID [TEXT...|-] | ack ID | serve | status"
+
+
+def main(argv):
+    if len(argv) >= 2 and argv[0] == "reply":
+        reply(argv[1], argv[2:])
+    elif len(argv) == 2 and argv[0] == "ack":
+        ack(argv[1])
+    elif argv == ["serve"]:
+        serve()
+    elif argv == ["status"]:
+        status()
+    else:
+        print(USAGE, file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except ChatError as error:
+        print("agent-box-chat: %s" % error, file=sys.stderr)
+        sys.exit(1)

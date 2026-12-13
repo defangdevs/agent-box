@@ -1,0 +1,418 @@
+#! /nix/store/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-python3-3.14.7/bin/python3.14
+
+
+# Web chat store (the PWA entry point): one append-only JSON-lines log per
+# user, shared by the settings daemon (accepts messages, serves history) and
+# agent-box-chat (routes them, records replies). Spliced above both files, so
+# every global here carries a CHAT_ / chat_ prefix to stay clear of theirs.
+#
+# The log IS the durable inbox: a message is accepted when its "in" record is
+# on disk, before any routing happens, so a daemon, worker or session that is
+# down loses nothing. Records, one per line, each with "t" and "at":
+#
+#   head    {"epoch"}                       first line; a new epoch = new file
+#   in      {"id", "text", "re", "cid"}     an owner message (re: the message it quotes)
+#   wait    {"id", "error"}                 routing failed; the worker retries
+#   routed  {"id", "session", "action"}     the router delivered it
+#   cancel  {"id"}                          the owner withdrew a pending message
+#   ack     {"id"}                          the session started on it
+#   out     {"id", "re", "text"}            the session's answer to message re
+#
+# A record's position is its byte offset, which only grows, so a client asks
+# for "everything after N" with a seek. Compaction (past CHAT_MAX_BYTES) keeps
+# the newest messages and starts a new epoch; a client holding the old epoch
+# reloads in full.
+import fcntl as chat_fcntl
+import json as chat_json
+import os as chat_os
+import secrets as chat_secrets
+import time as chat_time
+
+CHAT_DIR = chat_os.path.join(chat_os.path.expanduser("~"), ".local/state/agent-box/chat")
+CHAT_MAX_BYTES = 4 * 1024 * 1024
+CHAT_KEEP_MESSAGES = 500
+CHAT_TEXT_MAX = 16000         # one owner message, in characters
+CHAT_REPLY_MAX = 64000        # one answer
+CHAT_ID_CHARS = "abcdefghijklmnopqrstuvwxyz0123456789"
+CHAT_TYPES = ("head", "in", "wait", "routed", "cancel", "ack", "out")
+
+
+class ChatError(Exception):
+    pass
+
+
+def chat_paths():
+    return (chat_os.path.join(CHAT_DIR, "log.jsonl"),
+            chat_os.path.join(CHAT_DIR, "lock"))
+
+
+def chat_new_id(prefix):
+    return prefix + "".join(chat_secrets.choice(CHAT_ID_CHARS) for _ in range(20))
+
+
+def chat_valid_id(value):
+    return (isinstance(value, str) and 2 <= len(value) <= 64
+            and all(c in CHAT_ID_CHARS for c in value[1:]) and value[0] in "wo")
+
+
+def chat_ensure_dir():
+    chat_os.makedirs(CHAT_DIR, mode=0o700, exist_ok=True)
+    if chat_os.path.islink(CHAT_DIR):
+        raise ChatError("chat directory cannot be a symlink")
+    chat_os.chmod(CHAT_DIR, 0o700)
+
+
+def _chat_open(path, flags):
+    # O_NOFOLLOW: a symlink planted at the log or lock must not redirect writes.
+    fd = chat_os.open(path, flags | chat_os.O_NOFOLLOW | getattr(chat_os, "O_CLOEXEC", 0), 0o600)
+    return fd
+
+
+def _chat_write_head(fd):
+    line = chat_json.dumps({"t": "head", "at": int(chat_time.time()),
+                            "epoch": chat_new_id("w")[1:13]}) + "\n"
+    chat_os.write(fd, line.encode())
+
+
+def chat_append(record):
+    """Append one record and return its offset. Creates the log (with its head
+    line) on first use, and compacts it when it has grown past CHAT_MAX_BYTES."""
+    if record.get("t") not in CHAT_TYPES or record.get("t") == "head":
+        raise ChatError("bad record type")
+    record = dict(record, at=int(chat_time.time()))
+    line = (chat_json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n").encode()
+    chat_ensure_dir()
+    log, lock = chat_paths()
+    lock_fd = _chat_open(lock, chat_os.O_RDWR | chat_os.O_CREAT)
+    try:
+        chat_fcntl.flock(lock_fd, chat_fcntl.LOCK_EX)
+        fd = _chat_open(log, chat_os.O_RDWR | chat_os.O_CREAT | chat_os.O_APPEND)
+        try:
+            if chat_os.fstat(fd).st_size == 0:
+                _chat_write_head(fd)
+            offset = chat_os.fstat(fd).st_size
+            chat_os.write(fd, line)
+            chat_os.fsync(fd)
+            size = offset + len(line)
+        finally:
+            chat_os.close(fd)
+        if size > CHAT_MAX_BYTES:
+            _chat_compact(log)
+            # After compaction the record lives at a new offset in a new
+            # epoch; the caller only needs to know it is on disk.
+        return offset
+    finally:
+        chat_os.close(lock_fd)
+
+
+def _chat_compact(log):
+    """Keep the newest CHAT_KEEP_MESSAGES messages and everything after the
+    oldest of them, under a new epoch. Called with the lock held."""
+    records = chat_read(0)[2]
+    ins = [i for i, (_, r) in enumerate(records) if r.get("t") == "in"]
+    start = ins[-CHAT_KEEP_MESSAGES] if len(ins) > CHAT_KEEP_MESSAGES else 0
+    pending = log + ".%d.tmp" % chat_os.getpid()
+    fd = _chat_open(pending, chat_os.O_WRONLY | chat_os.O_CREAT | chat_os.O_TRUNC)
+    try:
+        _chat_write_head(fd)
+        for _, record in records[start:]:
+            if record.get("t") != "head":
+                chat_os.write(fd, (chat_json.dumps(record, ensure_ascii=False,
+                                                   separators=(",", ":")) + "\n").encode())
+        chat_os.fsync(fd)
+    finally:
+        chat_os.close(fd)
+    chat_os.replace(pending, log)
+
+
+def chat_read(after=0):
+    """(epoch, next_offset, [(offset, record)...]) for records after the
+    given offset. A missing log reads as empty with epoch "". A torn or
+    unparsable line is skipped, never fatal."""
+    log = chat_paths()[0]
+    try:
+        fd = _chat_open(log, chat_os.O_RDONLY)
+    except FileNotFoundError:
+        return "", 0, []
+    with chat_os.fdopen(fd, "rb") as handle:
+        head = handle.readline()
+        try:
+            epoch = str(chat_json.loads(head).get("epoch") or "")
+        except (ValueError, AttributeError):
+            epoch = ""
+        records = []
+        position = max(int(after or 0), len(head))
+        handle.seek(position)
+        for raw in handle:
+            offset, position = position, position + len(raw)
+            if not raw.endswith(b"\n"):
+                position = offset   # a write in flight: read it next time
+                break
+            try:
+                record = chat_json.loads(raw)
+            except ValueError:
+                continue
+            if isinstance(record, dict) and record.get("t") in CHAT_TYPES:
+                records.append((offset, record))
+        return epoch, position, records
+
+
+def chat_fingerprint():
+    """Changes whenever the log does (a new record or a compaction)."""
+    try:
+        st = chat_os.stat(chat_paths()[0])
+    except OSError:
+        return "none"
+    return "%d:%d:%d" % (st.st_ino, st.st_size, st.st_mtime_ns)
+
+
+def chat_fold(records):
+    """Messages in log order, each a dict with its state: the newest view of
+    every inbound message and the answers that quote it."""
+    messages = {}
+    order = []
+    for _, record in records:
+        kind, mid = record.get("t"), record.get("id")
+        if kind == "in" and mid not in messages:
+            messages[mid] = {"id": mid, "text": record.get("text") or "", "re": record.get("re"),
+                             "at": record.get("at"), "state": "pending", "session": None,
+                             "error": None, "acked": False, "cancelled": False}
+            order.append(mid)
+        elif kind == "out":
+            parent = messages.get(record.get("re"))
+            if parent is not None:
+                parent.setdefault("answers", []).append(
+                    {"id": mid, "text": record.get("text") or "", "at": record.get("at")})
+        elif mid in messages:
+            message = messages[mid]
+            if kind == "wait" and message["state"] == "pending":
+                message["error"] = record.get("error")
+            elif kind == "routed":
+                message.update(state="routed", session=record.get("session"),
+                               action=record.get("action"), error=None)
+            elif kind == "cancel" and message["state"] == "pending":
+                message.update(state="cancelled", cancelled=True)
+            elif kind == "ack":
+                message["acked"] = True
+    return [messages[mid] for mid in order]
+
+
+"""agent-box-chat: the web chat channel (the installable app at /<user>/settings/chat/).
+
+The settings daemon accepts an owner message by appending it to the chat log
+(lib/chat-store.py, spliced above this file) and answers 202 straight away.
+Everything after that happens here, outside the web request:
+
+  serve      the routing worker, run by the session supervisor beside the
+             WhatsApp bridge. It hands each accepted message, oldest first and
+             one at a time, to the SAME router the WhatsApp bridge uses
+             (`agent-box-whatsapp route`, channel "web"), so both entry points
+             share one set of routed sessions. A failed route is retried; a
+             later message never overtakes an earlier one. Nothing is dropped
+             unless the owner cancels it in the app.
+  reply ID   what the chosen session runs to answer message ID: the text (the
+             remaining arguments, or stdin with "-" or none) is appended as an
+             answer that quotes ID, and the open app shows it at once.
+  ack ID     what the session runs when it starts on message ID.
+  status     the log's counts, as JSON.
+
+The session learns the exact `reply` and `ack` command lines from the message
+itself (the router puts them in the kickoff prompt or the inbox delivery), so
+no session needs to know this channel exists in advance.
+"""
+
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+
+ROUTE_TIMEOUT = 180        # one model call plus, for a new topic, a session start
+RETRY_AFTER = 30           # after a failed route, as the WhatsApp bridge does
+IDLE_TICK = 1.0
+RECENT = 50                # answers handed to the router as history
+CHAT_BIN = "agent-box-chat"
+
+
+def route_bin():
+    configured = os.environ.get("AGENT_BOX_WHATSAPP_BIN", "").strip()
+    if configured and os.path.isabs(configured) and os.access(configured, os.X_OK):
+        return configured
+    found = shutil.which("agent-box-whatsapp")
+    if not found:
+        raise ChatError("agent-box-whatsapp (the message router) is not on PATH")
+    return found
+
+
+def find(messages, mid):
+    for message in messages:
+        if message["id"] == mid:
+            return message
+    return None
+
+
+def answer_parent(messages, mid):
+    """The owner message an answer id belongs to (a quote of an answer routes
+    like a quote of the question it answered)."""
+    for message in messages:
+        if any(a["id"] == mid for a in message.get("answers") or []):
+            return message["id"]
+    return None
+
+
+def route_request(messages, message):
+    quoted = message.get("re")
+    if isinstance(quoted, str) and quoted.startswith("o"):
+        quoted = answer_parent(messages, quoted)
+    recent = []
+    for earlier in messages:
+        if earlier["id"] == message["id"]:
+            break
+        if earlier["state"] == "routed" and earlier.get("answers"):
+            recent.append({"id": earlier["id"], "session": earlier["session"],
+                           "reply": earlier["answers"][-1]["text"][:2000]})
+    return {
+        "channel": "web",
+        "message": {"id": message["id"], "text": message["text"], "ts": message.get("at"),
+                    "attachments": "",
+                    "reply_to_message": quoted if isinstance(quoted, str) and quoted.startswith("w") else None},
+        "reply": "%s reply %s" % (CHAT_BIN, message["id"]),
+        "ack": "%s ack %s" % (CHAT_BIN, message["id"]),
+        "recent": recent[-RECENT:],
+    }
+
+
+def run_route(request):
+    """One route call in its own process group; (session, action) or raises
+    ChatError with what went wrong."""
+    import json
+    proc = subprocess.Popen([route_bin(), "route"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True, start_new_session=True)
+    try:
+        out, err = proc.communicate(json.dumps(request), timeout=ROUTE_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        proc.communicate()
+        raise ChatError("the router took longer than %d s" % ROUTE_TIMEOUT)
+    if proc.returncode != 0:
+        detail = (err or out or "").strip().splitlines()
+        raise ChatError((detail[-1] if detail else "exit %d" % proc.returncode)[-300:])
+    try:
+        answer = json.loads(out)
+    except ValueError:
+        raise ChatError("the router answered something that is not JSON")
+    session = answer.get("session") if isinstance(answer, dict) else None
+    if not isinstance(session, str) or not session:
+        raise ChatError("the router chose no session")
+    return session, str(answer.get("action") or "")
+
+
+def serve_once(state):
+    """Route the oldest pending message, if any. Returns seconds to sleep."""
+    fingerprint = chat_fingerprint()
+    now = time.monotonic()
+    if fingerprint == state.get("fingerprint") and now < state.get("retry_at", 0):
+        return IDLE_TICK
+    state["fingerprint"] = fingerprint
+    messages = chat_fold(chat_read(0)[2])
+    pending = next((m for m in messages if m["state"] == "pending"), None)
+    if pending is None:
+        state["retry_at"] = float("inf")
+        return IDLE_TICK
+    if pending["id"] == state.get("failed") and now < state.get("retry_at", 0):
+        return IDLE_TICK
+    try:
+        session, action = run_route(route_request(messages, pending))
+    except (ChatError, OSError, subprocess.SubprocessError) as error:
+        detail = str(error) or error.__class__.__name__
+        print("agent-box-chat: route %s failed: %s" % (pending["id"], detail), file=sys.stderr, flush=True)
+        if pending.get("error") != detail:
+            chat_append({"t": "wait", "id": pending["id"], "error": detail})
+        state["failed"] = pending["id"]
+        state["retry_at"] = time.monotonic() + RETRY_AFTER
+        state["fingerprint"] = chat_fingerprint()
+        return IDLE_TICK
+    chat_append({"t": "routed", "id": pending["id"], "session": session, "action": action})
+    state.pop("failed", None)
+    state["retry_at"] = 0
+    return 0
+
+
+def serve():
+    state = {}
+    while True:
+        try:
+            delay = serve_once(state)
+        except (ChatError, OSError) as error:
+            print("agent-box-chat: %s" % error, file=sys.stderr, flush=True)
+            delay = RETRY_AFTER
+        if delay:
+            time.sleep(delay)
+
+
+def owner_message(mid):
+    if not chat_valid_id(mid) or not mid.startswith("w"):
+        raise ChatError("not a chat message id: %r" % (mid,))
+    message = find(chat_fold(chat_read(0)[2]), mid)
+    if message is None:
+        raise ChatError("no chat message %s" % mid)
+    return message
+
+
+def reply(mid, words):
+    owner_message(mid)
+    text = " ".join(words) if words and words != ["-"] else sys.stdin.read(CHAT_REPLY_MAX + 1)
+    text = text.strip()
+    if not text:
+        raise ChatError("nothing to reply: give the text as arguments or on stdin")
+    if len(text) > CHAT_REPLY_MAX:
+        raise ChatError("reply longer than %d characters" % CHAT_REPLY_MAX)
+    chat_append({"t": "out", "id": chat_new_id("o"), "re": mid, "text": text})
+    print("replied to %s" % mid)
+
+
+def ack(mid):
+    message = owner_message(mid)
+    if not message["acked"]:
+        chat_append({"t": "ack", "id": mid})
+    print("acknowledged %s" % mid)
+
+
+def status():
+    import json
+    epoch, size, records = chat_read(0)
+    messages = chat_fold(records)
+    counts = {}
+    for message in messages:
+        counts[message["state"]] = counts.get(message["state"], 0) + 1
+    print(json.dumps({"epoch": epoch, "bytes": size, "messages": len(messages), "states": counts}))
+
+
+USAGE = "usage: agent-box-chat reply ID [TEXT...|-] | ack ID | serve | status"
+
+
+def main(argv):
+    if len(argv) >= 2 and argv[0] == "reply":
+        reply(argv[1], argv[2:])
+    elif len(argv) == 2 and argv[0] == "ack":
+        ack(argv[1])
+    elif argv == ["serve"]:
+        serve()
+    elif argv == ["status"]:
+        status()
+    else:
+        print(USAGE, file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except ChatError as error:
+        print("agent-box-chat: %s" % error, file=sys.stderr)
+        sys.exit(1)

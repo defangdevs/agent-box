@@ -2941,6 +2941,29 @@ open(sys.argv[3], "w").write(header + yaml.safe_dump(data, sort_keys=True))' \
               cp log "$out"
             '';
 
+          # The web chat app and API (<base>/chat/): served under the
+          # settings base, nonce CSP, JSON-only idempotent send behind the
+          # CSRF guard, allow-listed incremental history, cancel rules. Same
+          # subject as the two above: the GOLDEN PAYLOAD.
+          chat-api =
+            pkgs.runCommand "agent-box-chat-api"
+              {
+                nativeBuildInputs = [ pkgs.python3 ];
+                daemon = ./tests/golden/web/payloads/agent-box-settings/bin/agent-box-settings;
+                tests = ./tests/test-chat-api.py;
+              } ''
+              install -d repo/tests/golden/web/payloads/agent-box-settings/bin
+              cp "$daemon" \
+                repo/tests/golden/web/payloads/agent-box-settings/bin/agent-box-settings
+              cp "$tests" repo/tests/test-chat-api.py
+              python3 repo/tests/test-chat-api.py > log 2>&1 || {
+                cat log
+                exit 1
+              }
+              cat log
+              cp log "$out"
+            '';
+
           # render_connect_card()'s "checking" window: the status probe
           # never blocks a render, so every card starts "checking" on a
           # cold cache and the Sign-in button must exist there — while a
@@ -3111,6 +3134,35 @@ open(sys.argv[3], "w").write(header + yaml.safe_dump(data, sort_keys=True))' \
                 exit 1
               }
               bash "$agySupervisorTests" "$supervisor" "$agentsLib" >> log 2>&1 || {
+                cat log
+                exit 1
+              }
+              cat log
+              cp log "$out"
+            '';
+
+          # The web chat channel (agent-box-chat + its store): durable accept,
+          # ordered routing with retry, cancel, replies and compaction, run
+          # against a fake router.
+          chat-cli =
+            pkgs.runCommand "agent-box-chat-cli"
+              {
+                nativeBuildInputs = [ pkgs.python3 pkgs.bash pkgs.coreutils pkgs.gnused pkgs.jq ];
+                cli = ./modules/src/chat-cli.py;
+                store = ./modules/src/lib/chat-store.py;
+                supervisor = ./modules/src/supervisor.sh;
+                tests = ./tests/test-chat-cli.py;
+                supervisorTests = ./tests/test-chat-supervisor.sh;
+              } ''
+              install -d repo/modules/src/lib repo/tests
+              cp "$cli" repo/modules/src/chat-cli.py
+              cp "$store" repo/modules/src/lib/chat-store.py
+              cp "$tests" repo/tests/test-chat-cli.py
+              python3 repo/tests/test-chat-cli.py > log 2>&1 || {
+                cat log
+                exit 1
+              }
+              bash "$supervisorTests" "$supervisor" >> log 2>&1 || {
                 cat log
                 exit 1
               }

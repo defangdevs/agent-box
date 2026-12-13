@@ -2006,6 +2006,46 @@ supervise_whatsapp() {
   whatsapp_pid=$!
 }
 
+# The web chat's routing worker (`agent-box-chat serve`), in this unit's
+# cgroup like the WhatsApp bridge, and for the same reason: it is the owner's
+# connection, not a session, so it takes no session slot, and it inherits this
+# unit's PATH, which the router's session starts and harness probes need. It
+# starts once the app has accepted a first message (the log exists), so a box
+# whose owner never opens the app runs nothing. The router backend and model
+# come from the env store, as they do for the bridge.
+chat_pid=""
+chat_last_start=0
+supervise_chat() {
+  chat="${AGENT_BOX_CHAT_BIN:-}"
+  [ -x "$chat" ] || return 0
+  chat_dir="${HOME:-/tmp}/.local/state/agent-box/chat"
+  [ -f "$chat_dir/log.jsonl" ] || return 0
+  if [ -n "$chat_pid" ] && kill -0 "$chat_pid" 2>/dev/null; then
+    return 0
+  fi
+  now="$(date +%s)"
+  [ "$((now - chat_last_start))" -ge 10 ] || return 0
+  chat_last_start="$now"
+  chat_backend=""; chat_model=""
+  envstore="${AGENT_BOX_ENVSTORE_BIN:-}"
+  if [ -x "$envstore" ]; then
+    chat_env="$("$envstore" json 2>/dev/null)" || chat_env=""
+    if [ -n "$chat_env" ]; then
+      chat_backend="$("$JQ" -r '.AGENT_BOX_ROUTER_BACKEND // empty' <<<"$chat_env" 2>/dev/null)" || chat_backend=""
+      chat_model="$("$JQ" -r '.AGENT_BOX_ROUTER_MODEL // empty' <<<"$chat_env" 2>/dev/null)" || chat_model=""
+    fi
+  fi
+  # stderr to a file the owner can read (this user is not in the journal
+  # groups); one line per failed route. Restarted fresh past 1 MiB.
+  chat_log="$chat_dir/worker.log"
+  if [ -f "$chat_log" ] && [ "$(stat -c %s "$chat_log" 2>/dev/null || echo 0)" -gt 1048576 ]; then
+    : > "$chat_log"
+  fi
+  AGENT_BOX_ROUTER_BACKEND="$chat_backend" AGENT_BOX_ROUTER_MODEL="$chat_model" \
+    "$chat" serve 2>>"$chat_log" &
+  chat_pid=$!
+}
+
 # local-slack (issue #864) runs in this unit's cgroup like the WhatsApp bridge:
 # it is the user's connection, not a session, so it takes no session slot. It
 # runs while both tokens are in the env store; clearing either stops it. The
@@ -2257,6 +2297,7 @@ while true; do
   fi
   sync_codex_threads
   supervise_whatsapp
+  supervise_chat
   supervise_slack
   read -rt 2 -u "$TICK_FD" || :
 done

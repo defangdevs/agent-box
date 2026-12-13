@@ -29,6 +29,7 @@ web/payloads/agent-box-acp-bare -> vm/payloads/agent-box-acp-bare
 web/payloads/agent-box-acp/bin/agent-box-acp -> vm/payloads/agent-box-acp/bin/agent-box-acp
 web/payloads/agent-box-agent-agents-pointer.md -> vm/payloads/agent-box-agent-agents-pointer.md
 web/payloads/agent-box-agent-mark-stopped -> vm/payloads/agent-box-agent-mark-stopped
+web/payloads/agent-box-chat/bin/agent-box-chat -> vm/payloads/agent-box-chat/bin/agent-box-chat
 web/payloads/agent-box-claude-hook-settings.json -> vm/payloads/agent-box-claude-hook-settings.json
 web/payloads/agent-box-claude-session-start-hook -> vm/payloads/agent-box-claude-session-start-hook
 web/payloads/agent-box-codex-remote-control -> vm/payloads/agent-box-codex-remote-control
