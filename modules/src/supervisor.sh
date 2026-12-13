@@ -1380,18 +1380,21 @@ start_session() {
   cmd="$(printf '%q' "$bin")"
   # extraArgs are appended by every branch below.
   append_extra() {
-    while IFS= read -r xarg; do
+    # NUL-delimited: an argument may hold newlines (a multi-line profile
+    # SYSTEM_PROMPT, issue #1177), and one-per-line would split it into
+    # several arguments and push the kickoff prompt out of its slot.
+    while IFS= read -r -d '' xarg; do
       cmd="$cmd $(printf '%q' "$xarg")"
-    done < <($JQ -r '.extraArgs // [] | .[]' <<<"$sjson")
+    done < <($JQ --raw-output0 '.extraArgs // [] | .[]' <<<"$sjson")
   }
   # The codex resume arm builds its own `resume <target>`. A persisted
   # `resume THREAD_ID` in extraArgs (agent-box-session add NAME --harness
   # codex -- resume ID) would make a second one and codex would die with
   # "unexpected argument" (issue 845), so drop that leading pair there.
   append_extra_sans_resume() {
-    while IFS= read -r xarg; do
+    while IFS= read -r -d '' xarg; do
       cmd="$cmd $(printf '%q' "$xarg")"
-    done < <($JQ -r '(.extraArgs // []) as $a
+    done < <($JQ --raw-output0 '(.extraArgs // []) as $a
       | (if ($a[0] // "") == "resume"
          then ($a[1:] | if (.[0] // "") == "--" then .[2:]
                         elif ((.[0] // "-") | startswith("-")) then .
