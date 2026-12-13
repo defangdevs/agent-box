@@ -151,10 +151,19 @@ class WatchRouteTest(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="wr-", dir="/tmp") as short:
             target = Path(short) / "target.sock"
             # Peer PID is not predictable; rename its socket after it reports.
+            # The registered owner: it holds the inbox and starts every peer, so a
+            # peer variant differs only in what it does with its socket.
             parent_program = ("import os,socket,subprocess,sys,time; "
-                              "s=socket.socket(socket.AF_UNIX); s.bind(os.environ['TARGET_PATH']); "
+                              "s=socket.socket(socket.AF_UNIX); s.bind(os.environ['TARGET_PATH']); s.listen(64); "
                               "p=subprocess.Popen([sys.executable, '-c', sys.argv[1]], env=os.environ.copy()); "
-                              "print(p.pid, flush=True); time.sleep(30)")
+                              "print(p.pid, flush=True)\n"
+                              "for line in sys.stdin:\n"
+                              "    if line.strip() == 'close-inbox':\n"
+                              "        s.close(); print('closed', flush=True)\n"
+                              "    else:\n"
+                              "        extra = {'BOUND_ONLY': '1'} if line.strip() == 'bound' else {}\n"
+                              "        q=subprocess.Popen([sys.executable, '-c', sys.argv[1]], env=dict(os.environ, **extra))\n"
+                              "        print(q.pid, flush=True)\n")
             peer_program = ("import os,socket,time; s=socket.socket(socket.AF_UNIX); "
                             "s.bind(os.environ['INSTANCES'] + '/agent-daemon.c12345678.' + str(os.getpid()) + '.sock'); "
                             "os.environ.get('BOUND_ONLY') or s.listen(64); time.sleep(30)")
@@ -165,12 +174,13 @@ class WatchRouteTest(unittest.TestCase):
                        LOCAL_WEBHOOK_SESSION="agent-daemon", LOCAL_WEBHOOK_CLAUDE_DELIVERY="send",
                        CLAUDE_CODE_SESSION_ID="12345678-0000-0000-0000-000000000000", USER="agent")
             parent = subprocess.Popen([sys.executable, "-c", parent_program, peer_program],
-                                      stdout=subprocess.PIPE, env=env, text=True)
+                                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env, text=True)
             def stop_parent():
                 if parent.poll() is None:
                     parent.terminate()
                 parent.wait(timeout=5)
                 parent.stdout.close()
+                parent.stdin.close()
             self.addCleanup(stop_parent)
             peer_pid = int(parent.stdout.readline())
             def stop_peer():
@@ -214,18 +224,31 @@ class WatchRouteTest(unittest.TestCase):
                 self.assertEqual(len(self.wr.claude_daemon_children("daemon")), 1)
                 peer_socket.unlink()
                 self.assertEqual(self.wr.claude_daemon_children("daemon"), [])
-                # A peer that bound but never listened is not a recipient.
-                bound = subprocess.Popen([sys.executable, "-c", peer_program], env=dict(env, BOUND_ONLY="1"))
-                try:
-                    stop_peer()
-                    for _ in range(200):
-                        if list(short_instances.glob("*.%d.sock" % bound.pid)):
-                            break
-                        time.sleep(0.01)
-                    self.assertEqual(self.wr.claude_daemon_children("daemon"), [])
-                finally:
-                    bound.terminate()
-                    bound.wait(timeout=5)
+                # A peer that bound but never listened is not a recipient, even
+                # under the registered owner: only listen() differs.
+                stop_peer()
+                parent.stdin.write("bound\n"); parent.stdin.flush()
+                bound_pid = int(parent.stdout.readline())
+                for _ in range(200):
+                    if list(short_instances.glob("*.%d.sock" % bound_pid)):
+                        break
+                    time.sleep(0.01)
+                self.assertTrue(list(short_instances.glob("*.%d.sock" % bound_pid)))
+                self.assertEqual(self.wr.claude_daemon_children("daemon"), [])
+                os.kill(bound_pid, 15)
+                # With the inbox open and a listening peer the child qualifies...
+                parent.stdin.write("listen\n"); parent.stdin.flush()
+                listen_pid = int(parent.stdout.readline())
+                for _ in range(200):
+                    if self.wr.claude_daemon_children("daemon"):
+                        break
+                    time.sleep(0.01)
+                self.assertEqual(len(self.wr.claude_daemon_children("daemon")), 1)
+                # ...and an inbox that stopped listening disqualifies it.
+                parent.stdin.write("close-inbox\n"); parent.stdin.flush()
+                self.assertEqual(parent.stdout.readline().strip(), "closed")
+                self.assertEqual(self.wr.claude_daemon_children("daemon"), [])
+                os.kill(listen_pid, 15)
 
     def test_bound_socket_without_listener_does_not_accept(self):
         with tempfile.TemporaryDirectory(prefix="wr-", dir="/tmp") as short:
@@ -235,6 +258,20 @@ class WatchRouteTest(unittest.TestCase):
             bound.bind(str(path))
             self.assertFalse(self.wr.accepts_connections(path))
             bound.listen(1)
+            self.assertTrue(self.wr.accepts_connections(path))
+
+    def test_long_socket_path_is_probed_through_a_directory_fd(self):
+        with tempfile.TemporaryDirectory(prefix="wr-", dir="/tmp") as short:
+            deep = Path(short) / ("d" * 60) / ("e" * 60)
+            deep.mkdir(parents=True)
+            path = deep / "agent-daemon.c12345678.12345.sock"
+            self.assertGreater(len(str(path)), 108)
+            fd = os.open(deep, os.O_RDONLY)
+            self.addCleanup(os.close, fd)
+            listener = socket.socket(socket.AF_UNIX)
+            self.addCleanup(listener.close)
+            listener.bind("/proc/self/fd/%d/%s" % (fd, path.name))
+            listener.listen(8)
             self.assertTrue(self.wr.accepts_connections(path))
 
     def test_child_ids_cannot_collide_with_session_names(self):

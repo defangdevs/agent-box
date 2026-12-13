@@ -13469,10 +13469,18 @@ def registry():
 def accepts_connections(path):
     """True when a process listens on the Unix socket. A bound-only socket file
     is not a recipient. Bounded: a stuck peer must not stall routing."""
+    # Connect through a directory fd: a long path (a 60-character daemon name
+    # under the default state directory) exceeds the AF_UNIX limit, and the
+    # peer itself binds and connects this way.
+    path = str(path)
     probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
-        probe.settimeout(1)
-        probe.connect(str(path))
+        fd = os.open(os.path.dirname(path), os.O_RDONLY)
+        try:
+            probe.settimeout(1)
+            probe.connect("/proc/self/fd/%d/%s" % (fd, os.path.basename(path)))
+        finally:
+            os.close(fd)
         return True
     except OSError:
         return False
@@ -13504,7 +13512,8 @@ def claude_daemon_children(name):
             if data.get("entrypoint") != "sdk-cli":
                 continue
             target_socket = data.get("messagingSocketPath", "")
-            if not target_socket or not stat.S_ISSOCK(os.stat(target_socket).st_mode):
+            if (not target_socket or not stat.S_ISSOCK(os.stat(target_socket).st_mode)
+                    or not accepts_connections(target_socket)):
                 continue
             proc = Path("/proc") / str(pid)
             fields = (proc / "stat").read_text().rpartition(")")[2].split()
@@ -13554,8 +13563,9 @@ def claude_daemon_children(name):
             if not match:
                 continue
             try:
-                os.kill(int(match.group(1)), 0)
-                if stat.S_ISSOCK(sock.stat().st_mode):
+                # A zombie holds no listener, so it is not a live peer.
+                state = (Path("/proc") / match.group(1) / "stat").read_text().rpartition(")")[2].split()[0]
+                if state != "Z" and stat.S_ISSOCK(sock.stat().st_mode):
                     live.append(str(sock))
             except OSError:
                 continue
@@ -16514,7 +16524,11 @@ _hc_main "$@"
             case "$a" in
               --deliver-to) want=deliver-to ;;
               --codex-thread) want=cthread ;;
-              --codex-thread=*) codex_thread_arg="$(printf '%s' "''${a#--codex-thread=}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')" ;;
+              # webhook.py reads only the two-word form and refuses this one after
+              # the peer would already have been retargeted: say so up front.
+              --codex-thread=*)
+                echo "agent-box-webhook: use --codex-thread VALUE (separate words)" >&2
+                exit 2 ;;
               --no-codex-peer) no_codex_peer=1 ;;
               --name) want=name ;;
               --deliver-to=*) deliver_to="$(normalize_delivery "''${a#--deliver-to=}")" ;;
@@ -16892,20 +16906,29 @@ _hc_main "$@"
     topic = os.environ.get('WEBHOOK_CLAIM_TOPIC', ''')
     # Starting this peer retargets the shared one. A claim the delegate is going to
     # refuse must not get that far, so reject the obviously malformed topic here.
-    source, sep, key = topic.partition(':')
-    if not topic or (sep and not (source.strip() and key.strip())):
+    # The delegate's own grammar: "source:key", "source:prefix/*" or the bare
+    # "owner/name" shorthand; a whole source ("github:*") is refused there.
+    if not (module.GH_SHORTHAND.match(topic) or (topic and not module.topic_invalid_reason(topic))):
         print('agent-box-webhook: refusing claim: invalid topic %r' % topic, file=sys.stderr)
         sys.exit(1)
     previous = module.read_codex_peer(module.FILTER_KEY) or {}
-    result = module.ensure_codex_peer(thread)
-    if result.get('state') == 'failed':
-        # Do not leave another task's delivery dead because this one could not start.
+
+
+    def restore_previous():
+        # Do not leave another task's delivery dead because this one could not
+        # start. Skip it if somebody else retargeted the peer since.
         old = str(previous.get('thread') or ''')
-        if old and old.lower() != thread.lower():
+        current = module.read_codex_peer(module.FILTER_KEY) or {}
+        if old and old.lower() != thread.lower() and str(current.get('thread') or ''').lower() in (''', thread.lower()):
             try:
                 module.ensure_codex_peer(old)
             except Exception:
                 pass
+
+
+    result = module.ensure_codex_peer(thread)
+    if result.get('state') == 'failed':
+        restore_previous()
         print('agent-box-webhook: refusing claim: codex peer unavailable: %s' % result.get('error'), file=sys.stderr)
         sys.exit(1)
     path = os.path.join(module.INSTANCE_DIR, '%s.%s.sock' % (module.FILTER_KEY, result['pid']))
@@ -16924,6 +16947,7 @@ _hc_main "$@"
             pass
         time.sleep(0.1)
     else:
+        restore_previous()
         print('agent-box-webhook: refusing claim: codex peer has no live socket', file=sys.stderr)
         sys.exit(1)
     PYCODE

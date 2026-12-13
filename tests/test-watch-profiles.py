@@ -474,7 +474,16 @@ FILTER_KEY = 'test-codex'
 INSTANCE_DIR = os.path.join(os.environ['LOCAL_WEBHOOK_STATE_DIR'], 'instances')
 def log(*a):
     open(os.environ['FAKE_LOG'], 'a').write(' '.join(a) + '\\n')
-def read_codex_peer(key): return None
+def read_codex_peer(key):
+    # Before any ensure: the previous peer's record; afterwards the one ensure wrote.
+    path = os.environ['FAKE_LOG']
+    lines = [x.split() for x in open(path).read().splitlines() if x.startswith('ensure')] if os.path.exists(path) else []
+    if lines:
+        return {'thread': lines[-1][1]}
+    return {'thread': os.environ['FAKE_PREVIOUS']} if os.environ.get('FAKE_PREVIOUS') else None
+import re
+GH_SHORTHAND = re.compile(r'^[A-Za-z0-9._-]+/(\\*|[A-Za-z0-9._-]+)$')
+def topic_invalid_reason(pat): return '' if re.match(r'^[A-Za-z0-9._-]+:(?!\\*$)[!-~]+$', pat) else 'bad'
 def ensure_codex_peer(thread):
     log('ensure', thread)
     return {'state': 'running', 'pid': int(os.environ['FAKE_PEER_PID'])}
@@ -527,6 +536,22 @@ if __name__ == '__main__':
         self.assertNotEqual(p.returncode, 0)
         self.assertIn('invalid topic', p.stderr)
         self.assertNotIn('ensure', log)
+        # A whole-source topic is refused by the delegate, so before the peer moves.
+        p, log = self._fake_codex_claim('github:*', *self.CLAIM, '--codex-thread', 'task-b')
+        self.assertNotEqual(p.returncode, 0)
+        self.assertEqual(log, '')
+        p, log = self._fake_codex_claim('github:owner/repo', *self.CLAIM, '--codex-thread', 'task-b',
+                                        FAKE_PEER_THREAD='task-b')
+        self.assertEqual(p.returncode, 0, p.stderr)
+
+    def test_codex_claim_restores_the_previous_peer_when_the_new_one_never_listens(self):
+        # FAKE_PEER_PID names a process with no socket, so the readiness wait fails.
+        p, log = self._fake_codex_claim('owner/repo', *self.CLAIM, '--codex-thread', 'task-b',
+                                        FAKE_PREVIOUS='task-a', FAKE_PEER_PID='999999')
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn('no live socket', p.stderr)
+        self.assertEqual([x for x in log.splitlines() if x.startswith('ensure')],
+                         ['ensure task-b', 'ensure task-a'])
 
     def test_codex_claim_checks_the_thread_the_delegate_will_use(self):
         # --codex-thread wins over the inherited thread; with no environment
@@ -537,10 +562,16 @@ if __name__ == '__main__':
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn('ensure other-task', log)
         self.assertNotIn('ensure 1111', log)
-        p, log = self._fake_codex_claim('owner/repo', *self.CLAIM, '--codex-thread=bare-task',
+        p, log = self._fake_codex_claim('owner/repo', *self.CLAIM, '--codex-thread', 'bare-task',
                                         FAKE_PEER_THREAD='bare-task')
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn('ensure bare-task', log)
+        self.assertIn('delegate subscribe owner/repo --codex-thread bare-task', log)
+        # The delegate refuses the one-word spelling, so refuse it before any peer moves.
+        p, log = self._fake_codex_claim('owner/repo', *self.CLAIM, '--codex-thread=bare-task',
+                                        CODEX_THREAD_ID='11111111-2222-3333-4444-555555555555')
+        self.assertEqual(p.returncode, 2, p.stderr)
+        self.assertEqual(log, '')
         # --no-codex-peer starts nothing, so the ordinary peer rule applies:
         # the fixture's live socket satisfies it, and no peer is started.
         p, log = self._fake_codex_claim('owner/repo', *self.CLAIM, '--no-codex-peer',
