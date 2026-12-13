@@ -1808,6 +1808,10 @@ start_session() {
     # here: a session that has the channel would get every event twice.
     if [ "$agent" = claude ] && [ "$rcdaemon" = true ]; then
       whargs="$whargs -e LOCAL_WEBHOOK_CLAUDE_DELIVERY=send"
+      # local-webhook >= 0.42.8 refuses an inbox send unless told that an
+      # unconfirmed submit is acceptable (local-channels#163). Delivery has
+      # always been unconfirmed here, so opt in to keep it flowing.
+      whargs="$whargs -e LOCAL_WEBHOOK_CLAUDE_SEND_UNCONFIRMED=1"
     fi
   fi
   # AGENT_BOX_SESSION_ID rides the same session environment: it is the
