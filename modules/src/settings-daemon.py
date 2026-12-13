@@ -9677,7 +9677,6 @@ CHAT_CID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
 CHAT_ICON_RE = re.compile(r"icon-(180|192|512)\.png")
 CHAT_HOST_RE = re.compile(r"[A-Za-z0-9.:-]{1,200}")
 CHAT_COLORS = ("#1f7a5a", "#2563eb", "#7c3aed", "#c2410c", "#0f766e", "#be123c", "#4d7c0f", "#a16207")
-CHAT_SEND_LOCK = threading.Lock()
 CHAT_ICONS = {}
 
 CHAT_STYLE = """
@@ -9828,8 +9827,15 @@ def chat_history(after, epoch):
     if not current or epoch != current or after <= 0:
         ins = [i for i, (_, r) in enumerate(records) if r.get("t") == "in"]
         start = ins[-CHAT_HISTORY_MESSAGES] if len(ins) > CHAT_HISTORY_MESSAGES else 0
+        # A message still waiting to route stays visible however old it is:
+        # it blocks every later one, and its error and Cancel are the fix.
+        shown = {r.get("id") for _, r in records[start:] if r.get("t") == "in"}
+        waiting = {m["id"] for m in chat_fold(records)
+                   if m["state"] == "pending" and m["id"] not in shown}
+        older = [r for _, r in records[:start]
+                 if (r.get("re") if r.get("t") == "out" else r.get("id")) in waiting]
         return {"epoch": current, "next": end, "full": True,
-                "records": [chat_public(r) for _, r in records[start:]]}
+                "records": [chat_public(r) for r in older + [r for _, r in records[start:]]]}
     current, end, records = chat_read(after)
     return {"epoch": current, "next": end, "full": False,
             "records": [chat_public(r) for _, r in records]}
@@ -9837,26 +9843,36 @@ def chat_history(after, epoch):
 
 def chat_accept(text, quoted, cid):
     """Append an owner message; the existing id when this client id was
-    already accepted (a retry after a lost response)."""
-    with CHAT_SEND_LOCK:
+    already accepted (a retry after a lost response), or None when it was
+    accepted so long ago that a compaction dropped the message itself."""
+    def accept():
+        records = chat_read(0)[2]
         if cid:
-            for _, record in reversed(chat_read(0)[2]):
+            for _, record in reversed(records):
                 if record.get("t") == "in" and record.get("cid") == cid:
                     return record["id"]
+            if cid in chat_receipts():
+                return None
+        if sum(1 for m in chat_fold(records) if m["state"] == "pending") >= CHAT_MAX_PENDING:
+            raise ChatFull("%d messages are already waiting to route" % CHAT_MAX_PENDING)
         mid = chat_new_id("w")
-        chat_append({"t": "in", "id": mid, "text": text, "re": quoted, "cid": cid})
+        _chat_append_locked({"t": "in", "id": mid, "text": text, "re": quoted, "cid": cid})
         return mid
+    return chat_locked(accept)
 
 
 def chat_cancel(mid):
-    with CHAT_SEND_LOCK:
+    """Withdraw a message still waiting to route. Under the log's lock, so it
+    cannot land while the worker has claimed the message for a route."""
+    def cancel():
         for message in chat_fold(chat_read(0)[2]):
             if message["id"] == mid:
-                if message["state"] != "pending":
+                if message["state"] != "pending" or message["claimed"]:
                     return False
-                chat_append({"t": "cancel", "id": mid})
+                _chat_append_locked({"t": "cancel", "id": mid})
                 return True
-    return False
+        return False
+    return chat_locked(cancel)
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -10699,7 +10715,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 elif cid is not None and not (isinstance(cid, str) and CHAT_CID_RE.fullmatch(cid)):
                     self._send_json({"ok": False, "reason": "bad client id"}, status=400)
                 else:
-                    self._send_json({"ok": True, "id": chat_accept(text.strip(), quoted, cid)}, status=202)
+                    try:
+                        chat_check_text(text)
+                    except ChatError as exc:
+                        self._send_json({"ok": False, "reason": str(exc)}, status=400)
+                        return
+                    try:
+                        mid = chat_accept(text.strip(), quoted, cid)
+                    except ChatFull as exc:
+                        self._send_json({"ok": False, "reason": str(exc)}, status=429)
+                        return
+                    # id None: accepted long ago, already compacted away.
+                    self._send_json({"ok": True, "id": mid}, status=202)
             elif action == "cancel":
                 mid = body.get("id")
                 if not chat_valid_id(mid):
@@ -10707,8 +10734,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 elif chat_cancel(mid):
                     self._send_json({"ok": True})
                 else:
-                    self._send_json({"ok": False, "reason": "only a message still waiting to route can be cancelled"},
-                                    status=409)
+                    self._send_json({"ok": False, "reason": "only a message still waiting to route, and not"
+                                     " being routed right now, can be cancelled"}, status=409)
             else:
                 self._send_json({"ok": False, "reason": "not found"}, status=404)
         except (OSError, ChatError) as exc:

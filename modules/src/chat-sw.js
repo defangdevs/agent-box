@@ -23,7 +23,8 @@ self.addEventListener("fetch", function (event) {
   event.respondWith(fetch(request).then(function (response) {
     if (response.ok) {
       var copy = response.clone();
-      caches.open(CACHE).then(function (cache) { cache.put(request, copy); });
+      caches.open(CACHE).then(function (cache) { return cache.put(request, copy); })
+        .catch(function () { /* a full or missing cache only loses the offline copy */ });
     }
     return response;
   }, function () {

@@ -62,9 +62,9 @@ class ChatTest(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def accept(self, text, re=None):
+    def accept(self, text, re=None, cid=None):
         mid = self.cli.chat_new_id("w")
-        self.cli.chat_append({"t": "in", "id": mid, "text": text, "re": re, "cid": None})
+        self.cli.chat_append({"t": "in", "id": mid, "text": text, "re": re, "cid": cid})
         return mid
 
     def messages(self):
@@ -106,6 +106,29 @@ class ChatTest(unittest.TestCase):
         _, offset, records = self.cli.chat_read(0)
         self.assertEqual(len(records), 1)
         self.assertLess(offset, os.path.getsize(log))
+        # A writer that died mid-record must not swallow the next record.
+        self.accept("two")
+        texts = [r["text"] for _, r in self.cli.chat_read(0)[2]]
+        self.assertEqual(texts, ["one", "two"])
+
+    def test_a_short_write_is_rolled_back_not_reported(self):
+        self.accept("one")
+        log = self.cli.chat_paths()[0]
+        size = os.path.getsize(log)
+        real_write = os.write
+        calls = []
+
+        def short_then_full(fd, data):
+            calls.append(len(data))
+            if len(calls) == 1:
+                return real_write(fd, bytes(data[:5]))
+            raise OSError(28, "No space left on device")
+        with mock.patch.object(self.cli.chat_os, "write", side_effect=short_then_full):
+            with self.assertRaises(OSError):
+                self.accept("two")
+        self.assertEqual(os.path.getsize(log), size)
+        self.accept("three")
+        self.assertEqual([r["text"] for _, r in self.cli.chat_read(0)[2]], ["one", "three"])
 
     def test_messages_route_in_order_on_the_web_channel(self):
         first = self.accept("alpha first")
@@ -130,9 +153,10 @@ class ChatTest(unittest.TestCase):
         message = self.messages()[0]
         self.assertEqual(message["state"], "pending")
         self.assertIn("no backend answered", message["error"])
-        # One wait record per distinct error, not one per attempt.
+        # One attempt per retry window, not one per worker tick.
         waits = [r for _, r in self.cli.chat_read(0)[2] if r["t"] == "wait"]
         self.assertEqual(len(waits), 1)
+        self.assertEqual(state["backoff"], self.cli.RETRY_AFTER)
         self.mode.write_text("ok")
         state["retry_at"] = 0
         self.drain(state)
@@ -148,6 +172,54 @@ class ChatTest(unittest.TestCase):
         self.drain(state)
         states = {m["id"]: m["state"] for m in self.messages()}
         self.assertEqual(states, {first: "cancelled", second: "routed"})
+
+    def test_a_cancel_cannot_land_while_a_route_is_in_flight(self):
+        mid = self.accept("alpha")
+        self.assertTrue(self.cli.claim(mid))
+        self.cli.chat_append({"t": "cancel", "id": mid})
+        message = self.messages()[0]
+        self.assertEqual((message["state"], message["claimed"]), ("pending", True))
+        # A failed route releases the claim; then a cancel holds, and the
+        # worker no longer claims the message.
+        self.cli.chat_append({"t": "wait", "id": mid, "error": "down"})
+        self.cli.chat_append({"t": "cancel", "id": mid})
+        self.assertEqual(self.messages()[0]["state"], "cancelled")
+        self.assertFalse(self.cli.claim(mid))
+        self.drain()
+        self.assertEqual(self.requests(), [])
+
+    def test_a_stale_claim_from_a_dead_worker_is_taken_over(self):
+        mid = self.accept("alpha")
+        self.cli.chat_append({"t": "claim", "id": mid})
+        self.drain()
+        self.assertEqual(self.messages()[0]["state"], "routed")
+
+    def test_a_failed_read_is_retried_on_the_next_tick(self):
+        mid = self.accept("alpha")
+        state = {"retry_at": float("inf")}
+        with mock.patch.object(self.cli, "chat_read", side_effect=OSError("transient")):
+            with self.assertRaises(OSError):
+                self.cli.serve_once(state)
+        self.assertNotIn("fingerprint", state)
+        self.drain(state)
+        self.assertEqual([m["id"] for m in self.messages() if m["state"] == "routed"], [mid])
+
+    def test_history_is_trimmed_to_the_router_input_limit(self):
+        wide = "\u6c49" * 2000   # escapes to six characters each in the request
+        earlier = [{"id": "w%020d" % n, "state": "routed", "session": "web-s",
+                    "answers": [{"id": "o%020d" % n, "text": wide}]} for n in range(50)]
+        message = {"id": "wtarget", "text": "next", "state": "pending", "re": None, "at": 1}
+        request = self.cli.route_request(earlier + [message], message)
+        self.assertLessEqual(len(json.dumps(request)), self.cli.ROUTER_INPUT)
+        self.assertTrue(request["recent"])
+        self.assertEqual(request["recent"][-1]["id"], earlier[-1]["id"])
+        small = self.cli.route_request(earlier[:3] + [message], message)
+        self.assertEqual(len(small["recent"]), 3)
+
+    def test_reply_refuses_a_nul(self):
+        mid = self.accept("alpha")
+        with self.assertRaises(self.cli.ChatError):
+            self.cli.main(["reply", mid, "bad\x00text"])
 
     def test_reply_and_ack_attach_to_the_message(self):
         mid = self.accept("alpha")
@@ -182,20 +254,31 @@ class ChatTest(unittest.TestCase):
         self.assertEqual(last["message"]["reply_to_message"], first)
         self.assertEqual(last["recent"], [{"id": first, "session": "web-alpha", "reply": "the answer"}])
 
-    def test_compaction_keeps_recent_messages_under_a_new_epoch(self):
-        self.cli.CHAT_MAX_BYTES = 4000
+    def test_compaction_keeps_recent_and_pending_messages_under_a_new_epoch(self):
+        self.cli.CHAT_MAX_BYTES = 6000
         self.cli.CHAT_KEEP_MESSAGES = 5
         epoch = None
+        state = {}
+        ids = []
         for n in range(40):
-            self.accept("message %d %s" % (n, "x" * 100))
+            if n == 30:
+                self.mode.write_text("fail")   # the router goes down: 30..39 stay pending
+            ids.append(self.accept("m%d %s" % (n, "x" * 100), cid="c%d" % n))
+            self.drain(state, rounds=2)
             if epoch is None:
                 epoch = self.cli.chat_read(0)[0]
         new_epoch, size, records = self.cli.chat_read(0)
         self.assertNotEqual(epoch, new_epoch)
-        self.assertLessEqual(size, 4000 + 200)
-        texts = [r["text"] for _, r in records if r["t"] == "in"]
-        self.assertEqual(texts[-1].split()[1], "39")
-        self.assertGreaterEqual(len(texts), 5)
+        kept = [r["id"] for _, r in records if r["t"] == "in"]
+        # Every message still waiting to route survives, however many there are.
+        self.assertEqual(kept[-10:], ids[30:])
+        self.assertLess(len(kept), 40)
+        self.assertEqual([m["state"] for m in self.messages()][-10:], ["pending"] * 10)
+        # The dropped messages' client ids are remembered for retries.
+        dropped = set(ids) - set(kept)
+        receipts = set(self.cli.chat_receipts())
+        self.assertTrue(dropped)
+        self.assertEqual(receipts, {"c%d" % ids.index(mid) for mid in dropped})
 
     def test_symlinked_log_is_refused(self):
         self.accept("alpha")

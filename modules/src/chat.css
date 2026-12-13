@@ -128,7 +128,7 @@ header button, header a {
   cursor: pointer;
 }
 .qwho { display: block; color: var(--accent); font-weight: 600; font-size: 12px; }
-.qtext { display: block; color: var(--muted); overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+.qtext { color: var(--muted); overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
 .meta {
   display: flex;
   justify-content: flex-end;

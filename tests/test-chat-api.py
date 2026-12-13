@@ -175,6 +175,45 @@ class ChatApi(unittest.TestCase):
         status, _, _ = self.call("api/cancel", {"id": "x/y"})
         self.assertEqual(status, 400)
 
+        # While the worker has claimed it for a route, a cancel is refused,
+        # so it can never be reported cancelled and then delivered anyway.
+        _, three = self.send("three")
+        self.module.chat_append({"t": "claim", "id": three["id"]})
+        status, _, _ = self.call("api/cancel", {"id": three["id"]})
+        self.assertEqual(status, 409)
+
+    def test_send_refuses_text_the_router_cannot_carry(self):
+        self.assertEqual(self.send("nul \x00 inside")[0], 400)
+        status, body, _ = self.call("api/send", raw=b'{"text": "lone \\ud800 surrogate"}')
+        self.assertEqual(status, 400)
+        self.assertEqual(self.send("valid \u00e9\u6c49 \U0001f600")[0], 202)
+        self.assertEqual(len(self.history()["records"]), 1)
+
+    def test_a_full_queue_refuses_instead_of_dropping(self):
+        self.module.CHAT_MAX_PENDING = 2
+        self.assertEqual(self.send("one")[0], 202)
+        self.assertEqual(self.send("two")[0], 202)
+        status, body = self.send("three")
+        self.assertEqual(status, 429)
+        self.assertIn("waiting to route", body["reason"])
+
+    def test_a_retry_of_a_compacted_send_is_not_queued_again(self):
+        self.module.chat_receipts = lambda: ["old-cid"]
+        status, body = self.send("hello again", cid="old-cid")
+        self.assertEqual((status, body["id"]), (202, None))
+        self.assertEqual(self.history()["records"], [])
+
+    def test_a_fresh_load_shows_an_old_message_still_waiting(self):
+        self.module.CHAT_HISTORY_MESSAGES = 2
+        ids = [self.send("m%d" % n)[1]["id"] for n in range(4)]
+        self.module.chat_append({"t": "wait", "id": ids[0], "error": "router down"})
+        for mid in ids[1:]:
+            self.module.chat_append({"t": "routed", "id": mid, "session": "web-x", "action": "NEW"})
+        records = self.history()["records"]
+        shown = [r["id"] for r in records if r["t"] == "in"]
+        self.assertEqual(shown, [ids[0], ids[2], ids[3]])
+        self.assertIn(("wait", ids[0]), [(r["t"], r["id"]) for r in records])
+
 
 if __name__ == "__main__":
     unittest.main()

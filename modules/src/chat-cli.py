@@ -10,7 +10,8 @@ Everything after that happens here, outside the web request:
              (`agent-box-whatsapp route`, channel "web"), so both entry points
              share one set of routed sessions. A failed route is retried; a
              later message never overtakes an earlier one. Nothing is dropped
-             unless the owner cancels it in the app.
+             unless the owner cancels it in the app, which is refused while a
+             route is in flight (the worker claims the message first).
   reply ID   what the chosen session runs to answer message ID: the text (the
              remaining arguments, or stdin with "-" or none) is appended as an
              answer that quotes ID, and the open app shows it at once.
@@ -22,6 +23,7 @@ itself (the router puts them in the kickoff prompt or the inbox delivery), so
 no session needs to know this channel exists in advance.
 """
 
+import json
 import os
 import shutil
 import signal
@@ -31,6 +33,8 @@ import time
 
 ROUTE_TIMEOUT = 180        # one model call plus, for a new topic, a session start
 RETRY_AFTER = 30           # after a failed route, as the WhatsApp bridge does
+RETRY_MAX = 120            # ...doubling while the same message keeps failing
+ROUTER_INPUT = 300_000     # the router reads at most 400,000 characters of JSON
 IDLE_TICK = 1.0
 RECENT = 50                # answers handed to the router as history
 CHAT_BIN = "agent-box-chat"
@@ -73,7 +77,7 @@ def route_request(messages, message):
         if earlier["state"] == "routed" and earlier.get("answers"):
             recent.append({"id": earlier["id"], "session": earlier["session"],
                            "reply": earlier["answers"][-1]["text"][:2000]})
-    return {
+    request = {
         "channel": "web",
         "message": {"id": message["id"], "text": message["text"], "ts": message.get("at"),
                     "attachments": "",
@@ -82,12 +86,16 @@ def route_request(messages, message):
         "ack": "%s ack %s" % (CHAT_BIN, message["id"]),
         "recent": recent[-RECENT:],
     }
+    # Fit the serialized request (escapes included: it is sent as ASCII JSON)
+    # under the router's input limit by dropping the oldest history first.
+    while request["recent"] and len(json.dumps(request)) > ROUTER_INPUT:
+        request["recent"] = request["recent"][len(request["recent"]) // 4 + 1:]
+    return request
 
 
 def run_route(request):
     """One route call in its own process group; (session, action) or raises
     ChatError with what went wrong."""
-    import json
     proc = subprocess.Popen([route_bin(), "route"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, text=True, start_new_session=True)
     try:
@@ -112,29 +120,48 @@ def run_route(request):
     return session, str(answer.get("action") or "")
 
 
+def claim(mid):
+    """Mark MID as being routed, atomically with the check that it is still
+    pending, so a cancel cannot slip in between and be overridden by the
+    delivery. Only one worker runs, so a claim it finds is a stale one from
+    a worker that died mid-route, and is taken over."""
+    def take():
+        message = find(chat_fold(chat_read(0)[2]), mid)
+        if message is None or message["state"] != "pending":
+            return False
+        _chat_append_locked({"t": "claim", "id": mid})
+        return True
+    return chat_locked(take)
+
+
 def serve_once(state):
     """Route the oldest pending message, if any. Returns seconds to sleep."""
     fingerprint = chat_fingerprint()
     now = time.monotonic()
     if fingerprint == state.get("fingerprint") and now < state.get("retry_at", 0):
         return IDLE_TICK
-    state["fingerprint"] = fingerprint
     messages = chat_fold(chat_read(0)[2])
+    # Only once the read succeeded: a failed read retries the same log.
+    state["fingerprint"] = fingerprint
     pending = next((m for m in messages if m["state"] == "pending"), None)
     if pending is None:
         state["retry_at"] = float("inf")
         return IDLE_TICK
     if pending["id"] == state.get("failed") and now < state.get("retry_at", 0):
         return IDLE_TICK
+    if not claim(pending["id"]):
+        return 0
     try:
         session, action = run_route(route_request(messages, pending))
     except (ChatError, OSError, subprocess.SubprocessError) as error:
         detail = str(error) or error.__class__.__name__
         print("agent-box-chat: route %s failed: %s" % (pending["id"], detail), file=sys.stderr, flush=True)
-        if pending.get("error") != detail:
-            chat_append({"t": "wait", "id": pending["id"], "error": detail})
-        state["failed"] = pending["id"]
-        state["retry_at"] = time.monotonic() + RETRY_AFTER
+        chat_append({"t": "wait", "id": pending["id"], "error": detail})   # releases the claim
+        if state.get("failed") == pending["id"]:
+            state["backoff"] = min(state.get("backoff", RETRY_AFTER) * 2, RETRY_MAX)
+        else:
+            state["failed"], state["backoff"] = pending["id"], RETRY_AFTER
+        state["retry_at"] = time.monotonic() + state["backoff"]
         state["fingerprint"] = chat_fingerprint()
         return IDLE_TICK
     chat_append({"t": "routed", "id": pending["id"], "session": session, "action": action})
@@ -170,6 +197,7 @@ def reply(mid, words):
     text = text.strip()
     if not text:
         raise ChatError("nothing to reply: give the text as arguments or on stdin")
+    chat_check_text(text)
     if len(text) > CHAT_REPLY_MAX:
         raise ChatError("reply longer than %d characters" % CHAT_REPLY_MAX)
     chat_append({"t": "out", "id": chat_new_id("o"), "re": mid, "text": text})
@@ -184,7 +212,6 @@ def ack(mid):
 
 
 def status():
-    import json
     epoch, size, records = chat_read(0)
     messages = chat_fold(records)
     counts = {}

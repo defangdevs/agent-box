@@ -7407,9 +7407,10 @@ def capacity_check(sessions, targets=(), spawning=False, live=None, limit=None,
 # on disk, before any routing happens, so a daemon, worker or session that is
 # down loses nothing. Records, one per line, each with "t" and "at":
 #
-#   head    {"epoch"}                       first line; a new epoch = new file
+#   head    {"epoch", "cids"}               first line; a new epoch = new file
 #   in      {"id", "text", "re", "cid"}     an owner message (re: the message it quotes)
-#   wait    {"id", "error"}                 routing failed; the worker retries
+#   claim   {"id"}                          the worker is routing it; cannot be cancelled
+#   wait    {"id", "error"}                 routing failed (releases the claim); retried
 #   routed  {"id", "session", "action"}     the router delivered it
 #   cancel  {"id"}                          the owner withdrew a pending message
 #   ack     {"id"}                          the session started on it
@@ -7417,8 +7418,15 @@ def capacity_check(sessions, targets=(), spawning=False, live=None, limit=None,
 #
 # A record's position is its byte offset, which only grows, so a client asks
 # for "everything after N" with a seek. Compaction (past CHAT_MAX_BYTES) keeps
-# the newest messages and starts a new epoch; a client holding the old epoch
-# reloads in full.
+# the newest messages plus every message still waiting to route, and starts a
+# new epoch; a client holding the old epoch reloads in full. The head of a
+# compacted log carries the client ids of the messages it dropped
+# (CHAT_KEEP_RECEIPTS of them), so a retry of an old send is still answered
+# with its original id instead of being queued twice.
+#
+# A record is written whole or not at all: a short write is rolled back, and
+# a torn last line left by a writer that died is cut off before the next
+# append, so it can never swallow the record written after it.
 import fcntl as chat_fcntl
 import json as chat_json
 import os as chat_os
@@ -7428,14 +7436,20 @@ import time as chat_time
 CHAT_DIR = chat_os.path.join(chat_os.path.expanduser("~"), ".local/state/agent-box/chat")
 CHAT_MAX_BYTES = 4 * 1024 * 1024
 CHAT_KEEP_MESSAGES = 500
+CHAT_KEEP_RECEIPTS = 2000     # client ids remembered across compactions
+CHAT_MAX_PENDING = 200        # messages waiting to route before a send is refused
 CHAT_TEXT_MAX = 16000         # one owner message, in characters
 CHAT_REPLY_MAX = 64000        # one answer
 CHAT_ID_CHARS = "abcdefghijklmnopqrstuvwxyz0123456789"
-CHAT_TYPES = ("head", "in", "wait", "routed", "cancel", "ack", "out")
+CHAT_TYPES = ("head", "in", "claim", "wait", "routed", "cancel", "ack", "out")
 
 
 class ChatError(Exception):
     pass
+
+
+class ChatFull(ChatError):
+    """Too many messages are already waiting to route."""
 
 
 def chat_paths():
@@ -7465,60 +7479,140 @@ def _chat_open(path, flags):
     return fd
 
 
-def _chat_write_head(fd):
-    line = chat_json.dumps({"t": "head", "at": int(chat_time.time()),
-                            "epoch": chat_new_id("w")[1:13]}) + "\n"
-    chat_os.write(fd, line.encode())
+def chat_check_text(text):
+    """Text the log and the router can carry: no NUL (it ends up in argv when
+    the router starts a session) and valid Unicode (no lone surrogate)."""
+    if "\x00" in text:
+        raise ChatError("message contains a NUL character")
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        raise ChatError("message is not valid Unicode text")
+
+
+def _chat_line(record):
+    return (chat_json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n").encode()
+
+
+def _chat_write_all(fd, data):
+    view = memoryview(data)
+    while view:
+        written = chat_os.write(fd, view)
+        if written <= 0:
+            raise OSError("short write to the chat log")
+        view = view[written:]
+
+
+def _chat_write_head(fd, cids=()):
+    head = {"t": "head", "at": int(chat_time.time()), "epoch": chat_new_id("w")[1:13]}
+    if cids:
+        head["cids"] = list(cids)
+    _chat_write_all(fd, _chat_line(head))
+
+
+def _chat_repair_tail(fd, size):
+    """Cut a torn last line (a writer that died mid-record) so the next record
+    starts on a line of its own. Returns the new size."""
+    if size == 0:
+        return 0
+    chunk = min(size, 1 << 16)
+    chat_os.lseek(fd, size - chunk, chat_os.SEEK_SET)
+    tail = chat_os.read(fd, chunk)
+    if tail.endswith(b"\n"):
+        return size
+    cut = tail.rfind(b"\n")
+    keep = size - chunk + cut + 1 if cut >= 0 else 0
+    chat_os.ftruncate(fd, keep)
+    return keep
+
+
+def chat_locked(action):
+    """Run action() with the log's writer lock held (it may call
+    _chat_append_locked), so a read-check-append is atomic against every
+    other writer: the daemon, the worker and the reply command."""
+    chat_ensure_dir()
+    lock_fd = _chat_open(chat_paths()[1], chat_os.O_RDWR | chat_os.O_CREAT)
+    try:
+        chat_fcntl.flock(lock_fd, chat_fcntl.LOCK_EX)
+        return action()
+    finally:
+        chat_os.close(lock_fd)
 
 
 def chat_append(record):
     """Append one record and return its offset. Creates the log (with its head
     line) on first use, and compacts it when it has grown past CHAT_MAX_BYTES."""
+    return chat_locked(lambda: _chat_append_locked(record))
+
+
+def _chat_append_locked(record):
     if record.get("t") not in CHAT_TYPES or record.get("t") == "head":
         raise ChatError("bad record type")
-    record = dict(record, at=int(chat_time.time()))
-    line = (chat_json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n").encode()
-    chat_ensure_dir()
-    log, lock = chat_paths()
-    lock_fd = _chat_open(lock, chat_os.O_RDWR | chat_os.O_CREAT)
+    line = _chat_line(dict(record, at=int(chat_time.time())))
+    log = chat_paths()[0]
+    fd = _chat_open(log, chat_os.O_RDWR | chat_os.O_CREAT | chat_os.O_APPEND)
     try:
-        chat_fcntl.flock(lock_fd, chat_fcntl.LOCK_EX)
-        fd = _chat_open(log, chat_os.O_RDWR | chat_os.O_CREAT | chat_os.O_APPEND)
+        size = _chat_repair_tail(fd, chat_os.fstat(fd).st_size)
+        if size == 0:
+            _chat_write_head(fd)
+        offset = chat_os.fstat(fd).st_size
         try:
-            if chat_os.fstat(fd).st_size == 0:
-                _chat_write_head(fd)
-            offset = chat_os.fstat(fd).st_size
-            chat_os.write(fd, line)
+            _chat_write_all(fd, line)
             chat_os.fsync(fd)
-            size = offset + len(line)
-        finally:
-            chat_os.close(fd)
-        if size > CHAT_MAX_BYTES:
-            _chat_compact(log)
-            # After compaction the record lives at a new offset in a new
-            # epoch; the caller only needs to know it is on disk.
-        return offset
+        except OSError:
+            # Never leave half a record behind: the next append would join it.
+            chat_os.ftruncate(fd, offset)
+            raise
+        size = offset + len(line)
     finally:
-        chat_os.close(lock_fd)
+        chat_os.close(fd)
+    if size > CHAT_MAX_BYTES:
+        _chat_compact(log)
+        # After compaction the record lives at a new offset in a new
+        # epoch; the caller only needs to know it is on disk.
+    return offset
+
+
+def chat_receipts():
+    """Client ids of messages a compaction dropped (from the head line)."""
+    log = chat_paths()[0]
+    try:
+        fd = _chat_open(log, chat_os.O_RDONLY)
+    except FileNotFoundError:
+        return []
+    with chat_os.fdopen(fd, "rb") as handle:
+        try:
+            cids = chat_json.loads(handle.readline()).get("cids") or []
+        except (ValueError, AttributeError):
+            return []
+    return [c for c in cids if isinstance(c, str)]
 
 
 def _chat_compact(log):
-    """Keep the newest CHAT_KEEP_MESSAGES messages and everything after the
-    oldest of them, under a new epoch. Called with the lock held."""
+    """Keep the newest CHAT_KEEP_MESSAGES messages, and every message still
+    waiting to route however old, with their records, under a new epoch.
+    Called with the lock held."""
     records = chat_read(0)[2]
-    ins = [i for i, (_, r) in enumerate(records) if r.get("t") == "in"]
-    start = ins[-CHAT_KEEP_MESSAGES] if len(ins) > CHAT_KEEP_MESSAGES else 0
+    messages = chat_fold(records)
+    keep = {m["id"] for m in messages[-CHAT_KEEP_MESSAGES:]}
+    keep.update(m["id"] for m in messages if m["state"] == "pending")
+    dropped = [r.get("cid") for _, r in records
+               if r.get("t") == "in" and r.get("id") not in keep and r.get("cid")]
+    cids = (chat_receipts() + dropped)[-CHAT_KEEP_RECEIPTS:]
     pending = log + ".%d.tmp" % chat_os.getpid()
     fd = _chat_open(pending, chat_os.O_WRONLY | chat_os.O_CREAT | chat_os.O_TRUNC)
     try:
-        _chat_write_head(fd)
-        for _, record in records[start:]:
-            if record.get("t") != "head":
-                chat_os.write(fd, (chat_json.dumps(record, ensure_ascii=False,
-                                                   separators=(",", ":")) + "\n").encode())
+        _chat_write_head(fd, cids)
+        for _, record in records:
+            owner = record.get("re") if record.get("t") == "out" else record.get("id")
+            if record.get("t") != "head" and owner in keep:
+                _chat_write_all(fd, _chat_line(record))
         chat_os.fsync(fd)
-    finally:
+    except BaseException:
         chat_os.close(fd)
+        chat_os.unlink(pending)
+        raise
+    chat_os.close(fd)
     chat_os.replace(pending, log)
 
 
@@ -7572,8 +7666,9 @@ def chat_fold(records):
         kind, mid = record.get("t"), record.get("id")
         if kind == "in" and mid not in messages:
             messages[mid] = {"id": mid, "text": record.get("text") or "", "re": record.get("re"),
-                             "at": record.get("at"), "state": "pending", "session": None,
-                             "error": None, "acked": False, "cancelled": False}
+                             "at": record.get("at"), "cid": record.get("cid"), "state": "pending",
+                             "session": None, "error": None, "acked": False, "cancelled": False,
+                             "claimed": False}
             order.append(mid)
         elif kind == "out":
             parent = messages.get(record.get("re"))
@@ -7582,12 +7677,14 @@ def chat_fold(records):
                     {"id": mid, "text": record.get("text") or "", "at": record.get("at")})
         elif mid in messages:
             message = messages[mid]
-            if kind == "wait" and message["state"] == "pending":
-                message["error"] = record.get("error")
+            if kind == "claim" and message["state"] == "pending":
+                message["claimed"] = True
+            elif kind == "wait" and message["state"] == "pending":
+                message.update(error=record.get("error"), claimed=False)
             elif kind == "routed":
                 message.update(state="routed", session=record.get("session"),
-                               action=record.get("action"), error=None)
-            elif kind == "cancel" and message["state"] == "pending":
+                               action=record.get("action"), error=None, claimed=False)
+            elif kind == "cancel" and message["state"] == "pending" and not message["claimed"]:
                 message.update(state="cancelled", cancelled=True)
             elif kind == "ack":
                 message["acked"] = True
@@ -13602,7 +13699,8 @@ Everything after that happens here, outside the web request:
              (`agent-box-whatsapp route`, channel "web"), so both entry points
              share one set of routed sessions. A failed route is retried; a
              later message never overtakes an earlier one. Nothing is dropped
-             unless the owner cancels it in the app.
+             unless the owner cancels it in the app, which is refused while a
+             route is in flight (the worker claims the message first).
   reply ID   what the chosen session runs to answer message ID: the text (the
              remaining arguments, or stdin with "-" or none) is appended as an
              answer that quotes ID, and the open app shows it at once.
@@ -13614,6 +13712,7 @@ itself (the router puts them in the kickoff prompt or the inbox delivery), so
 no session needs to know this channel exists in advance.
 """
 
+import json
 import os
 import shutil
 import signal
@@ -13623,6 +13722,8 @@ import time
 
 ROUTE_TIMEOUT = 180        # one model call plus, for a new topic, a session start
 RETRY_AFTER = 30           # after a failed route, as the WhatsApp bridge does
+RETRY_MAX = 120            # ...doubling while the same message keeps failing
+ROUTER_INPUT = 300_000     # the router reads at most 400,000 characters of JSON
 IDLE_TICK = 1.0
 RECENT = 50                # answers handed to the router as history
 CHAT_BIN = "agent-box-chat"
@@ -13665,7 +13766,7 @@ def route_request(messages, message):
         if earlier["state"] == "routed" and earlier.get("answers"):
             recent.append({"id": earlier["id"], "session": earlier["session"],
                            "reply": earlier["answers"][-1]["text"][:2000]})
-    return {
+    request = {
         "channel": "web",
         "message": {"id": message["id"], "text": message["text"], "ts": message.get("at"),
                     "attachments": "",
@@ -13674,12 +13775,16 @@ def route_request(messages, message):
         "ack": "%s ack %s" % (CHAT_BIN, message["id"]),
         "recent": recent[-RECENT:],
     }
+    # Fit the serialized request (escapes included: it is sent as ASCII JSON)
+    # under the router's input limit by dropping the oldest history first.
+    while request["recent"] and len(json.dumps(request)) > ROUTER_INPUT:
+        request["recent"] = request["recent"][len(request["recent"]) // 4 + 1:]
+    return request
 
 
 def run_route(request):
     """One route call in its own process group; (session, action) or raises
     ChatError with what went wrong."""
-    import json
     proc = subprocess.Popen([route_bin(), "route"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE, text=True, start_new_session=True)
     try:
@@ -13704,29 +13809,48 @@ def run_route(request):
     return session, str(answer.get("action") or "")
 
 
+def claim(mid):
+    """Mark MID as being routed, atomically with the check that it is still
+    pending, so a cancel cannot slip in between and be overridden by the
+    delivery. Only one worker runs, so a claim it finds is a stale one from
+    a worker that died mid-route, and is taken over."""
+    def take():
+        message = find(chat_fold(chat_read(0)[2]), mid)
+        if message is None or message["state"] != "pending":
+            return False
+        _chat_append_locked({"t": "claim", "id": mid})
+        return True
+    return chat_locked(take)
+
+
 def serve_once(state):
     """Route the oldest pending message, if any. Returns seconds to sleep."""
     fingerprint = chat_fingerprint()
     now = time.monotonic()
     if fingerprint == state.get("fingerprint") and now < state.get("retry_at", 0):
         return IDLE_TICK
-    state["fingerprint"] = fingerprint
     messages = chat_fold(chat_read(0)[2])
+    # Only once the read succeeded: a failed read retries the same log.
+    state["fingerprint"] = fingerprint
     pending = next((m for m in messages if m["state"] == "pending"), None)
     if pending is None:
         state["retry_at"] = float("inf")
         return IDLE_TICK
     if pending["id"] == state.get("failed") and now < state.get("retry_at", 0):
         return IDLE_TICK
+    if not claim(pending["id"]):
+        return 0
     try:
         session, action = run_route(route_request(messages, pending))
     except (ChatError, OSError, subprocess.SubprocessError) as error:
         detail = str(error) or error.__class__.__name__
         print("agent-box-chat: route %s failed: %s" % (pending["id"], detail), file=sys.stderr, flush=True)
-        if pending.get("error") != detail:
-            chat_append({"t": "wait", "id": pending["id"], "error": detail})
-        state["failed"] = pending["id"]
-        state["retry_at"] = time.monotonic() + RETRY_AFTER
+        chat_append({"t": "wait", "id": pending["id"], "error": detail})   # releases the claim
+        if state.get("failed") == pending["id"]:
+            state["backoff"] = min(state.get("backoff", RETRY_AFTER) * 2, RETRY_MAX)
+        else:
+            state["failed"], state["backoff"] = pending["id"], RETRY_AFTER
+        state["retry_at"] = time.monotonic() + state["backoff"]
         state["fingerprint"] = chat_fingerprint()
         return IDLE_TICK
     chat_append({"t": "routed", "id": pending["id"], "session": session, "action": action})
@@ -13762,6 +13886,7 @@ def reply(mid, words):
     text = text.strip()
     if not text:
         raise ChatError("nothing to reply: give the text as arguments or on stdin")
+    chat_check_text(text)
     if len(text) > CHAT_REPLY_MAX:
         raise ChatError("reply longer than %d characters" % CHAT_REPLY_MAX)
     chat_append({"t": "out", "id": chat_new_id("o"), "re": mid, "text": text})
@@ -13776,7 +13901,6 @@ def ack(mid):
 
 
 def status():
-    import json
     epoch, size, records = chat_read(0)
     messages = chat_fold(records)
     counts = {}
@@ -44619,7 +44743,6 @@ CHAT_CID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
 CHAT_ICON_RE = re.compile(r"icon-(180|192|512)\.png")
 CHAT_HOST_RE = re.compile(r"[A-Za-z0-9.:-]{1,200}")
 CHAT_COLORS = ("#1f7a5a", "#2563eb", "#7c3aed", "#c2410c", "#0f766e", "#be123c", "#4d7c0f", "#a16207")
-CHAT_SEND_LOCK = threading.Lock()
 CHAT_ICONS = {}
 
 CHAT_STYLE = """
@@ -44753,7 +44876,7 @@ header button, header a {
   cursor: pointer;
 }
 .qwho { display: block; color: var(--accent); font-weight: 600; font-size: 12px; }
-.qtext { display: block; color: var(--muted); overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+.qtext { color: var(--muted); overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
 .meta {
   display: flex;
   justify-content: flex-end;
@@ -44851,7 +44974,10 @@ CHAT_SCRIPT = """
 // State lives on the box (the chat log). This page keeps only an outbox of
 // messages it has not yet seen accepted, in localStorage, so a message typed
 // while offline is sent when the connection returns and is never sent twice
-// (the server deduplicates on the client id).
+// (the server deduplicates on the client id). Every change to the outbox
+// re-reads it first and touches only its own entry, and other tabs pick the
+// change up from the storage event, so two open tabs never drop each other's
+// queued messages.
 (function () {
   "use strict";
   var root = document.getElementById("chat");
@@ -44863,7 +44989,10 @@ CHAT_SCRIPT = """
   var quoteText = document.getElementById("quote-text");
   var statusDot = document.getElementById("status");
   var notifyButton = document.getElementById("notify");
-  var storeKey = "agent-box-chat:" + api;
+  // Keyed by the absolute API URL: every workspace on this origin has its own
+  // outbox, so a queue typed in one can never be sent to another.
+  var storeKey = "agent-box-chat:" + new URL(api, location.href).href;
+  var TEXT_MAX = 16000;   // the server's CHAT_TEXT_MAX
 
   var epoch = "";
   var next = 0;
@@ -44888,6 +45017,32 @@ CHAT_SCRIPT = """
       localStorage.setItem(storeKey + ":outbox", JSON.stringify(outbox));
     } catch (e) { /* private mode: the outbox lives in memory only */ }
   }
+
+  // Read-modify-write in one synchronous step, starting from what is stored
+  // now rather than this tab's snapshot.
+  function changeOutbox(change) {
+    // Without storage (private mode) this tab's own copy is the only one.
+    var items = storageWorks() ? loadOutbox() : outbox;
+    outbox = change(items) || items;
+    saveOutbox();
+  }
+
+  function storageWorks() {
+    try {
+      localStorage.setItem(storeKey + ":probe", "1");
+      localStorage.removeItem(storeKey + ":probe");
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  window.addEventListener("storage", function (event) {
+    if (event.key !== storeKey + ":outbox") return;
+    outbox = loadOutbox();
+    render();
+    flush();
+  });
 
   function newCid() {
     var bytes = new Uint8Array(12);
@@ -44952,7 +45107,7 @@ CHAT_SCRIPT = """
     var answers = {};
     records.forEach(function (r) {
       if (r.t === "in" && !byId[r.id]) {
-        byId[r.id] = {id: r.id, text: r.text || "", re: r.re, at: r.at, cid: r.cid,
+        byId[r.id] = {id: r.id, text: r.text || "", re: r.re, at: r.at, cid: r.cid, claimed: false,
                       state: "pending", session: null, error: null, acked: false, answers: []};
         order.push(r.id);
       } else if (r.t === "out") {
@@ -44964,9 +45119,10 @@ CHAT_SCRIPT = """
         }
       } else if (byId[r.id]) {
         var m = byId[r.id];
-        if (r.t === "wait" && m.state === "pending") m.error = r.error;
-        else if (r.t === "routed") { m.state = "routed"; m.session = r.session; m.error = null; }
-        else if (r.t === "cancel" && m.state === "pending") m.state = "cancelled";
+        if (r.t === "claim" && m.state === "pending") m.claimed = true;
+        else if (r.t === "wait" && m.state === "pending") { m.error = r.error; m.claimed = false; }
+        else if (r.t === "routed") { m.state = "routed"; m.session = r.session; m.error = null; m.claimed = false; }
+        else if (r.t === "cancel" && m.state === "pending" && !m.claimed) m.state = "cancelled";
         else if (r.t === "ack") m.acked = true;
       }
     });
@@ -45011,7 +45167,7 @@ CHAT_SCRIPT = """
 
   function ownerStatus(m) {
     if (m.state === "cancelled") return "cancelled";
-    if (m.state === "pending") return m.error ? "waiting to route: " + m.error : "routing...";
+    if (m.state === "pending") return m.error && !m.claimed ? "waiting to route: " + m.error : "routing...";
     var s = "to " + m.session;
     if (m.answers.length) return s;
     return m.acked ? s + " - working" : s;
@@ -45030,12 +45186,16 @@ CHAT_SCRIPT = """
     if (mine && item.state !== undefined) {
       var st = el("span", "st " + item.state + (item.error ? " err" : ""), ownerStatus(item));
       meta.appendChild(st);
-      if (item.state === "pending" && item.error) {
+      if (item.state === "pending" && item.error && !item.claimed) {
         var cancel = el("button", "cancel", "Cancel");
         cancel.type = "button";
         cancel.addEventListener("click", function (event) {
           event.stopPropagation();
-          post("cancel", {id: item.id}).then(sync);
+          post("cancel", {id: item.id}).then(sync, function (error) {
+            // 409: it was routed meanwhile; the refreshed history shows where.
+            if (error.message === "auth") authLost();
+            sync();
+          });
         });
         meta.appendChild(cancel);
       }
@@ -45065,7 +45225,22 @@ CHAT_SCRIPT = """
     outbox.forEach(function (o) {
       if (accepted[o.cid]) return;
       var row = bubble(view, {id: "local-" + o.cid, text: o.text, re: o.re, at: o.at}, true);
-      row.querySelector(".meta").insertBefore(el("span", "st pending", "sending..."), row.querySelector(".tm"));
+      var meta = row.querySelector(".meta");
+      var tm = row.querySelector(".tm");
+      if (o.failed) {
+        // Refused for good (too long, bad text): it no longer blocks the
+        // queue, and the owner decides what to do with it.
+        meta.insertBefore(el("span", "st pending err", "not sent: " + o.failed), tm);
+        meta.insertBefore(outboxButton("Edit", function () {
+          input.value = o.text;
+          grow();
+          dropLocal(o.cid);
+          input.focus();
+        }), tm);
+        meta.insertBefore(outboxButton("Discard", function () { dropLocal(o.cid); }), tm);
+      } else {
+        meta.insertBefore(el("span", "st pending", "sending..."), tm);
+      }
       frag.appendChild(row);
     });
     if (!view.order.length && !outbox.length) {
@@ -45078,6 +45253,23 @@ CHAT_SCRIPT = """
     if (atBottom || render.first !== false) list.scrollTop = list.scrollHeight;
     render.first = false;
     notifyNew(view);
+  }
+
+  function outboxButton(label, action) {
+    var button = el("button", "cancel", label);
+    button.type = "button";
+    button.addEventListener("click", function (event) {
+      event.stopPropagation();
+      action();
+    });
+    return button;
+  }
+
+  function dropLocal(cid) {
+    changeOutbox(function (items) {
+      return items.filter(function (o) { return o.cid !== cid; });
+    });
+    render();
   }
 
   // ------------------------------------------------------------ quoting
@@ -45109,28 +45301,59 @@ CHAT_SCRIPT = """
       body: JSON.stringify(body),
     }).then(function (r) {
       if (r.status === 401 || r.status === 403) throw new Error("auth");
-      if (!r.ok) throw new Error("http " + r.status);
-      return r.json();
+      if (r.ok) return r.json();
+      return r.json().catch(function () { return {}; }).then(function (body) {
+        var error = new Error("http " + r.status);
+        error.status = r.status;
+        error.reason = body.reason || "refused (" + r.status + ")";
+        throw error;
+      });
     });
+  }
+
+  // A quote of a message that was itself still in the outbox carries its
+  // local id; by now that message was accepted, so use the box's id for it.
+  function resolveQuote(re) {
+    if (typeof re !== "string" || re.indexOf("local-") !== 0) return re;
+    var cid = re.slice(6);
+    for (var i = 0; i < records.length; i++) {
+      if (records[i].t === "in" && records[i].cid === cid) return records[i].id;
+    }
+    return null;
   }
 
   var flushing = false;
   function flush() {
-    if (flushing || !outbox.length) return;
+    var item = outbox.filter(function (o) { return !o.failed; })[0];
+    if (flushing || !item) return;
     flushing = true;
-    var item = outbox[0];
-    post("send", {text: item.text, re: item.re, cid: item.cid}).then(function () {
-      outbox.shift();
-      saveOutbox();
+    post("send", {text: item.text, re: resolveQuote(item.re), cid: item.cid}).then(function (answer) {
+      changeOutbox(function (items) {
+        return items.filter(function (o) { return o.cid !== item.cid; }).map(function (o) {
+          // Later messages quoting this one now quote its accepted id.
+          if (o.re === "local-" + item.cid) o.re = answer && answer.id ? answer.id : null;
+          return o;
+        });
+      });
       setStatus(true);
       flushing = false;
       sync();
       flush();
     }, function (error) {
       flushing = false;
-      setStatus(false);
-      if (error.message === "auth") return authLost();
-      setTimeout(flush, 5000);
+      if (error.message === "auth") { setStatus(false); return authLost(); }
+      if (error.status === 400 || error.status === 413 || error.status === 415) {
+        // Refused for good: park it, so the messages behind it still go.
+        setStatus(true);
+        changeOutbox(function (items) {
+          items.forEach(function (o) { if (o.cid === item.cid) o.failed = error.reason; });
+        });
+        render();
+        flush();
+        return;
+      }
+      setStatus(!!error.status);
+      setTimeout(flush, error.status === 429 ? 30000 : 5000);
     });
   }
 
@@ -45189,13 +45412,21 @@ CHAT_SCRIPT = """
     input.style.height = "auto";
     input.style.height = Math.min(input.scrollHeight, 160) + "px";
   }
-  input.addEventListener("input", grow);
+  input.addEventListener("input", function () {
+    input.setCustomValidity("");
+    grow();
+  });
 
   function send() {
     var text = input.value.trim();
     if (!text) return;
-    outbox.push({cid: newCid(), text: text, re: quoting, at: Math.floor(Date.now() / 1000)});
-    saveOutbox();
+    if (text.length > TEXT_MAX) {
+      input.setCustomValidity("Too long: " + text.length + " characters, the limit is " + TEXT_MAX + ".");
+      input.reportValidity();
+      return;
+    }
+    var item = {cid: newCid(), text: text, re: quoting, at: Math.floor(Date.now() / 1000)};
+    changeOutbox(function (items) { items.push(item); });
     input.value = "";
     grow();
     quoting = null;
@@ -45233,7 +45464,7 @@ CHAT_SCRIPT = """
     notifyButton.hidden = !can || Notification.permission !== "default";
   }
   notifyButton.addEventListener("click", function () {
-    Notification.requestPermission().then(updateNotifyButton);
+    Notification.requestPermission().then(updateNotifyButton, updateNotifyButton);
   });
   updateNotifyButton();
 
@@ -45289,7 +45520,8 @@ self.addEventListener("fetch", function (event) {
   event.respondWith(fetch(request).then(function (response) {
     if (response.ok) {
       var copy = response.clone();
-      caches.open(CACHE).then(function (cache) { cache.put(request, copy); });
+      caches.open(CACHE).then(function (cache) { return cache.put(request, copy); })
+        .catch(function () { /* a full or missing cache only loses the offline copy */ });
     }
     return response;
   }, function () {
@@ -45457,8 +45689,15 @@ def chat_history(after, epoch):
     if not current or epoch != current or after <= 0:
         ins = [i for i, (_, r) in enumerate(records) if r.get("t") == "in"]
         start = ins[-CHAT_HISTORY_MESSAGES] if len(ins) > CHAT_HISTORY_MESSAGES else 0
+        # A message still waiting to route stays visible however old it is:
+        # it blocks every later one, and its error and Cancel are the fix.
+        shown = {r.get("id") for _, r in records[start:] if r.get("t") == "in"}
+        waiting = {m["id"] for m in chat_fold(records)
+                   if m["state"] == "pending" and m["id"] not in shown}
+        older = [r for _, r in records[:start]
+                 if (r.get("re") if r.get("t") == "out" else r.get("id")) in waiting]
         return {"epoch": current, "next": end, "full": True,
-                "records": [chat_public(r) for _, r in records[start:]]}
+                "records": [chat_public(r) for r in older + [r for _, r in records[start:]]]}
     current, end, records = chat_read(after)
     return {"epoch": current, "next": end, "full": False,
             "records": [chat_public(r) for _, r in records]}
@@ -45466,26 +45705,36 @@ def chat_history(after, epoch):
 
 def chat_accept(text, quoted, cid):
     """Append an owner message; the existing id when this client id was
-    already accepted (a retry after a lost response)."""
-    with CHAT_SEND_LOCK:
+    already accepted (a retry after a lost response), or None when it was
+    accepted so long ago that a compaction dropped the message itself."""
+    def accept():
+        records = chat_read(0)[2]
         if cid:
-            for _, record in reversed(chat_read(0)[2]):
+            for _, record in reversed(records):
                 if record.get("t") == "in" and record.get("cid") == cid:
                     return record["id"]
+            if cid in chat_receipts():
+                return None
+        if sum(1 for m in chat_fold(records) if m["state"] == "pending") >= CHAT_MAX_PENDING:
+            raise ChatFull("%d messages are already waiting to route" % CHAT_MAX_PENDING)
         mid = chat_new_id("w")
-        chat_append({"t": "in", "id": mid, "text": text, "re": quoted, "cid": cid})
+        _chat_append_locked({"t": "in", "id": mid, "text": text, "re": quoted, "cid": cid})
         return mid
+    return chat_locked(accept)
 
 
 def chat_cancel(mid):
-    with CHAT_SEND_LOCK:
+    """Withdraw a message still waiting to route. Under the log's lock, so it
+    cannot land while the worker has claimed the message for a route."""
+    def cancel():
         for message in chat_fold(chat_read(0)[2]):
             if message["id"] == mid:
-                if message["state"] != "pending":
+                if message["state"] != "pending" or message["claimed"]:
                     return False
-                chat_append({"t": "cancel", "id": mid})
+                _chat_append_locked({"t": "cancel", "id": mid})
                 return True
-    return False
+        return False
+    return chat_locked(cancel)
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -46328,7 +46577,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 elif cid is not None and not (isinstance(cid, str) and CHAT_CID_RE.fullmatch(cid)):
                     self._send_json({"ok": False, "reason": "bad client id"}, status=400)
                 else:
-                    self._send_json({"ok": True, "id": chat_accept(text.strip(), quoted, cid)}, status=202)
+                    try:
+                        chat_check_text(text)
+                    except ChatError as exc:
+                        self._send_json({"ok": False, "reason": str(exc)}, status=400)
+                        return
+                    try:
+                        mid = chat_accept(text.strip(), quoted, cid)
+                    except ChatFull as exc:
+                        self._send_json({"ok": False, "reason": str(exc)}, status=429)
+                        return
+                    # id None: accepted long ago, already compacted away.
+                    self._send_json({"ok": True, "id": mid}, status=202)
             elif action == "cancel":
                 mid = body.get("id")
                 if not chat_valid_id(mid):
@@ -46336,8 +46596,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 elif chat_cancel(mid):
                     self._send_json({"ok": True})
                 else:
-                    self._send_json({"ok": False, "reason": "only a message still waiting to route can be cancelled"},
-                                    status=409)
+                    self._send_json({"ok": False, "reason": "only a message still waiting to route, and not"
+                                     " being routed right now, can be cancelled"}, status=409)
             else:
                 self._send_json({"ok": False, "reason": "not found"}, status=404)
         except (OSError, ChatError) as exc:

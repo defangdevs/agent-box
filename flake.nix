@@ -1710,6 +1710,19 @@ open(sys.argv[3], "w").write(header + yaml.safe_dump(data, sort_keys=True))' \
                 "$profile/bin/agent-box-acp-bare" \
                 || { echo "SYNTAX: bin/agent-box-acp-bare"; fail=1; }
 
+              # agent-box-chat is the chat store spliced above chat-cli.py,
+              # the same pair the module's chatCli writes.
+              { cat "$srcDir/lib/chat-store.py"; printf '\n\n'; cat "$srcDir/chat-cli.py"; } > want_chat.py
+              if ! diff -u want_chat.py \
+                   <(tail -n +2 "$profile/bin/agent-box-chat") >/dev/null; then
+                echo "DRIFT: bin/agent-box-chat is not src/lib/chat-store.py + src/chat-cli.py"
+                diff -u want_chat.py \
+                  <(tail -n +2 "$profile/bin/agent-box-chat") | head -20 || true
+                fail=1
+              else
+                echo "ok: bin/agent-box-chat == src/lib/chat-store.py + src/chat-cli.py"
+              fi
+
               # The settings daemon is the one asset in modules/src that is
               # NOT a finished file: it carries @@include@@ markers for
               # settings.css, settings.js and docs/potato.svg. Shipping it
@@ -1730,6 +1743,8 @@ open(sys.argv[3], "w").write(header + yaml.safe_dump(data, sort_keys=True))' \
                 cat "$srcDir/lib/envstore.py"
                 printf '\n\n'
                 cat "$srcDir/lib/session-capacity.py"
+                printf '\n\n'
+                cat "$srcDir/lib/chat-store.py"
                 printf '\n\n'
                 cat want.py
               } > want-settings.py

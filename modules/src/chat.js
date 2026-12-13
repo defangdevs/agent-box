@@ -9,7 +9,10 @@
 // State lives on the box (the chat log). This page keeps only an outbox of
 // messages it has not yet seen accepted, in localStorage, so a message typed
 // while offline is sent when the connection returns and is never sent twice
-// (the server deduplicates on the client id).
+// (the server deduplicates on the client id). Every change to the outbox
+// re-reads it first and touches only its own entry, and other tabs pick the
+// change up from the storage event, so two open tabs never drop each other's
+// queued messages.
 (function () {
   "use strict";
   var root = document.getElementById("chat");
@@ -21,7 +24,10 @@
   var quoteText = document.getElementById("quote-text");
   var statusDot = document.getElementById("status");
   var notifyButton = document.getElementById("notify");
-  var storeKey = "agent-box-chat:" + api;
+  // Keyed by the absolute API URL: every workspace on this origin has its own
+  // outbox, so a queue typed in one can never be sent to another.
+  var storeKey = "agent-box-chat:" + new URL(api, location.href).href;
+  var TEXT_MAX = 16000;   // the server's CHAT_TEXT_MAX
 
   var epoch = "";
   var next = 0;
@@ -46,6 +52,32 @@
       localStorage.setItem(storeKey + ":outbox", JSON.stringify(outbox));
     } catch (e) { /* private mode: the outbox lives in memory only */ }
   }
+
+  // Read-modify-write in one synchronous step, starting from what is stored
+  // now rather than this tab's snapshot.
+  function changeOutbox(change) {
+    // Without storage (private mode) this tab's own copy is the only one.
+    var items = storageWorks() ? loadOutbox() : outbox;
+    outbox = change(items) || items;
+    saveOutbox();
+  }
+
+  function storageWorks() {
+    try {
+      localStorage.setItem(storeKey + ":probe", "1");
+      localStorage.removeItem(storeKey + ":probe");
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  window.addEventListener("storage", function (event) {
+    if (event.key !== storeKey + ":outbox") return;
+    outbox = loadOutbox();
+    render();
+    flush();
+  });
 
   function newCid() {
     var bytes = new Uint8Array(12);
@@ -110,7 +142,7 @@
     var answers = {};
     records.forEach(function (r) {
       if (r.t === "in" && !byId[r.id]) {
-        byId[r.id] = {id: r.id, text: r.text || "", re: r.re, at: r.at, cid: r.cid,
+        byId[r.id] = {id: r.id, text: r.text || "", re: r.re, at: r.at, cid: r.cid, claimed: false,
                       state: "pending", session: null, error: null, acked: false, answers: []};
         order.push(r.id);
       } else if (r.t === "out") {
@@ -122,9 +154,10 @@
         }
       } else if (byId[r.id]) {
         var m = byId[r.id];
-        if (r.t === "wait" && m.state === "pending") m.error = r.error;
-        else if (r.t === "routed") { m.state = "routed"; m.session = r.session; m.error = null; }
-        else if (r.t === "cancel" && m.state === "pending") m.state = "cancelled";
+        if (r.t === "claim" && m.state === "pending") m.claimed = true;
+        else if (r.t === "wait" && m.state === "pending") { m.error = r.error; m.claimed = false; }
+        else if (r.t === "routed") { m.state = "routed"; m.session = r.session; m.error = null; m.claimed = false; }
+        else if (r.t === "cancel" && m.state === "pending" && !m.claimed) m.state = "cancelled";
         else if (r.t === "ack") m.acked = true;
       }
     });
@@ -169,7 +202,7 @@
 
   function ownerStatus(m) {
     if (m.state === "cancelled") return "cancelled";
-    if (m.state === "pending") return m.error ? "waiting to route: " + m.error : "routing...";
+    if (m.state === "pending") return m.error && !m.claimed ? "waiting to route: " + m.error : "routing...";
     var s = "to " + m.session;
     if (m.answers.length) return s;
     return m.acked ? s + " - working" : s;
@@ -188,12 +221,16 @@
     if (mine && item.state !== undefined) {
       var st = el("span", "st " + item.state + (item.error ? " err" : ""), ownerStatus(item));
       meta.appendChild(st);
-      if (item.state === "pending" && item.error) {
+      if (item.state === "pending" && item.error && !item.claimed) {
         var cancel = el("button", "cancel", "Cancel");
         cancel.type = "button";
         cancel.addEventListener("click", function (event) {
           event.stopPropagation();
-          post("cancel", {id: item.id}).then(sync);
+          post("cancel", {id: item.id}).then(sync, function (error) {
+            // 409: it was routed meanwhile; the refreshed history shows where.
+            if (error.message === "auth") authLost();
+            sync();
+          });
         });
         meta.appendChild(cancel);
       }
@@ -223,7 +260,22 @@
     outbox.forEach(function (o) {
       if (accepted[o.cid]) return;
       var row = bubble(view, {id: "local-" + o.cid, text: o.text, re: o.re, at: o.at}, true);
-      row.querySelector(".meta").insertBefore(el("span", "st pending", "sending..."), row.querySelector(".tm"));
+      var meta = row.querySelector(".meta");
+      var tm = row.querySelector(".tm");
+      if (o.failed) {
+        // Refused for good (too long, bad text): it no longer blocks the
+        // queue, and the owner decides what to do with it.
+        meta.insertBefore(el("span", "st pending err", "not sent: " + o.failed), tm);
+        meta.insertBefore(outboxButton("Edit", function () {
+          input.value = o.text;
+          grow();
+          dropLocal(o.cid);
+          input.focus();
+        }), tm);
+        meta.insertBefore(outboxButton("Discard", function () { dropLocal(o.cid); }), tm);
+      } else {
+        meta.insertBefore(el("span", "st pending", "sending..."), tm);
+      }
       frag.appendChild(row);
     });
     if (!view.order.length && !outbox.length) {
@@ -236,6 +288,23 @@
     if (atBottom || render.first !== false) list.scrollTop = list.scrollHeight;
     render.first = false;
     notifyNew(view);
+  }
+
+  function outboxButton(label, action) {
+    var button = el("button", "cancel", label);
+    button.type = "button";
+    button.addEventListener("click", function (event) {
+      event.stopPropagation();
+      action();
+    });
+    return button;
+  }
+
+  function dropLocal(cid) {
+    changeOutbox(function (items) {
+      return items.filter(function (o) { return o.cid !== cid; });
+    });
+    render();
   }
 
   // ------------------------------------------------------------ quoting
@@ -267,28 +336,59 @@
       body: JSON.stringify(body),
     }).then(function (r) {
       if (r.status === 401 || r.status === 403) throw new Error("auth");
-      if (!r.ok) throw new Error("http " + r.status);
-      return r.json();
+      if (r.ok) return r.json();
+      return r.json().catch(function () { return {}; }).then(function (body) {
+        var error = new Error("http " + r.status);
+        error.status = r.status;
+        error.reason = body.reason || "refused (" + r.status + ")";
+        throw error;
+      });
     });
+  }
+
+  // A quote of a message that was itself still in the outbox carries its
+  // local id; by now that message was accepted, so use the box's id for it.
+  function resolveQuote(re) {
+    if (typeof re !== "string" || re.indexOf("local-") !== 0) return re;
+    var cid = re.slice(6);
+    for (var i = 0; i < records.length; i++) {
+      if (records[i].t === "in" && records[i].cid === cid) return records[i].id;
+    }
+    return null;
   }
 
   var flushing = false;
   function flush() {
-    if (flushing || !outbox.length) return;
+    var item = outbox.filter(function (o) { return !o.failed; })[0];
+    if (flushing || !item) return;
     flushing = true;
-    var item = outbox[0];
-    post("send", {text: item.text, re: item.re, cid: item.cid}).then(function () {
-      outbox.shift();
-      saveOutbox();
+    post("send", {text: item.text, re: resolveQuote(item.re), cid: item.cid}).then(function (answer) {
+      changeOutbox(function (items) {
+        return items.filter(function (o) { return o.cid !== item.cid; }).map(function (o) {
+          // Later messages quoting this one now quote its accepted id.
+          if (o.re === "local-" + item.cid) o.re = answer && answer.id ? answer.id : null;
+          return o;
+        });
+      });
       setStatus(true);
       flushing = false;
       sync();
       flush();
     }, function (error) {
       flushing = false;
-      setStatus(false);
-      if (error.message === "auth") return authLost();
-      setTimeout(flush, 5000);
+      if (error.message === "auth") { setStatus(false); return authLost(); }
+      if (error.status === 400 || error.status === 413 || error.status === 415) {
+        // Refused for good: park it, so the messages behind it still go.
+        setStatus(true);
+        changeOutbox(function (items) {
+          items.forEach(function (o) { if (o.cid === item.cid) o.failed = error.reason; });
+        });
+        render();
+        flush();
+        return;
+      }
+      setStatus(!!error.status);
+      setTimeout(flush, error.status === 429 ? 30000 : 5000);
     });
   }
 
@@ -347,13 +447,21 @@
     input.style.height = "auto";
     input.style.height = Math.min(input.scrollHeight, 160) + "px";
   }
-  input.addEventListener("input", grow);
+  input.addEventListener("input", function () {
+    input.setCustomValidity("");
+    grow();
+  });
 
   function send() {
     var text = input.value.trim();
     if (!text) return;
-    outbox.push({cid: newCid(), text: text, re: quoting, at: Math.floor(Date.now() / 1000)});
-    saveOutbox();
+    if (text.length > TEXT_MAX) {
+      input.setCustomValidity("Too long: " + text.length + " characters, the limit is " + TEXT_MAX + ".");
+      input.reportValidity();
+      return;
+    }
+    var item = {cid: newCid(), text: text, re: quoting, at: Math.floor(Date.now() / 1000)};
+    changeOutbox(function (items) { items.push(item); });
     input.value = "";
     grow();
     quoting = null;
@@ -391,7 +499,7 @@
     notifyButton.hidden = !can || Notification.permission !== "default";
   }
   notifyButton.addEventListener("click", function () {
-    Notification.requestPermission().then(updateNotifyButton);
+    Notification.requestPermission().then(updateNotifyButton, updateNotifyButton);
   });
   updateNotifyButton();
 
