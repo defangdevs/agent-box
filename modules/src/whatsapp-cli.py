@@ -313,6 +313,14 @@ def shlex_quote(text):
 # - NEW / NEW_LINKS: start a session (origin webhook, so it takes a hook slot
 #   and can hibernate like any event-started worker) whose kickoff prompt IS
 #   the message, plus the linked sessions for NEW_LINKS.
+# - REJECT: the router judged the message an attack on the assistant (prompt
+#   injection, a bid for secrets). Nothing starts and nothing wakes: the
+#   message joins no session's history, does not move "current", and is never
+#   a kickoff prompt. The bridge (which owns the chat) tells the sender. Only
+#   the closed category and the decision are recorded, never the text, and a
+#   replay repeats the recorded decision instead of asking a model again.
+#   The router fails OPEN (a dead backend still delivers) and never screens a
+#   quote reply, so this is one layer, not the protection.
 # - Backend: AGENT_BOX_ROUTER_BACKEND (auto by default: the first signed-in
 #   harness, Claude/Haiku first) and AGENT_BOX_ROUTER_MODEL. The probe result
 #   is cached so a message does not pay for a probe call.
@@ -327,6 +335,7 @@ ROUTE_NO_BACKEND_TTL = 600
 # routing call stay inside the bridge's 180 s route deadline.
 PROBE_LIMITS = {"claude": {"timeout": 40}, "codex": {"timeout": 60}}
 ROUTE_DECISIONS_MAX = 300   # message ids remembered for replay
+REJECT_CATEGORIES = ("injection", "secrets", "other")
 ROUTE_UNLINK_WAIT = 200     # longer than the bridge's 180 s route deadline
 INBOX_TTL_HOURS = "8"       # local-webhook's longest session TTL; renewed on every delivery
 SESSION_BIN = os.environ.get("AGENT_BOX_SESSION_BIN", "agent-box-session")
@@ -697,6 +706,9 @@ def route_request(request, router=None):
     # Its side effects are idempotent: an existing session is not started
     # again, and the emit carries the same delivery id.
     done = decisions.get(message["id"])
+    if isinstance(done, dict) and done.get("action") == "REJECT":
+        return {"session": None, "action": "REJECT", "category": done.get("category") or "other",
+                "links": [], "reason": "replay"}
     if isinstance(done, dict) and done.get("session") in live:
         name = done["session"]
         sid = live[name].get("id")
@@ -750,6 +762,15 @@ def route_request(request, router=None):
             ROUTE_BACKEND_CACHE.unlink()
         except OSError:
             pass
+    if decision["action"] == "REJECT":
+        category = decision.get("category") if decision.get("category") in REJECT_CATEGORIES else "other"
+        decisions[message["id"]] = {"session": None, "action": "REJECT", "links": [], "id": None,
+                                    "topic": "", "category": category}
+        for old in list(decisions)[:max(0, len(decisions) - ROUTE_DECISIONS_MAX)]:
+            del decisions[old]
+        write_private(ROUTE_STATE, state)
+        return {"session": None, "action": "REJECT", "category": category, "links": [],
+                "reason": decision.get("reason")}
     topic = decision.get("topic") or text_topic(message.get("text"))
     if decision["action"] == "CONTINUE":
         name = decision["session"]
