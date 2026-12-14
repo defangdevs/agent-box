@@ -9773,7 +9773,7 @@ CHAT_PAGE = """<!doctype html>
 <form id="composer" autocomplete="off">
   <button type="button" id="attach" title="Attach files" aria-label="Attach files">@ICON_CLIP@</button>
   <input type="file" id="file" multiple hidden>
-  <textarea id="text" rows="1" placeholder="Message" aria-label="Message" enterkeyhint="send"></textarea>
+  <textarea id="text" rows="1" placeholder="Message" aria-label="Message" enterkeyhint="enter"></textarea>
   <button type="submit" id="send" title="Send" aria-label="Send">@ICON_SEND@</button>
 </form>
 </div>

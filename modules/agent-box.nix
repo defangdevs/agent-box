@@ -47190,6 +47190,10 @@ CHAT_SCRIPT = """
     var item = {cid: newCid(), text: text, re: quoting, at: Math.floor(Date.now() / 1000)};
     function queue() {
       input.value = "";
+      // iOS keeps a dictation session open across a programmatic clear and
+      // types the rest of the phrase into the emptied field. Blurring ends it;
+      // the submit handler focuses the field again.
+      input.blur();
       grow();
       quoting = null;
       quoteBar.hidden = true;
@@ -47333,6 +47337,7 @@ CHAT_SCRIPT = """
     if (event.key === "Enter" && !event.shiftKey && !event.isComposing && matchMedia("(pointer: fine)").matches) {
       event.preventDefault();
       send();
+      input.focus();
     }
   });
 
@@ -47483,7 +47488,7 @@ CHAT_PAGE = """<!doctype html>
 <form id="composer" autocomplete="off">
   <button type="button" id="attach" title="Attach files" aria-label="Attach files">@ICON_CLIP@</button>
   <input type="file" id="file" multiple hidden>
-  <textarea id="text" rows="1" placeholder="Message" aria-label="Message" enterkeyhint="send"></textarea>
+  <textarea id="text" rows="1" placeholder="Message" aria-label="Message" enterkeyhint="enter"></textarea>
   <button type="submit" id="send" title="Send" aria-label="Send">@ICON_SEND@</button>
 </form>
 </div>
