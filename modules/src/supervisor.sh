@@ -2262,6 +2262,55 @@ park_archived_rc() {
   done < <(printf '%s\n' "$_arch")
 }
 
+# Memory pressure (#1207): park this user's oldest quiet resumable hook BEFORE
+# earlyoom kills a runtime. The hook limit is a static upper bound (about 1 GiB
+# of RAM per session, budgeting for tool calls); this is its live complement.
+# Trigger: PSI "some avg10" at or above AGENT_BOX_PSI_PARK_PCT (default 10), or
+# MemAvailable under AGENT_BOX_MEMAVAIL_PARK_PCT of MemTotal (default 15),
+# held for AGENT_BOX_PARK_HOLD_S (default 30). One park per cooldown
+# (AGENT_BOX_PARK_COOLDOWN_S, default 60), per user: PSI is box-wide, so each
+# user's supervisor parks its own sessions. Nothing eligible is not an error:
+# the reconcile loop carries on, and earlyoom stays the last resort. Sessions
+# the user started by hand are never parked here (hibernate_one skips them).
+# Pure bash, no exec, so a dead disk cannot turn it into a fork storm.
+memory_pressure() {
+  # Prints nothing and returns 1 when calm or unreadable.
+  _mp_psi="" _mp_line=""
+  while IFS= read -r _mp_line; do
+    case "$_mp_line" in
+      ("some "*) _mp_psi="${_mp_line#*avg10=}"; _mp_psi="${_mp_psi%% *}" ;;
+    esac
+  done 2>/dev/null < "${AGENT_BOX_PSI_FILE:-/proc/pressure/memory}"
+  _mp_psi="${_mp_psi%%.*}"
+  case "$_mp_psi" in (""|*[!0-9]*) _mp_psi=0 ;; esac
+  [ "$_mp_psi" -ge "${AGENT_BOX_PSI_PARK_PCT:-10}" ] && return 0
+  _mp_total=0 _mp_avail=-1
+  while read -r _mp_k _mp_v _mp_u; do
+    case "$_mp_k" in
+      (MemTotal:) _mp_total="$_mp_v" ;;
+      (MemAvailable:) _mp_avail="$_mp_v" ;;
+    esac
+  done 2>/dev/null < "${AGENT_BOX_MEMINFO_FILE:-/proc/meminfo}"
+  case "$_mp_total$_mp_avail" in (*[!0-9]*) return 1 ;; esac
+  [ "$_mp_total" -gt 0 ] && [ "$_mp_avail" -ge 0 ] || return 1
+  [ $(( _mp_avail * 100 )) -lt $(( _mp_total * ${AGENT_BOX_MEMAVAIL_PARK_PCT:-15} )) ]
+}
+
+park_on_memory_pressure() {
+  if ! memory_pressure; then
+    _mp_since=""
+    return 0
+  fi
+  printf -v _mp_now '%(%s)T' -1
+  [ -n "${_mp_since:-}" ] || _mp_since="$_mp_now"
+  [ $(( _mp_now - _mp_since )) -ge "${AGENT_BOX_PARK_HOLD_S:-30}" ] || return 0
+  [ $(( _mp_now - ${_mp_last:-0} )) -ge "${AGENT_BOX_PARK_COOLDOWN_S:-60}" ] || return 0
+  _mp_last="$_mp_now"
+  if agent-box-session hibernate >/dev/null 2>&1; then
+    echo "supervisor: memory pressure; parked the oldest quiet hook session" >&2
+  fi
+}
+
 # The tick's pause is a builtin `read -t` on a pipe nobody writes, not
 # `sleep`: with the disk gone every exec dies at once (SIGBUS), and a
 # failed `sleep 2` turned this loop into a fork storm (PR #1055).
@@ -2296,6 +2345,7 @@ while true; do
   if [ $(( _arch_tick % 15 )) -eq 0 ]; then
     park_archived_rc
   fi
+  park_on_memory_pressure
   sync_codex_threads
   supervise_whatsapp
   supervise_chat
