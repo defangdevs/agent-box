@@ -516,9 +516,13 @@ with no prompt for the box to stamp its id into.
 ![Closing a session from its tab: the &times; arms on the first click and only
 closes on the second](workspace-tab-close.png)
 
-Attach locally with `tmux -L agent-box attach -t <session>` (see
-`TMUX_TMPDIR` note above). In the browser, every tab is also a
-deep-linkable standalone terminal at
+To attach locally as the session owner, replace `main` with the session name.
+
+```bash
+TMUX_TMPDIR="/run/agent-box-$(id -un)" tmux -L agent-box attach -t main
+```
+
+In the browser, every tab is also a standalone terminal at
 `https://<domain>/<user>/<session>/` - one path per session, so a session
 can be bookmarked, shared with whoever holds the login, or opened in its
 own window. `settings`, `downloads`, `receive`, `webhook`, `sessions`, `token` and
@@ -776,8 +780,12 @@ nixos-rebuild build-vm --flake github:defangdevs/agent-box#vm && ./result/bin/ru
 ```
 
 The [VM configuration](../hosts/vm.nix) logs you in as `agent` at the console.
-Change the initial password on first boot. Attach to the session with
-`tmux -L agent-box attach -t main` and sign in to Claude Code.
+Change the initial password on first boot. Attach to the agent's session,
+then sign in to Claude Code.
+
+```bash
+TMUX_TMPDIR=/run/agent-box-agent tmux -L agent-box attach -t main
+```
 
 ## Adding custom tokens (no rebuild)
 
