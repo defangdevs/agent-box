@@ -46066,17 +46066,20 @@ CHAT_SCRIPT = """
     var byId = {};
     var order = [];
     var answers = {};
+    var timeline = [];   // messages and answers in the order they reached the log
     records.forEach(function (r) {
       if (r.t === "in" && !byId[r.id]) {
         byId[r.id] = {id: r.id, text: r.text || "", re: r.re, at: r.at, cid: r.cid, claimed: false,
                       state: "pending", session: null, error: null, acked: false, answers: []};
         order.push(r.id);
+        timeline.push(r.id);
       } else if (r.t === "out") {
         var parent = byId[r.re];
         if (parent) {
           var answer = {id: r.id, text: r.text || "", at: r.at, re: r.re};
           parent.answers.push(answer);
           answers[r.id] = answer;
+          timeline.push(r.id);
         }
       } else if (byId[r.id]) {
         var m = byId[r.id];
@@ -46087,7 +46090,7 @@ CHAT_SCRIPT = """
         else if (r.t === "ack") m.acked = true;
       }
     });
-    return {byId: byId, order: order, answers: answers};
+    return {byId: byId, order: order, answers: answers, timeline: timeline};
   }
 
   function lookup(view, id) {
@@ -46176,11 +46179,16 @@ CHAT_SCRIPT = """
     var atBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 80;
     var frag = document.createDocumentFragment();
     var accepted = {};
-    view.order.forEach(function (id) {
+    // Arrival order, like any chat: a late answer lands at the bottom, where
+    // the owner is looking, and its quote says which message it belongs to.
+    view.timeline.forEach(function (id) {
       var m = view.byId[id];
-      if (m.cid) accepted[m.cid] = true;
-      frag.appendChild(bubble(view, m, true));
-      m.answers.forEach(function (a) { frag.appendChild(bubble(view, a, false)); });
+      if (m) {
+        if (m.cid) accepted[m.cid] = true;
+        frag.appendChild(bubble(view, m, true));
+      } else {
+        frag.appendChild(bubble(view, view.answers[id], false));
+      }
     });
     // Messages still on their way to the box.
     outbox.forEach(function (o) {
@@ -46377,10 +46385,8 @@ CHAT_SCRIPT = """
       // load left out as too old: they go in front, and only the ones the
       // app does not hold already.
       var held = {};
-      records.forEach(function (r) { if (r.t === "in") held[r.id] = true; });
-      var older = (data.older || []).filter(function (r) {
-        return !held[r.t === "out" ? r.re : r.id];
-      });
+      records.forEach(function (r) { held[r.t + ":" + r.id] = true; });
+      var older = (data.older || []).filter(function (r) { return !held[r.t + ":" + r.id]; });
       records = older.concat(records, data.records);
       setStatus(true);
       render();
