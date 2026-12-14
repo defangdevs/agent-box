@@ -46371,7 +46371,15 @@ CHAT_SCRIPT = """
       if (data.full) records = [];
       epoch = data.epoch;
       next = data.next;
-      records = records.concat(data.records);
+      // Questions of answers that arrived in this update, which the first
+      // load left out as too old: they go in front, and only the ones the
+      // app does not hold already.
+      var held = {};
+      records.forEach(function (r) { if (r.t === "in") held[r.id] = true; });
+      var older = (data.older || []).filter(function (r) {
+        return !held[r.t === "out" ? r.re : r.id];
+      });
+      records = older.concat(records, data.records);
       setStatus(true);
       render();
     }, function (error) {
@@ -46706,8 +46714,28 @@ def chat_history(after, epoch):
     if epoch and after > 0:
         current, end, records = chat_read(after)
         if current == epoch:
-            return {"epoch": current, "next": end, "full": False,
-                    "records": [chat_public(r) for _, r in records]}
+            fresh = {r.get("id") for _, r in records if r.get("t") == "in"}
+            # The message each record belongs to: an answer's question, or
+            # the message a claim, route, cancel or ack is about.
+            missing = {(r.get("re") if r.get("t") == "out" else r.get("id"))
+                       for _, r in records}
+            missing -= fresh
+            older = []
+            if missing:
+                # An answer whose question the client may not hold (it was
+                # older than the first load's window): send the question and
+                # its records too. The client keeps only the ones it lacks.
+                whole, _, everything = chat_read(0)
+                if whole != epoch:
+                    missing = None   # compacted meanwhile: reload in full
+                else:
+                    older = [r for off, r in everything
+                             if off < after
+                             and (r.get("re") if r.get("t") == "out" else r.get("id")) in missing]
+            if missing is not None:
+                return {"epoch": current, "next": end, "full": False,
+                        "older": [chat_public(r) for r in older],
+                        "records": [chat_public(r) for _, r in records]}
     current, end, records = chat_read(0)
     ins = [i for i, (_, r) in enumerate(records) if r.get("t") == "in"]
     start = ins[-CHAT_HISTORY_MESSAGES] if len(ins) > CHAT_HISTORY_MESSAGES else 0
