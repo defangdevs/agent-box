@@ -357,6 +357,13 @@
         meta.insertBefore(el("span", "st pending err", "not sent: " + o.failed), tm);
         meta.insertBefore(outboxButton("Edit", function () {
           input.value = o.text;
+          // Files the box already holds go back as chips that need no upload.
+          (o.files || []).forEach(function (f) {
+            if (staged.length < FILE_COUNT) {
+              staged.push({file: {name: f.name, size: f.size, type: f.type}, error: null, url: null, uploaded: f});
+            }
+          });
+          renderChips();
           grow();
           dropLocal(o.cid);
           input.focus();
@@ -608,14 +615,20 @@
     if (staged.some(function (s) { return s.error; })) return;
     var item = {cid: newCid(), text: text, re: quoting, at: Math.floor(Date.now() / 1000)};
     function queue() {
-      input.value = "";
-      // iOS keeps a dictation session open across a programmatic clear and
-      // types the rest of the phrase into the emptied field. Blurring ends it;
-      // the submit handler focuses the field again.
-      input.blur();
-      grow();
-      quoting = null;
-      quoteBar.hidden = true;
+      // Text or a quote changed while the files were uploading is the next
+      // draft: only what was submitted is cleared.
+      if (input.value.trim() === text) {
+        input.value = "";
+        // iOS keeps a dictation session open across a programmatic clear and
+        // types the rest of the phrase into the emptied field. Blurring ends it;
+        // the submit handler focuses the field again.
+        input.blur();
+        grow();
+      }
+      if (quoting === item.re) {
+        quoting = null;
+        quoteBar.hidden = true;
+      }
       changeOutbox(function (items) { items.push(item); }).then(function () {
         list.scrollTop = list.scrollHeight;
         outboxChanged();
@@ -628,15 +641,18 @@
     sending = true;
     renderChips();
     var uploaded = [];
-    staged.reduce(function (chain, s) {
+    var batch = staged.slice();   // a file picked during the upload is the next draft
+    batch.reduce(function (chain, s) {
       return chain.then(function () {
-        return upload(s.file).then(function (file) { uploaded.push(file); });
+        if (s.uploaded) { uploaded.push(s.uploaded); return null; }
+        return upload(s.file).then(function (file) { s.uploaded = file; uploaded.push(file); });
       });
     }, Promise.resolve()).then(function () {
       item.files = uploaded;
-      staged.forEach(function (s) { if (s.url) URL.revokeObjectURL(s.url); });
-      staged = [];
+      batch.forEach(function (s) { if (s.url) URL.revokeObjectURL(s.url); });
+      staged = staged.filter(function (s) { return batch.indexOf(s) < 0; });
       sending = false;
+      chipNote = "";
       renderChips();
       queue();
     }, function (error) {

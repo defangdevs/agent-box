@@ -179,7 +179,8 @@ def chat_media_describe(entry):
         return None
     try:
         fd = chat_os.open(chat_os.path.join(chat_media_dir(), ident),
-                          chat_os.O_RDONLY | chat_os.O_NOFOLLOW | getattr(chat_os, "O_CLOEXEC", 0))
+                          chat_os.O_RDONLY | chat_os.O_NOFOLLOW | chat_os.O_NONBLOCK
+                          | getattr(chat_os, "O_CLOEXEC", 0))
     except OSError:
         return None
     try:
@@ -227,7 +228,8 @@ def chat_media_open(ident):
         break
     try:
         fd = chat_os.open(chat_os.path.join(chat_media_dir(), ident),
-                          chat_os.O_RDONLY | chat_os.O_NOFOLLOW | getattr(chat_os, "O_CLOEXEC", 0))
+                          chat_os.O_RDONLY | chat_os.O_NOFOLLOW | chat_os.O_NONBLOCK
+                          | getattr(chat_os, "O_CLOEXEC", 0))
     except OSError:
         return None
     return fd, described

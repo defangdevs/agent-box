@@ -27,10 +27,11 @@ self.addEventListener("activate", function (event) {
 
 self.addEventListener("fetch", function (event) {
   var request = event.request;
-  // Only the page itself is ever cached. Attachments (api/media/...) and every
-  // other API call are not navigations: they bypass the worker, and the box
-  // sends them with Cache-Control: private, no-store.
+  // Only the app shell is ever cached. An attachment opened from a thumbnail
+  // (api/media/...) is also a navigation, so the URL is checked, not just the
+  // mode; every other API call bypasses the worker too.
   if (request.method !== "GET" || request.mode !== "navigate") return;
+  if (request.url.split("#")[0] !== self.registration.scope) return;
   event.respondWith(fetch(request).then(function (response) {
     if (response.ok) {
       var copy = response.clone();

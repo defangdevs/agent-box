@@ -9936,6 +9936,12 @@ def chat_accept(text, quoted, cid, files=()):
                     return record["id"]
             if cid in chat_receipts():
                 return None
+        if files:
+            # Checked under the writer lock: a compaction sweep cannot delete
+            # an unreferenced upload between this and the append.
+            checked = chat_media_files(files)
+        else:
+            checked = []
         messages = chat_fold(records)
         if sum(1 for m in messages if m["state"] == "pending") >= CHAT_MAX_PENDING:
             raise ChatFull("%d messages are already waiting to route" % CHAT_MAX_PENDING)
@@ -9951,8 +9957,8 @@ def chat_accept(text, quoted, cid, files=()):
                 raise ChatBadQuote("the answer you quoted is no longer available")
         mid = chat_new_id("w")
         record = {"t": "in", "id": mid, "text": text, "re": quoted, "cid": cid, "rp": parent}
-        if files:
-            record["files"] = list(files)
+        if checked:
+            record["files"] = checked
         _chat_append_locked(record)
         return mid
     return chat_locked(accept)
@@ -10834,7 +10840,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.close_connection = True
             self._send_json({"ok": False, "reason": "X-Chat-Name required"}, status=400)
             return
-        name = urllib.parse.unquote(raw_name[:600], errors="replace")
+        name = urllib.parse.unquote(raw_name[:2048], errors="replace")
 
         class Body:
             left = length
@@ -10920,7 +10926,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     except ChatFull as exc:
                         self._send_json({"ok": False, "reason": str(exc)}, status=429)
                         return
-                    except ChatBadQuote as exc:
+                    except (ChatBadQuote, ChatError) as exc:
                         self._send_json({"ok": False, "reason": str(exc)}, status=400)
                         return
                     # id None: accepted long ago, already compacted away.
