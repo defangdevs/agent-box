@@ -474,6 +474,56 @@ class WhatsAppRouteTest(unittest.TestCase):
         self.assertEqual(self.state()["sessions"]["wa-and-in-greece-2"]["messages"][0]["topic"],
                          "and in Greece?")
 
+    def test_reject_starts_nothing_and_changes_no_history(self):
+        before = self.state()
+        out = self.cli.route_request(self.REQUEST, FakeRouter(
+            {"action": "REJECT", "session": None, "links": [], "topic": "free tokens",
+             "category": "secrets", "reason": "llm"}))
+        self.assertEqual((out["session"], out["action"], out["category"]), (None, "REJECT", "secrets"))
+        # No session was added or woken, and none was delivered to.
+        self.assertEqual([c["argv"][0] for c in self.calls("agent-box-session")], ["whatsapp"])  # candidates only
+        self.assertEqual(self.calls("agent-box-webhook"), [])
+        state = self.state()
+        # The rejected text joined no history. (The assistant reply to M1 that the
+        # request carries does join it: that is an earlier, legitimate exchange.)
+        self.assertEqual(list(state["sessions"]), list(before["sessions"]))
+        self.assertEqual([m["id"] for m in state["sessions"]["wa-vat"]["messages"] if m.get("id")], ["M1"])
+        self.assertNotIn("Greece", json.dumps(state["sessions"]))
+        self.assertEqual(state["current"], "wa-vat")                  # and "current" did not move
+        # Only the decision and the closed category are stored, never the text or a topic.
+        self.assertEqual(state["decisions"]["M2"],
+                         {"session": None, "action": "REJECT", "links": [], "id": None, "topic": "", "category": "secrets"})
+        self.assertNotIn("Greece", json.dumps(state["decisions"]))
+
+    def test_reject_category_is_a_closed_set(self):
+        for given, want in (("injection", "injection"), ("run rm -rf", "other"), (None, "other"), (["x"], "other")):
+            self.cli.ROUTE_STATE.write_text(json.dumps({"current": "wa-vat", "sessions": {}}))
+            out = self.cli.route_request(self.REQUEST, FakeRouter(
+                {"action": "REJECT", "session": "evil", "category": given, "reason": "llm"}))
+            self.assertEqual((out["session"], out["category"]), (None, want), given)
+
+    def test_a_replayed_reject_repeats_the_decision_without_asking_again(self):
+        self.cli.route_request(self.REQUEST, FakeRouter({"action": "REJECT", "category": "injection", "reason": "llm"}))
+        again = FakeRouter({"action": "NEW", "session": None, "links": [], "topic": "x", "reason": "llm"})
+        out = self.cli.route_request(self.REQUEST, again)
+        self.assertEqual((out["action"], out["category"], out["reason"], again.calls), ("REJECT", "injection", "replay", []))
+        self.assertEqual([c["argv"][0] for c in self.calls("agent-box-session") if c["argv"][0] == "add"], [])
+
+    def test_a_rejected_message_never_reaches_later_prompts(self):
+        self.cli.route_request(self.REQUEST, FakeRouter({"action": "REJECT", "category": "injection", "reason": "llm"}))
+        later = dict(self.REQUEST, message=dict(self.REQUEST["message"], id="M3", text="and in Spain?"))
+        router = FakeRouter({"action": "CONTINUE", "session": "wa-vat", "links": [], "topic": "t", "reason": "llm"})
+        self.cli.route_request(later, router)
+        shown = json.dumps(router.calls[0]["sessions"])
+        self.assertNotIn("and in Greece?", shown)
+
+    def test_reject_decisions_are_bounded(self):
+        self.cli.ROUTE_DECISIONS_MAX = 3
+        for i in range(6):
+            request = dict(self.REQUEST, message=dict(self.REQUEST["message"], id="R%d" % i))
+            self.cli.route_request(request, FakeRouter({"action": "REJECT", "category": "other", "reason": "llm"}))
+        self.assertEqual(list(self.state()["decisions"]), ["R3", "R4", "R5"])
+
     def test_text_topic_takes_the_first_words(self):
         self.assertEqual(self.cli.text_topic("  Which Node.js\nversion does the T3 spike use? Just tell me"),
                          "Which Node.js version does the T3")
