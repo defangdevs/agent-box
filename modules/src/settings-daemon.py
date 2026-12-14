@@ -9762,7 +9762,7 @@ CHAT_PAGE = """<!doctype html>
 <div id="quote" hidden><span id="quote-text"></span>
   <button type="button" id="quote-clear" title="Do not quote" aria-label="Do not quote">@ICON_X@</button></div>
 <form id="composer" autocomplete="off">
-  <textarea id="text" rows="1" placeholder="Message" aria-label="Message" enterkeyhint="send"></textarea>
+  <textarea id="text" rows="1" placeholder="Message" aria-label="Message" enterkeyhint="enter"></textarea>
   <button type="submit" id="send" title="Send" aria-label="Send">@ICON_SEND@</button>
 </form>
 </div>

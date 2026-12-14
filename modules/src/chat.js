@@ -554,6 +554,10 @@
     }
     var item = {cid: newCid(), text: text, re: quoting, at: Math.floor(Date.now() / 1000)};
     input.value = "";
+    // iOS keeps a dictation session open across a programmatic clear and
+    // types the rest of the phrase into the emptied field. Blurring ends it;
+    // the submit handler focuses the field again.
+    input.blur();
     grow();
     quoting = null;
     quoteBar.hidden = true;
