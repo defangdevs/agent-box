@@ -922,7 +922,17 @@ class RenderTest(unittest.TestCase):
         self.assertIn("Persistent=true", timer)
         self.assertIn("WantedBy=timers.target", timer)
         service = (units / "agent-box-nix-gc.service").read_text()
-        self.assertIn("nix-collect-garbage --delete-older-than 7d", service)
+        # The runtime profile is kept by COUNT: an age rule leaves a box
+        # that has not updated in a week with no previous release to roll
+        # back to. nix-collect-garbage must not carry its own age rule, or
+        # it deletes those generations by age again.
+        self.assertIn("--delete-generations +3", service)
+        self.assertRegex(
+            service, r"(?m)^ExecStart=\S*nix-collect-garbage$")
+        self.assertNotIn("--delete-older-than", service)
+        # The prune comes first so the collection sees the freed roots.
+        self.assertLess(service.index("--delete-generations +3"),
+                        service.index("nix-collect-garbage"))
         # nix is NOT in the runtime profile — it comes from the Determinate
         # installer's default profile — and a unit inherits no PATH.
         self.assertIn("/nix/var/nix/profiles/default/bin/nix-collect-garbage",

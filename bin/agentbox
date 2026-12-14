@@ -249,6 +249,11 @@ NIX_GC_TIMER = "agent-box-nix-gc.timer"
 NIXPKGS_CACHE_UNIT = "agent-box-nixpkgs-cache.service"
 NIXPKGS_CACHE_TIMER = "agent-box-nixpkgs-cache.timer"
 NIX_GC_AGE = "7d"
+# Generations of the runtime profile (/nix/var/nix/profiles/agent-box) the
+# daily GC keeps: the running release, the one before it (what
+# `agentbox rollback` and a hand-run `nix profile rollback` go back to) and
+# one spare. A COUNT, not an age: see nix_gc.
+NIX_GC_KEEP_RUNTIME = 3
 NIX_PROFILE_BIN = "/nix/var/nix/profiles/default/bin"
 # Base-OS patching, unattended and reboot-free. `agentbox apply` still never
 # CALLS apt — the distro keeps owning its own packages — but on this box
@@ -2338,10 +2343,20 @@ class Renderer:
 
         Three pieces, matching what the NixOS deployments already do:
 
-          the timer     a daily `nix-collect-garbage --delete-older-than 7d`.
-                        Old generations are what actually accumulate here —
-                        every self-update leaves one behind — and 7d still
-                        leaves `nix profile rollback` a week of them.
+          the timer     a daily run that prunes old profile generations and
+                        then collects. Old generations are what actually
+                        accumulate here — every self-update leaves one
+                        behind. The runtime profile keeps its newest
+                        NIX_GC_KEEP_RUNTIME by COUNT, because the undo for
+                        a botched update is the previous generation and an
+                        AGE rule cannot promise it exists: measured with
+                        `nix-env --delete-generations 7d` on a scratch
+                        profile, a box with no update in 7 days (every
+                        generation older than the cutoff) keeps only the
+                        running one, which is exactly the box that has
+                        just updated and needs the way back. Other root
+                        profiles (the Nix install itself) stay on the 7d
+                        age rule.
           min/max-free  GC *during* a build, when free space dips below
                         1 GiB, freeing up to 5 GiB. That is the case the
                         timer cannot cover: the box fills up mid-update,
@@ -2361,8 +2376,17 @@ class Renderer:
                 "",
                 "[Service]",
                 "Type=oneshot",
-                f"ExecStart={NIX_PROFILE_BIN}/nix-collect-garbage "
-                f"--delete-older-than {NIX_GC_AGE}",
+                # `-` on the prunes: a failure there only means more is
+                # kept, and must not stop the collection below it.
+                f"ExecStart=-{NIX_PROFILE_BIN}/nix-env --profile "
+                f"{self.profile} --delete-generations "
+                f"+{NIX_GC_KEEP_RUNTIME}",
+                f"ExecStart=-{NIX_PROFILE_BIN}/nix-env --profile "
+                f"{NIX_PROFILE_BIN.rsplit('/', 1)[0]} "
+                f"--delete-generations {NIX_GC_AGE}",
+                # No --delete-older-than here: it would delete the runtime
+                # profile's generations by age again, undoing the count.
+                f"ExecStart={NIX_PROFILE_BIN}/nix-collect-garbage",
                 # Housekeeping must never be the reason a box runs out of
                 # CPU for the work it exists to do.
                 "Nice=19",
