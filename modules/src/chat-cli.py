@@ -14,7 +14,9 @@ Everything after that happens here, outside the web request:
              route is in flight (the worker claims the message first).
   reply ID   what the chosen session runs to answer message ID: the text (the
              remaining arguments, or stdin with "-" or none) is appended as an
-             answer that quotes ID, and the open app shows it at once.
+             answer that quotes ID, and the open app shows it at once. Each
+             `--file PATH` (up to 5, 10 MB each) attaches a file; with files
+             and no text the answer is the files alone.
   ack ID     what the session runs when it starts on message ID.
   status     the log's counts, as JSON.
 
@@ -27,6 +29,7 @@ import fcntl
 import json
 import os
 import shutil
+import stat
 import signal
 import subprocess
 import sys
@@ -67,6 +70,19 @@ def answer_parent(messages, mid):
     return None
 
 
+def describe_files(files):
+    """The attachments of a message as the one string the router request (and
+    the session's prompt) carries, as the WhatsApp bridge does: each stored
+    path with its display name, type and size."""
+    parts = []
+    for entry in files or []:
+        if isinstance(entry, dict) and chat_valid_media(entry.get("id")):
+            parts.append("%s (%s, %s, %d bytes)" % (
+                os.path.join(chat_media_dir(), entry["id"]),
+                chat_clean_name(entry.get("name")), entry.get("type") or "file", int(entry.get("size") or 0)))
+    return "; ".join(parts)
+
+
 def route_request(messages, message):
     quoted = message.get("re")
     if isinstance(quoted, str) and quoted.startswith("o"):
@@ -83,7 +99,7 @@ def route_request(messages, message):
     request = {
         "channel": "web",
         "message": {"id": message["id"], "text": message["text"], "ts": message.get("at"),
-                    "attachments": "",
+                    "attachments": describe_files(message.get("files")),
                     "reply_to_message": quoted if isinstance(quoted, str) and quoted.startswith("w") else None},
         "reply": "%s reply %s" % (CHAT_BIN, message["id"]),
         "ack": "%s ack %s" % (CHAT_BIN, message["id"]),
@@ -223,16 +239,41 @@ def owner_message(mid):
     return message
 
 
-def reply(mid, words):
+def store_file(path):
+    """Copy one file of the agent's into the chat's media folder. Opened once
+    and checked as a regular file, so a path swapped for a symlink or a fifo
+    between check and read cannot redirect or hang the copy."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0))
+    except OSError as error:
+        raise ChatError("cannot read %s: %s" % (path, error.strerror or error))
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ChatError("%s is not a regular file" % path)
+    except BaseException:
+        os.close(fd)
+        raise
+    with os.fdopen(fd, "rb") as handle:
+        return chat_media_store(handle, os.path.basename(path), info.st_size)
+
+
+def reply(mid, words, paths=()):
     owner_message(mid)
-    text = " ".join(words) if words and words != ["-"] else sys.stdin.read(CHAT_REPLY_MAX + 1)
+    text = " ".join(words) if words and words != ["-"] else (
+        "" if paths and not words else sys.stdin.read(CHAT_REPLY_MAX + 1))
     text = text.strip()
-    if not text:
+    if not text and not paths:
         raise ChatError("nothing to reply: give the text as arguments or on stdin")
+    if len(paths) > CHAT_MEDIA_COUNT:
+        raise ChatError("at most %d files per answer" % CHAT_MEDIA_COUNT)
     chat_check_text(text)
     if len(text) > CHAT_REPLY_MAX:
         raise ChatError("reply longer than %d characters" % CHAT_REPLY_MAX)
-    chat_append({"t": "out", "id": chat_new_id("o"), "re": mid, "text": text})
+    record = {"t": "out", "id": chat_new_id("o"), "re": mid, "text": text}
+    if paths:
+        record["files"] = [store_file(path) for path in paths]
+    chat_append(record)
     print("replied to %s" % mid)
 
 
@@ -252,12 +293,35 @@ def status():
     print(json.dumps({"epoch": epoch, "bytes": size, "messages": len(messages), "states": counts}))
 
 
-USAGE = "usage: agent-box-chat reply ID [TEXT...|-] | ack ID | serve | status"
+USAGE = "usage: agent-box-chat reply ID [--file PATH]... [TEXT...|-] | ack ID | serve | status"
+
+
+def split_files(args):
+    """(words, paths) from the arguments after a reply's id: each --file PATH
+    (repeatable) is an attachment; everything else is the text. A lone "--"
+    ends the options, so text that starts with "--file" can still be sent."""
+    words, paths = [], []
+    args = list(args)
+    while args:
+        word = args.pop(0)
+        if word == "--":
+            words.extend(args)
+            break
+        if word == "--file":
+            if not args:
+                raise ChatError("--file needs a path")
+            paths.append(args.pop(0))
+        elif word.startswith("--file="):
+            paths.append(word[len("--file="):])
+        else:
+            words.append(word)
+    return words, paths
 
 
 def main(argv):
     if len(argv) >= 2 and argv[0] == "reply":
-        reply(argv[1], argv[2:])
+        words, paths = split_files(argv[2:])
+        reply(argv[1], words, paths)
     elif len(argv) == 2 and argv[0] == "ack":
         ack(argv[1])
     elif argv == ["serve"]:

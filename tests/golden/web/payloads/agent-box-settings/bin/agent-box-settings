@@ -506,15 +506,22 @@ def capacity_check(sessions, targets=(), spawning=False, live=None, limit=None,
 # down loses nothing. Records, one per line, each with "t" and "at":
 #
 #   head    {"epoch", "cids"}               first line; a new epoch = new file
-#   in      {"id", "text", "re", "cid", "rp"}  an owner message (re: the message it quotes;
+#   in      {"id", "text", "re", "cid", "rp", "files"}  an owner message (re: the message it quotes;
 #                                           rp: the owner message a quoted ANSWER belongs to,
-#                                           resolved when the message is accepted)
+#                                           resolved when the message is accepted; files: the
+#                                           attachments, see below)
 #   claim   {"id"}                          the worker is routing it; cannot be cancelled
 #   wait    {"id", "error"}                 routing failed (releases the claim); retried
 #   routed  {"id", "session", "action"}     the router delivered it
 #   cancel  {"id"}                          the owner withdrew a pending message
 #   ack     {"id"}                          the session started on it
-#   out     {"id", "re", "text"}            the session's answer to message re
+#   out     {"id", "re", "text", "files"}   the session's answer to message re
+#
+# Attachments live OUTSIDE the log, one file per attachment under media/, named
+# by a generated id plus an extension taken from the sniffed type (never from
+# the client). A record holds only {"id", "name", "type", "size"} per file:
+# the name is kept for display, the type is what the box found in the first
+# bytes. Compaction removes a media file once no kept record names it.
 #
 # A record's position is its byte offset, which only grows, so a client asks
 # for "everything after N" with a seek. Compaction (past CHAT_MAX_BYTES) keeps
@@ -530,10 +537,13 @@ def capacity_check(sessions, targets=(), spawning=False, live=None, limit=None,
 # the writer lock too (shared), so it never sees an append that is about to be
 # rolled back, and the log and its directory entry are synced before a send is
 # acknowledged.
+import contextlib as chat_contextlib
 import fcntl as chat_fcntl
 import json as chat_json
 import os as chat_os
+import re as chat_re
 import secrets as chat_secrets
+import stat as chat_stat
 import sys as chat_sys
 import threading as chat_threading
 import time as chat_time
@@ -546,6 +556,10 @@ CHAT_MAX_PENDING = 200        # messages waiting to route before a send is refus
 CHAT_TEXT_MAX = 16000         # one owner message, in characters
 CHAT_REPLY_MAX = 64000        # one answer
 CHAT_ID_CHARS = "abcdefghijklmnopqrstuvwxyz0123456789"
+CHAT_MEDIA_MAX = 10 * 1024 * 1024   # one attachment, in bytes
+CHAT_MEDIA_COUNT = 5                # attachments on one message or answer
+CHAT_MEDIA_GRACE = 24 * 3600        # an unreferenced upload is kept this long (a send may still follow)
+CHAT_NAME_MAX = 120
 CHAT_TYPES = ("head", "in", "claim", "wait", "routed", "cancel", "ack", "out")
 
 
@@ -569,6 +583,173 @@ def chat_paths():
 
 def chat_new_id(prefix):
     return prefix + "".join(chat_secrets.choice(CHAT_ID_CHARS) for _ in range(20))
+
+
+CHAT_RASTER = ("image/png", "image/jpeg", "image/gif", "image/webp")
+CHAT_RASTER_EXT = {"image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp"}
+CHAT_MEDIA_RE = chat_re.compile(r"f[a-z0-9]{20}\.[a-z0-9]{1,8}")
+
+
+def chat_media_dir():
+    return chat_os.path.join(CHAT_DIR, "media")
+
+
+def chat_valid_media(value):
+    return isinstance(value, str) and CHAT_MEDIA_RE.fullmatch(value) is not None
+
+
+def chat_sniff(head):
+    """The type of a file from its first bytes: a common raster image type, or
+    the generic binary type. The client's idea of the type is never used."""
+    if head[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    if head[:3] == b"\xff\xd8\xff":
+        return "image/jpeg"
+    if head[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
+    if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return "image/webp"
+    return "application/octet-stream"
+
+
+def chat_clean_name(name):
+    """A client's file name, for display only: no path, no control characters
+    or brackets (it is quoted into a prompt), a bounded length."""
+    name = str(name or "").replace("\\", "/").rsplit("/", 1)[-1]
+    name = "".join(c if c.isprintable() and c not in "[]\x7f" else "_" for c in name).strip()
+    return name[:CHAT_NAME_MAX] or "file"
+
+
+def chat_extension(name):
+    ext = chat_os.path.splitext(name)[1][1:].lower()
+    return ext if chat_re.fullmatch(r"[a-z0-9]{1,8}", ext) else "bin"
+
+
+def chat_media_store(source, name, size_hint=None):
+    """Store the bytes read from SOURCE (a binary file object) as a new media
+    file and return its record: {"id", "name", "type", "size"}. Refuses more
+    than CHAT_MEDIA_MAX bytes while reading, never after. The extension of a
+    raster image comes from its sniffed type; anything else keeps a safe
+    extension of the name and is only ever served as a download."""
+    if size_hint is not None and size_hint > CHAT_MEDIA_MAX:
+        raise ChatError("file larger than %d MB" % (CHAT_MEDIA_MAX // (1024 * 1024)))
+    directory = chat_media_dir()
+    chat_os.makedirs(directory, mode=0o700, exist_ok=True)
+    chat_ensure_dir()
+    chat_os.chmod(directory, 0o700)
+    ident = chat_new_id("f")
+    partial = chat_os.path.join(directory, ident + ".part")
+    fd = _chat_open(partial, chat_os.O_WRONLY | chat_os.O_CREAT | chat_os.O_EXCL)
+    total, head = 0, b""
+    try:
+        while True:
+            block = source.read(1 << 16)
+            if not block:
+                break
+            total += len(block)
+            if total > CHAT_MEDIA_MAX:
+                raise ChatError("file larger than %d MB" % (CHAT_MEDIA_MAX // (1024 * 1024)))
+            if len(head) < 16:
+                head += block[:16 - len(head)]
+            _chat_write_all(fd, block)
+        if total == 0:
+            raise ChatError("the file is empty")
+        chat_os.fsync(fd)
+    except BaseException:
+        chat_os.close(fd)
+        chat_os.unlink(partial)
+        raise
+    chat_os.close(fd)
+    kind = chat_sniff(head)
+    clean = chat_clean_name(name)
+    final = "%s.%s" % (ident, CHAT_RASTER_EXT.get(kind) or chat_extension(clean))
+    chat_os.rename(partial, chat_os.path.join(directory, final))
+    _chat_fsync_dir(directory)
+    return {"id": final, "name": clean, "type": kind, "size": total}
+
+
+def chat_media_describe(entry):
+    """The record for an attachment a client names ({"id", "name"}), rebuilt
+    from the file on disk so nothing but the display name comes from the
+    client; None when there is no such file."""
+    ident = entry.get("id") if isinstance(entry, dict) else None
+    if not chat_valid_media(ident):
+        return None
+    try:
+        fd = chat_os.open(chat_os.path.join(chat_media_dir(), ident),
+                          chat_os.O_RDONLY | chat_os.O_NOFOLLOW | getattr(chat_os, "O_CLOEXEC", 0))
+    except OSError:
+        return None
+    try:
+        info = chat_os.fstat(fd)
+        if not chat_stat.S_ISREG(info.st_mode):
+            return None
+        head = chat_os.read(fd, 16)
+    finally:
+        chat_os.close(fd)
+    return {"id": ident, "name": chat_clean_name(entry.get("name")),
+            "type": chat_sniff(head), "size": info.st_size}
+
+
+def chat_media_files(entries):
+    """Validate the attachments of one message: a list of at most
+    CHAT_MEDIA_COUNT {"id", "name"} the box holds. Raises ChatError."""
+    if not entries:
+        return []
+    if not isinstance(entries, list) or len(entries) > CHAT_MEDIA_COUNT:
+        raise ChatError("at most %d files per message" % CHAT_MEDIA_COUNT)
+    files, seen = [], set()
+    for entry in entries:
+        described = chat_media_describe(entry)
+        if described is None:
+            raise ChatError("an attached file is no longer on the box: attach it again")
+        if described["id"] not in seen:
+            seen.add(described["id"])
+            files.append(described)
+    return files
+
+
+def chat_media_open(ident):
+    """(fd, record) for a stored attachment, or None. The record's name is the
+    one the log holds for it (display only); the type is sniffed again."""
+    described = chat_media_describe({"id": ident})
+    if described is None:
+        return None
+    for _, record in reversed(chat_read(0)[2]):
+        for entry in record.get("files") or []:
+            if isinstance(entry, dict) and entry.get("id") == ident:
+                described["name"] = chat_clean_name(entry.get("name"))
+                break
+        else:
+            continue
+        break
+    try:
+        fd = chat_os.open(chat_os.path.join(chat_media_dir(), ident),
+                          chat_os.O_RDONLY | chat_os.O_NOFOLLOW | getattr(chat_os, "O_CLOEXEC", 0))
+    except OSError:
+        return None
+    return fd, described
+
+
+def chat_media_sweep(keep):
+    """Remove media files no kept record names, once past the grace period (a
+    freshly uploaded file has no record until its message is sent). Called
+    with the writer lock held."""
+    directory = chat_media_dir()
+    try:
+        names = chat_os.listdir(directory)
+    except OSError:
+        return
+    now = chat_time.time()
+    for name in names:
+        if name in keep:
+            continue
+        path = chat_os.path.join(directory, name)
+        try:
+            if now - chat_os.lstat(path).st_mtime > CHAT_MEDIA_GRACE:
+                chat_os.unlink(path)
+        except OSError:
+            pass
 
 
 def chat_valid_id(value):
@@ -825,6 +1006,19 @@ def _chat_compact(log):
     chat_os.close(fd)
     chat_os.replace(pending, log)
     _chat_fsync_dir(chat_os.path.dirname(log))
+    # The dropped messages' attachments go with them, at once; anything else
+    # nobody names (an upload never sent) goes once it is past the grace period.
+
+    def named(items):
+        return {entry.get("id") for _, record in items
+                for entry in record.get("files") or [] if isinstance(entry, dict)}
+    kept_files = named((o, r) for o, r in records
+                       if (r.get("re") if r.get("t") == "out" else r.get("id")) in keep)
+    for ident in named(records) - kept_files:
+        if chat_valid_media(ident):
+            with chat_contextlib.suppress(OSError):
+                chat_os.unlink(chat_os.path.join(chat_media_dir(), ident))
+    chat_media_sweep(kept_files)
 
 
 def chat_read(after=0):
@@ -889,7 +1083,7 @@ def chat_fold(records):
         if kind == "in" and mid not in messages:
             messages[mid] = {"id": mid, "text": record.get("text") or "", "re": record.get("re"),
                              "at": record.get("at"), "cid": record.get("cid"), "rp": record.get("rp"),
-                             "state": "pending",
+                             "state": "pending", "files": record.get("files") or [],
                              "session": None, "error": None, "acked": False, "cancelled": False,
                              "claimed": False}
             order.append(mid)
@@ -897,7 +1091,8 @@ def chat_fold(records):
             parent = messages.get(record.get("re"))
             if parent is not None:
                 parent.setdefault("answers", []).append(
-                    {"id": mid, "text": record.get("text") or "", "at": record.get("at")})
+                    {"id": mid, "text": record.get("text") or "", "at": record.get("at"),
+                     "files": record.get("files") or []})
         elif mid in messages:
             message = messages[mid]
             if kind == "claim" and message["state"] == "pending":
@@ -8014,6 +8209,14 @@ ICON_SEND = (
     '<path d="M.989 8 .064 2.68a1.342 1.342 0 0 1 1.85-1.462l13.402 5.744a1.13 1.13 0 0 1 0 '
     '2.076L1.913 14.782a1.343 1.343 0 0 1-1.85-1.463L.99 8Zm.603-5.288L2.38 7.25h4.87a.75.75 '
     '0 0 1 0 1.5H2.38l-.788 4.538L13.929 8Z"/></svg>'
+)
+ICON_CLIP = (
+    '<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">'
+    '<path d="M12.212 3.02a1.753 1.753 0 0 0-2.478.003l-5.83 5.83a3.007 3.007 0 0 0-.88 2.127c0 '
+    '.8.317 1.57.88 2.131.56.563 1.322.88 2.126.88.796 0 1.564-.317 2.127-.88l5.83-5.83a.75.75 0 0 1 '
+    '1.061 1.06l-5.83 5.83a4.5 4.5 0 0 1-6.364-6.364l5.83-5.83a3.25 3.25 0 0 1 4.6 4.6L7.67 11.35a2 '
+    '2 0 1 1-2.828-2.83l5.83-5.829a.75.75 0 0 1 1.06 1.061L5.9 9.58a.5.5 0 1 0 .707.707l5.605-5.606'
+    'a1.751 1.751 0 0 0 0-2.478Z" transform="translate(0 1)"/></svg>'
 )
 ICON_X = (
     '<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">'
@@ -16459,7 +16662,7 @@ header button, header a {
   overflow: hidden;
   text-overflow: ellipsis;
 }
-#quote-clear, #send {
+#quote-clear, #send, #attach {
   flex: none;
   display: grid;
   place-items: center;
@@ -16489,8 +16692,53 @@ header button, header a {
   resize: none;
   outline: none;
 }
+#attach { width: 42px; height: 42px; background: none; color: var(--muted); }
 #send { width: 42px; height: 42px; background: var(--accent); color: #fff; }
 svg { width: 18px; height: 18px; fill: currentColor; }
+
+#chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 10px 0;
+  background: var(--panel);
+}
+#chips[hidden] { display: none; }
+.chip {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 4px 6px;
+  border-radius: 8px;
+  background: var(--quote);
+  color: var(--ink);
+  font-size: 13px;
+}
+.chip img { width: 40px; height: 40px; object-fit: cover; border-radius: 6px; }
+.chip .nm { max-width: 160px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chip .sz { color: var(--muted); }
+.chip.bad { outline: 2px solid #c0392b; }
+.chip .why { color: #c0392b; }
+.chip button { border: 0; background: none; color: var(--muted); cursor: pointer; padding: 2px; display: grid; place-items: center; }
+.files { display: flex; flex-direction: column; gap: 6px; margin-top: 4px; }
+.files a.thumb { display: block; line-height: 0; }
+.files img { max-width: 100%; max-height: 260px; border-radius: 8px; background: var(--quote); }
+.files a.file {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: var(--quote);
+  color: var(--ink);
+  font-size: 13px;
+  text-decoration: none;
+}
+.files a.file .nm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.files a.file .sz { color: var(--muted); flex: none; }
+#dropzone { outline: 3px dashed var(--accent); outline-offset: -6px; }
 """
 
 CHAT_SCRIPT = """
@@ -16526,6 +16774,14 @@ CHAT_SCRIPT = """
   // outbox, so a queue typed in one can never be sent to another.
   var storeKey = "agent-box-chat:" + new URL(api, location.href).href;
   var TEXT_MAX = 16000;   // the server's CHAT_TEXT_MAX
+  var FILE_MAX = 10 * 1024 * 1024;   // the server's CHAT_MEDIA_MAX
+  var FILE_COUNT = 5;                // the server's CHAT_MEDIA_COUNT
+  var RASTER = {"image/png": 1, "image/jpeg": 1, "image/gif": 1, "image/webp": 1};
+  var chips = document.getElementById("chips");
+  var attachButton = document.getElementById("attach");
+  var fileInput = document.getElementById("file");
+  var staged = [];          // files picked for the next message: {file, error, url}
+  var sending = false;      // uploading the staged files
 
   var epoch = "";
   var next = 0;
@@ -16674,13 +16930,13 @@ CHAT_SCRIPT = """
     var answers = {};
     records.forEach(function (r) {
       if (r.t === "in" && !byId[r.id]) {
-        byId[r.id] = {id: r.id, text: r.text || "", re: r.re, at: r.at, cid: r.cid, claimed: false,
+        byId[r.id] = {id: r.id, text: r.text || "", files: r.files || [], re: r.re, at: r.at, cid: r.cid, claimed: false,
                       state: "pending", session: null, error: null, acked: false, answers: []};
         order.push(r.id);
       } else if (r.t === "out") {
         var parent = byId[r.re];
         if (parent) {
-          var answer = {id: r.id, text: r.text || "", at: r.at, re: r.re};
+          var answer = {id: r.id, text: r.text || "", files: r.files || [], at: r.at, re: r.re};
           parent.answers.push(answer);
           answers[r.id] = answer;
         }
@@ -16700,6 +16956,50 @@ CHAT_SCRIPT = """
     return view.byId[id] || view.answers[id] || null;
   }
 
+  function ofItem(item) {
+    // What stands for a message in a quote or a notification: its text, or
+    // the names of its files when it has none.
+    if (item.text) return item.text;
+    return (item.files || []).map(function (f) { return f.name; }).join(", ");
+  }
+
+  function sizeText(n) {
+    if (n < 1024) return n + " B";
+    if (n < 1024 * 1024) return Math.round(n / 1024) + " KB";
+    return (n / (1024 * 1024)).toFixed(1) + " MB";
+  }
+
+  // Attachments of a message. The box decides what shows inline: only a
+  // common raster image (its own check of the file's bytes) is an <img>;
+  // everything else is a download chip. The names are text, never markup.
+  function filesBlock(files) {
+    var box = el("div", "files");
+    files.forEach(function (f) {
+      if (!f || typeof f.id !== "string") return;
+      var url = api + "media/" + encodeURIComponent(f.id);
+      if (RASTER[f.type]) {
+        var a = el("a", "thumb");
+        a.href = url;
+        a.target = "_blank";
+        a.rel = "noopener noreferrer";
+        var img = el("img");
+        img.src = url;
+        img.alt = f.name || "image";
+        img.loading = "lazy";
+        a.appendChild(img);
+        box.appendChild(a);
+      } else {
+        var d = el("a", "file");
+        d.href = url + "?download=1";
+        d.setAttribute("download", f.name || "file");
+        d.appendChild(el("span", "nm", f.name || "file"));
+        d.appendChild(el("span", "sz", sizeText(f.size || 0)));
+        box.appendChild(d);
+      }
+    });
+    return box;
+  }
+
   function clip(text, n) {
     // Quotes and notifications show plain text: drop the Markdown markers.
     text = String(text).replace(/```[A-Za-z0-9_+-]*/g, " ").replace(/\\*\\*|`/g, "").replace(/\\s+/g, " ").trim();
@@ -16711,7 +17011,7 @@ CHAT_SCRIPT = """
     var block = el("button", "q");
     block.type = "button";
     block.appendChild(el("span", "qwho", target && view.answers[id] ? "Box" : "You"));
-    block.appendChild(el("span", "qtext", target ? clip(target.text, 140) : "(an older message)"));
+    block.appendChild(el("span", "qtext", target ? clip(ofItem(target), 140) : "(an older message)"));
     block.addEventListener("click", function (event) {
       event.stopPropagation();
       var node = document.getElementById("m-" + id);
@@ -16748,7 +17048,8 @@ CHAT_SCRIPT = """
     var body = el("div", "body");
     if (mine) body.textContent = item.text;
     else renderText(body, item.text);
-    b.appendChild(body);
+    if (body.childNodes.length || !(item.files || []).length) b.appendChild(body);
+    if ((item.files || []).length) b.appendChild(filesBlock(item.files));
     var meta = el("div", "meta");
     if (mine && item.state !== undefined) {
       var st = el("span", "st " + item.state + (item.error ? " err" : ""), ownerStatus(item));
@@ -16771,7 +17072,7 @@ CHAT_SCRIPT = """
     b.appendChild(meta);
     b.addEventListener("click", function (event) {
       if (event.target.closest("a, button")) return;
-      startQuote(item.id, item.text);
+      startQuote(item.id, ofItem(item));
     });
     row.appendChild(b);
     return row;
@@ -16791,7 +17092,7 @@ CHAT_SCRIPT = """
     // Messages still on their way to the box.
     outbox.forEach(function (o) {
       if (accepted[o.cid]) return;
-      var row = bubble(view, {id: "local-" + o.cid, text: o.text, re: o.re, at: o.at}, true);
+      var row = bubble(view, {id: "local-" + o.cid, text: o.text, files: o.files, re: o.re, at: o.at}, true);
       var meta = row.querySelector(".meta");
       var tm = row.querySelector(".tm");
       if (o.failed) {
@@ -16932,7 +17233,7 @@ CHAT_SCRIPT = """
     var item = outbox.filter(function (o) { return !o.failed && !quoteProblem(o); })[0];
     if (flushing || !item) return;
     flushing = true;
-    post("send", {text: item.text, re: resolveQuote(item.re), cid: item.cid}).then(function (answer) {
+    post("send", {text: item.text, files: item.files, re: resolveQuote(item.re), cid: item.cid}).then(function (answer) {
       var accepted = answer && answer.id ? answer.id : null;
       // The message being composed may quote this one too.
       if (quoting === "local-" + item.cid && accepted) quoting = accepted;
@@ -17042,22 +17343,147 @@ CHAT_SCRIPT = """
 
   function send() {
     var text = input.value.trim();
-    if (!text) return;
+    if (sending || (!text && !staged.length)) return;
     if (text.length > TEXT_MAX) {
       input.setCustomValidity("Too long: " + text.length + " characters, the limit is " + TEXT_MAX + ".");
       input.reportValidity();
       return;
     }
+    if (staged.some(function (s) { return s.error; })) return;
     var item = {cid: newCid(), text: text, re: quoting, at: Math.floor(Date.now() / 1000)};
-    input.value = "";
-    grow();
-    quoting = null;
-    quoteBar.hidden = true;
-    changeOutbox(function (items) { items.push(item); }).then(function () {
-      list.scrollTop = list.scrollHeight;
-      outboxChanged();
-    }, outboxChanged);
+    function queue() {
+      input.value = "";
+      grow();
+      quoting = null;
+      quoteBar.hidden = true;
+      changeOutbox(function (items) { items.push(item); }).then(function () {
+        list.scrollTop = list.scrollHeight;
+        outboxChanged();
+      }, outboxChanged);
+    }
+    if (!staged.length) { queue(); return; }
+    // Files go up first, one by one; the message is queued once the box holds
+    // them all. If the box cannot be reached the chips stay, with the reason,
+    // and nothing is lost: send again when it is back.
+    sending = true;
+    renderChips();
+    var uploaded = [];
+    staged.reduce(function (chain, s) {
+      return chain.then(function () {
+        return upload(s.file).then(function (file) { uploaded.push(file); });
+      });
+    }, Promise.resolve()).then(function () {
+      item.files = uploaded;
+      staged.forEach(function (s) { if (s.url) URL.revokeObjectURL(s.url); });
+      staged = [];
+      sending = false;
+      renderChips();
+      queue();
+    }, function (error) {
+      sending = false;
+      if (error && error.message === "auth") { authLost(); }
+      note((error && error.reason) || "Could not upload: is the box reachable? Your message and files are still here.");
+      renderChips();
+    });
   }
+
+  function upload(file) {
+    return fetch(api + "upload", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: {"Content-Type": "application/octet-stream", "X-Chat-Name": encodeURIComponent(file.name || "file")},
+      body: file,
+    }).then(function (r) {
+      if (r.status === 401 || r.status === 403) throw new Error("auth");
+      return r.json().catch(function () { return {}; }).then(function (body) {
+        if (r.ok && body.file) return body.file;
+        var error = new Error("http " + r.status);
+        error.reason = body.reason || "upload refused (" + r.status + ")";
+        throw error;
+      });
+    });
+  }
+
+  function note(text) {
+    chipNote = text;
+    renderChips();
+  }
+  var chipNote = "";
+
+  function stage(files) {
+    chipNote = "";
+    Array.prototype.forEach.call(files, function (file) {
+      if (staged.length >= FILE_COUNT) { chipNote = "At most " + FILE_COUNT + " files per message."; return; }
+      var entry = {file: file, error: null, url: null};
+      if (file.size > FILE_MAX) entry.error = "larger than " + (FILE_MAX / (1024 * 1024)) + " MB";
+      else if (!file.size) entry.error = "empty";
+      if (RASTER[file.type] && !entry.error) entry.url = URL.createObjectURL(file);
+      staged.push(entry);
+    });
+    renderChips();
+  }
+
+  function renderChips() {
+    chips.replaceChildren();
+    staged.forEach(function (s, i) {
+      var chip = el("div", "chip" + (s.error ? " bad" : ""));
+      if (s.url) {
+        var img = el("img");
+        img.src = s.url;
+        img.alt = "";
+        chip.appendChild(img);
+      }
+      chip.appendChild(el("span", "nm", s.file.name || "file"));
+      chip.appendChild(el("span", s.error ? "why" : "sz", s.error || sizeText(s.file.size)));
+      var remove = el("button");
+      remove.type = "button";
+      remove.title = "Remove";
+      remove.setAttribute("aria-label", "Remove " + (s.file.name || "file"));
+      remove.disabled = sending;
+      remove.textContent = "\\u00d7";
+      remove.addEventListener("click", function () {
+        if (s.url) URL.revokeObjectURL(s.url);
+        staged.splice(staged.indexOf(s), 1);
+        renderChips();
+      });
+      chip.appendChild(remove);
+      chips.appendChild(chip);
+    });
+    if (chipNote) chips.appendChild(el("div", "chip bad", chipNote));
+    chips.hidden = !staged.length && !chipNote;
+  }
+
+  attachButton.addEventListener("click", function () { fileInput.click(); });
+  fileInput.addEventListener("change", function () {
+    stage(fileInput.files);
+    fileInput.value = "";
+  });
+  // Paste of an image (or file) from the clipboard. Pasted text still pastes.
+  input.addEventListener("paste", function (event) {
+    var files = event.clipboardData && event.clipboardData.files;
+    if (files && files.length) {
+      event.preventDefault();
+      stage(files);
+    }
+  });
+  // Drag and drop anywhere on the page.
+  function hasFiles(event) {
+    return event.dataTransfer && Array.prototype.indexOf.call(event.dataTransfer.types || [], "Files") >= 0;
+  }
+  document.addEventListener("dragover", function (event) {
+    if (!hasFiles(event)) return;
+    event.preventDefault();
+    document.body.id = "dropzone";
+  });
+  document.addEventListener("dragleave", function (event) {
+    if (event.target === document.documentElement || !event.relatedTarget) document.body.removeAttribute("id");
+  });
+  document.addEventListener("drop", function (event) {
+    document.body.removeAttribute("id");
+    if (!hasFiles(event)) return;
+    event.preventDefault();
+    stage(event.dataTransfer.files);
+  });
 
   form.addEventListener("submit", function (event) {
     event.preventDefault();
@@ -17104,7 +17530,7 @@ CHAT_SCRIPT = """
       if (!document.hidden || !("Notification" in window) || Notification.permission !== "granted") return;
       var answer = view.answers[id];
       var title = root.getAttribute("data-title");
-      var options = {body: clip(answer.text, 200), tag: id, data: {url: location.href}};
+      var options = {body: clip(ofItem(answer) || "Sent a file", 200), tag: id, data: {url: location.href}};
       if (registration && registration.showNotification) registration.showNotification(title, options);
       else new Notification(title, options);
     });
@@ -17147,6 +17573,9 @@ self.addEventListener("activate", function (event) {
 
 self.addEventListener("fetch", function (event) {
   var request = event.request;
+  // Only the page itself is ever cached. Attachments (api/media/...) and every
+  // other API call are not navigations: they bypass the worker, and the box
+  // sends them with Cache-Control: private, no-store.
   if (request.method !== "GET" || request.mode !== "navigate") return;
   event.respondWith(fetch(request).then(function (response) {
     if (response.ok) {
@@ -17213,7 +17642,10 @@ CHAT_PAGE = """<!doctype html>
 <main id="messages" aria-live="polite"></main>
 <div id="quote" hidden><span id="quote-text"></span>
   <button type="button" id="quote-clear" title="Do not quote" aria-label="Do not quote">@ICON_X@</button></div>
+<div id="chips" hidden></div>
 <form id="composer" autocomplete="off">
+  <button type="button" id="attach" title="Attach files" aria-label="Attach files">@ICON_CLIP@</button>
+  <input type="file" id="file" multiple hidden>
   <textarea id="text" rows="1" placeholder="Message" aria-label="Message" enterkeyhint="send"></textarea>
   <button type="submit" id="send" title="Send" aria-label="Send">@ICON_SEND@</button>
 </form>
@@ -17311,7 +17743,7 @@ def chat_icon_png(size, color):
 def chat_public(record):
     """The fields a record may carry to the browser: an allow-list, so a field
     added to the log later does not leak by being there."""
-    return {k: record[k] for k in ("t", "id", "text", "re", "at", "session", "action", "error", "cid")
+    return {k: record[k] for k in ("t", "id", "text", "re", "at", "session", "action", "error", "cid", "files")
             if k in record}
 
 
@@ -17362,7 +17794,7 @@ def chat_history(after, epoch):
             "records": [chat_public(r) for r in older + [r for _, r in records[start:]]]}
 
 
-def chat_accept(text, quoted, cid):
+def chat_accept(text, quoted, cid, files=()):
     """Append an owner message; the existing id when this client id was
     already accepted (a retry after a lost response), or None when it was
     accepted so long ago that a compaction dropped the message itself."""
@@ -17391,7 +17823,10 @@ def chat_accept(text, quoted, cid):
             if parent is None:
                 raise ChatBadQuote("the answer you quoted is no longer available")
         mid = chat_new_id("w")
-        _chat_append_locked({"t": "in", "id": mid, "text": text, "re": quoted, "cid": cid, "rp": parent})
+        record = {"t": "in", "id": mid, "text": text, "re": quoted, "cid": cid, "rp": parent}
+        if files:
+            record["files"] = list(files)
+        _chat_append_locked(record)
         return mid
     return chat_locked(accept)
 
@@ -18181,12 +18616,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     .replace("@USER@", html.escape(USER)).replace("@HOST@", html.escape(host))
                     .replace("@SHORT@", html.escape(USER[:12])).replace("@COLOR@", chat_color(host))
                     .replace("@WORKSPACE@", html.escape(TERM_HOME))
-                    .replace("@ICON_X@", ICON_X).replace("@ICON_SEND@", ICON_SEND))
+                    .replace("@ICON_X@", ICON_X).replace("@ICON_SEND@", ICON_SEND)
+                    .replace("@ICON_CLIP@", ICON_CLIP))
             self._chat_send(page.encode("utf-8"), "text/html; charset=utf-8", "no-store", {
                 "Referrer-Policy": "no-referrer",
                 "Content-Security-Policy":
                     "default-src 'none'; script-src 'nonce-%s'; style-src 'nonce-%s'; "
-                    "connect-src 'self'; img-src 'self'; manifest-src 'self'; worker-src 'self'; "
+                    "connect-src 'self'; img-src 'self' blob:; manifest-src 'self'; worker-src 'self'; "
                     "base-uri 'none'; form-action 'none'; frame-ancestors 'none'" % (nonce, nonce),
             })
         elif rest == "/manifest.webmanifest":
@@ -18207,8 +18643,93 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self._send_json({"ok": False, "reason": str(exc)}, status=503)
         elif rest == "/api/events":
             self._send_events(("chat",))
+        elif rest.startswith("/api/media/"):
+            self._chat_media(rest[len("/api/media/"):], params)
         else:
             self._send_html("<h1>404</h1>", status=404)
+
+    def _chat_media(self, ident, params):
+        """One attachment. Only a raster image type found in the file's own
+        bytes is ever shown inline; everything else is a download. The type
+        and the file name come from the box (sniffed bytes, the log), never
+        from the client that uploaded it."""
+        opened = chat_media_open(ident) if chat_valid_media(ident) else None
+        if opened is None:
+            self._send_json({"ok": False, "reason": "not found"}, status=404)
+            return
+        fd, info = opened
+        with os.fdopen(fd, "rb") as handle:
+            inline = info["type"] in CHAT_RASTER and params.get("download", [""])[0] != "1"
+            name = info["name"]
+            ascii_name = re.sub(r'[^\x20-\x7e]|["\\]', "_", name)
+            self.send_response(200)
+            self.send_header("Content-Type", info["type"] if info["type"] in CHAT_RASTER
+                             else "application/octet-stream")
+            self.send_header("Content-Length", str(info["size"]))
+            self.send_header("Content-Disposition", "%s; filename=\"%s\"; filename*=UTF-8''%s" % (
+                "inline" if inline else "attachment", ascii_name, urllib.parse.quote(name, safe="")))
+            self.send_header("Cache-Control", "private, no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Content-Security-Policy", "sandbox; default-src 'none'; frame-ancestors 'none'")
+            self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.end_headers()
+            if self.command == "HEAD":
+                return
+            remaining = info["size"]
+            while remaining > 0:
+                block = handle.read(min(1 << 16, remaining))
+                if not block:
+                    break
+                remaining -= len(block)
+                self.wfile.write(block)
+
+    def _chat_upload(self):
+        """Store one attachment sent as the raw request body (the name rides in
+        X-Chat-Name, percent-encoded). The size is checked against
+        Content-Length BEFORE any of the body is read, and again while it is
+        read; the custom header also makes a cross-site request preflight."""
+        try:
+            length = int(self.headers.get("Content-Length", ""))
+        except ValueError:
+            length = -1
+        if length < 0:
+            self.close_connection = True
+            self._send_json({"ok": False, "reason": "Content-Length required"}, status=411)
+            return
+        if length > CHAT_MEDIA_MAX:
+            self.close_connection = True
+            self._send_json({"ok": False, "reason": "file larger than %d MB" % (CHAT_MEDIA_MAX // (1024 * 1024))},
+                            status=413)
+            return
+        raw_name = self.headers.get("X-Chat-Name")
+        if raw_name is None:
+            self.close_connection = True
+            self._send_json({"ok": False, "reason": "X-Chat-Name required"}, status=400)
+            return
+        name = urllib.parse.unquote(raw_name[:600], errors="replace")
+
+        class Body:
+            left = length
+
+            def read(_, count):
+                data = self.rfile.read(min(count, Body.left))
+                Body.left -= len(data)
+                return data
+
+        try:
+            entry = chat_media_store(Body(), name, length)
+        except ChatError as exc:
+            self.close_connection = True
+            self._send_json({"ok": False, "reason": str(exc)}, status=400)
+            return
+        if Body.left:
+            # The client hung up mid-body: nothing usable was stored.
+            with contextlib.suppress(OSError):
+                os.unlink(os.path.join(chat_media_dir(), entry["id"]))
+            self.close_connection = True
+            return
+        self._send_json({"ok": True, "file": entry}, status=201)
 
     def _chat_body(self):
         """The JSON body of a chat API call, or None after answering the
@@ -18233,6 +18754,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         return body
 
     def _chat_post(self, action):
+        if action == "upload":
+            try:
+                self._chat_upload()
+            except (OSError, ChatError) as exc:
+                self.close_connection = True
+                self._send_json({"ok": False, "reason": str(exc)}, status=503)
+            return
         body = self._chat_body()
         if body is None:
             return
@@ -18241,7 +18769,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 text = body.get("text")
                 quoted = body.get("re")
                 cid = body.get("cid")
-                if not isinstance(text, str) or not text.strip():
+                try:
+                    files = chat_media_files(body.get("files"))
+                except ChatError as exc:
+                    self._send_json({"ok": False, "reason": str(exc)}, status=400)
+                    return
+                if not isinstance(text, str) or (not text.strip() and not files):
                     self._send_json({"ok": False, "reason": "empty message"}, status=400)
                 elif len(text) > CHAT_TEXT_MAX:
                     self._send_json({"ok": False, "reason": "message too long"}, status=413)
@@ -18256,7 +18789,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         self._send_json({"ok": False, "reason": str(exc)}, status=400)
                         return
                     try:
-                        mid = chat_accept(text.strip(), quoted, cid)
+                        mid = chat_accept(text.strip(), quoted, cid, files)
                     except ChatFull as exc:
                         self._send_json({"ok": False, "reason": str(exc)}, status=429)
                         return
@@ -18990,7 +19523,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             # and close, so the response still goes out.
             self.close_connection = True
             return urllib.parse.parse_qs("")
-        raw = self.rfile.read(length).decode("utf-8") if length else ""
+        # errors="replace": the refusal of a cross-site POST drains its body
+        # through here, and a chat upload's body is binary, not UTF-8.
+        raw = self.rfile.read(length).decode("utf-8", errors="replace") if length else ""
         return urllib.parse.parse_qs(raw)
 
     def _same_origin(self):

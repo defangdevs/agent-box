@@ -418,6 +418,104 @@ class ChatTest(unittest.TestCase):
         os.close(first)   # what the lock's holder dying does
         fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
+    PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+
+    def write(self, name, data):
+        path = self.home / name
+        path.write_bytes(data)
+        return str(path)
+
+    def test_reply_file_stores_media_outside_the_log_and_records_the_facts(self):
+        mid = self.accept("chart please")
+        picture = self.write("chart.txt", self.PNG)   # the name lies; the bytes decide
+        notes = self.write("notes.svg", b"<svg onload=alert(1)/>")
+        self.assertEqual(self.cli.main(["reply", mid, "--file", picture, "--file", notes, "here", "you", "go"]), 0)
+        answer = self.messages()[0]["answers"][0]
+        self.assertEqual(answer["text"], "here you go")
+        png, svg = answer["files"]
+        self.assertEqual((png["type"], png["name"], png["size"]), ("image/png", "chart.txt", len(self.PNG)))
+        self.assertTrue(png["id"].endswith(".png"))
+        self.assertEqual(svg["type"], "application/octet-stream")   # SVG is download-only
+        self.assertTrue(svg["id"].endswith(".svg"))
+        self.assertEqual(sorted(png), ["id", "name", "size", "type"])
+        stored = Path(self.cli.chat_media_dir()) / png["id"]
+        self.assertEqual(stored.read_bytes(), self.PNG)
+        self.assertEqual(stat.S_IMODE(stored.stat().st_mode), 0o600)
+        self.assertNotIn(self.PNG.decode("latin-1"), Path(self.cli.chat_paths()[0]).read_text())
+
+    def test_reply_with_only_files_needs_no_text_and_no_stdin(self):
+        mid = self.accept("x")
+        with mock.patch("sys.stdin", io.StringIO("")):
+            self.cli.main(["reply", mid, "--file", self.write("a.png", self.PNG)])
+        self.assertEqual(self.messages()[0]["answers"][0]["text"], "")
+
+    def test_reply_file_refuses_what_it_should(self):
+        mid = self.accept("x")
+        with self.assertRaises(self.cli.ChatError):
+            self.cli.main(["reply", mid, "--file", str(self.home / "missing")])
+        with self.assertRaises(self.cli.ChatError):
+            self.cli.main(["reply", mid, "--file", str(self.home)])          # a directory
+        fifo = self.home / "fifo"
+        os.mkfifo(fifo)
+        with self.assertRaises(self.cli.ChatError):
+            self.cli.main(["reply", mid, "--file", str(fifo)])               # would block a read
+        big = self.write("big.bin", b"\x01" * (self.cli.CHAT_MEDIA_MAX + 1))
+        with self.assertRaises(self.cli.ChatError):
+            self.cli.main(["reply", mid, "--file", big])
+        one = self.write("one.png", self.PNG)
+        with self.assertRaises(self.cli.ChatError):
+            self.cli.main(["reply", mid] + ["--file", one] * 6)
+        with self.assertRaises(self.cli.ChatError):
+            self.cli.main(["reply", mid, "--file", self.write("empty", b"")])
+        self.assertEqual(self.messages()[0].get("answers"), None)
+        media = Path(self.cli.chat_media_dir())
+        self.assertEqual([p.name for p in media.iterdir()] if media.exists() else [], [])
+
+    def test_a_double_dash_ends_the_options(self):
+        self.assertEqual(self.cli.split_files(["--", "--file", "x"]), (["--file", "x"], []))
+        self.assertEqual(self.cli.split_files(["--file=a", "hi", "--file", "b"]), (["hi"], ["a", "b"]))
+
+    def test_the_router_request_names_the_stored_attachments(self):
+        shot = self.cli.chat_media_store(io.BytesIO(self.PNG), "shot [1].png")
+        mid = self.cli.chat_new_id("w")
+        self.cli.chat_append({"t": "in", "id": mid, "text": "see this", "files": [shot]})
+        self.drain()
+        line = self.requests()[0]["message"]["attachments"]
+        self.assertEqual(line, "%s (shot _1_.png, image/png, %d bytes)" % (
+            os.path.join(self.cli.chat_media_dir(), shot["id"]), len(self.PNG)))
+
+    def test_media_validation_rebuilds_the_record_from_the_file(self):
+        shot = self.cli.chat_media_store(io.BytesIO(self.PNG), "a.png")
+        files = self.cli.chat_media_files([{"id": shot["id"], "name": "../../etc/passwd", "type": "text/html", "size": 1}])
+        self.assertEqual(files, [{"id": shot["id"], "name": "passwd", "type": "image/png", "size": len(self.PNG)}])
+        for bad in ({"id": "../x"}, {"id": "fabcdefghijklmnopqrst.png"}, {"id": shot["id"] + "/.."}, {}, "str"):
+            with self.assertRaises(self.cli.ChatError):
+                self.cli.chat_media_files([bad])
+        with self.assertRaises(self.cli.ChatError):
+            self.cli.chat_media_files([{"id": shot["id"]}] * 5 + [{"id": shot["id"]}])
+        link = Path(self.cli.chat_media_dir()) / "fzzzzzzzzzzzzzzzzzzzz.png"
+        link.symlink_to("/etc/hostname")
+        self.assertIsNone(self.cli.chat_media_describe({"id": link.name}))
+
+    def test_compaction_removes_the_media_of_dropped_messages_and_old_orphans(self):
+        cli = self.cli
+        old = cli.chat_media_store(io.BytesIO(self.PNG), "old.png")
+        orphan = cli.chat_media_store(io.BytesIO(self.PNG), "never-sent.png")
+        fresh = cli.chat_media_store(io.BytesIO(self.PNG), "fresh.png")
+        kept = cli.chat_media_store(io.BytesIO(self.PNG), "kept.png")
+        first = cli.chat_new_id("w")
+        cli.chat_append({"t": "in", "id": first, "text": "old", "files": [old]})
+        cli.chat_append({"t": "routed", "id": first, "session": "s", "action": "NEW"})
+        last = cli.chat_new_id("w")
+        cli.chat_append({"t": "in", "id": last, "text": "new", "files": [kept]})
+        cli.chat_append({"t": "routed", "id": last, "session": "s", "action": "NEW"})
+        past = __import__("time").time() - cli.CHAT_MEDIA_GRACE - 60
+        os.utime(Path(cli.chat_media_dir()) / orphan["id"], (past, past))
+        with mock.patch.object(cli, "CHAT_KEEP_MESSAGES", 1):
+            cli.chat_locked(lambda: cli._chat_compact(cli.chat_paths()[0]))
+        left = sorted(p.name for p in Path(cli.chat_media_dir()).iterdir())
+        self.assertEqual(left, sorted([kept["id"], fresh["id"]]))   # a recent upload may still be sent
+
 
 if __name__ == "__main__":
     unittest.main()

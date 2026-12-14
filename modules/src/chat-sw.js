@@ -27,6 +27,9 @@ self.addEventListener("activate", function (event) {
 
 self.addEventListener("fetch", function (event) {
   var request = event.request;
+  // Only the page itself is ever cached. Attachments (api/media/...) and every
+  // other API call are not navigations: they bypass the worker, and the box
+  // sends them with Cache-Control: private, no-store.
   if (request.method !== "GET" || request.mode !== "navigate") return;
   event.respondWith(fetch(request).then(function (response) {
     if (response.ok) {

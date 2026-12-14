@@ -30,6 +30,14 @@
   // outbox, so a queue typed in one can never be sent to another.
   var storeKey = "agent-box-chat:" + new URL(api, location.href).href;
   var TEXT_MAX = 16000;   // the server's CHAT_TEXT_MAX
+  var FILE_MAX = 10 * 1024 * 1024;   // the server's CHAT_MEDIA_MAX
+  var FILE_COUNT = 5;                // the server's CHAT_MEDIA_COUNT
+  var RASTER = {"image/png": 1, "image/jpeg": 1, "image/gif": 1, "image/webp": 1};
+  var chips = document.getElementById("chips");
+  var attachButton = document.getElementById("attach");
+  var fileInput = document.getElementById("file");
+  var staged = [];          // files picked for the next message: {file, error, url}
+  var sending = false;      // uploading the staged files
 
   var epoch = "";
   var next = 0;
@@ -178,13 +186,13 @@
     var answers = {};
     records.forEach(function (r) {
       if (r.t === "in" && !byId[r.id]) {
-        byId[r.id] = {id: r.id, text: r.text || "", re: r.re, at: r.at, cid: r.cid, claimed: false,
+        byId[r.id] = {id: r.id, text: r.text || "", files: r.files || [], re: r.re, at: r.at, cid: r.cid, claimed: false,
                       state: "pending", session: null, error: null, acked: false, answers: []};
         order.push(r.id);
       } else if (r.t === "out") {
         var parent = byId[r.re];
         if (parent) {
-          var answer = {id: r.id, text: r.text || "", at: r.at, re: r.re};
+          var answer = {id: r.id, text: r.text || "", files: r.files || [], at: r.at, re: r.re};
           parent.answers.push(answer);
           answers[r.id] = answer;
         }
@@ -204,6 +212,50 @@
     return view.byId[id] || view.answers[id] || null;
   }
 
+  function ofItem(item) {
+    // What stands for a message in a quote or a notification: its text, or
+    // the names of its files when it has none.
+    if (item.text) return item.text;
+    return (item.files || []).map(function (f) { return f.name; }).join(", ");
+  }
+
+  function sizeText(n) {
+    if (n < 1024) return n + " B";
+    if (n < 1024 * 1024) return Math.round(n / 1024) + " KB";
+    return (n / (1024 * 1024)).toFixed(1) + " MB";
+  }
+
+  // Attachments of a message. The box decides what shows inline: only a
+  // common raster image (its own check of the file's bytes) is an <img>;
+  // everything else is a download chip. The names are text, never markup.
+  function filesBlock(files) {
+    var box = el("div", "files");
+    files.forEach(function (f) {
+      if (!f || typeof f.id !== "string") return;
+      var url = api + "media/" + encodeURIComponent(f.id);
+      if (RASTER[f.type]) {
+        var a = el("a", "thumb");
+        a.href = url;
+        a.target = "_blank";
+        a.rel = "noopener noreferrer";
+        var img = el("img");
+        img.src = url;
+        img.alt = f.name || "image";
+        img.loading = "lazy";
+        a.appendChild(img);
+        box.appendChild(a);
+      } else {
+        var d = el("a", "file");
+        d.href = url + "?download=1";
+        d.setAttribute("download", f.name || "file");
+        d.appendChild(el("span", "nm", f.name || "file"));
+        d.appendChild(el("span", "sz", sizeText(f.size || 0)));
+        box.appendChild(d);
+      }
+    });
+    return box;
+  }
+
   function clip(text, n) {
     // Quotes and notifications show plain text: drop the Markdown markers.
     text = String(text).replace(/```[A-Za-z0-9_+-]*/g, " ").replace(/\*\*|`/g, "").replace(/\s+/g, " ").trim();
@@ -215,7 +267,7 @@
     var block = el("button", "q");
     block.type = "button";
     block.appendChild(el("span", "qwho", target && view.answers[id] ? "Box" : "You"));
-    block.appendChild(el("span", "qtext", target ? clip(target.text, 140) : "(an older message)"));
+    block.appendChild(el("span", "qtext", target ? clip(ofItem(target), 140) : "(an older message)"));
     block.addEventListener("click", function (event) {
       event.stopPropagation();
       var node = document.getElementById("m-" + id);
@@ -252,7 +304,8 @@
     var body = el("div", "body");
     if (mine) body.textContent = item.text;
     else renderText(body, item.text);
-    b.appendChild(body);
+    if (body.childNodes.length || !(item.files || []).length) b.appendChild(body);
+    if ((item.files || []).length) b.appendChild(filesBlock(item.files));
     var meta = el("div", "meta");
     if (mine && item.state !== undefined) {
       var st = el("span", "st " + item.state + (item.error ? " err" : ""), ownerStatus(item));
@@ -275,7 +328,7 @@
     b.appendChild(meta);
     b.addEventListener("click", function (event) {
       if (event.target.closest("a, button")) return;
-      startQuote(item.id, item.text);
+      startQuote(item.id, ofItem(item));
     });
     row.appendChild(b);
     return row;
@@ -295,7 +348,7 @@
     // Messages still on their way to the box.
     outbox.forEach(function (o) {
       if (accepted[o.cid]) return;
-      var row = bubble(view, {id: "local-" + o.cid, text: o.text, re: o.re, at: o.at}, true);
+      var row = bubble(view, {id: "local-" + o.cid, text: o.text, files: o.files, re: o.re, at: o.at}, true);
       var meta = row.querySelector(".meta");
       var tm = row.querySelector(".tm");
       if (o.failed) {
@@ -436,7 +489,7 @@
     var item = outbox.filter(function (o) { return !o.failed && !quoteProblem(o); })[0];
     if (flushing || !item) return;
     flushing = true;
-    post("send", {text: item.text, re: resolveQuote(item.re), cid: item.cid}).then(function (answer) {
+    post("send", {text: item.text, files: item.files, re: resolveQuote(item.re), cid: item.cid}).then(function (answer) {
       var accepted = answer && answer.id ? answer.id : null;
       // The message being composed may quote this one too.
       if (quoting === "local-" + item.cid && accepted) quoting = accepted;
@@ -546,22 +599,147 @@
 
   function send() {
     var text = input.value.trim();
-    if (!text) return;
+    if (sending || (!text && !staged.length)) return;
     if (text.length > TEXT_MAX) {
       input.setCustomValidity("Too long: " + text.length + " characters, the limit is " + TEXT_MAX + ".");
       input.reportValidity();
       return;
     }
+    if (staged.some(function (s) { return s.error; })) return;
     var item = {cid: newCid(), text: text, re: quoting, at: Math.floor(Date.now() / 1000)};
-    input.value = "";
-    grow();
-    quoting = null;
-    quoteBar.hidden = true;
-    changeOutbox(function (items) { items.push(item); }).then(function () {
-      list.scrollTop = list.scrollHeight;
-      outboxChanged();
-    }, outboxChanged);
+    function queue() {
+      input.value = "";
+      grow();
+      quoting = null;
+      quoteBar.hidden = true;
+      changeOutbox(function (items) { items.push(item); }).then(function () {
+        list.scrollTop = list.scrollHeight;
+        outboxChanged();
+      }, outboxChanged);
+    }
+    if (!staged.length) { queue(); return; }
+    // Files go up first, one by one; the message is queued once the box holds
+    // them all. If the box cannot be reached the chips stay, with the reason,
+    // and nothing is lost: send again when it is back.
+    sending = true;
+    renderChips();
+    var uploaded = [];
+    staged.reduce(function (chain, s) {
+      return chain.then(function () {
+        return upload(s.file).then(function (file) { uploaded.push(file); });
+      });
+    }, Promise.resolve()).then(function () {
+      item.files = uploaded;
+      staged.forEach(function (s) { if (s.url) URL.revokeObjectURL(s.url); });
+      staged = [];
+      sending = false;
+      renderChips();
+      queue();
+    }, function (error) {
+      sending = false;
+      if (error && error.message === "auth") { authLost(); }
+      note((error && error.reason) || "Could not upload: is the box reachable? Your message and files are still here.");
+      renderChips();
+    });
   }
+
+  function upload(file) {
+    return fetch(api + "upload", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: {"Content-Type": "application/octet-stream", "X-Chat-Name": encodeURIComponent(file.name || "file")},
+      body: file,
+    }).then(function (r) {
+      if (r.status === 401 || r.status === 403) throw new Error("auth");
+      return r.json().catch(function () { return {}; }).then(function (body) {
+        if (r.ok && body.file) return body.file;
+        var error = new Error("http " + r.status);
+        error.reason = body.reason || "upload refused (" + r.status + ")";
+        throw error;
+      });
+    });
+  }
+
+  function note(text) {
+    chipNote = text;
+    renderChips();
+  }
+  var chipNote = "";
+
+  function stage(files) {
+    chipNote = "";
+    Array.prototype.forEach.call(files, function (file) {
+      if (staged.length >= FILE_COUNT) { chipNote = "At most " + FILE_COUNT + " files per message."; return; }
+      var entry = {file: file, error: null, url: null};
+      if (file.size > FILE_MAX) entry.error = "larger than " + (FILE_MAX / (1024 * 1024)) + " MB";
+      else if (!file.size) entry.error = "empty";
+      if (RASTER[file.type] && !entry.error) entry.url = URL.createObjectURL(file);
+      staged.push(entry);
+    });
+    renderChips();
+  }
+
+  function renderChips() {
+    chips.replaceChildren();
+    staged.forEach(function (s, i) {
+      var chip = el("div", "chip" + (s.error ? " bad" : ""));
+      if (s.url) {
+        var img = el("img");
+        img.src = s.url;
+        img.alt = "";
+        chip.appendChild(img);
+      }
+      chip.appendChild(el("span", "nm", s.file.name || "file"));
+      chip.appendChild(el("span", s.error ? "why" : "sz", s.error || sizeText(s.file.size)));
+      var remove = el("button");
+      remove.type = "button";
+      remove.title = "Remove";
+      remove.setAttribute("aria-label", "Remove " + (s.file.name || "file"));
+      remove.disabled = sending;
+      remove.textContent = "\u00d7";
+      remove.addEventListener("click", function () {
+        if (s.url) URL.revokeObjectURL(s.url);
+        staged.splice(staged.indexOf(s), 1);
+        renderChips();
+      });
+      chip.appendChild(remove);
+      chips.appendChild(chip);
+    });
+    if (chipNote) chips.appendChild(el("div", "chip bad", chipNote));
+    chips.hidden = !staged.length && !chipNote;
+  }
+
+  attachButton.addEventListener("click", function () { fileInput.click(); });
+  fileInput.addEventListener("change", function () {
+    stage(fileInput.files);
+    fileInput.value = "";
+  });
+  // Paste of an image (or file) from the clipboard. Pasted text still pastes.
+  input.addEventListener("paste", function (event) {
+    var files = event.clipboardData && event.clipboardData.files;
+    if (files && files.length) {
+      event.preventDefault();
+      stage(files);
+    }
+  });
+  // Drag and drop anywhere on the page.
+  function hasFiles(event) {
+    return event.dataTransfer && Array.prototype.indexOf.call(event.dataTransfer.types || [], "Files") >= 0;
+  }
+  document.addEventListener("dragover", function (event) {
+    if (!hasFiles(event)) return;
+    event.preventDefault();
+    document.body.id = "dropzone";
+  });
+  document.addEventListener("dragleave", function (event) {
+    if (event.target === document.documentElement || !event.relatedTarget) document.body.removeAttribute("id");
+  });
+  document.addEventListener("drop", function (event) {
+    document.body.removeAttribute("id");
+    if (!hasFiles(event)) return;
+    event.preventDefault();
+    stage(event.dataTransfer.files);
+  });
 
   form.addEventListener("submit", function (event) {
     event.preventDefault();
@@ -608,7 +786,7 @@
       if (!document.hidden || !("Notification" in window) || Notification.permission !== "granted") return;
       var answer = view.answers[id];
       var title = root.getAttribute("data-title");
-      var options = {body: clip(answer.text, 200), tag: id, data: {url: location.href}};
+      var options = {body: clip(ofItem(answer) || "Sent a file", 200), tag: id, data: {url: location.href}};
       if (registration && registration.showNotification) registration.showNotification(title, options);
       else new Notification(title, options);
     });
