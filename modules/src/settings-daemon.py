@@ -5443,6 +5443,11 @@ PROFILES_SECTION_TPL = """<section>
           <textarea name="SYSTEM_PROMPT" rows="2" spellcheck="false"
                     placeholder="instructions (optional) &mdash; used for every session with this profile"></textarea>
         </div>
+        <p class="sub-head">Harness environment</p>
+        <p class="note">Optional variables the assistant itself starts with:
+        API keys, endpoint URLs and other settings that control how it runs.
+        The assistant and every tool it runs can read them. These are not
+        secrets for tools; add those to the profile after saving it.</p>
         <div data-profile-env-rows>
           <div class="row env-row" data-profile-env-row>
             <input type="text" name="env_key_0" placeholder="KEY_NAME (optional)"
