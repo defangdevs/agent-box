@@ -1460,7 +1460,7 @@
       var rows = add.parentElement.querySelector("[data-profile-" + kind + "-rows]");
       var row = rows.querySelector("[data-profile-" + kind + "-row]").cloneNode(true);
       profileEnvIndex += 1;
-      row.querySelectorAll("input").forEach(function (input) {
+      row.querySelectorAll("input, textarea").forEach(function (input) {
         input.name = input.name.replace(/_[0-9]+$/, "_" + profileEnvIndex);
         input.value = "";
       });
@@ -1472,7 +1472,7 @@
     if (!remove) { return; }
     var row = remove.closest("[data-profile-env-row], [data-profile-secret-row]");
     if (row.parentElement.children.length > 1) { row.remove(); }
-    else { row.querySelectorAll("input").forEach(function (input) { input.value = ""; }); }
+    else { row.querySelectorAll("input, textarea").forEach(function (input) { input.value = ""; }); }
   });
 
   // Which page regions a form's answer can change, when that is known to be
@@ -1497,7 +1497,8 @@
   // it. The form is often replaced by the answer; undoing a detached form
   // is harmless.
   function markBusy(f, submitter) {
-    var buttons = Array.prototype.slice.call(f.querySelectorAll('[type="submit"]'));
+    var buttons = Array.prototype.slice.call(f.querySelectorAll(
+      '[type="submit"], [data-add-profile-env], [data-add-profile-secret]'));
     var label = submitter && submitter.getAttribute("data-busy-label");
     var text = submitter ? submitter.textContent : "";
     f.setAttribute("aria-busy", "true");

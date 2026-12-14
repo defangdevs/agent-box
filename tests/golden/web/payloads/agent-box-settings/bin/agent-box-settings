@@ -7502,8 +7502,9 @@ NEW_PROFILE_SECRETS = """<p class="sub-head">Secrets for tools</p>
             <input type="text" name="secret_key_0" placeholder="SECRET_NAME (optional)"
                    pattern="[A-Za-z_][A-Za-z0-9_]*" autocomplete="off"
                    aria-label="Secret name">
-            <input type="password" name="secret_value_0" placeholder="value"
-                   autocomplete="off" aria-label="Value for that secret">
+            <textarea name="secret_value_0" class="secret-value" rows="1"
+                      spellcheck="false" placeholder="value"
+                      autocomplete="off" aria-label="Value for that secret"></textarea>
             <button type="button" class="btn" data-remove-profile-secret>Remove</button>
           </div>
         </div>
@@ -11837,7 +11838,7 @@ var qrcode = function() {
       var rows = add.parentElement.querySelector("[data-profile-" + kind + "-rows]");
       var row = rows.querySelector("[data-profile-" + kind + "-row]").cloneNode(true);
       profileEnvIndex += 1;
-      row.querySelectorAll("input").forEach(function (input) {
+      row.querySelectorAll("input, textarea").forEach(function (input) {
         input.name = input.name.replace(/_[0-9]+$/, "_" + profileEnvIndex);
         input.value = "";
       });
@@ -11849,7 +11850,7 @@ var qrcode = function() {
     if (!remove) { return; }
     var row = remove.closest("[data-profile-env-row], [data-profile-secret-row]");
     if (row.parentElement.children.length > 1) { row.remove(); }
-    else { row.querySelectorAll("input").forEach(function (input) { input.value = ""; }); }
+    else { row.querySelectorAll("input, textarea").forEach(function (input) { input.value = ""; }); }
   });
 
   // Which page regions a form's answer can change, when that is known to be
@@ -11874,7 +11875,8 @@ var qrcode = function() {
   // it. The form is often replaced by the answer; undoing a detached form
   // is harmless.
   function markBusy(f, submitter) {
-    var buttons = Array.prototype.slice.call(f.querySelectorAll('[type="submit"]'));
+    var buttons = Array.prototype.slice.call(f.querySelectorAll(
+      '[type="submit"], [data-add-profile-env], [data-add-profile-secret]'));
     var label = submitter && submitter.getAttribute("data-busy-label");
     var text = submitter ? submitter.textContent : "";
     f.setAttribute("aria-busy", "true");
@@ -19665,9 +19667,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if message:
                     self._send_html(render_page(message, kind="error"), status=400)
                     return
+                secret_value = secret_value.replace("\r\n", "\n").replace("\r", "\n")
+                # The broker's own limits (secret-protocol.py), checked here so
+                # a bad row cannot leave the profile half saved.
+                if len(secret_key) > 64:
+                    message = "A secret name is at most 64 characters."
+                elif (not secret_value or "\0" in secret_value
+                        or len(secret_value.encode("utf-8")) > 32 * 1024):
+                    message = ("The value of secret %s must be text, not "
+                               "empty, at most 32 KiB." % secret_key)
+                if message:
+                    self._send_html(render_page(message, kind="error"), status=400)
+                    return
                 secret_seen.add(secret_key)
-                new_secrets.append((secret_key, secret_value.replace(
-                    "\r\n", "\n").replace("\r", "\n")))
+                new_secrets.append((secret_key, secret_value))
             try:
                 profile_write(name, assignments, drop=drop)
             except EnvStoreError as exc:

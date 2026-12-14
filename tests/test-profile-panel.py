@@ -1606,7 +1606,12 @@ class ProfileSecrets(ProfileFixture):
                 {"secret_key_0": "A", "secret_value_0": "1",
                  "secret_key_1": "A", "secret_value_1": "2"},
                 {"secret_key_0": "TOK", "secret_value_0": "1",
-                 "env_key_0": "TOK", "env_value_0": "2"}):
+                 "env_key_0": "TOK", "env_value_0": "2"},
+                {"secret_key_0": "OK", "secret_value_0": "1",
+                 "secret_key_1": "EMPTY", "secret_value_1": ""},
+                {"secret_key_0": "N" * 65, "secret_value_0": "1"},
+                {"secret_key_0": "BIG", "secret_value_0": "x" * (32 * 1024 + 1)},
+                {"secret_key_0": "NUL", "secret_value_0": "a\0b"}):
             status, _ = self.post(base, "/profiles/set", name="fresh",
                                   HARNESS="claude", **fields)
             self.assertEqual(status, 400, fields)

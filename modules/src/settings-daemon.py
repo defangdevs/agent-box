@@ -5426,8 +5426,9 @@ NEW_PROFILE_SECRETS = """<p class="sub-head">Secrets for tools</p>
             <input type="text" name="secret_key_0" placeholder="SECRET_NAME (optional)"
                    pattern="[A-Za-z_][A-Za-z0-9_]*" autocomplete="off"
                    aria-label="Secret name">
-            <input type="password" name="secret_value_0" placeholder="value"
-                   autocomplete="off" aria-label="Value for that secret">
+            <textarea name="secret_value_0" class="secret-value" rows="1"
+                      spellcheck="false" placeholder="value"
+                      autocomplete="off" aria-label="Value for that secret"></textarea>
             <button type="button" class="btn" data-remove-profile-secret>Remove</button>
           </div>
         </div>
@@ -12172,9 +12173,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 if message:
                     self._send_html(render_page(message, kind="error"), status=400)
                     return
+                secret_value = secret_value.replace("\r\n", "\n").replace("\r", "\n")
+                # The broker's own limits (secret-protocol.py), checked here so
+                # a bad row cannot leave the profile half saved.
+                if len(secret_key) > 64:
+                    message = "A secret name is at most 64 characters."
+                elif (not secret_value or "\0" in secret_value
+                        or len(secret_value.encode("utf-8")) > 32 * 1024):
+                    message = ("The value of secret %s must be text, not "
+                               "empty, at most 32 KiB." % secret_key)
+                if message:
+                    self._send_html(render_page(message, kind="error"), status=400)
+                    return
                 secret_seen.add(secret_key)
-                new_secrets.append((secret_key, secret_value.replace(
-                    "\r\n", "\n").replace("\r", "\n")))
+                new_secrets.append((secret_key, secret_value))
             try:
                 profile_write(name, assignments, drop=drop)
             except EnvStoreError as exc:
