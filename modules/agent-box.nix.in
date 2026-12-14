@@ -640,6 +640,15 @@ let
 @@include:src/lib/session-capacity.py@@
   '';
 
+  # The web chat's log (the installable app at /<user>/settings/chat/): the
+  # settings daemon appends accepted messages, agent-box-chat routes them and
+  # records answers. Both splice the same store so they agree on its format.
+  chatStoreLib = ''
+
+
+@@include:src/lib/chat-store.py@@
+  '';
+
   capacityCli = pkgs.writers.writePython3Bin "agent-box-session-capacity" {
     flakeIgnore = [ "E501" "E402" "E305" "E128" "W503" ];
   } ''
@@ -980,7 +989,7 @@ let
 
   agentRuntimePackages = lib.unique (
     eagerAgentPackages
-    ++ [ pkgs.bubblewrap pkgs.nftables pkgs.tmux pkgs.which sessionCli profileCli acpCli whatsappCli slackCli uploadCli receiveCli transcribeCli
+    ++ [ pkgs.bubblewrap pkgs.nftables pkgs.tmux pkgs.which sessionCli profileCli acpCli whatsappCli chatCli slackCli uploadCli receiveCli transcribeCli
          harnessCli secretCli secretsMcpBin secretCandidatesReport ]
     # Webhook self-service (issue #101). On PATH only when there is an endpoint
     # to talk about, so its mere presence tells an agent the feature is live.
@@ -1114,6 +1123,15 @@ let
     flakeIgnore = [ "E402" "F811" "E501" "E302" "E305" "W503" "W504" ];
   } (envStoreLib + "\n\n" + ''
 @@include:src/whatsapp-cli.py@@
+  '');
+
+  # The web chat channel: `serve` routes accepted app messages through the
+  # same router as WhatsApp (run by the supervisor), `reply`/`ack` are what a
+  # routed session runs to answer. Python stdlib only.
+  chatCli = pkgs.writers.writePython3Bin "agent-box-chat" {
+    flakeIgnore = [ "E402" "F811" "E501" "E302" "E305" "W503" "W504" ];
+  } (chatStoreLib + "\n\n" + ''
+@@include:src/chat-cli.py@@
   '');
 
   # Routes a standing-watch batch to a session that already works on its
@@ -1420,6 +1438,7 @@ GH_BIN = "${pkgs.gh}/bin/gh"
     "agent-box-session-capacity" = "${capacityCli}/bin/agent-box-session-capacity";
     "agent-box-profile" = "${profileCli}/bin/agent-box-profile";
     "agent-box-whatsapp" = "${whatsappCli}/bin/agent-box-whatsapp";
+    "agent-box-chat" = "${chatCli}/bin/agent-box-chat";
     "agent-box-slack" = "${slackCli}/bin/agent-box-slack";
     "agent-box-watch-route" = "${watchRouteCli}/bin/agent-box-watch-route";
     "agent-box-harness" = "${harnessCli}/bin/agent-box-harness";
@@ -4319,7 +4338,7 @@ in
         # else in the two files shares a name — the library was written to
         # stay clear of the daemon's globals.
         flakeIgnore = [ "E501" "E302" "E305" "W503" "E226" "E402" "F811" ];
-      } (envStoreLib + capacityLib + ''
+      } (envStoreLib + capacityLib + chatStoreLib + ''
 
 
 @@include:src/settings-daemon.py@@
