@@ -246,6 +246,31 @@ class ChatApi(unittest.TestCase):
         self.assertIn(ids[0], [r["id"] for r in records if r["t"] == "in"])
         self.assertIn("oanswer1", [r["id"] for r in records if r["t"] == "out"])
 
+    def test_a_live_update_carries_the_question_of_a_late_answer(self):
+        self.module.CHAT_HISTORY_MESSAGES = 2
+        ids = [self.send("m%d" % n)[1]["id"] for n in range(4)]
+        for mid in ids:
+            self.module.chat_append({"t": "routed", "id": mid, "session": "web-x", "action": "NEW"})
+        first = self.history()
+        self.assertNotIn(ids[0], [r["id"] for r in first["records"] if r["t"] == "in"])
+        # The answer to the oldest message arrives after the first load.
+        self.module.chat_append({"t": "out", "id": "oanswer1", "re": ids[0], "text": "late answer"})
+        data = self.history(first["next"], first["epoch"])
+        self.assertFalse(data["full"])
+        self.assertEqual([r["id"] for r in data["records"]], ["oanswer1"])
+        self.assertIn(ids[0], [r["id"] for r in data["older"] if r["t"] == "in"])
+
+    def test_a_live_update_needs_no_second_read_for_a_new_message(self):
+        _, one = self.send("one")
+        data = self.history()
+        _, two = self.send("two")
+        reads = []
+        real = self.module.chat_read
+        self.module.chat_read = lambda after=0: (reads.append(after), real(after))[1]
+        update = self.module.chat_history(data["next"], data["epoch"])
+        self.assertEqual(reads, [data["next"]])
+        self.assertEqual(update["older"], [])
+
     def test_quoting_an_answer_pins_the_message_it_belongs_to(self):
         _, one = self.send("one")
         self.module.chat_append({"t": "routed", "id": one["id"], "session": "web-x", "action": "NEW"})

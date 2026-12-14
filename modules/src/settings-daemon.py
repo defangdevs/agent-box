@@ -9870,8 +9870,28 @@ def chat_history(after, epoch):
     if epoch and after > 0:
         current, end, records = chat_read(after)
         if current == epoch:
-            return {"epoch": current, "next": end, "full": False,
-                    "records": [chat_public(r) for _, r in records]}
+            fresh = {r.get("id") for _, r in records if r.get("t") == "in"}
+            # The message each record belongs to: an answer's question, or
+            # the message a claim, route, cancel or ack is about.
+            missing = {(r.get("re") if r.get("t") == "out" else r.get("id"))
+                       for _, r in records}
+            missing -= fresh
+            older = []
+            if missing:
+                # An answer whose question the client may not hold (it was
+                # older than the first load's window): send the question and
+                # its records too. The client keeps only the ones it lacks.
+                whole, _, everything = chat_read(0)
+                if whole != epoch:
+                    missing = None   # compacted meanwhile: reload in full
+                else:
+                    older = [r for off, r in everything
+                             if off < after
+                             and (r.get("re") if r.get("t") == "out" else r.get("id")) in missing]
+            if missing is not None:
+                return {"epoch": current, "next": end, "full": False,
+                        "older": [chat_public(r) for r in older],
+                        "records": [chat_public(r) for _, r in records]}
     current, end, records = chat_read(0)
     ins = [i for i, (_, r) in enumerate(records) if r.get("t") == "in"]
     start = ins[-CHAT_HISTORY_MESSAGES] if len(ins) > CHAT_HISTORY_MESSAGES else 0

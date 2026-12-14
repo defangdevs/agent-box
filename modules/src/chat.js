@@ -483,7 +483,15 @@
       if (data.full) records = [];
       epoch = data.epoch;
       next = data.next;
-      records = records.concat(data.records);
+      // Questions of answers that arrived in this update, which the first
+      // load left out as too old: they go in front, and only the ones the
+      // app does not hold already.
+      var held = {};
+      records.forEach(function (r) { if (r.t === "in") held[r.id] = true; });
+      var older = (data.older || []).filter(function (r) {
+        return !held[r.t === "out" ? r.re : r.id];
+      });
+      records = older.concat(records, data.records);
       setStatus(true);
       render();
     }, function (error) {
