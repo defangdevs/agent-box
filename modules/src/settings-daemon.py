@@ -8183,8 +8183,8 @@ def render_page(message="", kind="ok", prefer_connect_feedback=False,
             password_section=(
                 PASSWORD_SECTION.format(base=html.escape(BASE))
                 if PASSWORD_CMD else ""
-            ) + (render_sk_section() if want("sk-section") else "")
-            + (render_passkey_section() if want("passkey-section") else ""),
+            ) + (render_passkey_section() if want("passkey-section") else "")
+            + (render_sk_section() if want("sk-section") else ""),
             # Neither row is a region a partial render can keep, and each
             # asks systemd for its unit's state.
             update_row=(

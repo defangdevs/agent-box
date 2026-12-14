@@ -1945,10 +1945,11 @@
         if (!window.confirm("Remove this passkey? Devices signed in with it are signed out.")) { return; }
         post("/remove", { id: remove.getAttribute("data-passkey-remove") }).then(function (reply) {
           if (reply.ok) { location.reload(); } else { say("Could not remove it: " + (reply.reason || "failed")); }
-        });
+        }).catch(function () { say("Could not remove it: the box did not answer."); });
       }
       if (event.target.closest("[data-passkey-signout]")) {
-        post("/signout").then(function (reply) { location.href = reply.next || "/"; });
+        post("/signout").then(function (reply) { location.href = reply.next || "/"; })
+          .catch(function () { say("Could not sign out: the box did not answer."); });
       }
     });
   })();

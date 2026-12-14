@@ -40359,10 +40359,11 @@ var qrcode = function() {
         if (!window.confirm("Remove this passkey? Devices signed in with it are signed out.")) { return; }
         post("/remove", { id: remove.getAttribute("data-passkey-remove") }).then(function (reply) {
           if (reply.ok) { location.reload(); } else { say("Could not remove it: " + (reply.reason || "failed")); }
-        });
+        }).catch(function () { say("Could not remove it: the box did not answer."); });
       }
       if (event.target.closest("[data-passkey-signout]")) {
-        post("/signout").then(function (reply) { location.href = reply.next || "/"; });
+        post("/signout").then(function (reply) { location.href = reply.next || "/"; })
+          .catch(function () { say("Could not sign out: the box did not answer."); });
       }
     });
   })();
@@ -42855,8 +42856,8 @@ def render_page(message="", kind="ok", prefer_connect_feedback=False,
             password_section=(
                 PASSWORD_SECTION.format(base=html.escape(BASE))
                 if PASSWORD_CMD else ""
-            ) + (render_sk_section() if want("sk-section") else "")
-            + (render_passkey_section() if want("passkey-section") else ""),
+            ) + (render_passkey_section() if want("passkey-section") else "")
+            + (render_sk_section() if want("sk-section") else ""),
             # Neither row is a region a partial render can keep, and each
             # asks systemd for its unit's state.
             update_row=(
