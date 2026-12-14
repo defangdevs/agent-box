@@ -7422,6 +7422,8 @@ def capacity_check(sessions, targets=(), spawning=False, live=None, limit=None,
 #   routed  {"id", "session", "action"}     the router delivered it
 #   cancel  {"id"}                          the owner withdrew a pending message
 #   ack     {"id"}                          the session started on it
+#   transcript {"id", "text"}               what a voice message in it says, made on this box by the
+#                                           worker before routing (empty: no speech found)
 #   out     {"id", "re", "text", "files"}   the session's answer to message re
 #
 # Attachments live OUTSIDE the log, one file per attachment under media/, named
@@ -7467,7 +7469,7 @@ CHAT_MEDIA_MAX = 10 * 1024 * 1024   # one attachment, in bytes
 CHAT_MEDIA_COUNT = 5                # attachments on one message or answer
 CHAT_MEDIA_GRACE = 24 * 3600        # an unreferenced upload is kept this long (a send may still follow)
 CHAT_NAME_MAX = 120
-CHAT_TYPES = ("head", "in", "claim", "wait", "routed", "cancel", "ack", "out")
+CHAT_TYPES = ("head", "in", "claim", "wait", "routed", "cancel", "ack", "transcript", "out")
 
 
 class ChatError(Exception):
@@ -7494,6 +7496,12 @@ def chat_new_id(prefix):
 
 CHAT_RASTER = ("image/png", "image/jpeg", "image/gif", "image/webp")
 CHAT_RASTER_EXT = {"image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp"}
+# Voice messages: the containers a browser's MediaRecorder (webm/opus, ogg, mp4/aac)
+# and a phone's voice memo (mp3, wav) produce. The type is only a hint for the
+# player and the transcriber; audio is still served as a download.
+CHAT_AUDIO = ("audio/webm", "audio/ogg", "audio/mp4", "audio/mpeg", "audio/wav")
+CHAT_AUDIO_EXT = {"audio/webm": "webm", "audio/ogg": "ogg", "audio/mp4": "m4a", "audio/mpeg": "mp3",
+                  "audio/wav": "wav"}
 CHAT_MEDIA_RE = chat_re.compile(r"f[a-z0-9]{20}\.[a-z0-9]{1,8}")
 
 
@@ -7506,8 +7514,8 @@ def chat_valid_media(value):
 
 
 def chat_sniff(head):
-    """The type of a file from its first bytes: a common raster image type, or
-    the generic binary type. The client's idea of the type is never used."""
+    """The type of a file from its first bytes: a common raster image or audio
+    type, or the generic binary type. The client's idea of the type is never used."""
     if head[:8] == b"\x89PNG\r\n\x1a\n":
         return "image/png"
     if head[:3] == b"\xff\xd8\xff":
@@ -7516,6 +7524,16 @@ def chat_sniff(head):
         return "image/gif"
     if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
         return "image/webp"
+    if head[:4] == b"\x1a\x45\xdf\xa3":
+        return "audio/webm"
+    if head[:4] == b"OggS":
+        return "audio/ogg"
+    if head[4:8] == b"ftyp":
+        return "audio/mp4"
+    if head[:3] == b"ID3" or head[:2] in (b"\xff\xfb", b"\xff\xf3", b"\xff\xf2"):
+        return "audio/mpeg"
+    if head[:4] == b"RIFF" and head[8:12] == b"WAVE":
+        return "audio/wav"
     return "application/octet-stream"
 
 
@@ -7569,7 +7587,7 @@ def chat_media_store(source, name, size_hint=None):
     chat_os.close(fd)
     kind = chat_sniff(head)
     clean = chat_clean_name(name)
-    final = "%s.%s" % (ident, CHAT_RASTER_EXT.get(kind) or chat_extension(clean))
+    final = "%s.%s" % (ident, CHAT_RASTER_EXT.get(kind) or CHAT_AUDIO_EXT.get(kind) or chat_extension(clean))
     chat_os.rename(partial, chat_os.path.join(directory, final))
     _chat_fsync_dir(directory)
     return {"id": final, "name": clean, "type": kind, "size": total}
@@ -8013,6 +8031,8 @@ def chat_fold(records):
                 message.update(state="cancelled", cancelled=True)
             elif kind == "ack":
                 message["acked"] = True
+            elif kind == "transcript":
+                message["transcript"] = record.get("text") or ""
     return [messages[mid] for mid in order]
   '';
 
@@ -14141,6 +14161,12 @@ ROUTER_INPUT = 300_000     # the router reads at most 400,000 characters of JSON
 IDLE_TICK = 1.0
 RECENT = 50                # answers handed to the router as history
 CHAT_BIN = "agent-box-chat"
+# Voice messages are turned into text on this box, with the same transcriber and
+# the same defaults as the WhatsApp bridge (a multilingual model, language found
+# by the model), because the router decides from words.
+TRANSCRIBE_TIMEOUT = 600
+TRANSCRIBE_MODEL = os.environ.get("AGENT_BOX_CHAT_TRANSCRIBE_MODEL", "").strip() or "base"
+NO_SPEECH = "(no speech was recognised in this voice message)"
 
 
 def route_bin():
@@ -14182,6 +14208,60 @@ def describe_files(files):
     return "; ".join(parts)
 
 
+def audio_files(message):
+    return [e for e in message.get("files") or []
+            if isinstance(e, dict) and chat_valid_media(e.get("id")) and e.get("type") in CHAT_AUDIO]
+
+
+def transcribe(path):
+    """The words in one audio file, from agent-box-transcribe in its own process
+    group; raises ChatError when it fails. A recording it had to cut short is a
+    failure too, so a long note is never routed as if it were whole."""
+    binary = os.environ.get("AGENT_BOX_TRANSCRIBE_BIN", "").strip() or shutil.which("agent-box-transcribe")
+    if not binary:
+        raise ChatError("agent-box-transcribe is not on PATH")
+    proc = subprocess.Popen([binary, "--model", TRANSCRIBE_MODEL, "--lang", "auto", path],
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True, start_new_session=True)
+    try:
+        out, err = proc.communicate(timeout=TRANSCRIBE_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        proc.communicate()
+        raise ChatError("transcription took longer than %d s" % TRANSCRIBE_TIMEOUT)
+    if "WARNING: the audio is longer than" in (err or ""):
+        raise ChatError("the voice message is too long to transcribe completely; send a shorter one")
+    if proc.returncode != 0:
+        detail = (err or out or "").strip().splitlines()
+        raise ChatError((detail[-1] if detail else "transcriber exit %d" % proc.returncode)[-300:])
+    return " ".join((out or "").split())
+
+
+def transcribe_message(message):
+    """Record what the voice message says, once, before routing. The text is
+    written to the log, so a retry of a failed route never transcribes again.
+    Several clips join in order. Returns the message with its transcript."""
+    if "transcript" in message or not audio_files(message):
+        return message
+    texts = [transcribe(os.path.join(chat_media_dir(), entry["id"])) for entry in audio_files(message)]
+    text = "\n".join(t for t in texts if t)
+    chat_append({"t": "transcript", "id": message["id"], "text": text})
+    return dict(message, transcript=text)
+
+
+def spoken_text(message):
+    """The message text the router and the session get: what was typed, and the
+    transcript marked as speech. What a clip says is the owner's own words, but
+    it is data from a recogniser, so it is labelled and never trusted blindly."""
+    if "transcript" not in message:
+        return message["text"]
+    spoken = "[voice message, transcribed on this box] " + (message["transcript"] or NO_SPEECH)
+    return (message["text"] + "\n" + spoken) if message["text"] else spoken
+
+
 def route_request(messages, message):
     quoted = message.get("re")
     if isinstance(quoted, str) and quoted.startswith("o"):
@@ -14197,7 +14277,7 @@ def route_request(messages, message):
                            "reply": earlier["answers"][-1]["text"][:2000]})
     request = {
         "channel": "web",
-        "message": {"id": message["id"], "text": message["text"], "ts": message.get("at"),
+        "message": {"id": message["id"], "text": spoken_text(message), "ts": message.get("at"),
                     "attachments": describe_files(message.get("files")),
                     "reply_to_message": quoted if isinstance(quoted, str) and quoted.startswith("w") else None},
         "reply": "%s reply %s" % (CHAT_BIN, message["id"]),
@@ -14280,6 +14360,7 @@ def serve_once(state):
     if not claimed:
         return 0
     try:
+        pending = transcribe_message(pending)
         session, action = run_route(route_request(messages, pending))
     except (ChatError, OSError, subprocess.SubprocessError) as error:
         detail = str(error) or error.__class__.__name__
@@ -38055,6 +38136,12 @@ ICON_CLIP = (
     '2 0 1 1-2.828-2.83l5.83-5.829a.75.75 0 0 1 1.06 1.061L5.9 9.58a.5.5 0 1 0 .707.707l5.605-5.606'
     'a1.751 1.751 0 0 0 0-2.478Z" transform="translate(0 1)"/></svg>'
 )
+ICON_MIC = (
+    '<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">'
+    '<path d="M8 1a2.5 2.5 0 0 0-2.5 2.5v4a2.5 2.5 0 0 0 5 0v-4A2.5 2.5 0 0 0 8 1Zm-4 6.5a.75.75 0 '
+    '0 0-1.5 0 5.5 5.5 0 0 0 4.75 5.45V14.5h-1.5a.75.75 0 0 0 0 1.5h4.5a.75.75 0 0 0 0-1.5h-1.5v-1.55'
+    'A5.5 5.5 0 0 0 13.5 7.5a.75.75 0 0 0-1.5 0 4 4 0 0 1-8 0Z" transform="translate(0 -.5)"/></svg>'
+)
 ICON_X = (
     '<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">'
     '<path d="M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.749.749 0 0 1 1.275.326.749.749 '
@@ -46499,7 +46586,7 @@ header button, header a {
   overflow: hidden;
   text-overflow: ellipsis;
 }
-#quote-clear, #send, #attach {
+#quote-clear, #send, #attach, #mic {
   flex: none;
   display: grid;
   place-items: center;
@@ -46529,7 +46616,12 @@ header button, header a {
   resize: none;
   outline: none;
 }
-#attach { width: 42px; height: 42px; background: none; color: var(--muted); }
+#attach, #mic { width: 42px; height: 42px; background: none; color: var(--muted); }
+#mic.on { color: #c0392b; animation: rec 1s ease-in-out infinite; }
+@keyframes rec { 50% { opacity: .35; } }
+@media (prefers-reduced-motion: reduce) { #mic.on { animation: none; } }
+.voice button.play { border: 0; border-radius: 8px; padding: 8px 10px; background: var(--quote); color: inherit; cursor: pointer; font: inherit; text-align: left; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.transcript { margin-top: 4px; font-style: italic; opacity: .85; white-space: pre-wrap; overflow-wrap: anywhere; }
 #send { width: 42px; height: 42px; background: var(--accent); color: #fff; }
 svg { width: 18px; height: 18px; fill: currentColor; }
 
@@ -46616,6 +46708,9 @@ CHAT_SCRIPT = """
   var RASTER = {"image/png": 1, "image/jpeg": 1, "image/gif": 1, "image/webp": 1};
   var chips = document.getElementById("chips");
   var attachButton = document.getElementById("attach");
+  var micButton = document.getElementById("mic");
+  var AUDIO = {"audio/webm": 1, "audio/ogg": 1, "audio/mp4": 1, "audio/mpeg": 1, "audio/wav": 1};
+  var recording = null;     // the live recording: {recorder, stream, chunks, timer, started, cancelled}
   var fileInput = document.getElementById("file");
   var staged = [];          // files picked for the next message: {file, error, url}
   var sending = false;      // uploading the staged files
@@ -46784,6 +46879,7 @@ CHAT_SCRIPT = """
         else if (r.t === "routed") { m.state = "routed"; m.session = r.session; m.error = null; m.claimed = false; }
         else if (r.t === "cancel" && m.state === "pending" && !m.claimed) m.state = "cancelled";
         else if (r.t === "ack") m.acked = true;
+        else if (r.t === "transcript") m.transcript = r.text || "";
       }
     });
     return {byId: byId, order: order, answers: answers};
@@ -46797,6 +46893,7 @@ CHAT_SCRIPT = """
     // What stands for a message in a quote or a notification: its text, or
     // the names of its files when it has none.
     if (item.text) return item.text;
+    if (item.transcript) return item.transcript;
     return (item.files || []).map(function (f) { return f.name; }).join(", ");
   }
 
@@ -46814,7 +46911,9 @@ CHAT_SCRIPT = """
     files.forEach(function (f) {
       if (!f || typeof f.id !== "string") return;
       var url = api + "media/" + encodeURIComponent(f.id);
-      if (RASTER[f.type]) {
+      if (AUDIO[f.type]) {
+        box.appendChild(audioPlayer(f, url));
+      } else if (RASTER[f.type]) {
         var a = el("a", "thumb");
         a.href = url;
         a.target = "_blank";
@@ -46835,6 +46934,37 @@ CHAT_SCRIPT = """
       }
     });
     return box;
+  }
+
+  // A voice message plays from a blob: the page fetches the bytes with its own
+  // sign-in and gives the player a blob URL, so the box serves audio as a plain
+  // download like every other file and no range requests are needed.
+  function audioPlayer(f, url) {
+    var row = el("div", "voice");
+    var play = el("button", "play", "\\u25b6 " + (f.name || "voice message"));
+    play.type = "button";
+    var audio = null;
+    play.addEventListener("click", function (event) {
+      event.stopPropagation();
+      if (audio) { if (audio.paused) audio.play(); else audio.pause(); return; }
+      play.disabled = true;
+      fetch(url, {credentials: "same-origin"}).then(function (r) {
+        if (!r.ok) throw new Error("http " + r.status);
+        return r.arrayBuffer();
+      }).then(function (bytes) {
+        audio = new Audio(URL.createObjectURL(new Blob([bytes], {type: f.type})));
+        audio.addEventListener("play", function () { play.textContent = "\\u275a\\u275a " + (f.name || "voice message"); });
+        audio.addEventListener("pause", function () { play.textContent = "\\u25b6 " + (f.name || "voice message"); });
+        audio.addEventListener("ended", function () { play.textContent = "\\u25b6 " + (f.name || "voice message"); });
+        play.disabled = false;
+        return audio.play();
+      }).catch(function () {
+        play.disabled = false;
+        play.textContent = "Could not play";
+      });
+    });
+    row.appendChild(play);
+    return row;
   }
 
   function clip(text, n) {
@@ -46904,6 +47034,9 @@ CHAT_SCRIPT = """
         });
         meta.appendChild(cancel);
       }
+    }
+    if (mine && item.transcript !== undefined && (item.files || []).some(function (f) { return AUDIO[f.type]; })) {
+      b.insertBefore(el("div", "transcript", item.transcript || "(no speech recognised)"), b.querySelector(".meta") || null);
     }
     meta.appendChild(el("span", "tm", time(item.at)));
     b.appendChild(meta);
@@ -47290,6 +47423,73 @@ CHAT_SCRIPT = """
     chips.hidden = !staged.length && !chipNote;
   }
 
+  // ---------------------------------------------------------- voice messages
+
+  var RECORD_MAX = 5 * 60 * 1000;   // five minutes: the box transcribes at most 15, and a note stays short
+  function recorderType() {
+    var wanted = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4", "audio/ogg;codecs=opus"];
+    for (var i = 0; i < wanted.length; i++) {
+      if (window.MediaRecorder && MediaRecorder.isTypeSupported && MediaRecorder.isTypeSupported(wanted[i])) return wanted[i];
+    }
+    return "";
+  }
+
+  function micState(text) {
+    micButton.classList.toggle("on", !!recording);
+    micButton.title = recording ? "Stop and attach the recording" : "Record a voice message";
+    micButton.setAttribute("aria-label", micButton.title);
+    if (text !== undefined) note(text);
+  }
+
+  function stopRecording(cancel) {
+    if (!recording) return;
+    recording.cancelled = !!cancel;
+    clearInterval(recording.timer);
+    if (recording.recorder.state !== "inactive") recording.recorder.stop();
+  }
+
+  function startRecording() {
+    chipNote = "";
+    navigator.mediaDevices.getUserMedia({audio: true}).then(function (stream) {
+      var type = recorderType();
+      var recorder = type ? new MediaRecorder(stream, {mimeType: type}) : new MediaRecorder(stream);
+      var state = {recorder: recorder, stream: stream, chunks: [], started: Date.now(), cancelled: false, timer: 0};
+      recording = state;
+      recorder.addEventListener("dataavailable", function (event) { if (event.data && event.data.size) state.chunks.push(event.data); });
+      recorder.addEventListener("stop", function () {
+        clearInterval(state.timer);
+        state.stream.getTracks().forEach(function (t) { t.stop(); });
+        recording = null;
+        var blob = new Blob(state.chunks, {type: recorder.mimeType || type || "audio/webm"});
+        if (state.cancelled || !blob.size) { micState(""); return; }
+        var ext = /mp4/.test(blob.type) ? "m4a" : /ogg/.test(blob.type) ? "ogg" : "webm";
+        var stamp = new Date().toISOString().slice(0, 16).replace(/[-:T]/g, "");
+        micState("");
+        stage([new File([blob], "voice-" + stamp + "." + ext, {type: blob.type})]);
+      });
+      recorder.start();
+      state.timer = setInterval(function () {
+        var seconds = Math.floor((Date.now() - state.started) / 1000);
+        note("Recording " + Math.floor(seconds / 60) + ":" + ("0" + (seconds % 60)).slice(-2) + " - tap the mic to stop");
+        if (Date.now() - state.started >= RECORD_MAX) stopRecording(false);
+      }, 500);
+      micState("Recording 0:00 - tap the mic to stop");
+    }).catch(function (error) {
+      recording = null;
+      micState(error && error.name === "NotAllowedError"
+        ? "The microphone is blocked. Allow it for this site in the browser settings."
+        : "Could not start the microphone.");
+    });
+  }
+
+  if (!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia && window.MediaRecorder)) {
+    micButton.hidden = true;
+  }
+  micButton.addEventListener("click", function () {
+    if (recording) stopRecording(false);
+    else if (!sending) startRecording();
+  });
+
   attachButton.addEventListener("click", function () { fileInput.click(); });
   fileInput.addEventListener("change", function () {
     stage(fileInput.files);
@@ -47482,6 +47682,7 @@ CHAT_PAGE = """<!doctype html>
 <div id="chips" hidden></div>
 <form id="composer" autocomplete="off">
   <button type="button" id="attach" title="Attach files" aria-label="Attach files">@ICON_CLIP@</button>
+  <button type="button" id="mic" title="Record a voice message" aria-label="Record a voice message">@ICON_MIC@</button>
   <input type="file" id="file" multiple hidden>
   <textarea id="text" rows="1" placeholder="Message" aria-label="Message" enterkeyhint="send"></textarea>
   <button type="submit" id="send" title="Send" aria-label="Send">@ICON_SEND@</button>
@@ -48454,12 +48655,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     .replace("@SHORT@", html.escape(USER[:12])).replace("@COLOR@", chat_color(host))
                     .replace("@WORKSPACE@", html.escape(TERM_HOME))
                     .replace("@ICON_X@", ICON_X).replace("@ICON_SEND@", ICON_SEND)
-                    .replace("@ICON_CLIP@", ICON_CLIP))
+                    .replace("@ICON_CLIP@", ICON_CLIP).replace("@ICON_MIC@", ICON_MIC))
             self._chat_send(page.encode("utf-8"), "text/html; charset=utf-8", "no-store", {
                 "Referrer-Policy": "no-referrer",
                 "Content-Security-Policy":
                     "default-src 'none'; script-src 'nonce-%s'; style-src 'nonce-%s'; "
-                    "connect-src 'self'; img-src 'self' blob:; manifest-src 'self'; worker-src 'self'; "
+                    "connect-src 'self'; img-src 'self' blob:; media-src blob:; manifest-src 'self'; worker-src 'self'; "
                     "base-uri 'none'; form-action 'none'; frame-ancestors 'none'" % (nonce, nonce),
             })
         elif rest == "/manifest.webmanifest":

@@ -359,6 +359,24 @@ class ChatApi(unittest.TestCase):
         self.assertEqual(self.call("api/media/../log.jsonl")[0], 404)
         self.assertEqual(self.call("api/media/fabcdefghijklmnopqrst.png")[0], 404)
 
+    def test_a_voice_recording_is_stored_as_audio_and_served_as_a_download(self):
+        webm = b"\x1a\x45\xdf\xa3" + b"\x00" * 40
+        clip = self.upload(webm, name="voice-1.webm")[1]["file"]
+        self.assertEqual((clip["type"], clip["id"].endswith(".webm")), ("audio/webm", True))
+        self.assertEqual(self.send("", files=[clip], cid="v1")[0], 202)
+        status, body, headers = self.call("api/media/" + clip["id"])
+        self.assertEqual((status, body, headers["Content-Type"]), (200, webm, "application/octet-stream"))
+        self.assertTrue(headers["Content-Disposition"].startswith("attachment;"))
+        # the transcript the worker records reaches the app, and only its text
+        self.module.chat_append({"t": "transcript", "id": self.history()["records"][0]["id"], "text": "hello"})
+        records = self.history()["records"]
+        self.assertEqual([(r["t"], r.get("text")) for r in records][-1], ("transcript", "hello"))
+
+    def test_the_page_has_the_microphone_control_and_allows_blob_audio(self):
+        _, body, headers = self.call("")
+        self.assertIn('id="mic"', body.decode())
+        self.assertIn("media-src blob:", headers["Content-Security-Policy"])
+
     def test_the_page_has_the_attach_controls_and_blob_previews(self):
         _, body, headers = self.call("")
         self.assertIn('id="attach"', body.decode())

@@ -180,7 +180,7 @@ header button, header a {
   overflow: hidden;
   text-overflow: ellipsis;
 }
-#quote-clear, #send, #attach {
+#quote-clear, #send, #attach, #mic {
   flex: none;
   display: grid;
   place-items: center;
@@ -210,7 +210,12 @@ header button, header a {
   resize: none;
   outline: none;
 }
-#attach { width: 42px; height: 42px; background: none; color: var(--muted); }
+#attach, #mic { width: 42px; height: 42px; background: none; color: var(--muted); }
+#mic.on { color: #c0392b; animation: rec 1s ease-in-out infinite; }
+@keyframes rec { 50% { opacity: .35; } }
+@media (prefers-reduced-motion: reduce) { #mic.on { animation: none; } }
+.voice button.play { border: 0; border-radius: 8px; padding: 8px 10px; background: var(--quote); color: inherit; cursor: pointer; font: inherit; text-align: left; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.transcript { margin-top: 4px; font-style: italic; opacity: .85; white-space: pre-wrap; overflow-wrap: anywhere; }
 #send { width: 42px; height: 42px; background: var(--accent); color: #fff; }
 svg { width: 18px; height: 18px; fill: currentColor; }
 
