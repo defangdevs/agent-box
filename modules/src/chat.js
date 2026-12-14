@@ -132,9 +132,12 @@
     return node;
   }
 
-  // A small, safe Markdown subset for answers: fenced and inline code, bold,
-  // italics, bare links and line breaks. Everything is built as DOM nodes from
-  // text, never as HTML, so an answer cannot inject markup.
+  // A small, safe Markdown subset for answers. Blocks: fenced code, headings
+  // (# to ###), bullet and numbered lists, block quotes and paragraphs. Inline:
+  // code, bold, italics, [text](http-link), bare links and line breaks.
+  // Everything is built as DOM nodes from text, never as HTML, so an answer
+  // cannot inject markup. Anything else (tables, images, nesting) shows as the
+  // plain text it is.
   function renderText(container, text) {
     var parts = String(text).split(/```/);
     parts.forEach(function (part, i) {
@@ -143,13 +146,76 @@
         pre.appendChild(el("code", null, part.replace(/^[A-Za-z0-9_+-]*\n/, "").replace(/\n$/, "")));
         container.appendChild(pre);
       } else {
-        renderInline(container, part);
+        renderBlocks(container, part);
       }
     });
   }
 
+  var BLOCK = {
+    heading: /^(#{1,3})[ \t]+(.+?)[ \t#]*$/,
+    bullet: /^[ \t]{0,3}[-*+][ \t]+(.*)$/,
+    number: /^[ \t]{0,3}\d{1,9}[.)][ \t]+(.*)$/,
+    quote: /^[ \t]{0,3}>[ \t]?(.*)$/,
+  };
+
+  function renderBlocks(container, text) {
+    var lines = text.replace(/^\n+|\n+$/g, "").split("\n");
+    var i = 0;
+    while (i < lines.length) {
+      var line = lines[i];
+      var m;
+      if (line.trim() === "") {
+        i++;
+      } else if ((m = BLOCK.heading.exec(line))) {
+        renderInline(container.appendChild(el("div", "h h" + m[1].length)), m[2]);
+        i++;
+      } else if (BLOCK.bullet.test(line) || BLOCK.number.test(line)) {
+        var kind = BLOCK.bullet.test(line) ? "bullet" : "number";
+        var list = el(kind === "bullet" ? "ul" : "ol");
+        while (i < lines.length && (m = BLOCK[kind].exec(lines[i]))) {
+          renderInline(list.appendChild(el("li")), m[1]);
+          i++;
+        }
+        container.appendChild(list);
+      } else if (BLOCK.quote.test(line)) {
+        var quote = el("blockquote");
+        var inner = [];
+        while (i < lines.length && (m = BLOCK.quote.exec(lines[i]))) {
+          inner.push(m[1]);
+          i++;
+        }
+        renderInline(quote, inner.join("\n"));
+        container.appendChild(quote);
+      } else {
+        var para = [];
+        while (i < lines.length && lines[i].trim() !== "" && !BLOCK.heading.test(lines[i]) &&
+               !BLOCK.bullet.test(lines[i]) && !BLOCK.number.test(lines[i]) && !BLOCK.quote.test(lines[i])) {
+          para.push(lines[i]);
+          i++;
+        }
+        renderInline(container.appendChild(el("p")), para.join("\n"));
+      }
+    }
+  }
+
+  function link(container, href, label) {
+    var a = el("a", null, label);
+    a.href = href;
+    a.target = "_blank";
+    a.rel = "noopener noreferrer";
+    container.appendChild(a);
+  }
+
   function renderInline(container, text) {
-    var pattern = /(`[^`\n]+`)|(\*\*[^*\n]+\*\*)|(https?:\/\/[^\s<>()]+[^\s<>().,;:!?'"])|(\n)/g;
+    var pattern = new RegExp([
+      "(`[^`\\n]+`)",                                  // 1 code
+      "(\\*\\*[^*\\n]+\\*\\*)",                        // 2 bold
+      "(\\[[^\\]\\n]+\\]\\(https?:\\/\\/[^\\s()<>]+\\))", // 3 [text](url)
+      "(https?:\\/\\/[^\\s<>()]+[^\\s<>().,;:!?'\"])",   // 4 bare link
+      "((?:^|[\\s(])\\*[^*\\s][^*\\n]*?\\*(?![\\w*]))",  // 5 *italic*
+      "((?:^|[\\s(])_[^_\\s][^_\\n]*?_(?![\\w]))",     // 6 _italic_
+      "(\\n)",                                        // 7 line break
+    ].join("|"), "g");
     var last = 0;
     var match;
     while ((match = pattern.exec(text))) {
@@ -159,11 +225,18 @@
       } else if (match[2]) {
         container.appendChild(el("strong", null, match[2].slice(2, -2)));
       } else if (match[3]) {
-        var a = el("a", null, match[3]);
-        a.href = match[3];
-        a.target = "_blank";
-        a.rel = "noopener noreferrer";
-        container.appendChild(a);
+        var split = match[3].lastIndexOf("](");
+        link(container, match[3].slice(split + 2, -1), match[3].slice(1, split));
+      } else if (match[4]) {
+        link(container, match[4], match[4]);
+      } else if (match[5]) {
+        var star = match[5].indexOf("*");
+        if (star > 0) container.appendChild(document.createTextNode(match[5].slice(0, star)));
+        container.appendChild(el("em", null, match[5].slice(star + 1, -1)));
+      } else if (match[6]) {
+        var lead = match[6].indexOf("_");
+        if (lead > 0) container.appendChild(document.createTextNode(match[6].slice(0, lead)));
+        container.appendChild(el("em", null, match[6].slice(lead + 1, -1)));
       } else {
         container.appendChild(el("br"));
       }
@@ -206,7 +279,7 @@
 
   function clip(text, n) {
     // Quotes and notifications show plain text: drop the Markdown markers.
-    text = String(text).replace(/```[A-Za-z0-9_+-]*/g, " ").replace(/\*\*|`/g, "").replace(/\s+/g, " ").trim();
+    text = String(text).replace(/```[A-Za-z0-9_+-]*/g, " ").replace(/\[([^\]\n]+)\]\(https?:\/\/[^\s()]+\)/g, "$1").replace(/^[ \t]*(#{1,3}[ \t]+|>[ \t]?)/gm, "").replace(/\*\*|`/g, "").replace(/\s+/g, " ").trim();
     return text.length > n ? text.slice(0, n - 3) + "..." : text;
   }
 
