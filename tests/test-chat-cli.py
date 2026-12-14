@@ -236,6 +236,18 @@ class ChatTest(unittest.TestCase):
         acks = [r for _, r in self.cli.chat_read(0)[2] if r["t"] == "ack"]
         self.assertEqual(len(acks), 1)
 
+    def test_a_lone_help_flag_prints_usage_and_sends_nothing(self):
+        mid = self.accept("alpha")
+        for argv in (["--help"], ["-h"], ["reply", mid, "--help"], ["reply", mid, "-h"]):
+            out = io.StringIO()
+            with mock.patch("sys.stdout", out):
+                self.assertEqual(self.cli.main(argv), 0)
+            self.assertIn("usage: agent-box-chat", out.getvalue())
+        self.assertEqual(self.messages()[0].get("answers", []), [])
+        with mock.patch("sys.stdout", io.StringIO()):
+            self.assertEqual(self.cli.main(["reply", mid, "--help", "me"]), 0)
+        self.assertEqual([a["text"] for a in self.messages()[0]["answers"]], ["--help me"])
+
     def test_reply_refuses_an_unknown_or_malformed_id(self):
         with self.assertRaises(self.cli.ChatError):
             self.cli.main(["reply", "wnosuchmessage000000", "hi"])
