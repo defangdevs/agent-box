@@ -1948,7 +1948,10 @@
         }).catch(function () { say("Could not remove it: the box did not answer."); });
       }
       if (event.target.closest("[data-passkey-signout]")) {
-        post("/signout").then(function (reply) { location.href = reply.next || "/"; })
+        post("/signout").then(function (reply) {
+          if (reply.ok === false) { say("Could not sign out: " + (reply.reason || "failed")); return; }
+          location.href = reply.next || "/";
+        })
           .catch(function () { say("Could not sign out: the box did not answer."); });
       }
     });
