@@ -2636,8 +2636,8 @@ let
 # module-generated-up-to-date check fails until it matches.
 {
   repo = "defangdevs/local-channels";
-  rev = "2b7d30a6516c75422e9b5c7f40ec1c54788caa76";
-  sha256 = "sha256-9uxE+gQ+ERmtN78GOcfO9hiJ6N1FEKnyPlNh09GnQtQ=";
+  rev = "876368fee8ca3e3e3353957a906eceac35bc7877";
+  sha256 = "sha256-/k1TB0dXemBooBdTx2O5i49gPogFtqn34bLlp0TyQS4=";
 }
   ;
   localWebhookScript = builtins.fetchurl {
