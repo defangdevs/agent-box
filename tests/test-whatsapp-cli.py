@@ -574,7 +574,7 @@ class WhatsAppRouteTest(unittest.TestCase):
             self.cli.deliver("wa-vat", {"harness": "claude"}, self.REQUEST, "ack", "reply")
         self.cli.WEBHOOK_BIN = str(self.root / "missing" / "agent-box-webhook")
         with self.assertRaisesRegex(RuntimeError, "webhook bus"):
-            self.cli.deliver("wa-vat", "claude", self.REQUEST, "ack", "reply")
+            self.cli.deliver("wa-vat", {"harness": "claude"}, self.REQUEST, "ack", "reply")
         self.assertEqual(self.calls("agent-box-session"), [])   # nothing was woken first
 
     def test_codex_delivery_needs_its_registered_thread(self):
