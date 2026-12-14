@@ -668,9 +668,26 @@ def codex_thread(name):
     return thread if isinstance(thread, str) and re.fullmatch(r"[0-9a-fA-F-]{36}", thread) else None
 
 
+def require_webhook_bus():
+    """A follow-up travels over the local webhook bus: `emit` posts to the
+    receiver the box runs only while webhook.enable is on. Without it the bare
+    command name is not even on PATH, and the delivery would fail the same way
+    on every retry. Say so up front, in words the owner can act on (it shows
+    under the message in the app, with a Cancel). Turning the bus on does not
+    open the public webhook route: that still needs a source and its secret."""
+    if os.path.isabs(WEBHOOK_BIN):
+        found = os.access(WEBHOOK_BIN, os.X_OK)
+    else:
+        found = shutil.which(WEBHOOK_BIN) is not None
+    if not found:
+        raise RuntimeError("continuing a session needs the webhook bus, which is off on this box "
+                           "(agent-box-webhook is not installed): turn on webhook.enable")
+
+
 def deliver(name, harness, request, ack, reply):
     """Wake NAME, renew its inbox subscription, emit the message on the bus."""
     name = checked_name(name)
+    require_webhook_bus()
     run_json([SESSION_BIN, "whatsapp", "wake", name], timeout=180)
     ensure_inbox_source()
     env = dict(os.environ, LOCAL_WEBHOOK_SESSION="%s-%s" % (os.environ.get("USER") or "", name))

@@ -291,6 +291,101 @@ class ChatTest(unittest.TestCase):
             self.accept("beta")
         self.assertEqual(target.read_text(), "")
 
+    def test_a_torn_record_longer_than_the_repair_window_keeps_the_earlier_history(self):
+        # A valid message can be 70,000+ bytes once JSON-escaped; a writer that
+        # died after 70,000 of them leaves no newline in the last 64 KiB.
+        self.accept("one")
+        pending = self.accept("two")
+        log = self.cli.chat_paths()[0]
+        with open(log, "ab") as f:
+            f.write(b'{"t":"in","id":"wtorn","text":"' + b"x" * 70000)
+        self.accept("three")
+        texts = [r["text"] for _, r in self.cli.chat_read(0)[2] if r["t"] == "in"]
+        self.assertEqual(texts, ["one", "two", "three"])
+        self.assertIn(pending, [m["id"] for m in self.messages()])
+
+    def test_a_torn_log_with_no_newline_at_all_is_emptied_not_kept(self):
+        log = self.cli.chat_paths()[0]
+        os.makedirs(os.path.dirname(log), mode=0o700)
+        with open(log, "wb") as f:
+            f.write(b'{"t":"head"')
+        self.accept("one")
+        self.assertEqual([r["text"] for _, r in self.cli.chat_read(0)[2]], ["one"])
+
+    def test_a_new_log_and_a_compacted_one_are_synced_into_their_directory(self):
+        synced = []
+        real = self.cli._chat_fsync_dir
+        self.cli._chat_fsync_dir = lambda path: (synced.append(path), real(path))[1]
+        self.accept("one")
+        directory = os.path.dirname(self.cli.chat_paths()[0])
+        self.assertIn(directory, synced)
+        # The directories the first send created are synced into their parents.
+        self.assertIn(str(self.home / ".local/state/agent-box"), synced)
+        del synced[:]
+        self.accept("two")
+        self.assertEqual(synced, [])   # an ordinary append creates no entry
+        self.cli.CHAT_MAX_BYTES = 500
+        self.accept("x" * 600)
+        self.assertIn(directory, synced)   # the replaced log
+
+    def test_a_reader_waits_for_a_writer_instead_of_seeing_an_append_in_flight(self):
+        import threading
+        self.accept("one")
+        entered, release, seen = threading.Event(), threading.Event(), []
+
+        def writer():
+            def hold():
+                entered.set()
+                release.wait(5)
+            self.cli.chat_locked(hold)
+
+        thread = threading.Thread(target=writer)
+        thread.start()
+        entered.wait(5)
+        reader = threading.Thread(target=lambda: seen.append(self.cli.chat_read(0)))
+        reader.start()
+        reader.join(0.3)
+        self.assertTrue(reader.is_alive(), "the read must wait for the writer lock")
+        release.set()
+        thread.join(5)
+        reader.join(5)
+        self.assertEqual(len(seen), 1)
+
+    def test_retained_history_above_the_limit_is_not_rewritten_on_every_append(self):
+        self.cli.CHAT_MAX_BYTES = 4000
+        self.cli.CHAT_KEEP_MESSAGES = 500
+        epochs = set()
+        for n in range(60):
+            self.accept("m%d %s" % (n, "x" * 200), cid="c%d" % n)
+            epochs.add(self.cli.chat_read(0)[0])
+        # Everything is retained (the keep count is high), so the log sits
+        # above the limit after the first compaction. It is rewritten only
+        # after real growth, not once per append: far fewer than 60 epochs.
+        self.assertLess(len(epochs), 12)
+        self.assertEqual(len([r for _, r in self.cli.chat_read(0)[2] if r["t"] == "in"]), 60)
+
+    def test_a_claim_that_failed_is_retried_after_the_worker_was_idle(self):
+        state = {}
+        self.cli.serve_once(state)   # empty pass: idle until the log changes
+        self.assertEqual(state["retry_at"], float("inf"))
+        mid = self.accept("alpha")
+        with mock.patch.object(self.cli, "claim", side_effect=OSError("lock busy")):
+            with self.assertRaises(OSError):
+                self.cli.serve_once(state)
+        self.assertNotIn("fingerprint", state)
+        self.drain(state)   # the log did not change since, and it must still go
+        self.assertEqual([m["id"] for m in self.messages() if m["state"] == "routed"], [mid])
+
+    def test_only_one_worker_holds_the_worker_lock(self):
+        import fcntl
+        first = self.cli.worker_lock()
+        other = os.open(os.path.join(self.cli.CHAT_DIR, "worker.lock"), os.O_RDWR)
+        self.addCleanup(os.close, other)
+        with self.assertRaises(BlockingIOError):
+            fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        os.close(first)   # what the lock's holder dying does
+        fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
 
 if __name__ == "__main__":
     unittest.main()

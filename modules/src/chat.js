@@ -9,10 +9,12 @@
 // State lives on the box (the chat log). This page keeps only an outbox of
 // messages it has not yet seen accepted, in localStorage, so a message typed
 // while offline is sent when the connection returns and is never sent twice
-// (the server deduplicates on the client id). Every change to the outbox
-// re-reads it first and touches only its own entry, and other tabs pick the
-// change up from the storage event, so two open tabs never drop each other's
-// queued messages.
+// (the server deduplicates on the client id). Every change to the outbox runs
+// inside a Web Lock, re-reads the stored outbox first and touches only its own
+// entry, and other tabs pick the change up from the storage event, so two open
+// tabs never drop each other's queued messages. If the browser refuses the
+// write (storage full), the in-memory outbox becomes the source of truth and
+// the queued messages are marked as not surviving a reload.
 (function () {
   "use strict";
   var root = document.getElementById("chat");
@@ -34,6 +36,7 @@
   var records = [];
   var quoting = null;
   var outbox = loadOutbox();
+  var unsaved = false;      // the last outbox write was refused: memory is the only copy
   var seenAnswers = null;   // answer ids already shown; null until first load
   var fetching = null;
   var refetch = false;
@@ -47,34 +50,45 @@
     }
   }
 
+  // True when the write went through. localStorage can accept a small probe
+  // and still refuse the whole outbox, so the real write is the only test.
   function saveOutbox() {
     try {
       localStorage.setItem(storeKey + ":outbox", JSON.stringify(outbox));
-    } catch (e) { /* private mode: the outbox lives in memory only */ }
-  }
-
-  // Read-modify-write in one synchronous step, starting from what is stored
-  // now rather than this tab's snapshot.
-  function changeOutbox(change) {
-    // Without storage (private mode) this tab's own copy is the only one.
-    var items = storageWorks() ? loadOutbox() : outbox;
-    outbox = change(items) || items;
-    saveOutbox();
-  }
-
-  function storageWorks() {
-    try {
-      localStorage.setItem(storeKey + ":probe", "1");
-      localStorage.removeItem(storeKey + ":probe");
       return true;
     } catch (e) {
-      return false;
+      return false;   // private mode or full: the outbox lives in memory only
     }
+  }
+
+  // Read-modify-write, atomic across tabs: it runs under a Web Lock (every tab
+  // of this workspace asks for the same one), starting from what is stored now
+  // rather than this tab's snapshot. While a write is failing, this tab's own
+  // list is the superset, so it is the base instead. Returns a promise; the
+  // change itself runs in one synchronous step.
+  function changeOutbox(change) {
+    function run() {
+      var items = unsaved ? outbox : loadOutbox();
+      outbox = change(items) || items;
+      unsaved = !saveOutbox();
+    }
+    if (navigator.locks && navigator.locks.request) {
+      return navigator.locks.request(storeKey + ":outbox-lock", run);
+    }
+    return Promise.resolve().then(run);
   }
 
   window.addEventListener("storage", function (event) {
     if (event.key !== storeKey + ":outbox") return;
-    outbox = loadOutbox();
+    var stored = loadOutbox();
+    if (unsaved) {
+      // Keep what only this tab holds, add what the other tab stored.
+      var have = {};
+      outbox.forEach(function (o) { have[o.cid] = true; });
+      outbox = outbox.concat(stored.filter(function (o) { return !have[o.cid]; }));
+    } else {
+      outbox = stored;
+    }
     render();
     flush();
   });
@@ -274,7 +288,19 @@
         }), tm);
         meta.insertBefore(outboxButton("Discard", function () { dropLocal(o.cid); }), tm);
       } else {
-        meta.insertBefore(el("span", "st pending", "sending..."), tm);
+        var problem = quoteProblem(o);
+        if (problem && problem.broken) {
+          meta.insertBefore(el("span", "st pending err", "not sent: " + problem.broken), tm);
+          meta.insertBefore(outboxButton("Send without quote", function () {
+            changeOutbox(function (items) {
+              items.forEach(function (x) { if (x.cid === o.cid) x.re = null; });
+            }).then(function () { render(); flush(); });
+          }), tm);
+          meta.insertBefore(outboxButton("Discard", function () { dropLocal(o.cid); }), tm);
+        } else {
+          meta.insertBefore(el("span", "st pending" + (unsaved ? " err" : ""),
+            unsaved ? "sending... (not saved: it will be lost if you close the app)" : "sending..."), tm);
+        }
       }
       frag.appendChild(row);
     });
@@ -303,8 +329,7 @@
   function dropLocal(cid) {
     changeOutbox(function (items) {
       return items.filter(function (o) { return o.cid !== cid; });
-    });
-    render();
+    }).then(function () { render(); flush(); });
   }
 
   // ------------------------------------------------------------ quoting
@@ -347,7 +372,12 @@
   }
 
   // A quote of a message that was itself still in the outbox carries its
-  // local id; by now that message was accepted, so use the box's id for it.
+  // local id until that message is accepted. The accepted id replaces it (the
+  // acceptance below rewrites the queue, and history can map it too); until
+  // then the dependent message waits, and if the quoted one can never arrive
+  // the owner chooses: send without the quote, or discard. A local id is never
+  // sent: the box refuses it, and dropping the quote silently would lose the
+  // router's reply hint.
   function resolveQuote(re) {
     if (typeof re !== "string" || re.indexOf("local-") !== 0) return re;
     var cid = re.slice(6);
@@ -357,35 +387,56 @@
     return null;
   }
 
+  // null: ready to send. {wait: true}: the quoted message is still on its way.
+  // {broken: "..."}: it never will be, and the owner has to decide.
+  function quoteProblem(item) {
+    if (typeof item.re !== "string" || item.re.indexOf("local-") !== 0) return null;
+    if (resolveQuote(item.re)) return null;
+    var cid = item.re.slice(6);
+    var earlier = outbox.filter(function (o) { return o.cid === cid; })[0];
+    if (earlier) {
+      return earlier.failed || quoteProblem(earlier) ? {broken: "the message it quotes was not sent"} : {wait: true};
+    }
+    return {broken: "the message it quotes is no longer available"};
+  }
+
   var flushing = false;
   function flush() {
-    var item = outbox.filter(function (o) { return !o.failed; })[0];
+    // The oldest message that can go now. One that is parked, or whose quote
+    // cannot be resolved, does not hold back the messages that do not depend on it.
+    var item = outbox.filter(function (o) { return !o.failed && !quoteProblem(o); })[0];
     if (flushing || !item) return;
     flushing = true;
     post("send", {text: item.text, re: resolveQuote(item.re), cid: item.cid}).then(function (answer) {
-      changeOutbox(function (items) {
+      var accepted = answer && answer.id ? answer.id : null;
+      // The message being composed may quote this one too.
+      if (quoting === "local-" + item.cid && accepted) quoting = accepted;
+      return changeOutbox(function (items) {
         return items.filter(function (o) { return o.cid !== item.cid; }).map(function (o) {
-          // Later messages quoting this one now quote its accepted id.
-          if (o.re === "local-" + item.cid) o.re = answer && answer.id ? answer.id : null;
+          // Later messages quoting this one now quote its accepted id. With no
+          // id (accepted long ago and compacted away) the local id stays and
+          // the dependent message asks the owner what to do.
+          if (o.re === "local-" + item.cid && accepted) o.re = accepted;
           return o;
         });
+      }).then(function () {
+        setStatus(true);
+        flushing = false;
+        sync();
+        flush();
       });
-      setStatus(true);
-      flushing = false;
-      sync();
-      flush();
     }, function (error) {
       flushing = false;
       if (error.message === "auth") { setStatus(false); return authLost(); }
       if (error.status === 400 || error.status === 413 || error.status === 415) {
         // Refused for good: park it, so the messages behind it still go.
         setStatus(true);
-        changeOutbox(function (items) {
+        return changeOutbox(function (items) {
           items.forEach(function (o) { if (o.cid === item.cid) o.failed = error.reason; });
+        }).then(function () {
+          render();
+          flush();
         });
-        render();
-        flush();
-        return;
       }
       setStatus(!!error.status);
       setTimeout(flush, error.status === 429 ? 30000 : 5000);
@@ -461,14 +512,15 @@
       return;
     }
     var item = {cid: newCid(), text: text, re: quoting, at: Math.floor(Date.now() / 1000)};
-    changeOutbox(function (items) { items.push(item); });
     input.value = "";
     grow();
     quoting = null;
     quoteBar.hidden = true;
-    render();
-    list.scrollTop = list.scrollHeight;
-    flush();
+    changeOutbox(function (items) { items.push(item); }).then(function () {
+      render();
+      list.scrollTop = list.scrollHeight;
+      flush();
+    });
   }
 
   form.addEventListener("submit", function (event) {

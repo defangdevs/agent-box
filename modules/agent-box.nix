@@ -7431,11 +7431,15 @@ def capacity_check(sessions, targets=(), spawning=False, live=None, limit=None,
 #
 # A record is written whole or not at all: a short write is rolled back, and
 # a torn last line left by a writer that died is cut off before the next
-# append, so it can never swallow the record written after it.
+# append, so it can never swallow the record written after it. A reader takes
+# the writer lock too (shared), so it never sees an append that is about to be
+# rolled back, and the log and its directory entry are synced before a send is
+# acknowledged.
 import fcntl as chat_fcntl
 import json as chat_json
 import os as chat_os
 import secrets as chat_secrets
+import threading as chat_threading
 import time as chat_time
 
 CHAT_DIR = chat_os.path.join(chat_os.path.expanduser("~"), ".local/state/agent-box/chat")
@@ -7471,11 +7475,31 @@ def chat_valid_id(value):
             and all(c in CHAT_ID_CHARS for c in value[1:]) and value[0] in "wo")
 
 
+def _chat_fsync_dir(path):
+    """Sync a directory, so an entry created or replaced in it survives a
+    crash. Only this directory, never the whole filesystem."""
+    fd = chat_os.open(path, chat_os.O_RDONLY | getattr(chat_os, "O_DIRECTORY", 0)
+                      | getattr(chat_os, "O_CLOEXEC", 0))
+    try:
+        chat_os.fsync(fd)
+    finally:
+        chat_os.close(fd)
+
+
 def chat_ensure_dir():
+    # Directories this call creates are synced into their parents, so the log
+    # cannot be acknowledged inside a directory a crash would forget.
+    missing = []
+    probe = CHAT_DIR
+    while not chat_os.path.lexists(probe):
+        missing.append(probe)
+        probe = chat_os.path.dirname(probe)
     chat_os.makedirs(CHAT_DIR, mode=0o700, exist_ok=True)
     if chat_os.path.islink(CHAT_DIR):
         raise ChatError("chat directory cannot be a symlink")
     chat_os.chmod(CHAT_DIR, 0o700)
+    for created in reversed(missing):
+        _chat_fsync_dir(chat_os.path.dirname(created))
 
 
 def _chat_open(path, flags):
@@ -7508,27 +7532,40 @@ def _chat_write_all(fd, data):
         view = view[written:]
 
 
-def _chat_write_head(fd, cids=()):
+def _chat_write_head(fd, cids=(), kept=0):
     head = {"t": "head", "at": int(chat_time.time()), "epoch": chat_new_id("w")[1:13]}
     if cids:
         head["cids"] = list(cids)
+    if kept:
+        head["kept"] = kept
     _chat_write_all(fd, _chat_line(head))
 
 
 def _chat_repair_tail(fd, size):
     """Cut a torn last line (a writer that died mid-record) so the next record
-    starts on a line of its own. Returns the new size."""
+    starts on a line of its own. Returns the new size. A record can be far
+    longer than any one read, so this walks back in chunks to the last newline
+    and only treats the start of the FILE as the start of the line."""
     if size == 0:
         return 0
-    chunk = min(size, 1 << 16)
-    chat_os.lseek(fd, size - chunk, chat_os.SEEK_SET)
-    tail = chat_os.read(fd, chunk)
-    if tail.endswith(b"\n"):
-        return size
-    cut = tail.rfind(b"\n")
-    keep = size - chunk + cut + 1 if cut >= 0 else 0
-    chat_os.ftruncate(fd, keep)
-    return keep
+    end = size
+    while end > 0:
+        start = max(0, end - (1 << 16))
+        chat_os.lseek(fd, start, chat_os.SEEK_SET)
+        block = chat_os.read(fd, end - start)
+        if end == size and block.endswith(b"\n"):
+            return size
+        cut = block.rfind(b"\n")
+        if cut >= 0:
+            keep = start + cut + 1
+            chat_os.ftruncate(fd, keep)
+            return keep
+        end = start
+    chat_os.ftruncate(fd, 0)
+    return 0
+
+
+_chat_held = chat_threading.local()   # per thread: the writer lock is held, do not take it again
 
 
 def chat_locked(action):
@@ -7539,9 +7576,30 @@ def chat_locked(action):
     lock_fd = _chat_open(chat_paths()[1], chat_os.O_RDWR | chat_os.O_CREAT)
     try:
         chat_fcntl.flock(lock_fd, chat_fcntl.LOCK_EX)
-        return action()
+        _chat_held.depth = getattr(_chat_held, "depth", 0) + 1
+        try:
+            return action()
+        finally:
+            _chat_held.depth -= 1
     finally:
         chat_os.close(lock_fd)
+
+
+def _chat_shared_lock():
+    """A shared hold on the writer lock for one read; the fd to close, or None
+    when this thread already holds the lock, or no writer has ever run."""
+    if getattr(_chat_held, "depth", 0):
+        return None
+    try:
+        lock_fd = _chat_open(chat_paths()[1], chat_os.O_RDONLY)
+    except FileNotFoundError:
+        return None
+    try:
+        chat_fcntl.flock(lock_fd, chat_fcntl.LOCK_SH)
+    except BaseException:
+        chat_os.close(lock_fd)
+        raise
+    return lock_fd
 
 
 def chat_append(record):
@@ -7550,11 +7608,26 @@ def chat_append(record):
     return chat_locked(lambda: _chat_append_locked(record))
 
 
+def _chat_head():
+    """The log's first line as a dict ({} when there is none yet)."""
+    try:
+        fd = _chat_open(chat_paths()[0], chat_os.O_RDONLY)
+    except FileNotFoundError:
+        return {}
+    with chat_os.fdopen(fd, "rb") as handle:
+        try:
+            head = chat_json.loads(handle.readline())
+        except ValueError:
+            return {}
+    return head if isinstance(head, dict) else {}
+
+
 def _chat_append_locked(record):
     if record.get("t") not in CHAT_TYPES or record.get("t") == "head":
         raise ChatError("bad record type")
     line = _chat_line(dict(record, at=int(chat_time.time())))
     log = chat_paths()[0]
+    created = not chat_os.path.lexists(log)
     fd = _chat_open(log, chat_os.O_RDWR | chat_os.O_CREAT | chat_os.O_APPEND)
     try:
         size = _chat_repair_tail(fd, chat_os.fstat(fd).st_size)
@@ -7571,7 +7644,14 @@ def _chat_append_locked(record):
         size = offset + len(line)
     finally:
         chat_os.close(fd)
-    if size > CHAT_MAX_BYTES:
+    if created:
+        # The file's own entry in its directory, before the send is acknowledged.
+        _chat_fsync_dir(chat_os.path.dirname(log))
+    # Compact past the size limit, but only once the log has grown by a real
+    # amount since the last rewrite: history that is retained on purpose (a
+    # pending message is never dropped) can sit above the limit, and rewriting
+    # it on every append would fsync megabytes under the writer lock each time.
+    if size > max(CHAT_MAX_BYTES, int(_chat_head().get("kept") or 0) + CHAT_MAX_BYTES // 2):
         _chat_compact(log)
         # After compaction the record lives at a new offset in a new
         # epoch; the caller only needs to know it is on disk.
@@ -7604,14 +7684,19 @@ def _chat_compact(log):
     dropped = [r.get("cid") for _, r in records
                if r.get("t") == "in" and r.get("id") not in keep and r.get("cid")]
     cids = (chat_receipts() + dropped)[-CHAT_KEEP_RECEIPTS:]
+    lines = []
+    for _, record in records:
+        owner = record.get("re") if record.get("t") == "out" else record.get("id")
+        if record.get("t") != "head" and owner in keep:
+            lines.append(_chat_line(record))
     pending = log + ".%d.tmp" % chat_os.getpid()
     fd = _chat_open(pending, chat_os.O_WRONLY | chat_os.O_CREAT | chat_os.O_TRUNC)
     try:
-        _chat_write_head(fd, cids)
-        for _, record in records:
-            owner = record.get("re") if record.get("t") == "out" else record.get("id")
-            if record.get("t") != "head" and owner in keep:
-                _chat_write_all(fd, _chat_line(record))
+        # "kept": the bytes retained on purpose, which the next compaction
+        # measures its growth from.
+        _chat_write_head(fd, cids, kept=sum(len(line) for line in lines))
+        for line in lines:
+            _chat_write_all(fd, line)
         chat_os.fsync(fd)
     except BaseException:
         chat_os.close(fd)
@@ -7619,6 +7704,7 @@ def _chat_compact(log):
         raise
     chat_os.close(fd)
     chat_os.replace(pending, log)
+    _chat_fsync_dir(chat_os.path.dirname(log))
 
 
 def chat_read(after=0):
@@ -7626,6 +7712,15 @@ def chat_read(after=0):
     given offset. A missing log reads as empty with epoch "". A torn or
     unparsable line is skipped, never fatal."""
     log = chat_paths()[0]
+    lock_fd = _chat_shared_lock()
+    try:
+        return _chat_read_unlocked(log, after)
+    finally:
+        if lock_fd is not None:
+            chat_os.close(lock_fd)
+
+
+def _chat_read_unlocked(log, after):
     try:
         fd = _chat_open(log, chat_os.O_RDONLY)
     except FileNotFoundError:
@@ -13491,9 +13586,26 @@ def codex_thread(name):
     return thread if isinstance(thread, str) and re.fullmatch(r"[0-9a-fA-F-]{36}", thread) else None
 
 
+def require_webhook_bus():
+    """A follow-up travels over the local webhook bus: `emit` posts to the
+    receiver the box runs only while webhook.enable is on. Without it the bare
+    command name is not even on PATH, and the delivery would fail the same way
+    on every retry. Say so up front, in words the owner can act on (it shows
+    under the message in the app, with a Cancel). Turning the bus on does not
+    open the public webhook route: that still needs a source and its secret."""
+    if os.path.isabs(WEBHOOK_BIN):
+        found = os.access(WEBHOOK_BIN, os.X_OK)
+    else:
+        found = shutil.which(WEBHOOK_BIN) is not None
+    if not found:
+        raise RuntimeError("continuing a session needs the webhook bus, which is off on this box "
+                           "(agent-box-webhook is not installed): turn on webhook.enable")
+
+
 def deliver(name, harness, request, ack, reply):
     """Wake NAME, renew its inbox subscription, emit the message on the bus."""
     name = checked_name(name)
+    require_webhook_bus()
     run_json([SESSION_BIN, "whatsapp", "wake", name], timeout=180)
     ensure_inbox_source()
     env = dict(os.environ, LOCAL_WEBHOOK_SESSION="%s-%s" % (os.environ.get("USER") or "", name))
@@ -13764,6 +13876,7 @@ itself (the router puts them in the kickoff prompt or the inbox delivery), so
 no session needs to know this channel exists in advance.
 """
 
+import fcntl
 import json
 import os
 import shutil
@@ -13864,8 +13977,9 @@ def run_route(request):
 def claim(mid):
     """Mark MID as being routed, atomically with the check that it is still
     pending, so a cancel cannot slip in between and be overridden by the
-    delivery. Only one worker runs, so a claim it finds is a stale one from
-    a worker that died mid-route, and is taken over."""
+    delivery. serve() holds the worker lock, so only one worker runs and a
+    claim it finds is a stale one from a worker that died mid-route, and is
+    taken over."""
     def take():
         message = find(chat_fold(chat_read(0)[2]), mid)
         if message is None or message["state"] != "pending":
@@ -13890,7 +14004,16 @@ def serve_once(state):
         return IDLE_TICK
     if pending["id"] == state.get("failed") and now < state.get("retry_at", 0):
         return IDLE_TICK
-    if not claim(pending["id"]):
+    # A message is waiting: the idle deadline of an empty pass no longer
+    # applies, so a claim that fails below is tried again on the next pass
+    # instead of being skipped for as long as the log stays unchanged.
+    state["retry_at"] = 0
+    try:
+        claimed = claim(pending["id"])
+    except BaseException:
+        state.pop("fingerprint", None)
+        raise
+    if not claimed:
         return 0
     try:
         session, action = run_route(route_request(messages, pending))
@@ -13911,7 +14034,26 @@ def serve_once(state):
     return 0
 
 
+def worker_lock():
+    """Hold the per-workspace worker lock for the life of this process. The
+    supervisor starts one worker, but `agent-box-chat serve` can also be run by
+    hand, and two workers would both claim the same message: one failure would
+    release the other's claim and a cancel could then land on a message that is
+    being routed. A second worker waits here until the first exits; then an
+    abandoned claim really is stale. The lock is released when the process
+    dies, whatever the way."""
+    chat_ensure_dir()
+    fd = _chat_open(os.path.join(CHAT_DIR, "worker.lock"), os.O_RDWR | os.O_CREAT)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print("agent-box-chat: another worker is running; waiting for it to exit", file=sys.stderr, flush=True)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+    return fd
+
+
 def serve():
+    lock = worker_lock()   # noqa: F841 - kept open on purpose
     state = {}
     while True:
         try:
@@ -45702,10 +45844,12 @@ CHAT_SCRIPT = """
 // State lives on the box (the chat log). This page keeps only an outbox of
 // messages it has not yet seen accepted, in localStorage, so a message typed
 // while offline is sent when the connection returns and is never sent twice
-// (the server deduplicates on the client id). Every change to the outbox
-// re-reads it first and touches only its own entry, and other tabs pick the
-// change up from the storage event, so two open tabs never drop each other's
-// queued messages.
+// (the server deduplicates on the client id). Every change to the outbox runs
+// inside a Web Lock, re-reads the stored outbox first and touches only its own
+// entry, and other tabs pick the change up from the storage event, so two open
+// tabs never drop each other's queued messages. If the browser refuses the
+// write (storage full), the in-memory outbox becomes the source of truth and
+// the queued messages are marked as not surviving a reload.
 (function () {
   "use strict";
   var root = document.getElementById("chat");
@@ -45727,6 +45871,7 @@ CHAT_SCRIPT = """
   var records = [];
   var quoting = null;
   var outbox = loadOutbox();
+  var unsaved = false;      // the last outbox write was refused: memory is the only copy
   var seenAnswers = null;   // answer ids already shown; null until first load
   var fetching = null;
   var refetch = false;
@@ -45740,34 +45885,45 @@ CHAT_SCRIPT = """
     }
   }
 
+  // True when the write went through. localStorage can accept a small probe
+  // and still refuse the whole outbox, so the real write is the only test.
   function saveOutbox() {
     try {
       localStorage.setItem(storeKey + ":outbox", JSON.stringify(outbox));
-    } catch (e) { /* private mode: the outbox lives in memory only */ }
-  }
-
-  // Read-modify-write in one synchronous step, starting from what is stored
-  // now rather than this tab's snapshot.
-  function changeOutbox(change) {
-    // Without storage (private mode) this tab's own copy is the only one.
-    var items = storageWorks() ? loadOutbox() : outbox;
-    outbox = change(items) || items;
-    saveOutbox();
-  }
-
-  function storageWorks() {
-    try {
-      localStorage.setItem(storeKey + ":probe", "1");
-      localStorage.removeItem(storeKey + ":probe");
       return true;
     } catch (e) {
-      return false;
+      return false;   // private mode or full: the outbox lives in memory only
     }
+  }
+
+  // Read-modify-write, atomic across tabs: it runs under a Web Lock (every tab
+  // of this workspace asks for the same one), starting from what is stored now
+  // rather than this tab's snapshot. While a write is failing, this tab's own
+  // list is the superset, so it is the base instead. Returns a promise; the
+  // change itself runs in one synchronous step.
+  function changeOutbox(change) {
+    function run() {
+      var items = unsaved ? outbox : loadOutbox();
+      outbox = change(items) || items;
+      unsaved = !saveOutbox();
+    }
+    if (navigator.locks && navigator.locks.request) {
+      return navigator.locks.request(storeKey + ":outbox-lock", run);
+    }
+    return Promise.resolve().then(run);
   }
 
   window.addEventListener("storage", function (event) {
     if (event.key !== storeKey + ":outbox") return;
-    outbox = loadOutbox();
+    var stored = loadOutbox();
+    if (unsaved) {
+      // Keep what only this tab holds, add what the other tab stored.
+      var have = {};
+      outbox.forEach(function (o) { have[o.cid] = true; });
+      outbox = outbox.concat(stored.filter(function (o) { return !have[o.cid]; }));
+    } else {
+      outbox = stored;
+    }
     render();
     flush();
   });
@@ -45967,7 +46123,19 @@ CHAT_SCRIPT = """
         }), tm);
         meta.insertBefore(outboxButton("Discard", function () { dropLocal(o.cid); }), tm);
       } else {
-        meta.insertBefore(el("span", "st pending", "sending..."), tm);
+        var problem = quoteProblem(o);
+        if (problem && problem.broken) {
+          meta.insertBefore(el("span", "st pending err", "not sent: " + problem.broken), tm);
+          meta.insertBefore(outboxButton("Send without quote", function () {
+            changeOutbox(function (items) {
+              items.forEach(function (x) { if (x.cid === o.cid) x.re = null; });
+            }).then(function () { render(); flush(); });
+          }), tm);
+          meta.insertBefore(outboxButton("Discard", function () { dropLocal(o.cid); }), tm);
+        } else {
+          meta.insertBefore(el("span", "st pending" + (unsaved ? " err" : ""),
+            unsaved ? "sending... (not saved: it will be lost if you close the app)" : "sending..."), tm);
+        }
       }
       frag.appendChild(row);
     });
@@ -45996,8 +46164,7 @@ CHAT_SCRIPT = """
   function dropLocal(cid) {
     changeOutbox(function (items) {
       return items.filter(function (o) { return o.cid !== cid; });
-    });
-    render();
+    }).then(function () { render(); flush(); });
   }
 
   // ------------------------------------------------------------ quoting
@@ -46040,7 +46207,12 @@ CHAT_SCRIPT = """
   }
 
   // A quote of a message that was itself still in the outbox carries its
-  // local id; by now that message was accepted, so use the box's id for it.
+  // local id until that message is accepted. The accepted id replaces it (the
+  // acceptance below rewrites the queue, and history can map it too); until
+  // then the dependent message waits, and if the quoted one can never arrive
+  // the owner chooses: send without the quote, or discard. A local id is never
+  // sent: the box refuses it, and dropping the quote silently would lose the
+  // router's reply hint.
   function resolveQuote(re) {
     if (typeof re !== "string" || re.indexOf("local-") !== 0) return re;
     var cid = re.slice(6);
@@ -46050,35 +46222,56 @@ CHAT_SCRIPT = """
     return null;
   }
 
+  // null: ready to send. {wait: true}: the quoted message is still on its way.
+  // {broken: "..."}: it never will be, and the owner has to decide.
+  function quoteProblem(item) {
+    if (typeof item.re !== "string" || item.re.indexOf("local-") !== 0) return null;
+    if (resolveQuote(item.re)) return null;
+    var cid = item.re.slice(6);
+    var earlier = outbox.filter(function (o) { return o.cid === cid; })[0];
+    if (earlier) {
+      return earlier.failed || quoteProblem(earlier) ? {broken: "the message it quotes was not sent"} : {wait: true};
+    }
+    return {broken: "the message it quotes is no longer available"};
+  }
+
   var flushing = false;
   function flush() {
-    var item = outbox.filter(function (o) { return !o.failed; })[0];
+    // The oldest message that can go now. One that is parked, or whose quote
+    // cannot be resolved, does not hold back the messages that do not depend on it.
+    var item = outbox.filter(function (o) { return !o.failed && !quoteProblem(o); })[0];
     if (flushing || !item) return;
     flushing = true;
     post("send", {text: item.text, re: resolveQuote(item.re), cid: item.cid}).then(function (answer) {
-      changeOutbox(function (items) {
+      var accepted = answer && answer.id ? answer.id : null;
+      // The message being composed may quote this one too.
+      if (quoting === "local-" + item.cid && accepted) quoting = accepted;
+      return changeOutbox(function (items) {
         return items.filter(function (o) { return o.cid !== item.cid; }).map(function (o) {
-          // Later messages quoting this one now quote its accepted id.
-          if (o.re === "local-" + item.cid) o.re = answer && answer.id ? answer.id : null;
+          // Later messages quoting this one now quote its accepted id. With no
+          // id (accepted long ago and compacted away) the local id stays and
+          // the dependent message asks the owner what to do.
+          if (o.re === "local-" + item.cid && accepted) o.re = accepted;
           return o;
         });
+      }).then(function () {
+        setStatus(true);
+        flushing = false;
+        sync();
+        flush();
       });
-      setStatus(true);
-      flushing = false;
-      sync();
-      flush();
     }, function (error) {
       flushing = false;
       if (error.message === "auth") { setStatus(false); return authLost(); }
       if (error.status === 400 || error.status === 413 || error.status === 415) {
         // Refused for good: park it, so the messages behind it still go.
         setStatus(true);
-        changeOutbox(function (items) {
+        return changeOutbox(function (items) {
           items.forEach(function (o) { if (o.cid === item.cid) o.failed = error.reason; });
+        }).then(function () {
+          render();
+          flush();
         });
-        render();
-        flush();
-        return;
       }
       setStatus(!!error.status);
       setTimeout(flush, error.status === 429 ? 30000 : 5000);
@@ -46154,14 +46347,15 @@ CHAT_SCRIPT = """
       return;
     }
     var item = {cid: newCid(), text: text, re: quoting, at: Math.floor(Date.now() / 1000)};
-    changeOutbox(function (items) { items.push(item); });
     input.value = "";
     grow();
     quoting = null;
     quoteBar.hidden = true;
-    render();
-    list.scrollTop = list.scrollHeight;
-    flush();
+    changeOutbox(function (items) { items.push(item); }).then(function () {
+      render();
+      list.scrollTop = list.scrollHeight;
+      flush();
+    });
   }
 
   form.addEventListener("submit", function (event) {

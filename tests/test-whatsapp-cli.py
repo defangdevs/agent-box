@@ -501,6 +501,18 @@ class WhatsAppRouteTest(unittest.TestCase):
         retry = FakeRouter({"action": "CONTINUE", "session": "wa-vat", "links": [], "topic": "t", "reason": "llm"})
         self.assertEqual(self.cli.route_request(self.REQUEST, retry)["reason"], "llm")
 
+    def test_a_follow_up_says_so_when_the_webhook_bus_is_not_installed(self):
+        # webhook.enable off: agent-box-webhook is on no PATH, so every retry
+        # would fail the same cryptic way. Fail first, with the reason.
+        self.live([{"name": "wa-vat", "harness": "claude", "stopped": False, "selected": False}])
+        self.cli.WEBHOOK_BIN = "agent-box-webhook-not-installed"
+        with self.assertRaisesRegex(RuntimeError, "webhook bus.*webhook.enable"):
+            self.cli.deliver("wa-vat", "claude", self.REQUEST, "ack", "reply")
+        self.cli.WEBHOOK_BIN = str(self.root / "missing" / "agent-box-webhook")
+        with self.assertRaisesRegex(RuntimeError, "webhook bus"):
+            self.cli.deliver("wa-vat", "claude", self.REQUEST, "ack", "reply")
+        self.assertEqual(self.calls("agent-box-session"), [])   # nothing was woken first
+
     def test_codex_delivery_needs_its_registered_thread(self):
         self.live([{"name": "wa-vat", "harness": "codex", "stopped": False, "selected": False}])
         decision = {"action": "CONTINUE", "session": "wa-vat", "links": [], "topic": "t", "reason": "llm"}

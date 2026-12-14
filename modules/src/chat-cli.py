@@ -23,6 +23,7 @@ itself (the router puts them in the kickoff prompt or the inbox delivery), so
 no session needs to know this channel exists in advance.
 """
 
+import fcntl
 import json
 import os
 import shutil
@@ -123,8 +124,9 @@ def run_route(request):
 def claim(mid):
     """Mark MID as being routed, atomically with the check that it is still
     pending, so a cancel cannot slip in between and be overridden by the
-    delivery. Only one worker runs, so a claim it finds is a stale one from
-    a worker that died mid-route, and is taken over."""
+    delivery. serve() holds the worker lock, so only one worker runs and a
+    claim it finds is a stale one from a worker that died mid-route, and is
+    taken over."""
     def take():
         message = find(chat_fold(chat_read(0)[2]), mid)
         if message is None or message["state"] != "pending":
@@ -149,7 +151,16 @@ def serve_once(state):
         return IDLE_TICK
     if pending["id"] == state.get("failed") and now < state.get("retry_at", 0):
         return IDLE_TICK
-    if not claim(pending["id"]):
+    # A message is waiting: the idle deadline of an empty pass no longer
+    # applies, so a claim that fails below is tried again on the next pass
+    # instead of being skipped for as long as the log stays unchanged.
+    state["retry_at"] = 0
+    try:
+        claimed = claim(pending["id"])
+    except BaseException:
+        state.pop("fingerprint", None)
+        raise
+    if not claimed:
         return 0
     try:
         session, action = run_route(route_request(messages, pending))
@@ -170,7 +181,26 @@ def serve_once(state):
     return 0
 
 
+def worker_lock():
+    """Hold the per-workspace worker lock for the life of this process. The
+    supervisor starts one worker, but `agent-box-chat serve` can also be run by
+    hand, and two workers would both claim the same message: one failure would
+    release the other's claim and a cancel could then land on a message that is
+    being routed. A second worker waits here until the first exits; then an
+    abandoned claim really is stale. The lock is released when the process
+    dies, whatever the way."""
+    chat_ensure_dir()
+    fd = _chat_open(os.path.join(CHAT_DIR, "worker.lock"), os.O_RDWR | os.O_CREAT)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print("agent-box-chat: another worker is running; waiting for it to exit", file=sys.stderr, flush=True)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+    return fd
+
+
 def serve():
+    lock = worker_lock()   # noqa: F841 - kept open on purpose
     state = {}
     while True:
         try:
