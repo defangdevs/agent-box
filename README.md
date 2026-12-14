@@ -1,5 +1,10 @@
 # agent-box
 
+[![Launch on AWS Lightsail](https://img.shields.io/badge/Launch-AWS_Lightsail-ff9900)](https://defangdevs.github.io/agent-box/#launch)
+[![Launch on Azure](https://img.shields.io/badge/Launch-Azure-0078d4)](https://defangdevs.github.io/agent-box/#azure-launch)
+[![CI](https://github.com/defangdevs/agent-box/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/defangdevs/agent-box/actions/workflows/ci.yml)
+[![MIT license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+
 agent-box gives you a browser terminal for Claude Code, Codex, and Antigravity
 on a Linux server you control. Start a task, close your laptop, and the agent
 keeps working. Open the same link on your phone to check progress or answer
@@ -7,6 +12,8 @@ a question.
 
 Each tab runs a separate session. You can ask one agent to fix a failing
 test, have another review the diff, and use a shell to try the fix yourself.
+
+![Workspace tabs for main, codex-2, and claude-3. Closing a session takes a second click to confirm.](docs/workspace-tab-close.png)
 
 ## Start your first session
 
