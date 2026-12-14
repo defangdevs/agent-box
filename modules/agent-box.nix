@@ -46626,6 +46626,7 @@ CHAT_SCRIPT = """
   var next = 0;
   var records = [];
   var quoting = null;
+  var quoteVersion = 0;     // bumped when the owner picks or clears a quote, not when an id is remapped
   var outbox = loadOutbox();
   var unsaved = false;      // the last outbox write was refused: memory is the only copy
   var localOnly = {};       // cids only this tab holds (added while writes fail)
@@ -46939,12 +46940,16 @@ CHAT_SCRIPT = """
         // queue, and the owner decides what to do with it.
         meta.insertBefore(el("span", "st pending err", "not sent: " + o.failed), tm);
         meta.insertBefore(outboxButton("Edit", function () {
+          var back = o.files || [];
+          if (staged.length + back.length > FILE_COUNT) {
+            note("Cannot edit: the message has " + back.length + " files and the composer already holds " +
+                 staged.length + " (at most " + FILE_COUNT + "). Send or remove some first.");
+            return;
+          }
           input.value = o.text;
           // Files the box already holds go back as chips that need no upload.
-          (o.files || []).forEach(function (f) {
-            if (staged.length < FILE_COUNT) {
-              staged.push({file: {name: f.name, size: f.size, type: f.type}, error: null, url: null, uploaded: f});
-            }
+          back.forEach(function (f) {
+            staged.push({file: {name: f.name, size: f.size, type: f.type}, error: null, url: null, uploaded: f});
           });
           renderChips();
           grow();
@@ -47008,6 +47013,7 @@ CHAT_SCRIPT = """
 
   function startQuote(id, text) {
     quoting = id;
+    quoteVersion++;
     quoteText.textContent = clip(text, 160);
     quoteBar.hidden = false;
     input.focus();
@@ -47015,6 +47021,7 @@ CHAT_SCRIPT = """
 
   document.getElementById("quote-clear").addEventListener("click", function () {
     quoting = null;
+    quoteVersion++;
     quoteBar.hidden = true;
   });
 
@@ -47196,6 +47203,7 @@ CHAT_SCRIPT = """
       return;
     }
     if (staged.some(function (s) { return s.error; })) return;
+    var quoteAtSend = quoteVersion;
     var item = {cid: newCid(), text: text, re: quoting, at: Math.floor(Date.now() / 1000)};
     function queue() {
       // Text or a quote changed while the files were uploading is the next
@@ -47208,7 +47216,7 @@ CHAT_SCRIPT = """
         input.blur();
         grow();
       }
-      if (quoting === item.re) {
+      if (quoteVersion === quoteAtSend) {
         quoting = null;
         quoteBar.hidden = true;
       }
@@ -47228,7 +47236,9 @@ CHAT_SCRIPT = """
     batch.reduce(function (chain, s) {
       return chain.then(function () {
         if (s.uploaded) { uploaded.push(s.uploaded); return null; }
-        return upload(s.file).then(function (file) { s.uploaded = file; uploaded.push(file); });
+        // Not cached on the chip: after a failed batch the original file is
+        // uploaded again, so an upload the box has since swept cannot be reused.
+        return upload(s.file).then(function (file) { uploaded.push(file); });
       });
     }, Promise.resolve()).then(function () {
       item.files = uploaded;
@@ -48636,10 +48646,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 text = body.get("text")
                 quoted = body.get("re")
                 cid = body.get("cid")
-                try:
-                    files = chat_media_files(body.get("files"))
-                except ChatError as exc:
-                    self._send_json({"ok": False, "reason": str(exc)}, status=400)
+                # Shape only here; the box's copy of each file is checked under
+                # the writer lock in chat_accept, after the client-id receipt,
+                # so a retry of an accepted send still answers 202.
+                files = body.get("files")
+                if files and (not isinstance(files, list) or len(files) > CHAT_MEDIA_COUNT):
+                    self._send_json({"ok": False, "reason": "at most %d files per message" % CHAT_MEDIA_COUNT},
+                                    status=400)
                     return
                 if not isinstance(text, str) or (not text.strip() and not files):
                     self._send_json({"ok": False, "reason": "empty message"}, status=400)

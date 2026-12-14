@@ -43,6 +43,7 @@
   var next = 0;
   var records = [];
   var quoting = null;
+  var quoteVersion = 0;     // bumped when the owner picks or clears a quote, not when an id is remapped
   var outbox = loadOutbox();
   var unsaved = false;      // the last outbox write was refused: memory is the only copy
   var localOnly = {};       // cids only this tab holds (added while writes fail)
@@ -356,12 +357,16 @@
         // queue, and the owner decides what to do with it.
         meta.insertBefore(el("span", "st pending err", "not sent: " + o.failed), tm);
         meta.insertBefore(outboxButton("Edit", function () {
+          var back = o.files || [];
+          if (staged.length + back.length > FILE_COUNT) {
+            note("Cannot edit: the message has " + back.length + " files and the composer already holds " +
+                 staged.length + " (at most " + FILE_COUNT + "). Send or remove some first.");
+            return;
+          }
           input.value = o.text;
           // Files the box already holds go back as chips that need no upload.
-          (o.files || []).forEach(function (f) {
-            if (staged.length < FILE_COUNT) {
-              staged.push({file: {name: f.name, size: f.size, type: f.type}, error: null, url: null, uploaded: f});
-            }
+          back.forEach(function (f) {
+            staged.push({file: {name: f.name, size: f.size, type: f.type}, error: null, url: null, uploaded: f});
           });
           renderChips();
           grow();
@@ -425,6 +430,7 @@
 
   function startQuote(id, text) {
     quoting = id;
+    quoteVersion++;
     quoteText.textContent = clip(text, 160);
     quoteBar.hidden = false;
     input.focus();
@@ -432,6 +438,7 @@
 
   document.getElementById("quote-clear").addEventListener("click", function () {
     quoting = null;
+    quoteVersion++;
     quoteBar.hidden = true;
   });
 
@@ -613,6 +620,7 @@
       return;
     }
     if (staged.some(function (s) { return s.error; })) return;
+    var quoteAtSend = quoteVersion;
     var item = {cid: newCid(), text: text, re: quoting, at: Math.floor(Date.now() / 1000)};
     function queue() {
       // Text or a quote changed while the files were uploading is the next
@@ -625,7 +633,7 @@
         input.blur();
         grow();
       }
-      if (quoting === item.re) {
+      if (quoteVersion === quoteAtSend) {
         quoting = null;
         quoteBar.hidden = true;
       }
@@ -645,7 +653,9 @@
     batch.reduce(function (chain, s) {
       return chain.then(function () {
         if (s.uploaded) { uploaded.push(s.uploaded); return null; }
-        return upload(s.file).then(function (file) { s.uploaded = file; uploaded.push(file); });
+        // Not cached on the chip: after a failed batch the original file is
+        // uploaded again, so an upload the box has since swept cannot be reused.
+        return upload(s.file).then(function (file) { uploaded.push(file); });
       });
     }, Promise.resolve()).then(function () {
       item.files = uploaded;

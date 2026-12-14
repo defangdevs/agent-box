@@ -10902,10 +10902,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 text = body.get("text")
                 quoted = body.get("re")
                 cid = body.get("cid")
-                try:
-                    files = chat_media_files(body.get("files"))
-                except ChatError as exc:
-                    self._send_json({"ok": False, "reason": str(exc)}, status=400)
+                # Shape only here; the box's copy of each file is checked under
+                # the writer lock in chat_accept, after the client-id receipt,
+                # so a retry of an accepted send still answers 202.
+                files = body.get("files")
+                if files and (not isinstance(files, list) or len(files) > CHAT_MEDIA_COUNT):
+                    self._send_json({"ok": False, "reason": "at most %d files per message" % CHAT_MEDIA_COUNT},
+                                    status=400)
                     return
                 if not isinstance(text, str) or (not text.strip() and not files):
                     self._send_json({"ok": False, "reason": "empty message"}, status=400)
