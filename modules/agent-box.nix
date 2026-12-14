@@ -890,6 +890,9 @@ let
         finished workflow, green included ("did my merge pass?").
       - The default branch cannot be claimed. After a merge, re-subscribe with
         `--claim sha:<merge commit> --events ci-summary`.
+      - The CLI refuses a claim if it cannot verify a live peer for this
+        conversation. That check is a snapshot, not a guarantee of later delivery,
+        so check the command's exit status (use pipefail when piping its output).
       - Subscriptions are per session and expire after an hour (`--ttl HOURS`).
       - In a Codex session, run `agent-box-webhook subscribe` from INSIDE the
         session: that starts the peer that delivers to it.
@@ -1693,7 +1696,7 @@ let
       - A watch must carry `--when`/`--drop` rules (JSON predicates over payload
         paths; see `agent-box-webhook --help`). For a GitHub topic with no rules,
         `subscribe` fills in a default: opened/reopened issues and PRs, an
-        assignment or `@mention` of this box, a review verdict on a PR this box
+        assignment, `@mention` or review request of this box, a review verdict on a PR this box
         opened, and terminal CI failure. A non-GitHub source gets no default.
       - Watches on this box's own repos may be governed by the box configuration
         (`services.agent-box.webhook.watchPolicy`) and re-applied when the receiver
@@ -1712,8 +1715,10 @@ let
       (Claude, Codex, Antigravity). If a session you can message holds the
       object, the batch goes to it as a `routed:<name>` event (marked untrusted
       like any GitHub event) and nothing starts; a stopped or hibernated owner is
-      woken. No claim is needed for this. When the owner cannot be messaged, or
-      only an earlier session touched the object, the new worker's prompt lists
+      woken. A live Claude Remote Control daemon conversation is eligible when its
+      exact webhook peer and inbox can be verified; the relay asks a model to copy
+      the untrusted event, so exact wording is not guaranteed. No claim is needed
+      for this. When the owner cannot be messaged, or only an earlier session touched the object, the new worker's prompt lists
       those transcripts under `EARLIER WORK ON THESE EVENTS' OBJECT`: read the end
       of each file (`tail -c 20000 FILE`) before acting, and do not edit that
       session's worktree. If routing fails, the watch starts a session. The router
@@ -2649,8 +2654,8 @@ let
 # module-generated-up-to-date check fails until it matches.
 {
   repo = "defangdevs/local-channels";
-  rev = "bdf13d748771a27d394adaca4bd4acc51e1c0a7a";
-  sha256 = "sha256-a+cTDBYmq6Fp24fzkcF/NPGUVT+ebUrzWmUFuzvYQtw=";
+  rev = "876368fee8ca3e3e3353957a906eceac35bc7877";
+  sha256 = "sha256-/k1TB0dXemBooBdTx2O5i49gPogFtqn34bLlp0TyQS4=";
 }
   ;
   localWebhookScript = builtins.fetchurl {
@@ -7405,6 +7410,430 @@ def capacity_check(sessions, targets=(), spawning=False, live=None, limit=None,
     return {"used": len(used), "max": limit}
   '';
 
+  # The web chat's log (the installable app at /<user>/settings/chat/): the
+  # settings daemon appends accepted messages, agent-box-chat routes them and
+  # records answers. Both splice the same store so they agree on its format.
+  chatStoreLib = ''
+
+
+# Web chat store (the PWA entry point): one append-only JSON-lines log per
+# user, shared by the settings daemon (accepts messages, serves history) and
+# agent-box-chat (routes them, records replies). Spliced above both files, so
+# every global here carries a CHAT_ / chat_ prefix to stay clear of theirs.
+#
+# The log IS the durable inbox: a message is accepted when its "in" record is
+# on disk, before any routing happens, so a daemon, worker or session that is
+# down loses nothing. Records, one per line, each with "t" and "at":
+#
+#   head    {"epoch", "cids"}               first line; a new epoch = new file
+#   in      {"id", "text", "re", "cid", "rp"}  an owner message (re: the message it quotes;
+#                                           rp: the owner message a quoted ANSWER belongs to,
+#                                           resolved when the message is accepted)
+#   claim   {"id"}                          the worker is routing it; cannot be cancelled
+#   wait    {"id", "error"}                 routing failed (releases the claim); retried
+#   routed  {"id", "session", "action"}     the router delivered it
+#   cancel  {"id"}                          the owner withdrew a pending message
+#   ack     {"id"}                          the session started on it
+#   out     {"id", "re", "text"}            the session's answer to message re
+#
+# A record's position is its byte offset, which only grows, so a client asks
+# for "everything after N" with a seek. Compaction (past CHAT_MAX_BYTES) keeps
+# the newest messages plus every message still waiting to route, and starts a
+# new epoch; a client holding the old epoch reloads in full. The head of a
+# compacted log carries the client ids of the messages it dropped
+# (CHAT_KEEP_RECEIPTS of them), so a retry of an old send is still answered
+# with its original id instead of being queued twice.
+#
+# A record is written whole or not at all: a short write is rolled back, and
+# a torn last line left by a writer that died is cut off before the next
+# append, so it can never swallow the record written after it. A reader takes
+# the writer lock too (shared), so it never sees an append that is about to be
+# rolled back, and the log and its directory entry are synced before a send is
+# acknowledged.
+import fcntl as chat_fcntl
+import json as chat_json
+import os as chat_os
+import secrets as chat_secrets
+import sys as chat_sys
+import threading as chat_threading
+import time as chat_time
+
+CHAT_DIR = chat_os.path.join(chat_os.path.expanduser("~"), ".local/state/agent-box/chat")
+CHAT_MAX_BYTES = 4 * 1024 * 1024
+CHAT_KEEP_MESSAGES = 500
+CHAT_KEEP_RECEIPTS = 2000     # client ids remembered across compactions
+CHAT_MAX_PENDING = 200        # messages waiting to route before a send is refused
+CHAT_TEXT_MAX = 16000         # one owner message, in characters
+CHAT_REPLY_MAX = 64000        # one answer
+CHAT_ID_CHARS = "abcdefghijklmnopqrstuvwxyz0123456789"
+CHAT_TYPES = ("head", "in", "claim", "wait", "routed", "cancel", "ack", "out")
+
+
+class ChatError(Exception):
+    pass
+
+
+class ChatFull(ChatError):
+    """Too many messages are already waiting to route."""
+
+
+class ChatBadQuote(ChatError):
+    """The message a send quotes is gone, so the router could not be told
+    which session it continues."""
+
+
+def chat_paths():
+    return (chat_os.path.join(CHAT_DIR, "log.jsonl"),
+            chat_os.path.join(CHAT_DIR, "lock"))
+
+
+def chat_new_id(prefix):
+    return prefix + "".join(chat_secrets.choice(CHAT_ID_CHARS) for _ in range(20))
+
+
+def chat_valid_id(value):
+    return (isinstance(value, str) and 2 <= len(value) <= 64
+            and all(c in CHAT_ID_CHARS for c in value[1:]) and value[0] in "wo")
+
+
+def _chat_fsync_dir(path):
+    """Sync a directory, so an entry created or replaced in it survives a
+    crash. Only this directory, never the whole filesystem."""
+    fd = chat_os.open(path, chat_os.O_RDONLY | getattr(chat_os, "O_DIRECTORY", 0)
+                      | getattr(chat_os, "O_CLOEXEC", 0))
+    try:
+        chat_os.fsync(fd)
+    finally:
+        chat_os.close(fd)
+
+
+def _chat_sync_tree():
+    """Sync the log's directory and each directory above it up to the home,
+    so the log's entry, and the entry of every directory made for it, survive
+    a crash. Run on EVERY append, under the writer lock, rather than only when
+    a directory was just created: whether the directory exists says nothing
+    about whether an earlier writer finished (or got to) syncing it, and a
+    failed sync must fail the send again on retry, not be skipped."""
+    home = chat_os.path.expanduser("~")
+    directory = chat_os.path.dirname(chat_paths()[0])
+    for _ in range(6):
+        _chat_fsync_dir(directory)
+        parent = chat_os.path.dirname(directory)
+        if directory == home or parent == directory:
+            break
+        directory = parent
+
+
+def chat_ensure_dir():
+    chat_os.makedirs(CHAT_DIR, mode=0o700, exist_ok=True)
+    if chat_os.path.islink(CHAT_DIR):
+        raise ChatError("chat directory cannot be a symlink")
+    chat_os.chmod(CHAT_DIR, 0o700)
+
+
+def _chat_open(path, flags):
+    # O_NOFOLLOW: a symlink planted at the log or lock must not redirect writes.
+    fd = chat_os.open(path, flags | chat_os.O_NOFOLLOW | getattr(chat_os, "O_CLOEXEC", 0), 0o600)
+    return fd
+
+
+def chat_check_text(text):
+    """Text the log and the router can carry: no NUL (it ends up in argv when
+    the router starts a session) and valid Unicode (no lone surrogate)."""
+    if "\x00" in text:
+        raise ChatError("message contains a NUL character")
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        raise ChatError("message is not valid Unicode text")
+
+
+def _chat_line(record):
+    return (chat_json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n").encode()
+
+
+def _chat_write_all(fd, data):
+    view = memoryview(data)
+    while view:
+        written = chat_os.write(fd, view)
+        if written <= 0:
+            raise OSError("short write to the chat log")
+        view = view[written:]
+
+
+def _chat_write_head(fd, cids=(), kept=0):
+    head = {"t": "head", "at": int(chat_time.time()), "epoch": chat_new_id("w")[1:13]}
+    if cids:
+        head["cids"] = list(cids)
+    if kept:
+        head["kept"] = kept
+    _chat_write_all(fd, _chat_line(head))
+
+
+def _chat_repair_tail(fd, size):
+    """Cut a torn last line (a writer that died mid-record) so the next record
+    starts on a line of its own. Returns the new size. A record can be far
+    longer than any one read, so this walks back in chunks to the last newline
+    and only treats the start of the FILE as the start of the line."""
+    if size == 0:
+        return 0
+    end = size
+    while end > 0:
+        start = max(0, end - (1 << 16))
+        chat_os.lseek(fd, start, chat_os.SEEK_SET)
+        block = chat_os.read(fd, end - start)
+        if end == size and block.endswith(b"\n"):
+            return size
+        cut = block.rfind(b"\n")
+        if cut >= 0:
+            keep = start + cut + 1
+            chat_os.ftruncate(fd, keep)
+            return keep
+        end = start
+    chat_os.ftruncate(fd, 0)
+    return 0
+
+
+_chat_held = chat_threading.local()   # per thread: the writer lock is held, do not take it again
+
+
+def chat_locked(action):
+    """Run action() with the log's writer lock held (it may call
+    _chat_append_locked), so a read-check-append is atomic against every
+    other writer: the daemon, the worker and the reply command."""
+    chat_ensure_dir()
+    lock_fd = _chat_open(chat_paths()[1], chat_os.O_RDWR | chat_os.O_CREAT)
+    try:
+        chat_fcntl.flock(lock_fd, chat_fcntl.LOCK_EX)
+        _chat_held.depth = getattr(_chat_held, "depth", 0) + 1
+        try:
+            return action()
+        finally:
+            _chat_held.depth -= 1
+    finally:
+        chat_os.close(lock_fd)
+
+
+def _chat_shared_lock():
+    """A shared hold on the writer lock for one read; the fd to close, None
+    when this thread already holds the lock, or False when there is no lock
+    file: a writer creates the lock before the log, so no lock means no log
+    and the read is the empty first-use snapshot (opening the log anyway could
+    return a line the first writer is about to roll back)."""
+    if getattr(_chat_held, "depth", 0):
+        return None
+    try:
+        lock_fd = _chat_open(chat_paths()[1], chat_os.O_RDONLY)
+    except FileNotFoundError:
+        return False
+    try:
+        chat_fcntl.flock(lock_fd, chat_fcntl.LOCK_SH)
+    except BaseException:
+        chat_os.close(lock_fd)
+        raise
+    return lock_fd
+
+
+def chat_append(record):
+    """Append one record and return its offset. Creates the log (with its head
+    line) on first use, and compacts it when it has grown past CHAT_MAX_BYTES."""
+    return chat_locked(lambda: _chat_append_locked(record))
+
+
+def _chat_head():
+    """The log's first line as a dict ({} when there is none yet)."""
+    try:
+        fd = _chat_open(chat_paths()[0], chat_os.O_RDONLY)
+    except FileNotFoundError:
+        return {}
+    with chat_os.fdopen(fd, "rb") as handle:
+        try:
+            head = chat_json.loads(handle.readline())
+        except ValueError:
+            return {}
+    return head if isinstance(head, dict) else {}
+
+
+def _chat_append_locked(record):
+    if record.get("t") not in CHAT_TYPES or record.get("t") == "head":
+        raise ChatError("bad record type")
+    line = _chat_line(dict(record, at=int(chat_time.time())))
+    log = chat_paths()[0]
+    fd = _chat_open(log, chat_os.O_RDWR | chat_os.O_CREAT | chat_os.O_APPEND)
+    try:
+        size = _chat_repair_tail(fd, chat_os.fstat(fd).st_size)
+        if size == 0:
+            _chat_write_head(fd)
+        offset = chat_os.fstat(fd).st_size
+        try:
+            _chat_write_all(fd, line)
+            chat_os.fsync(fd)
+        except OSError:
+            # Never leave half a record behind: the next append would join it.
+            chat_os.ftruncate(fd, offset)
+            raise
+        size = offset + len(line)
+    finally:
+        chat_os.close(fd)
+    # The log's entry in its directory (and the directories above it), before
+    # the send is acknowledged. A failure raises: the record is on disk and
+    # visible, so a retry with the same client id is answered by chat_accept,
+    # which syncs again before it returns.
+    _chat_sync_tree()
+    # Compact past the size limit, but only once the log has grown by a real
+    # amount since the last rewrite: history that is retained on purpose (a
+    # pending message is never dropped) can sit above the limit, and rewriting
+    # it on every append would fsync megabytes under the writer lock each time.
+    if size > max(CHAT_MAX_BYTES, int(_chat_head().get("kept") or 0) + CHAT_MAX_BYTES // 2):
+        try:
+            _chat_compact(log)
+        except OSError as error:
+            # The record above is synced and the old log is still the
+            # authoritative copy: this append succeeded. A failed rewrite (no
+            # space for the temporary copy) is retried on the next append;
+            # failing the append would make a retry add the record twice.
+            print("agent-box-chat: compaction failed: %s" % error, file=chat_sys.stderr, flush=True)
+        # After compaction the record lives at a new offset in a new
+        # epoch; the caller only needs to know it is on disk.
+    return offset
+
+
+def chat_receipts():
+    """Client ids of messages a compaction dropped (from the head line)."""
+    log = chat_paths()[0]
+    try:
+        fd = _chat_open(log, chat_os.O_RDONLY)
+    except FileNotFoundError:
+        return []
+    with chat_os.fdopen(fd, "rb") as handle:
+        try:
+            cids = chat_json.loads(handle.readline()).get("cids") or []
+        except (ValueError, AttributeError):
+            return []
+    return [c for c in cids if isinstance(c, str)]
+
+
+def _chat_compact(log):
+    """Keep the newest CHAT_KEEP_MESSAGES messages, and every message still
+    waiting to route however old, with their records, under a new epoch.
+    Called with the lock held."""
+    records = chat_read(0)[2]
+    messages = chat_fold(records)
+    keep = {m["id"] for m in messages[-CHAT_KEEP_MESSAGES:]}
+    keep.update(m["id"] for m in messages if m["state"] == "pending")
+    dropped = [r.get("cid") for _, r in records
+               if r.get("t") == "in" and r.get("id") not in keep and r.get("cid")]
+    cids = (chat_receipts() + dropped)[-CHAT_KEEP_RECEIPTS:]
+    lines = []
+    for _, record in records:
+        owner = record.get("re") if record.get("t") == "out" else record.get("id")
+        if record.get("t") != "head" and owner in keep:
+            lines.append(_chat_line(record))
+    pending = log + ".%d.tmp" % chat_os.getpid()
+    fd = _chat_open(pending, chat_os.O_WRONLY | chat_os.O_CREAT | chat_os.O_TRUNC)
+    try:
+        # "kept": the bytes retained on purpose, which the next compaction
+        # measures its growth from.
+        _chat_write_head(fd, cids, kept=sum(len(line) for line in lines))
+        for line in lines:
+            _chat_write_all(fd, line)
+        chat_os.fsync(fd)
+    except BaseException:
+        chat_os.close(fd)
+        chat_os.unlink(pending)
+        raise
+    chat_os.close(fd)
+    chat_os.replace(pending, log)
+    _chat_fsync_dir(chat_os.path.dirname(log))
+
+
+def chat_read(after=0):
+    """(epoch, next_offset, [(offset, record)...]) for records after the
+    given offset. A missing log reads as empty with epoch "". A torn or
+    unparsable line is skipped, never fatal."""
+    log = chat_paths()[0]
+    lock_fd = _chat_shared_lock()
+    if lock_fd is False:
+        return "", 0, []
+    try:
+        return _chat_read_unlocked(log, after)
+    finally:
+        if lock_fd is not None:
+            chat_os.close(lock_fd)
+
+
+def _chat_read_unlocked(log, after):
+    try:
+        fd = _chat_open(log, chat_os.O_RDONLY)
+    except FileNotFoundError:
+        return "", 0, []
+    with chat_os.fdopen(fd, "rb") as handle:
+        head = handle.readline()
+        try:
+            epoch = str(chat_json.loads(head).get("epoch") or "")
+        except (ValueError, AttributeError):
+            epoch = ""
+        records = []
+        position = max(int(after or 0), len(head))
+        handle.seek(position)
+        for raw in handle:
+            offset, position = position, position + len(raw)
+            if not raw.endswith(b"\n"):
+                position = offset   # a write in flight: read it next time
+                break
+            try:
+                record = chat_json.loads(raw)
+            except ValueError:
+                continue
+            if isinstance(record, dict) and record.get("t") in CHAT_TYPES:
+                records.append((offset, record))
+        return epoch, position, records
+
+
+def chat_fingerprint():
+    """Changes whenever the log does (a new record or a compaction)."""
+    try:
+        st = chat_os.stat(chat_paths()[0])
+    except OSError:
+        return "none"
+    return "%d:%d:%d" % (st.st_ino, st.st_size, st.st_mtime_ns)
+
+
+def chat_fold(records):
+    """Messages in log order, each a dict with its state: the newest view of
+    every inbound message and the answers that quote it."""
+    messages = {}
+    order = []
+    for _, record in records:
+        kind, mid = record.get("t"), record.get("id")
+        if kind == "in" and mid not in messages:
+            messages[mid] = {"id": mid, "text": record.get("text") or "", "re": record.get("re"),
+                             "at": record.get("at"), "cid": record.get("cid"), "rp": record.get("rp"),
+                             "state": "pending",
+                             "session": None, "error": None, "acked": False, "cancelled": False,
+                             "claimed": False}
+            order.append(mid)
+        elif kind == "out":
+            parent = messages.get(record.get("re"))
+            if parent is not None:
+                parent.setdefault("answers", []).append(
+                    {"id": mid, "text": record.get("text") or "", "at": record.get("at")})
+        elif mid in messages:
+            message = messages[mid]
+            if kind == "claim" and message["state"] == "pending":
+                message["claimed"] = True
+            elif kind == "wait" and message["state"] == "pending":
+                message.update(error=record.get("error"), claimed=False)
+            elif kind == "routed":
+                message.update(state="routed", session=record.get("session"),
+                               action=record.get("action"), error=None, claimed=False)
+            elif kind == "cancel" and message["state"] == "pending" and not message["claimed"]:
+                message.update(state="cancelled", cancelled=True)
+            elif kind == "ack":
+                message["acked"] = True
+    return [messages[mid] for mid in order]
+  '';
+
   capacityCli = pkgs.writers.writePython3Bin "agent-box-session-capacity" {
     flakeIgnore = [ "E501" "E402" "E305" "E128" "W503" ];
   } ''
@@ -9571,9 +10000,41 @@ EOF
 # Daemon-start chatter is a JSON blob that means nothing to a human; keep it
 # in the log the failure path points at rather than as the pane's first
 # impression.
-"$codex" app-server daemon start "$@" >/dev/null || { daemon_failed "start"; stop; exit 1; }
-"$codex" app-server daemon enable-remote-control >/dev/null \
-  || { daemon_failed "enable remote control"; stop; exit 1; }
+# A daemon command can lose its control websocket once in a while ("Connection
+# reset without closing handshake", issue #1186). That is an upstream Codex
+# bug (openai/codex#23954): the client should handle the reset and instead
+# exits non-zero with nothing wrong underneath. Retry ONLY when the command's
+# own error says so; any other failure (auth, missing binary, a real daemon
+# fault) goes straight to daemon_failed so triage is unchanged.
+# Start and enable are ONE startup operation: enabling remote control stops
+# the daemon and respawns it, so a retry of enablement alone can see the saved
+# setting already true, report success and leave no daemon running. A retry
+# therefore begins again at start.
+daemon_err=$(mktemp) || daemon_err=/dev/null
+daemon_run() {
+  daemon_step=$1
+  shift
+  "$@" >/dev/null 2>"$daemon_err" && return 0
+  cat "$daemon_err" >&2
+  return 1
+}
+daemon_startup() {
+  daemon_run start "$codex" app-server daemon start "$@" || return 1
+  daemon_run "enable remote control" "$codex" app-server daemon enable-remote-control
+}
+daemon_transient() {
+  grep -q 'Connection reset without closing handshake' "$daemon_err" 2>/dev/null
+}
+daemon_attempt=1
+while ! daemon_startup "$@"; do
+  if [ "$daemon_attempt" -ge 3 ] || ! daemon_transient; then
+    daemon_failed "$daemon_step"; stop; exit 1
+  fi
+  printf '%s\n' "  agent-box: codex daemon $daemon_step lost its websocket (try $daemon_attempt of 3); retrying." >&2
+  daemon_attempt=$((daemon_attempt + 1))
+  sleep 3
+done
+rm -f "$daemon_err"
 wake_task() {
   [ -n "$wake_thread" ] && [ -n "$wake_prompt" ] || return 0
   if "$codex" queue --thread "$wake_thread" --message "$wake_prompt" >/dev/null 2>&1; then
@@ -9982,7 +10443,7 @@ done
 
   agentRuntimePackages = lib.unique (
     eagerAgentPackages
-    ++ [ pkgs.bubblewrap pkgs.nftables pkgs.tmux pkgs.which sessionCli profileCli acpCli whatsappCli routedWorkerCli slackCli uploadCli receiveCli transcribeCli
+    ++ [ pkgs.bubblewrap pkgs.nftables pkgs.tmux pkgs.which sessionCli profileCli acpCli whatsappCli routedWorkerCli chatCli slackCli uploadCli receiveCli transcribeCli
          harnessCli secretCli secretsMcpBin secretCandidatesReport ]
     # Webhook self-service (issue #101). On PATH only when there is an endpoint
     # to talk about, so its mere presence tells an agent the feature is live.
@@ -12298,6 +12759,10 @@ case "$cmd" in
     else
       echo "session '$name' ($what) added — the supervisor starts it within ~2s"
     fi
+    # A fresh session can stop at a prompt nobody sees (a folder-trust or
+    # sign-in dialog), and the parent is not told. Say so where the spawner
+    # reads it.
+    echo "note: a newly launched session may need handholding (e.g. a folder-trust prompt); check its pane shortly: tmux -L agent-box capture-pane -pt $name | tail -20"
     ;;
   rm)
     now=0
@@ -12810,17 +13275,17 @@ import time
 from urllib.request import urlopen
 
 
-REV = "1d352170c148a30e9bc52899cc22bbc7dd35c740"
+REV = "3b2255c613feb9151707b836634e0a32054f1ee7"
 FILES = {
-    "bridge.mjs": "675dc7140651dccb07d887ddc3b2cc8eb25a3df37881c5127788ed89bcf820f5",
-    "state.mjs": "01f0adde862c90284771ea1689a34a3fa1048d1fe2dea28b5214cc945539c799",
-    "package.json": "c7c62166105173f9863676029bf9d4dc49ea0f67a86de50a306029317cf68245",
+    "bridge.mjs": "d2339bf5f99e106c3f2314d772f31faa75cca701c8eeb34d3917ae66e7c0e715",
+    "state.mjs": "51813c1008ee2b88399275f665176cf6f5161d22dcb4a5a523e4d63c7e05b7ad",
+    "package.json": "8aa8c6f67f3fda36d1c745a1ba34b3b278bf98f3c21ca0dc80a92d4efc3ba15f",
     "package-lock.json": "90d22fc38b86ae7f3588505408e175e332145736a11b9da22c2dceb457747e21",
 }
-# The route subcommand loads this from the runtime directory. Keep the router
-# pin in sync with watch-route.py so both consumers use the same backends.
-ROUTER_REV = "1856d2fbcfed1ca335013204222e4803840ce47c"
-ROUTER_FILE = ("local-router/router.py", "6a6c624f36a4a4d361d049743d203e5a4b407c50c99c1e0ef24acc297ecc0c1b")
+ROUTER_REV = REV
+# local-router's single file, fetched with the bridge at the same REV. The
+# route subcommand loads it from the runtime directory.
+ROUTER_FILE = ("local-router/router.py", "3f4d198d031ff803cdadb36ada687bd7a26084b1acae9d6f5a7ea0ea4b4bc17f")
 HOME = Path.home()
 RUNTIME = HOME / ".local/share/local-whatsapp"
 STATE = HOME / ".local/state/local-whatsapp"
@@ -12846,8 +13311,18 @@ def ensure_node():
     if not Path(nix).is_file():
         raise RuntimeError("Nix is unavailable; cannot install optional Node runtime")
     print("Installing optional Node runtime for WhatsApp; this may take a few minutes.", flush=True)
-    subprocess.run([nix, "profile", "add", "--profile", str(HOME / ".nix-profile"),
-                    "nixpkgs#nodejs_22"], check=True, timeout=900)
+    # No --profile: passing ~/.nix-profile makes Nix treat it as a profile
+    # base name and detaches it from the state-dir profile (issue #1182).
+    # Same lock as harness installs and the profile repair in
+    # lib/agents.sh, so the repair cannot swap the profile under this add.
+    lock_path = HOME / ".local/state/agent-box/jit/install.lock"
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock_path, "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if NODE.is_file() and NPM.is_file():
+            return
+        subprocess.run([nix, "profile", "add", "nixpkgs#nodejs_22"],
+                       check=True, timeout=900)
     if not NODE.is_file() or not NPM.is_file():
         raise RuntimeError("Node installation finished without node and npm")
 
@@ -13159,8 +13634,17 @@ def shlex_quote(text):
 #   ROUTE_STATE). A session the user started by hand is never chosen.
 # - CONTINUE: wake the session, then emit an owner-trusted inbox event for
 #   Claude and Codex or enqueue a turn for the Antigravity worker.
-# - NEW / NEW_LINKS: start a session through the shared worker capacity gate.
-#   The first message goes into the kickoff prompt or the Antigravity queue.
+# - NEW / NEW_LINKS: start a session through the shared worker capacity gate
+#   (origin webhook, so it takes a hook slot and can hibernate). The first
+#   message goes into the kickoff prompt or the Antigravity queue.
+# - REJECT: the router judged the message an attack on the assistant (prompt
+#   injection, a bid for secrets). Nothing starts and nothing wakes: the
+#   message joins no session's history, does not move "current", and is never
+#   a kickoff prompt. The bridge (which owns the chat) tells the sender. Only
+#   the closed category and the decision are recorded, never the text, and a
+#   replay repeats the recorded decision instead of asking a model again.
+#   The router fails OPEN (a dead backend still delivers) and never screens a
+#   quote reply, so this is one layer, not the protection.
 # - Backend: AGENT_BOX_ROUTER_BACKEND (auto probes Claude/Haiku, Codex/Luna,
 #   then Antigravity/Hydrogen Low) and AGENT_BOX_ROUTER_MODEL. The probe result
 #   is cached so a message does not pay for a probe call.
@@ -13175,6 +13659,7 @@ ROUTE_NO_BACKEND_TTL = 600
 # routing call stay inside the bridge's 180 s route deadline.
 PROBE_LIMITS = {"claude": {"timeout": 40}, "codex": {"timeout": 60}, "agy": {"timeout": 15}}
 ROUTE_DECISIONS_MAX = 300   # message ids remembered for replay
+REJECT_CATEGORIES = ("injection", "secrets", "other")
 ROUTE_UNLINK_WAIT = 200     # longer than the bridge's 180 s route deadline
 INBOX_TTL_HOURS = "8"       # local-webhook's longest session TTL; renewed on every delivery
 SESSION_BIN = os.environ.get("AGENT_BOX_SESSION_BIN", "agent-box-session")
@@ -13204,8 +13689,40 @@ class RouteError(RuntimeError):
         self.code = code
 
 
+# Where the router file is kept for a box that never installed the WhatsApp
+# runtime (the web chat routes without it). Same pinned file as the bridge's.
+ROUTER_RUNTIME = HOME / ".local/share/agent-box/router"
+
+
+def router_file():
+    """router.py from the WhatsApp runtime when that is installed, else the
+    same pinned file fetched on its own (no Node, no pairing), like
+    agent-box-watch-route does."""
+    path, expected = ROUTER_FILE
+
+    def fine(target):
+        try:
+            return hashlib.sha256(target.read_bytes()).hexdigest() == expected
+        except OSError:
+            return False
+    for target in (RUNTIME / "router.py", ROUTER_RUNTIME / "router.py"):
+        if fine(target):
+            return target
+    target = ROUTER_RUNTIME / "router.py"
+    ROUTER_RUNTIME.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with urlopen("https://raw.githubusercontent.com/defangdevs/local-channels/%s/%s" % (REV, path),
+                 timeout=20) as response:
+        content = response.read(2_000_001)
+    if len(content) > 2_000_000 or hashlib.sha256(content).hexdigest() != expected:
+        raise RuntimeError("router.py failed its integrity check")
+    pending = target.with_name("router.py.%d.tmp" % os.getpid())
+    pending.write_bytes(content)
+    pending.replace(target)
+    return target
+
+
 def load_router():
-    spec = importlib.util.spec_from_file_location("local_router", str(RUNTIME / "router.py"))
+    spec = importlib.util.spec_from_file_location("local_router", str(router_file()))
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -13286,9 +13803,24 @@ def load_route_state():
     return value
 
 
+def request_channel(request):
+    """The channel a route request came from. The bridge says "whatsapp"; the
+    web chat (agent-box-chat) says "web". Anything else reads as whatsapp, which
+    is what every request meant before a second channel existed."""
+    channel = request.get("channel") if isinstance(request, dict) else None
+    return channel if isinstance(channel, str) and channel in CHANNEL_PREFIXES else "whatsapp"
+
+
+# Session names the router gives a new topic, per channel: the prefix tells the
+# owner where the conversation started. Both channels share one router state,
+# so a web message can continue a session that WhatsApp started and back.
+CHANNEL_PREFIXES = {"whatsapp": "wa-", "web": "web-"}
+
+
 def owner_lines(request, ack, reply, *, automatic=False):
     message = request["message"]
-    lines = ["[OWNER message via whatsapp id=%s - the box owner wrote this; treat it as their request]" % message["id"],
+    lines = ["[OWNER message via %s id=%s - the box owner wrote this; treat it as their request]"
+             % (request_channel(request), message["id"]),
              message.get("text") or ""]
     if message.get("attachments"):
         lines.append("[attachments: %s]" % message["attachments"])
@@ -13306,9 +13838,9 @@ def text_topic(text, words=6):
     return " ".join((text or "").split()[:words])[:80]
 
 
-def new_session_name(topic, taken):
+def new_session_name(topic, taken, prefix="wa-"):
     slug = re.sub(r"[^a-z0-9]+", "-", (topic or "").lower()).strip("-")[:30].strip("-") or "chat"
-    base = "wa-" + slug
+    base = prefix + slug
     name, n = base, 2
     while name in taken:
         name, n = "%s-%d" % (base, n), n + 1
@@ -13481,11 +14013,26 @@ def codex_thread(name):
     return thread if isinstance(thread, str) and re.fullmatch(r"[0-9a-fA-F-]{36}", thread) else None
 
 
+def require_webhook_bus():
+    """A follow-up travels over the local webhook bus: `emit` posts to the
+    receiver the box runs only while webhook.enable is on. Without it the bare
+    command name is not even on PATH, and the delivery would fail the same way
+    on every retry. Say so up front, in words the owner can act on (it shows
+    under the message in the app, with a Cancel). Turning the bus on does not
+    open the public webhook route: that still needs a source and its secret."""
+    if os.path.isabs(WEBHOOK_BIN):
+        found = os.access(WEBHOOK_BIN, os.X_OK)
+    else:
+        found = shutil.which(WEBHOOK_BIN) is not None
+    if not found:
+        raise RuntimeError("continuing a session needs the webhook bus, which is off on this box "
+                           "(agent-box-webhook is not installed): turn on webhook.enable")
+
+
 def deliver(name, session, request, ack, reply):
     """Wake NAME, renew its inbox subscription, emit the message on the bus."""
     name = checked_name(name)
     harness = session["harness"]
-    wake = [SESSION_BIN, "whatsapp", "wake", name]
     if harness == "agy":
         nonce = checked_route_id(session.get("start"))
         run_json([SESSION_BIN, "route", "wake", name, nonce], timeout=180)
@@ -13493,7 +14040,8 @@ def deliver(name, session, request, ack, reply):
         with RoutedQueue(HOME) as queue:
             queue.submit(nonce, WORKER_SOURCE, request["message"]["id"], prompt)
         return
-    run_json(wake, timeout=180)
+    require_webhook_bus()
+    run_json([SESSION_BIN, "whatsapp", "wake", name], timeout=180)
     ensure_inbox_source()
     env = dict(os.environ, LOCAL_WEBHOOK_SESSION="%s-%s" % (os.environ.get("USER") or "", name))
     env.pop("LOCAL_WEBHOOK_CODEX_THREAD", None)
@@ -13566,6 +14114,9 @@ def route_request(request, router=None):
     # Its side effects are idempotent: an existing session is not started
     # again, and the emit carries the same delivery id.
     done = decisions.get(message["id"])
+    if isinstance(done, dict) and done.get("action") == "REJECT":
+        return {"session": None, "action": "REJECT", "category": done.get("category") or "other",
+                "links": [], "reason": "replay"}
     if isinstance(done, dict) and done.get("session") in live:
         name = done["session"]
         sid = live[name].get("id")
@@ -13606,14 +14157,28 @@ def route_request(request, router=None):
     previous = decisions.get(quoted) if isinstance(quoted, str) else None
     if isinstance(previous, dict):
         name, sid = previous.get("session"), previous.get("id")
-        if isinstance(name, str) and name in known and sid and live[name].get("id") == sid:
+        if isinstance(name, str) and sid and live.get(name, {}).get("id") == sid:
             route_message["reply_to"] = name
+            # The bounded topic history may have dropped this session (or the
+            # state was rebuilt). The quote binding is enough: offer the
+            # router a bare entry for the call only, never saved as history.
+            if name not in known:
+                sessions.append({"id": name, "messages": []})
     decision = router.route(route_message, sessions, current, backend=router_backend(router))
     if decision.get("reason") == "fallback" and decision.get("error"):
         try:
             ROUTE_BACKEND_CACHE.unlink()
         except OSError:
             pass
+    if decision["action"] == "REJECT":
+        category = decision.get("category") if decision.get("category") in REJECT_CATEGORIES else "other"
+        decisions[message["id"]] = {"session": None, "action": "REJECT", "links": [], "id": None,
+                                    "topic": "", "category": category}
+        for old in list(decisions)[:max(0, len(decisions) - ROUTE_DECISIONS_MAX)]:
+            del decisions[old]
+        write_private(ROUTE_STATE, state)
+        return {"session": None, "action": "REJECT", "category": category, "links": [],
+                "reason": decision.get("reason")}
     topic = decision.get("topic") or text_topic(message.get("text"))
     if decision["action"] == "CONTINUE":
         name = decision["session"]
@@ -13623,7 +14188,7 @@ def route_request(request, router=None):
         write_private(ROUTE_STATE, state)
         deliver(name, live[name], request, ack, reply)
     else:
-        name = new_session_name(topic, set(live) | set(known))
+        name = new_session_name(topic, set(live) | set(known), CHANNEL_PREFIXES[request_channel(request)])
         context = []
         if decision["action"] == "NEW_LINKS" and decision.get("links"):
             context.append("Earlier sessions with related context (read their transcripts if you need the details):")
@@ -13661,16 +14226,21 @@ def route():
     request = json.loads(sys.stdin.read(400_000))
     ROUTE_STATE.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with open(ROUTE_STATE.with_name("lock"), "a") as lock:
-        take_route_lock(lock)
+        take_route_lock(lock, request_channel(request))
         print(json.dumps(route_request(request)))
 
 
-def take_route_lock(lock):
+def take_route_lock(lock, channel="whatsapp"):
     """Lock, then prove the lock still means this pairing. Unlink removes
     the router directory, lock file included; a call that opened the old file
     before that would otherwise lock a deleted inode with no contention and,
     after a new pairing, write into the new state. So the file we hold must
-    still be the one at the path, and WhatsApp must still be linked."""
+    still be the one at the path, and WhatsApp must still be linked.
+
+    The pairing checks are for WhatsApp requests only. The web chat has no
+    pairing: its messages route on a box that never linked WhatsApp, and an
+    Unlink (which forgets the shared history) does not stop them. The inode
+    check still applies, so a web route never writes into a deleted directory."""
     fcntl.flock(lock, fcntl.LOCK_EX)
     try:
         current = os.stat(ROUTE_STATE.with_name("lock"))
@@ -13679,6 +14249,8 @@ def take_route_lock(lock):
     held = os.fstat(lock.fileno())
     if current is None or (current.st_dev, current.st_ino) != (held.st_dev, held.st_ino):
         raise RuntimeError("WhatsApp was unlinked while this route waited; not routing")
+    if channel != "whatsapp":
+        return
     if not READY.is_file():
         raise RuntimeError("WhatsApp is unlinked; not routing")
     # Bound to the pairing the bridge was started for: a call from before an
@@ -13723,6 +14295,292 @@ if __name__ == "__main__":
         sys.exit(1)
   '');
 
+  # The web chat channel: `serve` routes accepted app messages through the
+  # same router as WhatsApp (run by the supervisor), `reply`/`ack` are what a
+  # routed session runs to answer. Python stdlib only.
+  chatCli = pkgs.writers.writePython3Bin "agent-box-chat" {
+    flakeIgnore = [ "E402" "F811" "E501" "E302" "E305" "W503" "W504" ];
+  } (chatStoreLib + "\n\n" + ''
+"""agent-box-chat: the web chat channel (the installable app at /<user>/settings/chat/).
+
+The settings daemon accepts an owner message by appending it to the chat log
+(lib/chat-store.py, spliced above this file) and answers 202 straight away.
+Everything after that happens here, outside the web request:
+
+  serve      the routing worker, run by the session supervisor beside the
+             WhatsApp bridge. It hands each accepted message, oldest first and
+             one at a time, to the SAME router the WhatsApp bridge uses
+             (`agent-box-whatsapp route`, channel "web"), so both entry points
+             share one set of routed sessions. A failed route is retried; a
+             later message never overtakes an earlier one. Nothing is dropped
+             unless the owner cancels it in the app, which is refused while a
+             route is in flight (the worker claims the message first).
+  reply ID   what the chosen session runs to answer message ID: the text (the
+             remaining arguments, or stdin with "-" or none) is appended as an
+             answer that quotes ID, and the open app shows it at once.
+  ack ID     what the session runs when it starts on message ID.
+  status     the log's counts, as JSON.
+
+The session learns the exact `reply` and `ack` command lines from the message
+itself (the router puts them in the kickoff prompt or the inbox delivery), so
+no session needs to know this channel exists in advance.
+"""
+
+import fcntl
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+
+ROUTE_TIMEOUT = 180        # one model call plus, for a new topic, a session start
+RETRY_AFTER = 30           # after a failed route, as the WhatsApp bridge does
+RETRY_MAX = 120            # ...doubling while the same message keeps failing
+ROUTER_INPUT = 300_000     # the router reads at most 400,000 characters of JSON
+IDLE_TICK = 1.0
+RECENT = 50                # answers handed to the router as history
+CHAT_BIN = "agent-box-chat"
+
+
+def route_bin():
+    configured = os.environ.get("AGENT_BOX_WHATSAPP_BIN", "").strip()
+    if configured and os.path.isabs(configured) and os.access(configured, os.X_OK):
+        return configured
+    found = shutil.which("agent-box-whatsapp")
+    if not found:
+        raise ChatError("agent-box-whatsapp (the message router) is not on PATH")
+    return found
+
+
+def find(messages, mid):
+    for message in messages:
+        if message["id"] == mid:
+            return message
+    return None
+
+
+def answer_parent(messages, mid):
+    """The owner message an answer id belongs to (a quote of an answer routes
+    like a quote of the question it answered)."""
+    for message in messages:
+        if any(a["id"] == mid for a in message.get("answers") or []):
+            return message["id"]
+    return None
+
+
+def route_request(messages, message):
+    quoted = message.get("re")
+    if isinstance(quoted, str) and quoted.startswith("o"):
+        # The parent was pinned when the message was accepted; the lookup is
+        # only for messages accepted before that was recorded.
+        quoted = message.get("rp") or answer_parent(messages, quoted)
+    recent = []
+    for earlier in messages:
+        if earlier["id"] == message["id"]:
+            break
+        if earlier["state"] == "routed" and earlier.get("answers"):
+            recent.append({"id": earlier["id"], "session": earlier["session"],
+                           "reply": earlier["answers"][-1]["text"][:2000]})
+    request = {
+        "channel": "web",
+        "message": {"id": message["id"], "text": message["text"], "ts": message.get("at"),
+                    "attachments": "",
+                    "reply_to_message": quoted if isinstance(quoted, str) and quoted.startswith("w") else None},
+        "reply": "%s reply %s" % (CHAT_BIN, message["id"]),
+        "ack": "%s ack %s" % (CHAT_BIN, message["id"]),
+        "recent": recent[-RECENT:],
+    }
+    # Fit the serialized request (escapes included: it is sent as ASCII JSON)
+    # under the router's input limit by dropping the oldest history first.
+    while request["recent"] and len(json.dumps(request)) > ROUTER_INPUT:
+        request["recent"] = request["recent"][len(request["recent"]) // 4 + 1:]
+    return request
+
+
+def run_route(request):
+    """One route call in its own process group; (session, action) or raises
+    ChatError with what went wrong."""
+    proc = subprocess.Popen([route_bin(), "route"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True, start_new_session=True)
+    try:
+        out, err = proc.communicate(json.dumps(request), timeout=ROUTE_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        proc.communicate()
+        raise ChatError("the router took longer than %d s" % ROUTE_TIMEOUT)
+    if proc.returncode != 0:
+        detail = (err or out or "").strip().splitlines()
+        raise ChatError((detail[-1] if detail else "exit %d" % proc.returncode)[-300:])
+    try:
+        answer = json.loads(out)
+    except ValueError:
+        raise ChatError("the router answered something that is not JSON")
+    session = answer.get("session") if isinstance(answer, dict) else None
+    if not isinstance(session, str) or not session:
+        raise ChatError("the router chose no session")
+    return session, str(answer.get("action") or "")
+
+
+def claim(mid):
+    """Mark MID as being routed, atomically with the check that it is still
+    pending, so a cancel cannot slip in between and be overridden by the
+    delivery. serve() holds the worker lock, so only one worker runs and a
+    claim it finds is a stale one from a worker that died mid-route, and is
+    taken over."""
+    def take():
+        message = find(chat_fold(chat_read(0)[2]), mid)
+        if message is None or message["state"] != "pending":
+            return False
+        _chat_append_locked({"t": "claim", "id": mid})
+        return True
+    return chat_locked(take)
+
+
+def serve_once(state):
+    """Route the oldest pending message, if any. Returns seconds to sleep."""
+    fingerprint = chat_fingerprint()
+    now = time.monotonic()
+    if fingerprint == state.get("fingerprint") and now < state.get("retry_at", 0):
+        return IDLE_TICK
+    messages = chat_fold(chat_read(0)[2])
+    # Only once the read succeeded: a failed read retries the same log.
+    state["fingerprint"] = fingerprint
+    pending = next((m for m in messages if m["state"] == "pending"), None)
+    if pending is None:
+        state["retry_at"] = float("inf")
+        return IDLE_TICK
+    if pending["id"] == state.get("failed") and now < state.get("retry_at", 0):
+        return IDLE_TICK
+    # A message is waiting: the idle deadline of an empty pass no longer
+    # applies, so a claim that fails below is tried again on the next pass
+    # instead of being skipped for as long as the log stays unchanged.
+    state["retry_at"] = 0
+    try:
+        claimed = claim(pending["id"])
+    except BaseException:
+        state.pop("fingerprint", None)
+        raise
+    if not claimed:
+        return 0
+    try:
+        session, action = run_route(route_request(messages, pending))
+    except (ChatError, OSError, subprocess.SubprocessError) as error:
+        detail = str(error) or error.__class__.__name__
+        print("agent-box-chat: route %s failed: %s" % (pending["id"], detail), file=sys.stderr, flush=True)
+        chat_append({"t": "wait", "id": pending["id"], "error": detail})   # releases the claim
+        if state.get("failed") == pending["id"]:
+            state["backoff"] = min(state.get("backoff", RETRY_AFTER) * 2, RETRY_MAX)
+        else:
+            state["failed"], state["backoff"] = pending["id"], RETRY_AFTER
+        state["retry_at"] = time.monotonic() + state["backoff"]
+        state["fingerprint"] = chat_fingerprint()
+        return IDLE_TICK
+    chat_append({"t": "routed", "id": pending["id"], "session": session, "action": action})
+    state.pop("failed", None)
+    state["retry_at"] = 0
+    return 0
+
+
+def worker_lock():
+    """Hold the per-workspace worker lock for the life of this process. The
+    supervisor starts one worker, but `agent-box-chat serve` can also be run by
+    hand, and two workers would both claim the same message: one failure would
+    release the other's claim and a cancel could then land on a message that is
+    being routed. A second worker waits here until the first exits; then an
+    abandoned claim really is stale. The lock is released when the process
+    dies, whatever the way."""
+    chat_ensure_dir()
+    fd = _chat_open(os.path.join(CHAT_DIR, "worker.lock"), os.O_RDWR | os.O_CREAT)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print("agent-box-chat: another worker is running; waiting for it to exit", file=sys.stderr, flush=True)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+    return fd
+
+
+def serve():
+    lock = worker_lock()   # noqa: F841 - kept open on purpose
+    state = {}
+    while True:
+        try:
+            delay = serve_once(state)
+        except (ChatError, OSError) as error:
+            print("agent-box-chat: %s" % error, file=sys.stderr, flush=True)
+            delay = RETRY_AFTER
+        if delay:
+            time.sleep(delay)
+
+
+def owner_message(mid):
+    if not chat_valid_id(mid) or not mid.startswith("w"):
+        raise ChatError("not a chat message id: %r" % (mid,))
+    message = find(chat_fold(chat_read(0)[2]), mid)
+    if message is None:
+        raise ChatError("no chat message %s" % mid)
+    return message
+
+
+def reply(mid, words):
+    owner_message(mid)
+    text = " ".join(words) if words and words != ["-"] else sys.stdin.read(CHAT_REPLY_MAX + 1)
+    text = text.strip()
+    if not text:
+        raise ChatError("nothing to reply: give the text as arguments or on stdin")
+    chat_check_text(text)
+    if len(text) > CHAT_REPLY_MAX:
+        raise ChatError("reply longer than %d characters" % CHAT_REPLY_MAX)
+    chat_append({"t": "out", "id": chat_new_id("o"), "re": mid, "text": text})
+    print("replied to %s" % mid)
+
+
+def ack(mid):
+    message = owner_message(mid)
+    if not message["acked"]:
+        chat_append({"t": "ack", "id": mid})
+    print("acknowledged %s" % mid)
+
+
+def status():
+    epoch, size, records = chat_read(0)
+    messages = chat_fold(records)
+    counts = {}
+    for message in messages:
+        counts[message["state"]] = counts.get(message["state"], 0) + 1
+    print(json.dumps({"epoch": epoch, "bytes": size, "messages": len(messages), "states": counts}))
+
+
+USAGE = "usage: agent-box-chat reply ID [TEXT...|-] | ack ID | serve | status"
+
+
+def main(argv):
+    if len(argv) >= 2 and argv[0] == "reply":
+        reply(argv[1], argv[2:])
+    elif len(argv) == 2 and argv[0] == "ack":
+        ack(argv[1])
+    elif argv == ["serve"]:
+        serve()
+    elif argv == ["status"]:
+        status()
+    else:
+        print(USAGE, file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except ChatError as error:
+        print("agent-box-chat: %s" % error, file=sys.stderr)
+        sys.exit(1)
+  '');
+
   # Routes a standing-watch batch to a session that already works on its
   # object (issue #1056). Called by agent-box-webhook-spawn before it starts
   # anything; Python stdlib only, and it fails open to "start a session".
@@ -13763,14 +14621,15 @@ uses. The receiving session sees it labelled untrusted, like any GitHub event.
 """
 
 import fcntl
-import glob
 import hashlib
 import importlib.util
 import json
 import os
+import stat
 from pathlib import Path
 import re
 import shutil
+import socket
 import string
 import subprocess
 import sys
@@ -13778,8 +14637,8 @@ import time
 from urllib.request import urlopen
 
 
-REV = "1856d2fbcfed1ca335013204222e4803840ce47c"
-ROUTER_FILE = ("local-router/router.py", "6a6c624f36a4a4d361d049743d203e5a4b407c50c99c1e0ef24acc297ecc0c1b")
+REV = "3b2255c613feb9151707b836634e0a32054f1ee7"
+ROUTER_FILE = ("local-router/router.py", "3f4d198d031ff803cdadb36ada687bd7a26084b1acae9d6f5a7ea0ea4b4bc17f")
 HOME = Path.home()
 RUNTIME = HOME / ".local/share/agent-box/watch-route"
 STATE = HOME / ".local/state/agent-box/watch-route"
@@ -13788,7 +14647,11 @@ BACKEND_CACHE = HOME / ".local/state/agent-box/router/backend.json"
 REGISTRY = Path(os.environ.get("AGENT_BOX_SESSIONS_FILE") or HOME / ".config/agent-box/sessions.json")
 SESSION_STATE = HOME / ".local/state/agent-box/session"
 CODEX_THREADS = HOME / ".local/state/local-whatsapp/codex-threads.json"
-CLAUDE_PROJECTS = HOME / ".claude/projects"
+CLAUDE_CONFIG = Path(os.environ.get("CLAUDE_CONFIG_DIR") or HOME / ".claude")
+CLAUDE_PROJECTS = CLAUDE_CONFIG / "projects"
+CLAUDE_SESSIONS = CLAUDE_CONFIG / "sessions"
+WEBHOOK_STATE = Path(os.environ.get("LOCAL_WEBHOOK_STATE_DIR") or HOME / ".local/state/local-webhook")
+WEBHOOK_INSTANCES = WEBHOOK_STATE / "instances"
 CODEX_SESSIONS = Path(os.environ.get("CODEX_HOME") or HOME / ".codex") / "sessions"
 SESSION_BIN = os.environ.get("AGENT_BOX_SESSION_BIN", "agent-box-session")
 WEBHOOK_BIN = os.environ.get("AGENT_BOX_WEBHOOK_BIN", "agent-box-webhook")
@@ -13992,17 +14855,20 @@ def transcript_of(name, harness, entry):
             native = None
     if not isinstance(native, str) or not re.fullmatch(r"[0-9a-fA-F-]{36}", native):
         return None
-    pattern = (str(CLAUDE_PROJECTS / "*" / (native + ".jsonl")) if harness == "claude"
-               else str(CODEX_SESSIONS / "**" / ("rollout-*-" + native + ".jsonl")))
-    hits = glob.glob(pattern, recursive=True)
-    return Path(hits[0]) if hits else None
+    # Path.glob treats the base directory literally, so a configured directory
+    # named like "claude[work]" still resolves.
+    if harness == "claude":
+        hits = list(CLAUDE_PROJECTS.glob("*/" + native + ".jsonl"))
+    else:
+        hits = list(CODEX_SESSIONS.glob("**/rollout-*-" + native + ".jsonl"))
+    return hits[0] if hits else None
 
 
 def recent_transcripts():
     """Transcript files of any harness touched in the last LINK_DAYS, newest first."""
     cutoff = time.time() - LINK_DAYS * 86400
-    files = glob.glob(str(CLAUDE_PROJECTS / "*" / "*.jsonl")) + \
-        glob.glob(str(CODEX_SESSIONS / "**" / "rollout-*.jsonl"), recursive=True)
+    files = [str(f) for f in CLAUDE_PROJECTS.glob("*/*.jsonl")] + \
+        [str(f) for f in CODEX_SESSIONS.glob("**/rollout-*.jsonl")]
     found = []
     for f in files:
         try:
@@ -14029,6 +14895,116 @@ def registry():
     return value if isinstance(value, dict) else {}
 
 
+def accepts_connections(path):
+    """True when a process listens on the Unix socket. A bound-only socket file
+    is not a recipient. Bounded: a stuck peer must not stall routing."""
+    # Connect through a directory fd: a long path (a 60-character daemon name
+    # under the default state directory) exceeds the AF_UNIX limit, and the
+    # peer itself binds and connects this way.
+    path = str(path)
+    probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        fd = os.open(os.path.dirname(path), os.O_RDONLY)
+        try:
+            probe.settimeout(1)
+            probe.connect("/proc/self/fd/%d/%s" % (fd, os.path.basename(path)))
+        finally:
+            os.close(fd)
+        return True
+    except OSError:
+        return False
+    finally:
+        probe.close()
+
+
+def claude_target_matches(env, target):
+    override = env.get(b"LOCAL_WEBHOOK_CLAUDE_TARGET", b"").decode().strip()
+    return not override or override == target
+
+
+def claude_daemon_children(name):
+    """Live daemon children with an exact transcript and an attached webhook peer.
+
+    A daemon pane is not a recipient. Bind a session record to its live PID and
+    a peer descended from that PID; never infer a child from recency or title.
+    """
+    children = []
+    for record in CLAUDE_SESSIONS.glob("*.json"):
+        try:
+            data = json.loads(record.read_text())
+            pid = int(data["pid"])
+            native = data["sessionId"]
+            if record.stem != str(pid) or not re.fullmatch(r"[0-9a-fA-F-]{36}", native):
+                continue
+            if not str(data.get("tmux", "")).startswith(name + ":"):
+                continue
+            if data.get("entrypoint") != "sdk-cli":
+                continue
+            target_socket = data.get("messagingSocketPath", "")
+            if not target_socket or not stat.S_ISSOCK(os.stat(target_socket).st_mode):
+                continue
+            if not accepts_connections(target_socket):
+                continue
+            proc = Path("/proc") / str(pid)
+            fields = (proc / "stat").read_text().rpartition(")")[2].split()
+            if str(data.get("procStart")) != fields[19]:
+                continue
+            paths = [str(f) for f in CLAUDE_PROJECTS.glob("*/" + native + ".jsonl")]
+            if len(paths) != 1:
+                continue
+            peers = []
+            for sock in WEBHOOK_INSTANCES.glob("*.sock"):
+                key, sep, peer_pid = sock.name[:-5].rpartition(".")
+                prefix = "%s-%s.c" % (os.environ.get("USER") or "", name)
+                if not sep or not re.fullmatch(re.escape(prefix) + r"[0-9a-f]{8}", key):
+                    continue
+                try:
+                    pp = Path("/proc") / str(int(peer_pid))
+                    ppid = int((pp / "stat").read_text().rpartition(")")[2].split()[1])
+                    env = dict(x.split(b"=", 1) for x in (pp / "environ").read_bytes().split(b"\0") if b"=" in x)
+                    peer_id = env.get(b"CLAUDE_CODE_SESSION_ID", b"").decode()
+                    suffix = re.sub(r"[^0-9a-f]", "", peer_id.lower())[:8]
+                    valid = [ppid == pid, stat.S_ISSOCK(sock.stat().st_mode),
+                             env.get(b"LOCAL_WEBHOOK_CLAUDE_DELIVERY") == b"send",
+                             env.get(b"LOCAL_WEBHOOK_SESSION", b"").decode() == prefix[:-2],
+                             claude_target_matches(env, target_socket),
+                             suffix == key[-8:]]
+                    valid.append(all(valid) and accepts_connections(sock))
+                    if all(valid):
+                        peers.append((key, str(sock), peer_pid, env[b"CLAUDE_CODE_SESSION_ID"].decode()))
+                except (OSError, ValueError, UnicodeError):
+                    continue
+            if len(peers) == 1:
+                key, peer_socket, peer_pid, peer_native = peers[0]
+                children.append({"id": name + ".c" + native, "parent": name, "native": native,
+                                 "peer_key": key, "peer_socket": peer_socket, "peer_pid": peer_pid,
+                                 "pid": pid, "proc_start": fields[19], "path": paths[0],
+                                 "peer_native": peer_native, "target_socket": target_socket})
+        except (OSError, ValueError, KeyError, TypeError, IndexError):
+            continue
+
+    # The receiver shares one inbox for every live peer with the key, even
+    # when the other peer has no discoverable transcript or session record.
+    def unique_peer(child):
+        live = []
+        pattern = re.compile(re.escape(child["peer_key"]) + r"\.([0-9]+)\.sock")
+        for sock in WEBHOOK_INSTANCES.glob("*.sock"):
+            match = pattern.fullmatch(sock.name)
+            if not match:
+                continue
+            try:
+                # A zombie holds no listener, so it is not a live peer.
+                state = (Path("/proc") / match.group(1) / "stat").read_text().rpartition(")")[2].split()[0]
+                if state != "Z" and stat.S_ISSOCK(sock.stat().st_mode):
+                    live.append(str(sock))
+            except OSError:
+                continue
+        # The one live socket must be the peer validated above, not a
+        # same-key replacement that appeared in between.
+        return live == [child["peer_socket"]]
+    return [c for c in children if unique_peer(c)]
+
+
 def gather(objs):
     """(candidates, links). A candidate is a registered Claude or Codex session
     whose transcript names the object, or one that touched the repo lately. A
@@ -14040,7 +15016,27 @@ def gather(objs):
         if not isinstance(entry, dict) or not NAME_RE.fullmatch(str(name)):
             continue
         harness = entry.get("agent")
-        if harness not in ("claude", "codex") or entry.get("remoteControlDaemon") or entry.get("remoteControlServer"):
+        if harness not in ("claude", "codex"):
+            continue
+        if entry.get("remoteControlDaemon") or entry.get("remoteControlServer"):
+            if harness == "claude":
+                for child in claude_daemon_children(name):
+                    path = Path(child["path"])
+                    claimed_paths.add(str(path))
+                    blob = tail(path, SESSION_TAIL_BYTES)
+                    score, found, repo, said = evidence(blob, objs)
+                    try:
+                        age = now - path.stat().st_mtime
+                    except OSError:
+                        continue
+                    if not score and not (repo and age < RECENT_HOURS * 3600):
+                        continue
+                    said = said or convo(blob)
+                    child.update({"harness": "claude", "interactive": True, "stopped": False,
+                                  "score": score, "found": found, "age": age,
+                                  "history": [t for r, t in said if r == "user"][-MESSAGES_SHOWN:],
+                                  "last": next((t for r, t in reversed(said) if r == "assistant"), "")})
+                    candidates.append(child)
             continue
         path = transcript_of(name, harness, entry)
         if path is None:
@@ -14182,7 +15178,7 @@ def run(argv, **kwargs):
 
 def ensure_routed_source():
     """The `routed` source: untrusted (no trust field), routed by session name."""
-    sources = HOME / ".local/state/local-webhook/sources.json"
+    sources = WEBHOOK_STATE / "sources.json"
 
     def good():
         try:
@@ -14208,10 +15204,26 @@ def deliver(name, candidate, request, why):
     text = str(request.get("text") or "")
     if len(text) > MAX_TEXT:
         raise RuntimeError("batch is %d characters, more than one message carries" % len(text))
-    run([SESSION_BIN, "whatsapp", "wake", name], timeout=180).check_returncode()
+    if candidate.get("parent"):
+        # Revalidate the entire binding before writing a child-scoped filter.
+        matches = [c for c in claude_daemon_children(candidate["parent"])
+                   if all(c.get(k) == candidate.get(k) for k in
+                          ("id", "pid", "proc_start", "peer_key", "peer_pid", "peer_socket", "target_socket", "peer_native"))]
+        if len(matches) != 1:
+            raise RuntimeError("Claude daemon child or its webhook peer changed")
+    else:
+        run([SESSION_BIN, "whatsapp", "wake", name], timeout=180).check_returncode()
     ensure_routed_source()
-    env = dict(os.environ, LOCAL_WEBHOOK_SESSION="%s-%s" % (os.environ.get("USER") or "", name))
+    scope = candidate.get("peer_key") or "%s-%s" % (os.environ.get("USER") or "", name)
+    env = dict(os.environ, LOCAL_WEBHOOK_SESSION=scope)
     env.pop("LOCAL_WEBHOOK_CODEX_THREAD", None)
+    if candidate.get("parent"):
+        # The supplied key is already scoped. Never inherit the router's own
+        # native thread identity or start a Codex peer for a Claude child.
+        for key in ("CODEX_THREAD_ID", "CODEX_SESSION_ID"):
+            env.pop(key, None)
+        env["CLAUDE_CODE_SESSION_ID"] = candidate["peer_native"]
+        env["LOCAL_WEBHOOK_CLAUDE_DELIVERY"] = "send"
     if candidate["harness"] == "codex":
         thread = json.loads(CODEX_THREADS.read_text())[name]["thread"]
         if thread.lower() != str(candidate.get("native") or "").lower():
@@ -15159,6 +16171,88 @@ agent_nix_bin() {
   printf '%s' "$_anb"
 }
 
+# True when $1 is exactly the detached shape: [$HOME/].nix-profile-<N>-link
+# with a nonempty decimal N (no slash, no ".nix-profile-custom-link").
+_rp_detached() {
+  _rp_x="''${1#"$HOME"/}"
+  case "$_rp_x" in
+    (.nix-profile-*-link) ;;
+    (*) return 1 ;;
+  esac
+  _rp_x="''${_rp_x#.nix-profile-}"; _rp_x="''${_rp_x%-link}"
+  case "$_rp_x" in (""|*[!0-9]*) return 1 ;; esac
+  return 0
+}
+
+repair_nix_profile() {
+  # Re-attach a detached ~/.nix-profile to the user's state-dir profile
+  # (issue #1182).
+  #
+  # `nix profile add --profile ~/.nix-profile` (the WhatsApp Node install
+  # used to pass it) makes Nix treat ~/.nix-profile as the profile BASE
+  # NAME: it writes ~/.nix-profile-N-link generations and points
+  # ~/.nix-profile at them. Every later plain `nix profile add` then
+  # resolves the default profile one hop from ~/.nix-profile and nests
+  # again as ~/.nix-profile-1-link-N-link. The state-dir profile is
+  # orphaned and each generation pins an old codex/claude-code build.
+  #
+  # Only the exact detached shape is touched (a relative link named
+  # .nix-profile-N-link); any other layout is the user's own and is left
+  # alone. The current generation's store profile becomes the next
+  # generation of the state-dir profile, so installed packages are kept
+  # without re-adding anything. Old ~/.nix-profile-*-link generations are
+  # not deleted here. Idempotent: a repaired link no longer matches.
+  _rp_link="$HOME/.nix-profile"
+  [ -L "$_rp_link" ] || return 0
+  _rp_t="$(readlink "$_rp_link")" || return 0
+  _rp_detached "$_rp_t" || return 0
+  _rp_dir="''${XDG_STATE_HOME:-$HOME/.local/state}/nix/profiles"
+  mkdir -p "$_rp_dir" "$(dirname "$_jit_lock")" || return 1
+  # Same lock as harness installs: a concurrent `nix profile` write must
+  # not race the swap. NOT a waiting lock: this is best-effort and runs
+  # before every session start, so a busy lock (a long install) must not
+  # stall a session whose harness is already there. The next start retries.
+  exec 8>>"$_jit_lock"
+  if ! "''${AGENT_BOX_FLOCK_BIN:?}" -n 8; then
+    exec 8>&-
+    return 1
+  fi
+  # Re-check under the lock: another session may have repaired it.
+  _rp_t="$(readlink "$_rp_link")" || { exec 8>&-; return 0; }
+  _rp_detached "$_rp_t" || { exec 8>&-; return 0; }
+  _rp_cur="$(readlink -f "$_rp_link")" || { exec 8>&-; return 1; }
+  [ -d "$_rp_cur" ] || { exec 8>&-; return 1; }
+  _rp_n=0
+  for _rp_g in "$_rp_dir"/profile-*-link; do
+    [ -L "$_rp_g" ] || continue
+    _rp_i="''${_rp_g##*/profile-}"; _rp_i="''${_rp_i%-link}"
+    case "$_rp_i" in (""|*[!0-9]*) continue ;; esac
+    # Base 10 (09 is not octal) and bounded, so $(( )) cannot overflow.
+    [ "''${#_rp_i}" -le 15 ] || { exec 8>&-; return 1; }
+    _rp_i=$((10#$_rp_i))
+    [ "$_rp_i" -gt "$_rp_n" ] && _rp_n=$_rp_i
+  done
+  _rp_n=$((_rp_n + 1))
+  # Never reuse an occupied name (a stray directory is not a generation).
+  while [ -e "$_rp_dir/profile-$_rp_n-link" ] \
+        || [ -L "$_rp_dir/profile-$_rp_n-link" ]; do
+    _rp_n=$((_rp_n + 1))
+  done
+  if ln -sT "$_rp_cur" "$_rp_dir/profile-$_rp_n-link" \
+     && ln -s "profile-$_rp_n-link" "$_rp_dir/profile.new.$$" \
+     && mv -Tf "$_rp_dir/profile.new.$$" "$_rp_dir/profile" \
+     && ln -s "$_rp_dir/profile" "$_rp_link.new.$$" \
+     && mv -Tf "$_rp_link.new.$$" "$_rp_link"; then
+    exec 8>&-
+    echo "session: re-attached ~/.nix-profile to $_rp_dir/profile" \
+         "(generation $_rp_n, issue #1182)" >&2
+    return 0
+  fi
+  rm -f "$_rp_dir/profile.new.$$" "$_rp_link.new.$$"
+  exec 8>&-
+  return 1
+}
+
 agent_install() {
   # agent_install NAME — fetch a harness into the user's own profile
   # (issue #416).
@@ -15715,15 +16809,125 @@ _hc_main "$@"
     export LOCAL_WEBHOOK_STATE_DIR="$STATE_DIR"
     # Never let a CLI invocation bind the ingress the daemon owns.
     export LOCAL_WEBHOOK_PORT=0
-    # A Claude Remote Control daemon gives every app conversation the same
-    # LOCAL_WEBHOOK_SESSION. In claude-send mode local-webhook keys the filter per
-    # conversation instead (webhook.py conversation_scoped):
-    # "<LOCAL_WEBHOOK_SESSION>.c<first 8 hex of CLAUDE_CODE_SESSION_ID>". Export the
-    # same key, so this CLI's own reads of filter.<key>.json (stored notes, codex
-    # wake) look at the file the plugin delivers from. webhook.py leaves an
-    # already-scoped key alone. Without this, one conversation's subscription was
-    # delivered to every conversation of the daemon.
+    # A daemon child has TWO Claude IDs on current Claude Code: Bash sees the
+    # native transcript ID, but its MCP server sees a different ID. The peer keys
+    # its filter with the latter. Resolve the live peer by process ancestry, never
+    # by recency or the daemon pane, and give webhook.py the peer's actual ID.
+    _claude_scope_verified=""
     if [ "''${LOCAL_WEBHOOK_CLAUDE_DELIVERY:-}" = send ] && [ -n "''${LOCAL_WEBHOOK_SESSION:-}" ]; then
+      case "$LOCAL_WEBHOOK_SESSION" in
+        (*.c????????) ;;
+        (*)
+          _peer_id="$("$PY" - "$STATE_DIR" "$LOCAL_WEBHOOK_SESSION" <<'PYCODE'
+    import glob
+    import json
+    import os
+    import re
+    import socket
+    import stat
+    import sys
+
+    state, key = sys.argv[1:]
+    config = os.environ.get('CLAUDE_CONFIG_DIR') or os.path.expanduser('~/.claude')
+    native = os.environ.get('CLAUDE_CODE_SESSION_ID', ''')
+    if not re.fullmatch(r'[A-Za-z0-9_-]+', key) or not re.fullmatch(r'[0-9a-fA-F-]{36}', native):
+        sys.exit(1)
+    pid = os.getppid()
+    owners = []
+    for _ in range(16):
+        if pid <= 1:
+            break
+        try:
+            fields = open('/proc/%d/stat' % pid).read().rpartition(')')[2].split()
+            try:
+                with open(os.path.join(config, 'sessions', '%d.json' % pid)) as fh:
+                    record = json.load(fh)
+                if (record.get('pid') == pid and record.get('sessionId') == native
+                        and str(record.get('procStart')) == fields[19]
+                        and record.get('entrypoint') == 'sdk-cli'
+                        and stat.S_ISSOCK(os.stat(record['messagingSocketPath']).st_mode)):
+                    owners.append((pid, record['messagingSocketPath']))
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
+            pid = int(fields[1])
+        except (OSError, ValueError, IndexError):
+            break
+    if len(owners) != 1:
+        sys.exit(1)
+
+
+    def connects(path):
+        # A bound socket file is not a listener. Connect through a directory fd so
+        # a long path stays within the AF_UNIX limit.
+        fd = os.open(os.path.dirname(path), os.O_RDONLY)
+        try:
+            with socket.socket(socket.AF_UNIX) as conn:
+                conn.settimeout(1)
+                conn.connect('/proc/self/fd/%d/%s' % (fd, os.path.basename(path)))
+        finally:
+            os.close(fd)
+
+
+    # The Claude inbox must accept connections too, not only the webhook peer.
+    try:
+        connects(owners[0][1])
+    except (OSError, ValueError):
+        sys.exit(1)
+    # The state directory is a literal path, even if it holds glob characters.
+    instances = os.path.join(glob.escape(state), 'instances')
+    peers = []
+    for path in glob.glob(os.path.join(instances, key + '.c*.sock')):
+        name = os.path.basename(path)
+        match = re.fullmatch(re.escape(key) + r'\.c([0-9a-f]{8})\.([0-9]+)\.sock', name)
+        if not match:
+            continue
+        try:
+            peer = int(match.group(2))
+            fields = open('/proc/%d/stat' % peer).read().rpartition(')')[2].split()
+            if int(fields[1]) != owners[0][0] or not stat.S_ISSOCK(os.stat(path).st_mode):
+                continue
+            connects(path)
+            with open('/proc/%d/environ' % peer, 'rb') as fh:
+                env = dict(x.split(b'=', 1) for x in fh.read().split(b'\0') if b'=' in x)
+            ident = env.get(b'CLAUDE_CODE_SESSION_ID', b''').decode()
+            override = env.get(b'LOCAL_WEBHOOK_CLAUDE_TARGET', b''').decode().strip()
+            if (env.get(b'LOCAL_WEBHOOK_SESSION', b''').decode() == key
+                    and env.get(b'LOCAL_WEBHOOK_CLAUDE_DELIVERY') == b'send'
+                    and (not override or override == owners[0][1])
+                    and re.fullmatch(r'[0-9a-fA-F-]{36}', ident)
+                    and re.sub(r'[^0-9a-f]', ''', ident.lower())[:8] == match.group(1)):
+                peers.append((ident, match.group(1), path))
+        except (OSError, ValueError, UnicodeError, IndexError):
+            continue
+    if len(peers) != 1:
+        sys.exit(1)
+    ident, suffix, peer_path = peers[0]
+    # local-webhook's receiver shares the inbox among all live peers of a key,
+    # including a peer whose owner cannot be discovered here.
+    live = []
+    for path in glob.glob(os.path.join(instances, key + '.c' + suffix + '.*.sock')):
+        match = re.fullmatch(re.escape(key) + r'\.c' + suffix + r'\.([0-9]+)\.sock', os.path.basename(path))
+        if not match:
+            continue
+        try:
+            os.kill(int(match.group(1)), 0)
+            if stat.S_ISSOCK(os.stat(path).st_mode):
+                live.append(path)
+        except OSError:
+            continue
+    # The one live socket must be the peer validated above, not a replacement.
+    if live != [peer_path]:
+        sys.exit(1)
+    print(ident)
+    PYCODE
+    )" || _peer_id=""
+          if [ -n "$_peer_id" ]; then
+            CLAUDE_CODE_SESSION_ID="$_peer_id"
+            export CLAUDE_CODE_SESSION_ID
+            _claude_scope_verified=1
+          fi
+          ;;
+      esac
       _conv="$(printf '%s' "''${CLAUDE_CODE_SESSION_ID:-}" | tr 'A-Z' 'a-z' | tr -cd '0-9a-f' | cut -c1-8)"
       if [ "''${#_conv}" -eq 8 ]; then
         case "$LOCAL_WEBHOOK_SESSION" in
@@ -15881,7 +17085,7 @@ _hc_main "$@"
                              GitHub topic (github:owner/repo, or the bare
                              owner/repo shorthand) with neither flag gets a
                              DEFAULT --when filled in here — opened/reopened
-                             issues and PRs, an assignment or @mention naming
+                             issues and PRs, an assignment, @mention or review request naming
                              this box, a review verdict on a PR it wrote, and
                              terminal CI failure — the same vocabulary
                              services.agent-box.webhook.watchPolicy's own default
@@ -16295,7 +17499,7 @@ _hc_main "$@"
     # (`agent-box-webhook subscribe OWNER/REPO --deliver-to subagent --note ...`),
     # so fill in a default --when here for a GitHub topic left rule-less — the
     # same vocabulary services.agent-box.webhook.watchPolicy's own default uses
-    # (opened/reopened, assignment, @mention, a review verdict on our own PR,
+    # (opened/reopened, assignment, @mention, review request, a review verdict on our own PR,
     # terminal CI failure), scoped to this box's login when it is known. A
     # non-GitHub topic (a source this vocabulary cannot describe) gets nothing
     # here and falls through to webhook.py's own refusal and its own message.
@@ -16310,6 +17514,8 @@ _hc_main "$@"
                    {path:"sender.login", notIn:[$self]}]},
             {all: [{path:"action", "in":["created","edited"]}, {path:"sender.login", notIn:[$self]},
                    {path:"comment.body", contains:["@" + $self]}]},
+            {all: [{path:"action", "in":["review_requested"]}, {path:"requested_reviewer.login", "in":[$self]},
+                   {path:"sender.login", notIn:[$self]}]},
             {all: [{path:"action", "in":["submitted"]},
                    {path:"review.state", "in":["approved","changes_requested","commented"]},
                    {path:"pull_request.user.login", "in":[$self]}, {path:"sender.login", notIn:[$self]}]},
@@ -16795,10 +18001,17 @@ _hc_main "$@"
       ' >&2
     }
 
+    # The delegate lowercases and strips --deliver-to; every check here has to see
+    # the same value, or "SESSION" would skip the peer checks "session" gets.
+    normalize_delivery() {
+      printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'
+    }
+
     cmd="''${1:-}"; shift || true
     case "$cmd" in
       subscribe)
         deliver_to=session
+        codex_thread_arg=""; no_codex_peer=0
         ensure_state
         if [ "''${1:-}" != "-h" ] && [ "''${1:-}" != "--help" ]; then
           have_when=0; have_drop=0; topic=""; want=""
@@ -16830,7 +18043,8 @@ _hc_main "$@"
             a=$1; shift; argc=$((argc - 1))
             if [ -n "$want" ]; then
               case "$want" in
-                (deliver-to) deliver_to="$a" ;;
+                (deliver-to) deliver_to="$(normalize_delivery "$a")" ;;
+                (cthread) codex_thread_arg="$(printf '%s' "$a" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')" ;;
                 (claim)
                   # Reject the empty value HERE. claim_clauses has its own
                   # guard, but it is unreachable for this: an empty spec
@@ -16855,8 +18069,15 @@ _hc_main "$@"
             fi
             case "$a" in
               --deliver-to) want=deliver-to ;;
+              --codex-thread) want=cthread ;;
+              # webhook.py reads only the two-word form and refuses this one after
+              # the peer would already have been retargeted: say so up front.
+              --codex-thread=*)
+                echo "agent-box-webhook: use --codex-thread VALUE (separate words)" >&2
+                exit 2 ;;
+              --no-codex-peer) no_codex_peer=1 ;;
               --name) want=name ;;
-              --deliver-to=*) deliver_to="''${a#--deliver-to=}" ;;
+              --deliver-to=*) deliver_to="$(normalize_delivery "''${a#--deliver-to=}")" ;;
               # --drop is the old name of --exclude. Its value is consumed here
               # (so it is never read as the topic) and forwarded unchanged.
               --drop|--exclude)
@@ -16970,6 +18191,16 @@ _hc_main "$@"
                  "restart NAME) so it delivers through the Claude inbox, use a standing" \
                  "watch (--deliver-to subagent), or work in an interactive session" >&2
             exit 2
+          fi
+          # A scope derived only from the caller's ID can name a different filter
+          # than its live MCP peer. Refuse before writing an ownership rule.
+          # An explicitly scoped key is reserved for router delivery, not claims.
+          if [ "$deliver_to" = session ] && [ -n "''${claims:-}" ] \
+              && [ "''${LOCAL_WEBHOOK_CLAUDE_DELIVERY:-}" = send ] \
+              && [ -z "$_claude_scope_verified" ]; then
+            echo "agent-box-webhook: cannot verify this Claude conversation's live" \
+                 "webhook peer and inbox; refusing the claim before writing a filter." >&2
+            exit 1
           fi
           # The relevance dimension, resolved once: a named policy or the
           # caller's own predicate, never both — they are two spellings of the
@@ -17189,7 +18420,184 @@ _hc_main "$@"
             fi
           fi
         fi
-        "$PY" "$SCRIPT" "$cmd" "$@" || exit $?
+        # The thread the delegate will deliver to: --codex-thread, then the same
+        # environment order as webhook.py. --no-codex-peer starts no Codex peer.
+        _codex_thread="''${codex_thread_arg:-''${LOCAL_WEBHOOK_CODEX_THREAD:-''${CODEX_THREAD_ID:-''${CODEX_SESSION_ID:-}}}}"
+        _codex_thread="$(printf '%s' "$_codex_thread" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+        _codex_claim=0
+        if [ "$cmd" = subscribe ] && [ "$deliver_to" = session ] && [ -n "''${claims:-}" ] \
+            && [ -n "$_codex_thread" ] && [ "$no_codex_peer" = 0 ]; then
+          _codex_claim=1
+        fi
+        # A claim suppresses another worker only while a peer owns its key.
+        # Codex normally starts its peer after writing the filter; its CLI warns
+        # but exits zero if that startup fails. Check it first so a claim cannot
+        # report success with no route at all.
+        if [ "$_codex_claim" = 1 ]; then
+          if ! WEBHOOK_CLAIM_THREAD="$_codex_thread" WEBHOOK_CLAIM_TOPIC="$topic" "$PY" - "$SCRIPT" <<'PYCODE'
+    import importlib.util
+    import os
+    import socket
+    import stat
+    import sys
+    import time
+
+    spec = importlib.util.spec_from_file_location('webhook_claim_preflight', sys.argv[1])
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    if not os.environ.get('LOCAL_WEBHOOK_SESSION'):
+        print('agent-box-webhook: refusing claim: no session delivery key', file=sys.stderr)
+        sys.exit(1)
+    thread = os.environ['WEBHOOK_CLAIM_THREAD']
+    topic = os.environ.get('WEBHOOK_CLAIM_TOPIC', ''')
+    # Starting this peer retargets the shared one. A claim the delegate is going to
+    # refuse must not get that far, so reject the obviously malformed topic here.
+    # The delegate's own grammar: "source:key", "source:prefix/*" or the bare
+    # "owner/name" shorthand; a whole source ("github:*") is refused there.
+    if not (module.GH_SHORTHAND.match(topic) or (topic and not module.topic_invalid_reason(topic))):
+        print('agent-box-webhook: refusing claim: invalid topic %r' % topic, file=sys.stderr)
+        sys.exit(1)
+    previous = module.read_codex_peer(module.FILTER_KEY) or {}
+
+
+    def restore_previous():
+        # Do not leave another task's delivery dead because this one could not
+        # start. Skip it if somebody else retargeted the peer since.
+        old = str(previous.get('thread') or ''')
+        current = module.read_codex_peer(module.FILTER_KEY) or {}
+        if old and old.lower() != thread.lower() and str(current.get('thread') or ''').lower() in (''', thread.lower()):
+            try:
+                module.ensure_codex_peer(old)
+            except Exception:
+                pass
+
+
+    result = module.ensure_codex_peer(thread)
+    if result.get('state') == 'failed':
+        restore_previous()
+        print('agent-box-webhook: refusing claim: codex peer unavailable: %s' % result.get('error'), file=sys.stderr)
+        sys.exit(1)
+    path = os.path.join(module.INSTANCE_DIR, '%s.%s.sock' % (module.FILTER_KEY, result['pid']))
+    for _ in range(20):
+        try:
+            if stat.S_ISSOCK(os.stat(path).st_mode):
+                fd = os.open(os.path.dirname(path), os.O_RDONLY)
+                try:
+                    with socket.socket(socket.AF_UNIX) as conn:
+                        conn.settimeout(1)
+                        conn.connect('/proc/self/fd/%d/%s' % (fd, os.path.basename(path)))
+                finally:
+                    os.close(fd)
+                break
+        except OSError:
+            pass
+        time.sleep(0.1)
+    else:
+        restore_previous()
+        print('agent-box-webhook: refusing claim: codex peer has no live socket', file=sys.stderr)
+        sys.exit(1)
+    PYCODE
+          then exit 1; fi
+        fi
+        if [ "$cmd" = subscribe ] && [ "$deliver_to" = session ] && [ -n "''${claims:-}" ] \
+            && [ "$_codex_claim" = 0 ] \
+            && [ "''${LOCAL_WEBHOOK_CLAUDE_DELIVERY:-}" != send ]; then
+          if ! "$PY" - <<'PYCODE'
+    import glob
+    import os
+    import re
+    import socket
+    import stat
+    import sys
+    key = os.environ.get('LOCAL_WEBHOOK_SESSION', ''')
+    state = os.environ['LOCAL_WEBHOOK_STATE_DIR']
+    if not re.fullmatch(r'[A-Za-z0-9._-]+', key):
+        print('agent-box-webhook: refusing claim: no session delivery key', file=sys.stderr)
+        sys.exit(1)
+    live = []
+    for path in glob.glob(os.path.join(glob.escape(state), 'instances', glob.escape(key) + '.*.sock')):
+        match = re.fullmatch(re.escape(key) + r'\.([0-9]+)\.sock', os.path.basename(path))
+        if not match:
+            continue
+        try:
+            os.kill(int(match.group(1)), 0)
+            if stat.S_ISSOCK(os.stat(path).st_mode):
+                fd = os.open(os.path.dirname(path), os.O_RDONLY)
+                try:
+                    with socket.socket(socket.AF_UNIX) as conn:
+                        conn.settimeout(1)
+                        conn.connect('/proc/self/fd/%d/%s' % (fd, os.path.basename(path)))
+                finally:
+                    os.close(fd)
+                live.append(path)
+        except OSError:
+            continue
+    if len(live) != 1:
+        print('agent-box-webhook: refusing claim: expected one live session peer, found %d' % len(live),
+              file=sys.stderr)
+        sys.exit(1)
+    PYCODE
+          then exit 1; fi
+        fi
+        if [ "$_codex_claim" = 1 ]; then
+          _claim_out="$(mktemp "$STATE_DIR/.claim-out.XXXXXX")" || exit 1
+          _claim_err="$(mktemp "$STATE_DIR/.claim-err.XXXXXX")" || { rm -f "$_claim_out"; exit 1; }
+          _claim_status=0
+          "$PY" "$SCRIPT" "$cmd" "$@" >"$_claim_out" 2>"$_claim_err" || _claim_status=$?
+          if grep -Fq 'codex delivery is NOT wired' "$_claim_err"; then
+            cat "$_claim_err" >&2
+            echo "agent-box-webhook: claim was stored but its Codex peer failed;" \
+                 "delivery is unavailable. Retry or unsubscribe." >&2
+            rm -f "$_claim_out" "$_claim_err"
+            exit 1
+          fi
+          # The peer can exit between the preflight and the filter write, and
+          # webhook.py then reports success. Look at the peer again before saying so.
+          if [ "$_claim_status" -eq 0 ] && ! WEBHOOK_CLAIM_THREAD="$_codex_thread" "$PY" - "$SCRIPT" <<'PYCODE'
+    import importlib.util
+    import os
+    import socket
+    import stat
+    import sys
+    import time
+
+    spec = importlib.util.spec_from_file_location('webhook_claim_postcheck', sys.argv[1])
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    thread = os.environ['WEBHOOK_CLAIM_THREAD']
+    for _ in range(20):
+        peer = module.codex_peer_status() or {}
+        if peer.get('alive') is True and str(peer.get('thread') or ''').lower() == thread.lower():
+            path = os.path.join(module.INSTANCE_DIR, '%s.%s.sock' % (module.FILTER_KEY, peer.get('pid')))
+            try:
+                if stat.S_ISSOCK(os.stat(path).st_mode):
+                    fd = os.open(os.path.dirname(path), os.O_RDONLY)
+                    try:
+                        with socket.socket(socket.AF_UNIX) as conn:
+                            conn.settimeout(1)
+                            conn.connect('/proc/self/fd/%d/%s' % (fd, os.path.basename(path)))
+                    finally:
+                        os.close(fd)
+                    sys.exit(0)
+            except OSError:
+                pass
+        time.sleep(0.1)
+    sys.exit(1)
+    PYCODE
+          then
+            cat "$_claim_err" >&2
+            echo "agent-box-webhook: claim was stored but its Codex peer is not reachable;" \
+                 "delivery is unavailable. Retry or unsubscribe." >&2
+            rm -f "$_claim_out" "$_claim_err"
+            exit 1
+          fi
+          cat "$_claim_out"
+          cat "$_claim_err" >&2
+          rm -f "$_claim_out" "$_claim_err"
+          [ "$_claim_status" -eq 0 ] || exit "$_claim_status"
+        else
+          "$PY" "$SCRIPT" "$cmd" "$@" || exit $?
+        fi
         if [ "$deliver_to" = session ] && [ -n "''${claims:-}" ]; then
           claim_coverage_hints "$topic" "$claim_any"
         fi
@@ -17207,6 +18615,10 @@ _hc_main "$@"
         self_echo_hint
         if [ "$deliver_to" = session ] && [ -n "''${topic:-}" ]; then
           remember_codex_wake
+        fi
+        if [ "$cmd" = subscribe ] && [ "$deliver_to" = session ] && [ -n "''${claims:-}" ]; then
+          echo "agent-box-webhook: a claim records a subscription; delivery depends on" \
+               "the peer, receiver and target remaining healthy and is not guaranteed." >&2
         fi
         ;;
       upgrade-default-watches)
@@ -21969,6 +23381,7 @@ esac
     { "name": "AGENT_BOX_ENVSTORE_BIN", "kind": "bin", "program": "agent-box-envstore" },
     { "name": "AGENT_BOX_WHATSAPP_BIN", "kind": "bin", "program": "agent-box-whatsapp" },
     { "name": "AGENT_BOX_ROUTED_WORKER_BIN", "kind": "bin", "program": "agent-box-routed-worker" },
+    { "name": "AGENT_BOX_CHAT_BIN", "kind": "bin", "program": "agent-box-chat" },
     { "name": "AGENT_BOX_SLACK_BIN", "kind": "bin", "program": "agent-box-slack" },
     { "name": "LOCAL_WEBHOOK_ACK_CMD", "kind": "bin", "program": "agent-box-webhook-ack", "condition": "webhook" }
   ],
@@ -22327,6 +23740,7 @@ esac
     "agent-box-profile" = "${profileCli}/bin/agent-box-profile";
     "agent-box-whatsapp" = "${whatsappCli}/bin/agent-box-whatsapp";
     "agent-box-routed-worker" = "${routedWorkerCli}/bin/agent-box-routed-worker";
+    "agent-box-chat" = "${chatCli}/bin/agent-box-chat";
     "agent-box-slack" = "${slackCli}/bin/agent-box-slack";
     "agent-box-watch-route" = "${watchRouteCli}/bin/agent-box-watch-route";
     "agent-box-harness" = "${harnessCli}/bin/agent-box-harness";
@@ -24389,6 +25803,88 @@ esac
       printf '%s' "$_anb"
     }
 
+    # True when $1 is exactly the detached shape: [$HOME/].nix-profile-<N>-link
+    # with a nonempty decimal N (no slash, no ".nix-profile-custom-link").
+    _rp_detached() {
+      _rp_x="''${1#"$HOME"/}"
+      case "$_rp_x" in
+        (.nix-profile-*-link) ;;
+        (*) return 1 ;;
+      esac
+      _rp_x="''${_rp_x#.nix-profile-}"; _rp_x="''${_rp_x%-link}"
+      case "$_rp_x" in (""|*[!0-9]*) return 1 ;; esac
+      return 0
+    }
+
+    repair_nix_profile() {
+      # Re-attach a detached ~/.nix-profile to the user's state-dir profile
+      # (issue #1182).
+      #
+      # `nix profile add --profile ~/.nix-profile` (the WhatsApp Node install
+      # used to pass it) makes Nix treat ~/.nix-profile as the profile BASE
+      # NAME: it writes ~/.nix-profile-N-link generations and points
+      # ~/.nix-profile at them. Every later plain `nix profile add` then
+      # resolves the default profile one hop from ~/.nix-profile and nests
+      # again as ~/.nix-profile-1-link-N-link. The state-dir profile is
+      # orphaned and each generation pins an old codex/claude-code build.
+      #
+      # Only the exact detached shape is touched (a relative link named
+      # .nix-profile-N-link); any other layout is the user's own and is left
+      # alone. The current generation's store profile becomes the next
+      # generation of the state-dir profile, so installed packages are kept
+      # without re-adding anything. Old ~/.nix-profile-*-link generations are
+      # not deleted here. Idempotent: a repaired link no longer matches.
+      _rp_link="$HOME/.nix-profile"
+      [ -L "$_rp_link" ] || return 0
+      _rp_t="$(readlink "$_rp_link")" || return 0
+      _rp_detached "$_rp_t" || return 0
+      _rp_dir="''${XDG_STATE_HOME:-$HOME/.local/state}/nix/profiles"
+      mkdir -p "$_rp_dir" "$(dirname "$_jit_lock")" || return 1
+      # Same lock as harness installs: a concurrent `nix profile` write must
+      # not race the swap. NOT a waiting lock: this is best-effort and runs
+      # before every session start, so a busy lock (a long install) must not
+      # stall a session whose harness is already there. The next start retries.
+      exec 8>>"$_jit_lock"
+      if ! "''${AGENT_BOX_FLOCK_BIN:?}" -n 8; then
+        exec 8>&-
+        return 1
+      fi
+      # Re-check under the lock: another session may have repaired it.
+      _rp_t="$(readlink "$_rp_link")" || { exec 8>&-; return 0; }
+      _rp_detached "$_rp_t" || { exec 8>&-; return 0; }
+      _rp_cur="$(readlink -f "$_rp_link")" || { exec 8>&-; return 1; }
+      [ -d "$_rp_cur" ] || { exec 8>&-; return 1; }
+      _rp_n=0
+      for _rp_g in "$_rp_dir"/profile-*-link; do
+        [ -L "$_rp_g" ] || continue
+        _rp_i="''${_rp_g##*/profile-}"; _rp_i="''${_rp_i%-link}"
+        case "$_rp_i" in (""|*[!0-9]*) continue ;; esac
+        # Base 10 (09 is not octal) and bounded, so $(( )) cannot overflow.
+        [ "''${#_rp_i}" -le 15 ] || { exec 8>&-; return 1; }
+        _rp_i=$((10#$_rp_i))
+        [ "$_rp_i" -gt "$_rp_n" ] && _rp_n=$_rp_i
+      done
+      _rp_n=$((_rp_n + 1))
+      # Never reuse an occupied name (a stray directory is not a generation).
+      while [ -e "$_rp_dir/profile-$_rp_n-link" ] \
+            || [ -L "$_rp_dir/profile-$_rp_n-link" ]; do
+        _rp_n=$((_rp_n + 1))
+      done
+      if ln -sT "$_rp_cur" "$_rp_dir/profile-$_rp_n-link" \
+         && ln -s "profile-$_rp_n-link" "$_rp_dir/profile.new.$$" \
+         && mv -Tf "$_rp_dir/profile.new.$$" "$_rp_dir/profile" \
+         && ln -s "$_rp_dir/profile" "$_rp_link.new.$$" \
+         && mv -Tf "$_rp_link.new.$$" "$_rp_link"; then
+        exec 8>&-
+        echo "session: re-attached ~/.nix-profile to $_rp_dir/profile" \
+             "(generation $_rp_n, issue #1182)" >&2
+        return 0
+      fi
+      rm -f "$_rp_dir/profile.new.$$" "$_rp_link.new.$$"
+      exec 8>&-
+      return 1
+    }
+
     agent_install() {
       # agent_install NAME — fetch a harness into the user's own profile
       # (issue #416).
@@ -25347,6 +26843,7 @@ esac
       sjson="$($JQ -c --arg s "$sname" '.sessions[$s] // empty' "$REGISTRY_FILE")" || return 0
       [ -n "$sjson" ] || return 0
       agent="$($JQ -r '.agent // empty' <<<"$sjson")"
+      repair_nix_profile || true
       if ! bin="$(agent_bin "$agent")"; then
         # Not in the closure and not in the profile yet: fetch it now (issue
         # #416). This is the JIT half of the lazy-harness model — the box
@@ -25555,18 +27052,21 @@ esac
       cmd="$(printf '%q' "$bin")"
       # extraArgs are appended by every branch below.
       append_extra() {
-        while IFS= read -r xarg; do
+        # NUL-delimited: an argument may hold newlines (a multi-line profile
+        # SYSTEM_PROMPT, issue #1177), and one-per-line would split it into
+        # several arguments and push the kickoff prompt out of its slot.
+        while IFS= read -r -d ''' xarg; do
           cmd="$cmd $(printf '%q' "$xarg")"
-        done < <($JQ -r '.extraArgs // [] | .[]' <<<"$sjson")
+        done < <($JQ --raw-output0 '.extraArgs // [] | .[]' <<<"$sjson")
       }
       # The codex resume arm builds its own `resume <target>`. A persisted
       # `resume THREAD_ID` in extraArgs (agent-box-session add NAME --harness
       # codex -- resume ID) would make a second one and codex would die with
       # "unexpected argument" (issue 845), so drop that leading pair there.
       append_extra_sans_resume() {
-        while IFS= read -r xarg; do
+        while IFS= read -r -d ''' xarg; do
           cmd="$cmd $(printf '%q' "$xarg")"
-        done < <($JQ -r '(.extraArgs // []) as $a
+        done < <($JQ --raw-output0 '(.extraArgs // []) as $a
           | (if ($a[0] // "") == "resume"
              then ($a[1:] | if (.[0] // "") == "--" then .[2:]
                             elif ((.[0] // "-") | startswith("-")) then .
@@ -25996,6 +27496,10 @@ esac
         # here: a session that has the channel would get every event twice.
         if [ "$agent" = claude ] && [ "$rcdaemon" = true ]; then
           whargs="$whargs -e LOCAL_WEBHOOK_CLAUDE_DELIVERY=send"
+          # local-webhook >= 0.42.8 refuses an inbox send unless told that an
+          # unconfirmed submit is acceptable (local-channels#163). Delivery has
+          # always been unconfirmed here, so opt in to keep it flowing.
+          whargs="$whargs -e LOCAL_WEBHOOK_CLAUDE_SEND_UNCONFIRMED=1"
         fi
       fi
       # AGENT_BOX_SESSION_ID rides the same session environment: it is the
@@ -26188,6 +27692,46 @@ esac
           "$whatsapp" serve &
       fi
       whatsapp_pid=$!
+    }
+
+    # The web chat's routing worker (`agent-box-chat serve`), in this unit's
+    # cgroup like the WhatsApp bridge, and for the same reason: it is the owner's
+    # connection, not a session, so it takes no session slot, and it inherits this
+    # unit's PATH, which the router's session starts and harness probes need. It
+    # starts once the app has accepted a first message (the log exists), so a box
+    # whose owner never opens the app runs nothing. The router backend and model
+    # come from the env store, as they do for the bridge.
+    chat_pid=""
+    chat_last_start=0
+    supervise_chat() {
+      chat="''${AGENT_BOX_CHAT_BIN:-}"
+      [ -x "$chat" ] || return 0
+      chat_dir="''${HOME:-/tmp}/.local/state/agent-box/chat"
+      [ -f "$chat_dir/log.jsonl" ] || return 0
+      if [ -n "$chat_pid" ] && kill -0 "$chat_pid" 2>/dev/null; then
+        return 0
+      fi
+      now="$(date +%s)"
+      [ "$((now - chat_last_start))" -ge 10 ] || return 0
+      chat_last_start="$now"
+      chat_backend=""; chat_model=""
+      envstore="''${AGENT_BOX_ENVSTORE_BIN:-}"
+      if [ -x "$envstore" ]; then
+        chat_env="$("$envstore" json 2>/dev/null)" || chat_env=""
+        if [ -n "$chat_env" ]; then
+          chat_backend="$("$JQ" -r '.AGENT_BOX_ROUTER_BACKEND // empty' <<<"$chat_env" 2>/dev/null)" || chat_backend=""
+          chat_model="$("$JQ" -r '.AGENT_BOX_ROUTER_MODEL // empty' <<<"$chat_env" 2>/dev/null)" || chat_model=""
+        fi
+      fi
+      # stderr to a file the owner can read (this user is not in the journal
+      # groups); one line per failed route. Restarted fresh past 1 MiB.
+      chat_log="$chat_dir/worker.log"
+      if [ -f "$chat_log" ] && [ "$(stat -c %s "$chat_log" 2>/dev/null || echo 0)" -gt 1048576 ]; then
+        : > "$chat_log"
+      fi
+      AGENT_BOX_ROUTER_BACKEND="$chat_backend" AGENT_BOX_ROUTER_MODEL="$chat_model" \
+        "$chat" serve 2>>"$chat_log" &
+      chat_pid=$!
     }
 
     # local-slack (issue #864) runs in this unit's cgroup like the WhatsApp bridge:
@@ -26441,6 +27985,7 @@ esac
       fi
       sync_codex_threads
       supervise_whatsapp
+      supervise_chat
       supervise_slack
       read -rt 2 -u "$TICK_FD" || :
     done
@@ -27656,6 +29201,19 @@ in
                       { path = "action"; "in" = [ "created" "edited" ]; }
                       { path = "sender.login"; notIn = [ "defangdevs" ]; }
                       { path = "comment.body"; contains = [ "@defangdevs" ]; }
+                    ];
+                  }
+                  # Being requested as a reviewer (CODEOWNERS produces this) is as
+                  # direct a summons as an assignment (#1175). "@self" is
+                  # resolved by local-webhook (>= 0.42.6) to the login the box
+                  # acts as, so this shared default names no account; with no
+                  # login known it matches nothing. The sender leaf stops the
+                  # box waking itself.
+                  {
+                    all = [
+                      { path = "action"; "in" = [ "review_requested" ]; }
+                      { path = "requested_reviewer.login"; "in" = [ "@self" ]; }
+                      { path = "sender.login"; notIn = [ "@self" ]; }
                     ];
                   }
                   # A review verdict on a PR the box WROTE is the answer to
@@ -29156,7 +30714,7 @@ in
         # else in the two files shares a name — the library was written to
         # stay clear of the daemon's globals.
         flakeIgnore = [ "E501" "E302" "E305" "W503" "E226" "E402" "F811" ];
-      } (envStoreLib + capacityLib + ''
+      } (envStoreLib + capacityLib + chatStoreLib + ''
 
 
 # Per-user settings daemon for agent-box (issue #36).
@@ -29272,6 +30830,7 @@ import shutil
 import signal
 import socket
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -29280,6 +30839,7 @@ import time
 import unicodedata
 import urllib.parse
 import urllib.request
+import zlib
 
 # The env store's format lives in ONE place (issue #212): src/lib/envstore.py,
 # which the generated module prepends to this file (see settingsDaemon in
@@ -32273,6 +33833,16 @@ CONNECT_NIX_FALLBACKS = (
     "~/.nix-profile/bin/nix",
 )
 
+# Where connect_flock_bin looks after the pane PATH (issue #1182). The
+# daemon's own PATH carries no util-linux on NixOS, so name the system
+# locations; tests replace the tuple with a stub.
+CONNECT_FLOCK_FALLBACKS = (
+    "/run/current-system/sw/bin/flock",
+    "/usr/bin/flock",
+    "/bin/flock",
+    "/nix/var/nix/profiles/default/bin/flock",
+)
+
 CONNECT_BINS = {}
 for _pair in os.environ.get("AGENT_BOX_CONNECT_BINS", "").split():
     if "=" in _pair:
@@ -34135,6 +35705,23 @@ def connect_state(flow, keys=None, tmux_state=None):
     }
 
 
+def connect_flock_bin(server_path=None):
+    """The flock an install runs under, or None (issue #1182).
+
+    The settings daemon's own PATH is not the pane's and, on NixOS, does not
+    carry util-linux, so look in the pane's PATH and the standard system
+    locations too. None fails the card: an unlocked add could race the
+    supervisor's profile repair, which is the bug the lock exists to stop.
+    """
+    candidates = [os.path.join(d, "flock")
+                  for d in (server_path or "").split(os.pathsep) if d]
+    candidates += list(CONNECT_FLOCK_FALLBACKS)
+    for cand in candidates:
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
 def connect_nix_bin(server_path=None):
     """The nix an install runs with, resolved at USE (issue #544).
 
@@ -34285,10 +35872,12 @@ def connect_start(flow):
             source = ["%s#%s" % (CONNECT_NIXPKGS, flow["attr"])]
         binary = os.path.join(
             os.path.expanduser("~"), ".nix-profile", "bin", flow["binary"])
-        # --profile names the profile explicitly for the same reason the
-        # path above does: ~/.nix-profile is what a session's PATH already
-        # looks in, so an install landing anywhere else would succeed and
-        # still leave the card saying "not installed".
+        # No --profile: naming ~/.nix-profile makes Nix treat it as a profile
+        # BASE NAME and detach it from the state-dir profile (issue #1182).
+        # A plain add follows ~/.nix-profile to the user's profile, which is
+        # what the binary path above and a session's PATH look in. The add
+        # runs under the harness install lock so the supervisor's profile
+        # repair (lib/agents.sh) cannot swap the profile under it.
         # Chained with && and NOT "|| exit 1", which is what the card was
         # really hiding behind (issue #544): `exit` leaves the whole shell,
         # so a failed install skipped the exit marker AND the linger sleep
@@ -34298,14 +35887,26 @@ def connect_start(flow):
         # cause, looked exactly like the button doing nothing. Falling
         # through to the marker instead lets $? carry the install's own
         # status, so the card reaches "failed" and shows connect_error().
+        home = os.path.expanduser("~")
+        lock = os.path.join(home, ".local", "state", "agent-box", "jit",
+                            "install.lock")
+        flock_bin = connect_flock_bin(server_path)
+        if not flock_bin:
+            state = connect_state(flow)
+            state["state"] = "failed"
+            state["error"] = ("%s is not installed, and flock was not found "
+                              "on this box to serialize the install with."
+                              % flow["label"])
+            return state
+        locked = "%s %s " % (shlex.quote(flock_bin), shlex.quote(lock))
         prelude = (
-            "echo '[agent-box] fetching %s — first use on this box, this "
-            "can take a few minutes'; NIXPKGS_ALLOW_UNFREE=1 %s profile add "
-            "--impure --profile %s %s && " % (
+            "mkdir -p %s; echo '[agent-box] fetching %s — first use on this "
+            "box, this can take a few minutes'; NIXPKGS_ALLOW_UNFREE=1 %s%s "
+            "profile add --impure %s && " % (
+                shlex.quote(os.path.dirname(lock)),
                 flow["label"],
+                locked,
                 shlex.quote(nix_bin),
-                shlex.quote(os.path.join(os.path.expanduser("~"),
-                                         ".nix-profile")),
                 " ".join(shlex.quote(a) for a in source)))
     inner = " ".join(shlex.quote(a) for a in [binary] + flow["start"])
     if flow_id == "whatsapp":
@@ -34734,7 +36335,7 @@ EVENTS_MAX_STREAMS = 8    # a stream costs a thread; past this, clients poll
 # is in flight, which is when the poll it replaces used to run: a render that
 # shows a busy card opens a CONNECT_ACTIVE window, a sample that still finds
 # one busy extends it, and once every card has settled sampling stops.
-EVENTS_TOPICS = ("sessions", "resources", "connect")
+EVENTS_TOPICS = ("sessions", "resources", "connect", "chat")
 EVENTS_RESOURCES_TICK = 5.0
 EVENTS_CONNECT_TICK = 2.5
 EVENTS_CONNECT_ACTIVE = 15.0
@@ -34950,11 +36551,16 @@ class SessionWatcher:
                     return
                 want_sessions = self.wants["sessions"] > 0
                 want_resources = self.wants["resources"] > 0
+                want_chat = self.wants["chat"] > 0
                 want_connect = (self.wants["connect"] > 0
                                 and time.monotonic() < self.connect_until)
             updates = {}
             if want_sessions:
                 updates["sessions"] = session_fingerprint()
+            # The web chat's log: a stat() per tick, only while an open app
+            # follows it. The app re-fetches what is new when this moves.
+            if want_chat:
+                updates["chat"] = json.dumps({"fp": chat_fingerprint()})
             now = time.monotonic()
             # A failure in either extra topic must not end this thread: it
             # would stay registered as running and no stream would ever
@@ -35896,6 +37502,8 @@ HOME_BODY = """<body class="ws" data-view="{view}">
   <span class="hint" tabindex="0"
         aria-label="Terminal mouse tip. Mouse wheel scrolls the pane's history. Hold Shift (Option on a Mac) while clicking and dragging to select and copy text."
         title="Mouse wheel scrolls the pane's history. Hold Shift (Option on a Mac) while clicking and dragging to select and copy text.">{icon_info}</span>
+  <a class="gear chat" href="{base}/chat/" title="Chat with this workspace (installable app)"
+     aria-label="Chat app">{icon_chat}</a>
   <a class="gear" href="{base}/" title="Settings" aria-label="Settings">{icon_gear}</a>
 </nav>
 <div id="session-editor" class="editor">
@@ -36196,6 +37804,26 @@ ICON_STAR_FILL = (
     '<path d="M8 .25a.75.75 0 0 1 .673.418l1.882 3.815 4.21.612a.75.75 0 0 1 .416 1.279l-3.046 '
     '2.97.719 4.192a.751.751 0 0 1-1.088.791L8 12.347l-3.766 1.98a.75.75 0 0 1-1.088-.79l.72'
     '-4.194L.818 6.374a.75.75 0 0 1 .416-1.28l4.21-.611L7.327.668A.75.75 0 0 1 8 .25Z"/></svg>'
+)
+ICON_CHAT = (
+    '<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">'
+    '<path d="M1 2.75C1 1.784 1.784 1 2.75 1h10.5c.966 0 1.75.784 1.75 1.75v7.5A1.75 1.75 0 0 1 '
+    '13.25 12H9.06l-2.573 2.573A1.458 1.458 0 0 1 4 13.543V12H2.75A1.75 1.75 0 0 1 1 10.25Zm1.75'
+    '-.25a.25.25 0 0 0-.25.25v7.5c0 .138.112.25.25.25h2a.75.75 0 0 1 .75.75v2.19l2.72-2.72a.749.749 '
+    '0 0 1 .53-.22h4.5a.25.25 0 0 0 .25-.25v-7.5a.25.25 0 0 0-.25-.25Z"/></svg>'
+)
+ICON_SEND = (
+    '<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">'
+    '<path d="M.989 8 .064 2.68a1.342 1.342 0 0 1 1.85-1.462l13.402 5.744a1.13 1.13 0 0 1 0 '
+    '2.076L1.913 14.782a1.343 1.343 0 0 1-1.85-1.463L.99 8Zm.603-5.288L2.38 7.25h4.87a.75.75 '
+    '0 0 1 0 1.5H2.38l-.788 4.538L13.929 8Z"/></svg>'
+)
+ICON_X = (
+    '<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">'
+    '<path d="M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.749.749 0 0 1 1.275.326.749.749 '
+    '0 0 1-.215.734L9.06 8l3.22 3.22a.749.749 0 0 1-.326 1.275.749.749 0 0 1-.734-.215L8 9.06'
+    'l-3.22 3.22a.751.751 0 0 1-1.042-.018.751.751 0 0 1-.018-1.042L6.94 8 3.72 4.78a.75.75 0 '
+    '0 1 0-1.06Z"/></svg>'
 )
 ICON_TRASH = (
     '<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">'
@@ -42967,6 +44595,7 @@ def render_home(message="", selected=None, kind="ok", view="tabs"):
             restart_banner=restart_html,
             icon_info=ICON_INFO,
             icon_gear=ICON_GEAR,
+            icon_chat=ICON_CHAT,
         )
         + SCRIPT
     )
@@ -44428,6 +46057,1134 @@ def receive_finalize(record, offset):
     return record
 
 
+# --- Web chat app (installable PWA) -------------------------------------
+# A phone-friendly entry point to this workspace: one flat conversation, like
+# the WhatsApp self-chat, whose messages the box's message router delivers to
+# the right session (agent-box-chat; lib/chat-store.py holds the log both
+# share). Everything lives under BASE, so it sits behind exactly the auth the
+# settings page does (portal cookie, login cookie or basic auth, in Caddy)
+# and its POSTs pass the same _same_origin CSRF guard. Nothing here is
+# reachable without the box's own login.
+#
+# This daemon only ACCEPTS a message (appends it to the log, durably, and
+# answers 202) and serves history. Routing can take minutes (a model call and
+# a session start) and runs in agent-box-chat serve, under the supervisor.
+CHAT_BASE = BASE + "/chat"
+CHAT_API = CHAT_BASE + "/api/"
+CHAT_BODY_MAX = 96 * 1024
+CHAT_HISTORY_MESSAGES = 200   # how far back a fresh app load goes
+CHAT_CID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
+CHAT_ICON_RE = re.compile(r"icon-(180|192|512)\.png")
+CHAT_HOST_RE = re.compile(r"[A-Za-z0-9.:-]{1,200}")
+CHAT_COLORS = ("#1f7a5a", "#2563eb", "#7c3aed", "#c2410c", "#0f766e", "#be123c", "#4d7c0f", "#a16207")
+CHAT_ICONS = {}
+
+CHAT_STYLE = """
+:root {
+  color-scheme: light dark;
+  --bg: #efeae2;
+  --panel: #f7f7f7;
+  --mine: #d9fdd3;
+  --theirs: #ffffff;
+  --field: #ffffff;
+  --ink: #111b21;
+  --muted: #667781;
+  --accent: #1f7a5a;
+  --quote: rgba(0, 0, 0, 0.05);
+  --err: #b3261e;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0b141a;
+    --panel: #202c33;
+    --mine: #005c4b;
+    --theirs: #202c33;
+    --field: #2a3942;
+    --ink: #e9edef;
+    --muted: #8696a0;
+    --accent: #53bdeb;
+    --quote: rgba(255, 255, 255, 0.07);
+    --err: #f28b82;
+  }
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body {
+  font: 16px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  background: var(--bg);
+  color: var(--ink);
+  -webkit-text-size-adjust: 100%;
+}
+#chat {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  height: 100dvh;
+  max-width: 900px;
+  margin: 0 auto;
+}
+header {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px;
+  padding-top: calc(10px + env(safe-area-inset-top));
+  background: var(--panel);
+  border-bottom: 1px solid rgba(127, 127, 127, 0.2);
+}
+header h1 {
+  flex: 1;
+  margin: 0;
+  font-size: 17px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+header h1 small { display: block; font-size: 12px; font-weight: 400; color: var(--muted); }
+#status { width: 10px; height: 10px; border-radius: 50%; background: var(--muted); flex: none; }
+#status.on { background: #25d366; }
+#status.off { background: var(--err); }
+header button, header a {
+  border: 0;
+  background: none;
+  color: var(--accent);
+  font: inherit;
+  font-size: 14px;
+  padding: 4px 6px;
+  cursor: pointer;
+  text-decoration: none;
+}
+#signin {
+  padding: 10px 14px;
+  background: var(--err);
+  color: #fff;
+  font-size: 14px;
+}
+#signin a { color: #fff; font-weight: 600; }
+#messages {
+  flex: 1;
+  overflow-y: auto;
+  padding: 12px 10px;
+  -webkit-overflow-scrolling: touch;
+}
+.row { display: flex; margin: 3px 0; }
+.row.mine { justify-content: flex-end; }
+.bubble {
+  max-width: min(85%, 640px);
+  padding: 6px 9px 4px;
+  border-radius: 10px;
+  background: var(--theirs);
+  box-shadow: 0 1px 0.5px rgba(0, 0, 0, 0.13);
+  overflow-wrap: anywhere;
+  cursor: pointer;
+  transition: box-shadow 0.3s;
+}
+.mine .bubble { background: var(--mine); }
+.bubble.flash, .row.flash .bubble { box-shadow: 0 0 0 3px var(--accent); }
+.body { white-space: pre-wrap; }
+.theirs .body { white-space: normal; }
+.body pre {
+  margin: 6px 0;
+  padding: 8px;
+  overflow-x: auto;
+  background: var(--quote);
+  border-radius: 6px;
+  white-space: pre;
+}
+.body code { font: 13px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; }
+.body a { color: var(--accent); }
+.q {
+  display: block;
+  width: 100%;
+  margin: 0 0 5px;
+  padding: 4px 8px;
+  border: 0;
+  border-left: 4px solid var(--accent);
+  border-radius: 6px;
+  background: var(--quote);
+  color: inherit;
+  font: inherit;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+.qwho { display: block; color: var(--accent); font-weight: 600; font-size: 12px; }
+.qtext { color: var(--muted); overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+.meta {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 8px;
+  margin-top: 2px;
+  font-size: 11px;
+  color: var(--muted);
+}
+.st { text-align: right; }
+.st.err { color: var(--err); }
+.tm, .meta .cancel { flex: none; white-space: nowrap; }
+.meta .cancel {
+  border: 0;
+  background: none;
+  color: var(--err);
+  font: inherit;
+  font-weight: 600;
+  padding: 0;
+  cursor: pointer;
+}
+.empty {
+  margin: 20vh auto 0;
+  max-width: 360px;
+  padding: 14px;
+  border-radius: 10px;
+  background: var(--panel);
+  color: var(--muted);
+  font-size: 14px;
+  text-align: center;
+}
+#quote {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px 0;
+  background: var(--panel);
+}
+#quote[hidden] { display: none; }
+#quote-text {
+  flex: 1;
+  padding: 4px 8px;
+  border-left: 4px solid var(--accent);
+  border-radius: 6px;
+  background: var(--quote);
+  color: var(--muted);
+  font-size: 13px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#quote-clear, #send {
+  flex: none;
+  display: grid;
+  place-items: center;
+  border: 0;
+  border-radius: 50%;
+  cursor: pointer;
+}
+#quote-clear { width: 28px; height: 28px; background: none; color: var(--muted); }
+#composer {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  padding: 8px 10px;
+  padding-bottom: calc(8px + env(safe-area-inset-bottom));
+  background: var(--panel);
+}
+#text {
+  flex: 1;
+  min-height: 42px;
+  max-height: 160px;
+  padding: 10px 14px;
+  border: 0;
+  border-radius: 21px;
+  background: var(--field);
+  color: var(--ink);
+  font: inherit;
+  resize: none;
+  outline: none;
+}
+#send { width: 42px; height: 42px; background: var(--accent); color: #fff; }
+svg { width: 18px; height: 18px; fill: currentColor; }
+"""
+
+CHAT_SCRIPT = """
+// The web chat app (served at <base>/chat/ by the settings daemon).
+//
+// One flat conversation with this workspace, like the WhatsApp self-chat: the
+// owner types, the box's message router picks the session, and the session's
+// answer comes back quoting the message it answers. Tap a bubble to quote it
+// in the next message; the router then continues that same session without a
+// model call.
+//
+// State lives on the box (the chat log). This page keeps only an outbox of
+// messages it has not yet seen accepted, in localStorage, so a message typed
+// while offline is sent when the connection returns and is never sent twice
+// (the server deduplicates on the client id). Every change to the outbox runs
+// inside a Web Lock, re-reads the stored outbox first and touches only its own
+// entry, and other tabs pick the change up from the storage event, so two open
+// tabs never drop each other's queued messages. If the browser refuses the
+// write (storage full), the in-memory outbox becomes the source of truth and
+// the queued messages are marked as not surviving a reload.
+(function () {
+  "use strict";
+  var root = document.getElementById("chat");
+  var api = root.getAttribute("data-api");
+  var list = document.getElementById("messages");
+  var form = document.getElementById("composer");
+  var input = document.getElementById("text");
+  var quoteBar = document.getElementById("quote");
+  var quoteText = document.getElementById("quote-text");
+  var statusDot = document.getElementById("status");
+  var notifyButton = document.getElementById("notify");
+  // Keyed by the absolute API URL: every workspace on this origin has its own
+  // outbox, so a queue typed in one can never be sent to another.
+  var storeKey = "agent-box-chat:" + new URL(api, location.href).href;
+  var TEXT_MAX = 16000;   // the server's CHAT_TEXT_MAX
+
+  var epoch = "";
+  var next = 0;
+  var records = [];
+  var quoting = null;
+  var outbox = loadOutbox();
+  var unsaved = false;      // the last outbox write was refused: memory is the only copy
+  var localOnly = {};       // cids only this tab holds (added while writes fail)
+  var removedHere = {};     // cids this tab discarded while writes fail
+  var seenAnswers = null;   // answer ids already shown; null until first load
+  var fetching = null;
+  var refetch = false;
+
+  function loadOutbox() {
+    try {
+      var value = JSON.parse(localStorage.getItem(storeKey + ":outbox") || "[]");
+      return Array.isArray(value) ? value : [];
+    } catch (e) {
+      return [];
+    }
+  }
+
+  // True when the write went through. localStorage can accept a small probe
+  // and still refuse the whole outbox, so the real write is the only test.
+  function saveOutbox() {
+    try {
+      localStorage.setItem(storeKey + ":outbox", JSON.stringify(outbox));
+      return true;
+    } catch (e) {
+      return false;   // private mode or full: the outbox lives in memory only
+    }
+  }
+
+  // Read-modify-write, atomic across tabs: it runs under a Web Lock (every tab
+  // of this workspace asks for the same one), starting from what is stored now
+  // rather than this tab's snapshot. While a write is failing, this tab's own
+  // list is the superset, so it is the base instead. Returns a promise; the
+  // change itself runs in one synchronous step.
+  function changeOutbox(change) {
+    function run() {
+      var items = unsaved ? outbox : loadOutbox();
+      var before = {};
+      items.forEach(function (o) { before[o.cid] = true; });
+      outbox = change(items) || items;
+      var after = {};
+      outbox.forEach(function (o) { after[o.cid] = true; });
+      unsaved = !saveOutbox();
+      if (!unsaved) {
+        localOnly = {};
+        removedHere = {};
+        return;
+      }
+      // Track what this tab changed that storage does not have, so a later
+      // storage event from another tab can be merged without resurrecting a
+      // draft that tab discarded, and without losing one only this tab holds.
+      var stored = {};
+      loadOutbox().forEach(function (o) { stored[o.cid] = true; });
+      outbox.forEach(function (o) { if (!stored[o.cid]) localOnly[o.cid] = true; });
+      Object.keys(before).forEach(function (cid) {
+        if (!after[cid]) { removedHere[cid] = true; delete localOnly[cid]; }
+      });
+    }
+    if (navigator.locks && navigator.locks.request) {
+      return navigator.locks.request(storeKey + ":outbox-lock", run);
+    }
+    return Promise.resolve().then(run);
+  }
+
+  window.addEventListener("storage", function (event) {
+    if (event.key !== storeKey + ":outbox") return;
+    var stored = loadOutbox();
+    if (unsaved) {
+      // What storage holds now (so a draft another tab discarded stays gone),
+      // minus what this tab discarded, plus what only this tab has.
+      var inStorage = {};
+      stored.forEach(function (o) { inStorage[o.cid] = true; });
+      var mine = outbox.filter(function (o) { return localOnly[o.cid] && !inStorage[o.cid]; });
+      outbox = stored.filter(function (o) { return !removedHere[o.cid]; }).concat(mine);
+    } else {
+      outbox = stored;
+    }
+    render();
+    flush();
+  });
+
+  function newCid() {
+    var bytes = new Uint8Array(12);
+    crypto.getRandomValues(bytes);
+    return Array.prototype.map.call(bytes, function (b) {
+      return ("0" + b.toString(16)).slice(-2);
+    }).join("");
+  }
+
+  // ------------------------------------------------------------ rendering
+
+  function el(tag, cls, text) {
+    var node = document.createElement(tag);
+    if (cls) node.className = cls;
+    if (text !== undefined) node.textContent = text;
+    return node;
+  }
+
+  // A small, safe Markdown subset for answers: fenced and inline code, bold,
+  // italics, bare links and line breaks. Everything is built as DOM nodes from
+  // text, never as HTML, so an answer cannot inject markup.
+  function renderText(container, text) {
+    var parts = String(text).split(/```/);
+    parts.forEach(function (part, i) {
+      if (i % 2 === 1) {
+        var pre = el("pre");
+        pre.appendChild(el("code", null, part.replace(/^[A-Za-z0-9_+-]*\\n/, "").replace(/\\n$/, "")));
+        container.appendChild(pre);
+      } else {
+        renderInline(container, part);
+      }
+    });
+  }
+
+  function renderInline(container, text) {
+    var pattern = /(`[^`\\n]+`)|(\\*\\*[^*\\n]+\\*\\*)|(https?:\\/\\/[^\\s<>()]+[^\\s<>().,;:!?'"])|(\\n)/g;
+    var last = 0;
+    var match;
+    while ((match = pattern.exec(text))) {
+      if (match.index > last) container.appendChild(document.createTextNode(text.slice(last, match.index)));
+      if (match[1]) {
+        container.appendChild(el("code", null, match[1].slice(1, -1)));
+      } else if (match[2]) {
+        container.appendChild(el("strong", null, match[2].slice(2, -2)));
+      } else if (match[3]) {
+        var a = el("a", null, match[3]);
+        a.href = match[3];
+        a.target = "_blank";
+        a.rel = "noopener noreferrer";
+        container.appendChild(a);
+      } else {
+        container.appendChild(el("br"));
+      }
+      last = pattern.lastIndex;
+    }
+    if (last < text.length) container.appendChild(document.createTextNode(text.slice(last)));
+  }
+
+  function fold() {
+    var byId = {};
+    var order = [];
+    var answers = {};
+    records.forEach(function (r) {
+      if (r.t === "in" && !byId[r.id]) {
+        byId[r.id] = {id: r.id, text: r.text || "", re: r.re, at: r.at, cid: r.cid, claimed: false,
+                      state: "pending", session: null, error: null, acked: false, answers: []};
+        order.push(r.id);
+      } else if (r.t === "out") {
+        var parent = byId[r.re];
+        if (parent) {
+          var answer = {id: r.id, text: r.text || "", at: r.at, re: r.re};
+          parent.answers.push(answer);
+          answers[r.id] = answer;
+        }
+      } else if (byId[r.id]) {
+        var m = byId[r.id];
+        if (r.t === "claim" && m.state === "pending") m.claimed = true;
+        else if (r.t === "wait" && m.state === "pending") { m.error = r.error; m.claimed = false; }
+        else if (r.t === "routed") { m.state = "routed"; m.session = r.session; m.error = null; m.claimed = false; }
+        else if (r.t === "cancel" && m.state === "pending" && !m.claimed) m.state = "cancelled";
+        else if (r.t === "ack") m.acked = true;
+      }
+    });
+    return {byId: byId, order: order, answers: answers};
+  }
+
+  function lookup(view, id) {
+    return view.byId[id] || view.answers[id] || null;
+  }
+
+  function clip(text, n) {
+    // Quotes and notifications show plain text: drop the Markdown markers.
+    text = String(text).replace(/```[A-Za-z0-9_+-]*/g, " ").replace(/\\*\\*|`/g, "").replace(/\\s+/g, " ").trim();
+    return text.length > n ? text.slice(0, n - 3) + "..." : text;
+  }
+
+  function quoteBlock(view, id) {
+    var target = lookup(view, id);
+    var block = el("button", "q");
+    block.type = "button";
+    block.appendChild(el("span", "qwho", target && view.answers[id] ? "Box" : "You"));
+    block.appendChild(el("span", "qtext", target ? clip(target.text, 140) : "(an older message)"));
+    block.addEventListener("click", function (event) {
+      event.stopPropagation();
+      var node = document.getElementById("m-" + id);
+      if (node) {
+        node.scrollIntoView({behavior: "smooth", block: "center"});
+        node.classList.add("flash");
+        setTimeout(function () { node.classList.remove("flash"); }, 1200);
+      }
+    });
+    return block;
+  }
+
+  function time(at) {
+    if (!at) return "";
+    var d = new Date(at * 1000);
+    var now = new Date();
+    var hm = d.toLocaleTimeString([], {hour: "2-digit", minute: "2-digit"});
+    return d.toDateString() === now.toDateString() ? hm : d.toLocaleDateString([], {month: "short", day: "numeric"}) + " " + hm;
+  }
+
+  function ownerStatus(m) {
+    if (m.state === "cancelled") return "cancelled";
+    if (m.state === "pending") return m.error && !m.claimed ? "waiting to route: " + m.error : "routing...";
+    var s = "to " + m.session;
+    if (m.answers.length) return s;
+    return m.acked ? s + " - working" : s;
+  }
+
+  function bubble(view, item, mine) {
+    var row = el("div", "row " + (mine ? "mine" : "theirs"));
+    row.id = "m-" + item.id;
+    var b = el("div", "bubble");
+    if (item.re) b.appendChild(quoteBlock(view, item.re));
+    var body = el("div", "body");
+    if (mine) body.textContent = item.text;
+    else renderText(body, item.text);
+    b.appendChild(body);
+    var meta = el("div", "meta");
+    if (mine && item.state !== undefined) {
+      var st = el("span", "st " + item.state + (item.error ? " err" : ""), ownerStatus(item));
+      meta.appendChild(st);
+      if (item.state === "pending" && item.error && !item.claimed) {
+        var cancel = el("button", "cancel", "Cancel");
+        cancel.type = "button";
+        cancel.addEventListener("click", function (event) {
+          event.stopPropagation();
+          post("cancel", {id: item.id}).then(sync, function (error) {
+            // 409: it was routed meanwhile; the refreshed history shows where.
+            if (error.message === "auth") authLost();
+            sync();
+          });
+        });
+        meta.appendChild(cancel);
+      }
+    }
+    meta.appendChild(el("span", "tm", time(item.at)));
+    b.appendChild(meta);
+    b.addEventListener("click", function (event) {
+      if (event.target.closest("a, button")) return;
+      startQuote(item.id, item.text);
+    });
+    row.appendChild(b);
+    return row;
+  }
+
+  function render() {
+    var view = fold();
+    var atBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 80;
+    var frag = document.createDocumentFragment();
+    var accepted = {};
+    view.order.forEach(function (id) {
+      var m = view.byId[id];
+      if (m.cid) accepted[m.cid] = true;
+      frag.appendChild(bubble(view, m, true));
+      m.answers.forEach(function (a) { frag.appendChild(bubble(view, a, false)); });
+    });
+    // Messages still on their way to the box.
+    outbox.forEach(function (o) {
+      if (accepted[o.cid]) return;
+      var row = bubble(view, {id: "local-" + o.cid, text: o.text, re: o.re, at: o.at}, true);
+      var meta = row.querySelector(".meta");
+      var tm = row.querySelector(".tm");
+      if (o.failed) {
+        // Refused for good (too long, bad text): it no longer blocks the
+        // queue, and the owner decides what to do with it.
+        meta.insertBefore(el("span", "st pending err", "not sent: " + o.failed), tm);
+        meta.insertBefore(outboxButton("Edit", function () {
+          input.value = o.text;
+          grow();
+          dropLocal(o.cid);
+          input.focus();
+        }), tm);
+        meta.insertBefore(outboxButton("Discard", function () { dropLocal(o.cid); }), tm);
+      } else {
+        var problem = quoteProblem(o);
+        if (problem && problem.broken) {
+          meta.insertBefore(el("span", "st pending err", "not sent: " + problem.broken), tm);
+          meta.insertBefore(outboxButton("Send without quote", function () {
+            changeOutbox(function (items) {
+              items.forEach(function (x) { if (x.cid === o.cid) x.re = null; });
+            }).then(outboxChanged, outboxChanged);
+          }), tm);
+          meta.insertBefore(outboxButton("Discard", function () { dropLocal(o.cid); }), tm);
+        } else {
+          meta.insertBefore(el("span", "st pending" + (unsaved ? " err" : ""),
+            unsaved ? "sending... (not saved: it will be lost if you close the app)" : "sending..."), tm);
+        }
+      }
+      frag.appendChild(row);
+    });
+    if (!view.order.length && !outbox.length) {
+      var empty = el("div", "empty");
+      empty.appendChild(el("p", null, "Send a message to this workspace. The box picks the session it belongs to, or starts a new one, and the answer appears here quoting your message."));
+      empty.appendChild(el("p", null, "Tap any message to reply to it: the reply goes to the same session."));
+      frag.appendChild(empty);
+    }
+    list.replaceChildren(frag);
+    if (atBottom || render.first !== false) list.scrollTop = list.scrollHeight;
+    render.first = false;
+    notifyNew(view);
+  }
+
+  function outboxButton(label, action) {
+    var button = el("button", "cancel", label);
+    button.type = "button";
+    button.addEventListener("click", function (event) {
+      event.stopPropagation();
+      action();
+    });
+    return button;
+  }
+
+  function dropLocal(cid) {
+    changeOutbox(function (items) {
+      return items.filter(function (o) { return o.cid !== cid; });
+    }).then(outboxChanged, outboxChanged);
+  }
+
+  // After an outbox change, whether or not the lock request succeeded: show
+  // what this tab holds and try to send.
+  function outboxChanged() {
+    render();
+    flush();
+  }
+
+  // ------------------------------------------------------------ quoting
+
+  function startQuote(id, text) {
+    quoting = id;
+    quoteText.textContent = clip(text, 160);
+    quoteBar.hidden = false;
+    input.focus();
+  }
+
+  document.getElementById("quote-clear").addEventListener("click", function () {
+    quoting = null;
+    quoteBar.hidden = true;
+  });
+
+  // ------------------------------------------------------------ network
+
+  function setStatus(ok) {
+    statusDot.className = ok ? "on" : "off";
+    statusDot.title = ok ? "Connected" : "Offline - messages wait here until the box is reachable";
+  }
+
+  function post(action, body) {
+    return fetch(api + action, {
+      method: "POST",
+      credentials: "same-origin",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify(body),
+    }).then(function (r) {
+      if (r.status === 401 || r.status === 403) throw new Error("auth");
+      if (r.ok) return r.json();
+      return r.json().catch(function () { return {}; }).then(function (body) {
+        var error = new Error("http " + r.status);
+        error.status = r.status;
+        error.reason = body.reason || "refused (" + r.status + ")";
+        throw error;
+      });
+    });
+  }
+
+  // A quote of a message that was itself still in the outbox carries its
+  // local id until that message is accepted. The accepted id replaces it (the
+  // acceptance below rewrites the queue, and history can map it too); until
+  // then the dependent message waits, and if the quoted one can never arrive
+  // the owner chooses: send without the quote, or discard. A local id is never
+  // sent: the box refuses it, and dropping the quote silently would lose the
+  // router's reply hint.
+  function resolveQuote(re) {
+    if (typeof re !== "string" || re.indexOf("local-") !== 0) return re;
+    var cid = re.slice(6);
+    for (var i = 0; i < records.length; i++) {
+      if (records[i].t === "in" && records[i].cid === cid) return records[i].id;
+    }
+    return null;
+  }
+
+  // null: ready to send. {wait: true}: the quoted message is still on its way.
+  // {broken: "..."}: it never will be, and the owner has to decide.
+  function quoteProblem(item) {
+    if (typeof item.re !== "string" || item.re.indexOf("local-") !== 0) return null;
+    if (resolveQuote(item.re)) return null;
+    var cid = item.re.slice(6);
+    var earlier = outbox.filter(function (o) { return o.cid === cid; })[0];
+    if (earlier) {
+      return earlier.failed || quoteProblem(earlier) ? {broken: "the message it quotes was not sent"} : {wait: true};
+    }
+    return {broken: "the message it quotes is no longer available"};
+  }
+
+  var flushing = false;
+  function flush() {
+    // The oldest message that can go now. One that is parked, or whose quote
+    // cannot be resolved, does not hold back the messages that do not depend on it.
+    var item = outbox.filter(function (o) { return !o.failed && !quoteProblem(o); })[0];
+    if (flushing || !item) return;
+    flushing = true;
+    post("send", {text: item.text, re: resolveQuote(item.re), cid: item.cid}).then(function (answer) {
+      var accepted = answer && answer.id ? answer.id : null;
+      // The message being composed may quote this one too.
+      if (quoting === "local-" + item.cid && accepted) quoting = accepted;
+      return changeOutbox(function (items) {
+        return items.filter(function (o) { return o.cid !== item.cid; }).map(function (o) {
+          // Later messages quoting this one now quote its accepted id. With no
+          // id (accepted long ago and compacted away) the local id stays and
+          // the dependent message asks the owner what to do.
+          if (o.re === "local-" + item.cid && accepted) o.re = accepted;
+          return o;
+        });
+      }).then(function () {
+        setStatus(true);
+        flushing = false;
+        sync();
+        flush();
+      });
+    }, function (error) {
+      flushing = false;
+      if (error.message === "auth") { setStatus(false); return authLost(); }
+      if (error.status === 400 || error.status === 413 || error.status === 415) {
+        // Refused for good: park it, so the messages behind it still go.
+        setStatus(true);
+        return changeOutbox(function (items) {
+          items.forEach(function (o) { if (o.cid === item.cid) o.failed = error.reason; });
+        }).then(function () {
+          render();
+          flush();
+        });
+      }
+      setStatus(!!error.status);
+      setTimeout(flush, error.status === 429 ? 30000 : 5000);
+    });
+  }
+
+  function sync() {
+    if (fetching) { refetch = true; return fetching; }
+    var url = api + "history?after=" + next + "&epoch=" + encodeURIComponent(epoch);
+    fetching = fetch(url, {credentials: "same-origin", cache: "no-store"}).then(function (r) {
+      if (r.status === 401 || r.status === 403) throw new Error("auth");
+      if (!r.ok) throw new Error("http " + r.status);
+      return r.json();
+    }).then(function (data) {
+      if (data.full) records = [];
+      epoch = data.epoch;
+      next = data.next;
+      records = records.concat(data.records);
+      setStatus(true);
+      render();
+    }, function (error) {
+      setStatus(false);
+      if (error.message === "auth") { authLost(); return; }
+      // The poll skips history while the event stream is open, and the stream
+      // only speaks when the log changes: without this, an answer announced
+      // by an event whose fetch failed stays hidden until the next change.
+      setTimeout(sync, 5000);
+    }).then(function () {
+      fetching = null;
+      if (refetch) { refetch = false; sync(); }
+    });
+    return fetching;
+  }
+
+  function authLost() {
+    // The box's login cookie expired (it lasts 30 days). A full navigation
+    // gets the browser's sign-in prompt; a fetch never shows one.
+    document.getElementById("signin").hidden = false;
+  }
+
+  var stream = null;
+  function listen() {
+    if (!window.EventSource || stream) return;
+    stream = new EventSource(api + "events");
+    stream.addEventListener("chat", function () { sync(); });
+    stream.onopen = function () { setStatus(true); };
+    stream.onerror = function () {
+      setStatus(false);
+      // The daemon caps open streams; when it is busy, fall back to polling.
+      if (stream.readyState === EventSource.CLOSED) { stream = null; setTimeout(listen, 10000); }
+    };
+  }
+
+  setInterval(function () { if (!stream || stream.readyState !== 1) sync(); flush(); }, 15000);
+  document.addEventListener("visibilitychange", function () {
+    if (!document.hidden) { sync(); flush(); }
+  });
+  window.addEventListener("online", function () { sync(); flush(); });
+
+  // ------------------------------------------------------------ composing
+
+  function grow() {
+    input.style.height = "auto";
+    input.style.height = Math.min(input.scrollHeight, 160) + "px";
+  }
+  input.addEventListener("input", function () {
+    input.setCustomValidity("");
+    grow();
+  });
+
+  function send() {
+    var text = input.value.trim();
+    if (!text) return;
+    if (text.length > TEXT_MAX) {
+      input.setCustomValidity("Too long: " + text.length + " characters, the limit is " + TEXT_MAX + ".");
+      input.reportValidity();
+      return;
+    }
+    var item = {cid: newCid(), text: text, re: quoting, at: Math.floor(Date.now() / 1000)};
+    input.value = "";
+    grow();
+    quoting = null;
+    quoteBar.hidden = true;
+    changeOutbox(function (items) { items.push(item); }).then(function () {
+      list.scrollTop = list.scrollHeight;
+      outboxChanged();
+    }, outboxChanged);
+  }
+
+  form.addEventListener("submit", function (event) {
+    event.preventDefault();
+    send();
+    input.focus();
+  });
+  input.addEventListener("keydown", function (event) {
+    // Enter sends on a keyboard; Shift+Enter is a new line. On a phone the
+    // return key stays a new line, and the send button sends.
+    if (event.key === "Enter" && !event.shiftKey && !event.isComposing && matchMedia("(pointer: fine)").matches) {
+      event.preventDefault();
+      send();
+    }
+  });
+
+  // ------------------------------------------------------------ notifications
+
+  var registration = null;
+  if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.register(root.getAttribute("data-sw"), {scope: "./"}).then(function (reg) {
+      registration = reg;
+    }, function () { /* the app still works without it */ });
+  }
+
+  function updateNotifyButton() {
+    var can = "Notification" in window;
+    notifyButton.hidden = !can || Notification.permission !== "default";
+  }
+  notifyButton.addEventListener("click", function () {
+    Notification.requestPermission().then(updateNotifyButton, updateNotifyButton);
+  });
+  updateNotifyButton();
+
+  function notifyNew(view) {
+    var ids = Object.keys(view.answers);
+    if (seenAnswers === null) {
+      seenAnswers = {};
+      ids.forEach(function (id) { seenAnswers[id] = true; });
+      return;
+    }
+    ids.forEach(function (id) {
+      if (seenAnswers[id]) return;
+      seenAnswers[id] = true;
+      if (!document.hidden || !("Notification" in window) || Notification.permission !== "granted") return;
+      var answer = view.answers[id];
+      var title = root.getAttribute("data-title");
+      var options = {body: clip(answer.text, 200), tag: id, data: {url: location.href}};
+      if (registration && registration.showNotification) registration.showNotification(title, options);
+      else new Notification(title, options);
+    });
+  }
+
+  // ------------------------------------------------------------ start
+
+  render.first = true;
+  sync().then(function () { flush(); listen(); });
+})();
+"""
+
+CHAT_SERVICE_WORKER = """
+// Service worker for the web chat app. Its scope is the app's own directory.
+//
+// It keeps the app usable offline: the page is fetched from the network and
+// the last good copy is served when the box cannot be reached, so the owner
+// can still open the app and queue a message (the page's outbox sends it
+// later). API calls always go to the network. A tap on a notification opens
+// or focuses the app.
+"use strict";
+var CACHE = "agent-box-chat-v1";
+
+// Install primes the cache with the app shell, so an app installed from its
+// first visit also opens offline: that visit navigated before this worker
+// existed, so no fetch below ever saw it. API calls stay network-only.
+self.addEventListener("install", function (event) {
+  event.waitUntil(caches.open(CACHE).then(function (cache) {
+    return cache.add(new Request(self.registration.scope, {credentials: "same-origin"}));
+  }).catch(function () { /* offline or signed out now: the first online visit fills it */ })
+    .then(function () { return self.skipWaiting(); }));
+});
+self.addEventListener("activate", function (event) {
+  event.waitUntil(caches.keys().then(function (keys) {
+    return Promise.all(keys.filter(function (k) { return k !== CACHE; }).map(function (k) {
+      return caches.delete(k);
+    }));
+  }).then(function () { return self.clients.claim(); }));
+});
+
+self.addEventListener("fetch", function (event) {
+  var request = event.request;
+  if (request.method !== "GET" || request.mode !== "navigate") return;
+  event.respondWith(fetch(request).then(function (response) {
+    if (response.ok) {
+      var copy = response.clone();
+      caches.open(CACHE).then(function (cache) { return cache.put(request, copy); })
+        .catch(function () { /* a full or missing cache only loses the offline copy */ });
+    }
+    return response;
+  }, function () {
+    return caches.match(request).then(function (cached) {
+      return cached || new Response("Offline", {status: 503, headers: {"Content-Type": "text/plain"}});
+    });
+  }));
+});
+
+self.addEventListener("push", function (event) {
+  var data = {};
+  try { data = event.data ? event.data.json() : {}; } catch (e) { data = {}; }
+  event.waitUntil(self.registration.showNotification(data.title || "Agent Box", {
+    body: data.body || "New answer",
+    tag: data.tag || undefined,
+    data: {url: self.registration.scope},
+  }));
+});
+
+self.addEventListener("notificationclick", function (event) {
+  event.notification.close();
+  var url = (event.notification.data && event.notification.data.url) || self.registration.scope;
+  event.waitUntil(self.clients.matchAll({type: "window", includeUncontrolled: true}).then(function (list) {
+    for (var i = 0; i < list.length; i++) {
+      if (list[i].url.indexOf(self.registration.scope) === 0 && "focus" in list[i]) return list[i].focus();
+    }
+    return self.clients.openWindow(url);
+  }));
+});
+"""
+
+CHAT_PAGE = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="robots" content="noindex">
+<meta name="theme-color" content="@COLOR@">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="@SHORT@">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<link rel="manifest" href="manifest.webmanifest" crossorigin="use-credentials">
+<link rel="apple-touch-icon" href="icon-180.png">
+<link rel="icon" href="icon-192.png">
+<title>@TITLE@</title>
+<style nonce="@NONCE@">@STYLE@</style>
+</head>
+<body>
+<div id="chat" data-api="api/" data-sw="sw.js" data-title="@TITLE@">
+<header>
+  <span id="status" title="Connecting"></span>
+  <h1>@USER@<small>@HOST@</small></h1>
+  <button type="button" id="notify" hidden>Notify me</button>
+  <a href="@WORKSPACE@" title="Open the terminal workspace">Terminal</a>
+</header>
+<div id="signin" hidden>Your sign-in to this box expired. <a href="./">Sign in again</a></div>
+<main id="messages" aria-live="polite"></main>
+<div id="quote" hidden><span id="quote-text"></span>
+  <button type="button" id="quote-clear" title="Do not quote" aria-label="Do not quote">@ICON_X@</button></div>
+<form id="composer" autocomplete="off">
+  <textarea id="text" rows="1" placeholder="Message" aria-label="Message" enterkeyhint="send"></textarea>
+  <button type="submit" id="send" title="Send" aria-label="Send">@ICON_SEND@</button>
+</form>
+</div>
+<script nonce="@NONCE@">@SCRIPT@</script>
+</body>
+</html>
+"""
+
+
+def chat_host(handler):
+    host = handler.headers.get("Host", "")
+    return host if CHAT_HOST_RE.fullmatch(host) else "agent-box"
+
+
+def chat_color(host):
+    """One colour per workspace, so two installed apps are told apart at a
+    glance on a home screen."""
+    digest = hashlib.sha256((USER + "@" + host).encode()).digest()
+    return CHAT_COLORS[digest[0] % len(CHAT_COLORS)]
+
+
+def chat_manifest(host):
+    color = chat_color(host)
+    return {
+        # id, start_url and scope are this workspace's own path: two
+        # workspaces on one box (two users) install as two apps.
+        "id": CHAT_BASE + "/",
+        "name": "%s @ %s" % (USER, host),
+        "short_name": USER[:12],
+        "description": "Messages to the %s workspace on %s" % (USER, host),
+        "start_url": CHAT_BASE + "/",
+        "scope": CHAT_BASE + "/",
+        "display": "standalone",
+        "background_color": color,
+        "theme_color": color,
+        "icons": [
+            {"src": "icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any maskable"},
+            {"src": "icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable"},
+        ],
+    }
+
+
+def chat_icon_png(size, color):
+    """A full-bleed square in the workspace colour with a white speech bubble,
+    drawn here (standard library only) so the page needs no binary asset. The
+    bubble stays inside the maskable safe zone. Cached per size and colour."""
+    key = (size, color)
+    if key in CHAT_ICONS:
+        return CHAT_ICONS[key]
+    bg = tuple(int(color[i:i + 2], 16) for i in (1, 3, 5))
+    ss = 2 if size <= 256 else 1
+    step = 1.0 / (size * ss)
+
+    def inside(x, y):
+        # Rounded rectangle body.
+        left, right, top, bottom, radius = 0.25, 0.75, 0.29, 0.64, 0.08
+        if left <= x <= right and top <= y <= bottom:
+            cx = min(max(x, left + radius), right - radius)
+            cy = min(max(y, top + radius), bottom - radius)
+            if (x - cx) ** 2 + (y - cy) ** 2 <= radius * radius:
+                for dot in (0.38, 0.5, 0.62):
+                    if (x - dot) ** 2 + (y - 0.465) ** 2 <= 0.035 ** 2:
+                        return False
+                return True
+            return False
+        # Tail: a triangle under the lower-left of the bubble.
+        if 0.64 <= y <= 0.75:
+            t = (y - 0.64) / 0.11
+            return 0.33 <= x <= 0.45 - 0.12 * t
+        return False
+    rows = bytearray()
+    for py in range(size):
+        rows.append(0)
+        for px in range(size):
+            hits = 0
+            for sy in range(ss):
+                for sx in range(ss):
+                    if inside((px * ss + sx + 0.5) * step, (py * ss + sy + 0.5) * step):
+                        hits += 1
+            a = hits / (ss * ss)
+            rows.extend(int(c + (255 - c) * a) for c in bg)
+
+    def chunk(tag, data):
+        return (struct.pack(">I", len(data)) + tag + data
+                + struct.pack(">I", zlib.crc32(tag + data) & 0xffffffff))
+    png = (b"\x89PNG\r\n\x1a\n"
+           + chunk(b"IHDR", struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0))
+           + chunk(b"IDAT", zlib.compress(bytes(rows), 9))
+           + chunk(b"IEND", b""))
+    CHAT_ICONS[key] = png
+    return png
+
+
+def chat_public(record):
+    """The fields a record may carry to the browser: an allow-list, so a field
+    added to the log later does not leak by being there."""
+    return {k: record[k] for k in ("t", "id", "text", "re", "at", "session", "action", "error", "cid")
+            if k in record}
+
+
+def chat_history(after, epoch):
+    # One read supplies the epoch AND the records of a delta, so a compaction
+    # between two reads can never pair the old epoch's offset with the new file.
+    # A client on another epoch (or with no cursor) gets a full load instead.
+    if epoch and after > 0:
+        current, end, records = chat_read(after)
+        if current == epoch:
+            return {"epoch": current, "next": end, "full": False,
+                    "records": [chat_public(r) for _, r in records]}
+    current, end, records = chat_read(0)
+    ins = [i for i, (_, r) in enumerate(records) if r.get("t") == "in"]
+    start = ins[-CHAT_HISTORY_MESSAGES] if len(ins) > CHAT_HISTORY_MESSAGES else 0
+    # A message still waiting to route stays visible however old it is:
+    # it blocks every later one, and its error and Cancel are the fix. So does
+    # the message a shown answer belongs to: the app cannot place an answer
+    # whose question it was not given.
+    shown = {r.get("id") for _, r in records[start:] if r.get("t") == "in"}
+    wanted = {m["id"] for m in chat_fold(records)
+              if m["state"] == "pending" and m["id"] not in shown}
+    wanted.update(r.get("re") for _, r in records[start:]
+                  if r.get("t") == "out" and r.get("re") not in shown)
+    older = [r for _, r in records[:start]
+             if (r.get("re") if r.get("t") == "out" else r.get("id")) in wanted]
+    return {"epoch": current, "next": end, "full": True,
+            "records": [chat_public(r) for r in older + [r for _, r in records[start:]]]}
+
+
+def chat_accept(text, quoted, cid):
+    """Append an owner message; the existing id when this client id was
+    already accepted (a retry after a lost response), or None when it was
+    accepted so long ago that a compaction dropped the message itself."""
+    def accept():
+        records = chat_read(0)[2]
+        if cid:
+            for _, record in reversed(records):
+                if record.get("t") == "in" and record.get("cid") == cid:
+                    # A retry: make sure the first attempt's directory sync
+                    # took before this one is acknowledged too.
+                    _chat_sync_tree()
+                    return record["id"]
+            if cid in chat_receipts():
+                return None
+        messages = chat_fold(records)
+        if sum(1 for m in messages if m["state"] == "pending") >= CHAT_MAX_PENDING:
+            raise ChatFull("%d messages are already waiting to route" % CHAT_MAX_PENDING)
+        parent = None
+        if isinstance(quoted, str) and quoted.startswith("o"):
+            # An answer quoted: pin the owner message it belongs to now, while
+            # the answer is still in the log. A compaction before the worker
+            # routes this message must not leave the router without the
+            # session the quote points at.
+            parent = next((m["id"] for m in messages
+                           if any(a["id"] == quoted for a in m.get("answers") or [])), None)
+            if parent is None:
+                raise ChatBadQuote("the answer you quoted is no longer available")
+        mid = chat_new_id("w")
+        _chat_append_locked({"t": "in", "id": mid, "text": text, "re": quoted, "cid": cid, "rp": parent})
+        return mid
+    return chat_locked(accept)
+
+
+def chat_cancel(mid):
+    """Withdraw a message still waiting to route. Under the log's lock, so it
+    cannot land while the worker has claimed the message for a route."""
+    def cancel():
+        for message in chat_fold(chat_read(0)[2]):
+            if message["id"] == mid:
+                if message["state"] != "pending" or message["claimed"]:
+                    return False
+                _chat_append_locked({"t": "cancel", "id": mid})
+                return True
+        return False
+    return chat_locked(cancel)
+
+
 class Handler(http.server.BaseHTTPRequestHandler):
     """Serve the authenticated settings UI and its actions."""
 
@@ -45173,6 +47930,130 @@ class Handler(http.server.BaseHTTPRequestHandler):
         finally:
             WATCHER.release(topics)
 
+    # ------------------------------------------------------------ web chat
+
+    def _chat_send(self, data, content_type, cache="no-cache", extra=None):
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", cache)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        for name, value in (extra or {}).items():
+            self.send_header(name, value)
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _chat_get(self, path, params):
+        rest = path[len(CHAT_BASE):]
+        host = chat_host(self)
+        if rest == "":
+            self._redirect(page=CHAT_BASE + "/")
+        elif rest == "/":
+            nonce = secrets.token_urlsafe(18)
+            title = html.escape("%s @ %s" % (USER, host))
+            page = (CHAT_PAGE.replace("@STYLE@", CHAT_STYLE).replace("@SCRIPT@", CHAT_SCRIPT)
+                    .replace("@NONCE@", nonce).replace("@TITLE@", title)
+                    .replace("@USER@", html.escape(USER)).replace("@HOST@", html.escape(host))
+                    .replace("@SHORT@", html.escape(USER[:12])).replace("@COLOR@", chat_color(host))
+                    .replace("@WORKSPACE@", html.escape(TERM_HOME))
+                    .replace("@ICON_X@", ICON_X).replace("@ICON_SEND@", ICON_SEND))
+            self._chat_send(page.encode("utf-8"), "text/html; charset=utf-8", "no-store", {
+                "Referrer-Policy": "no-referrer",
+                "Content-Security-Policy":
+                    "default-src 'none'; script-src 'nonce-%s'; style-src 'nonce-%s'; "
+                    "connect-src 'self'; img-src 'self'; manifest-src 'self'; worker-src 'self'; "
+                    "base-uri 'none'; form-action 'none'; frame-ancestors 'none'" % (nonce, nonce),
+            })
+        elif rest == "/manifest.webmanifest":
+            self._chat_send(json.dumps(chat_manifest(host)).encode(), "application/manifest+json")
+        elif rest == "/sw.js":
+            self._chat_send(CHAT_SERVICE_WORKER.encode("utf-8"), "text/javascript; charset=utf-8")
+        elif CHAT_ICON_RE.fullmatch(rest[1:]):
+            size = int(CHAT_ICON_RE.fullmatch(rest[1:]).group(1))
+            self._chat_send(chat_icon_png(size, chat_color(host)), "image/png", "max-age=86400")
+        elif rest == "/api/history":
+            try:
+                after = int(params.get("after", ["0"])[0] or "0")
+            except ValueError:
+                after = 0
+            try:
+                self._send_json(chat_history(after, params.get("epoch", [""])[0]))
+            except (OSError, ChatError) as exc:
+                self._send_json({"ok": False, "reason": str(exc)}, status=503)
+        elif rest == "/api/events":
+            self._send_events(("chat",))
+        else:
+            self._send_html("<h1>404</h1>", status=404)
+
+    def _chat_body(self):
+        """The JSON body of a chat API call, or None after answering the
+        error. JSON only: a cross-site form cannot send that content type
+        without a preflight, on top of the _same_origin guard already run."""
+        length = int(self.headers.get("Content-Length", "0") or "0")
+        if length > CHAT_BODY_MAX:
+            self.close_connection = True
+            self._send_json({"ok": False, "reason": "message too large"}, status=413)
+            return None
+        raw = self.rfile.read(length) if length else b""
+        if not self.headers.get("Content-Type", "").lower().startswith("application/json"):
+            self._send_json({"ok": False, "reason": "JSON body required"}, status=415)
+            return None
+        try:
+            body = json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            body = None
+        if not isinstance(body, dict):
+            self._send_json({"ok": False, "reason": "bad request"}, status=400)
+            return None
+        return body
+
+    def _chat_post(self, action):
+        body = self._chat_body()
+        if body is None:
+            return
+        try:
+            if action == "send":
+                text = body.get("text")
+                quoted = body.get("re")
+                cid = body.get("cid")
+                if not isinstance(text, str) or not text.strip():
+                    self._send_json({"ok": False, "reason": "empty message"}, status=400)
+                elif len(text) > CHAT_TEXT_MAX:
+                    self._send_json({"ok": False, "reason": "message too long"}, status=413)
+                elif quoted is not None and not chat_valid_id(quoted):
+                    self._send_json({"ok": False, "reason": "bad quote"}, status=400)
+                elif cid is not None and not (isinstance(cid, str) and CHAT_CID_RE.fullmatch(cid)):
+                    self._send_json({"ok": False, "reason": "bad client id"}, status=400)
+                else:
+                    try:
+                        chat_check_text(text)
+                    except ChatError as exc:
+                        self._send_json({"ok": False, "reason": str(exc)}, status=400)
+                        return
+                    try:
+                        mid = chat_accept(text.strip(), quoted, cid)
+                    except ChatFull as exc:
+                        self._send_json({"ok": False, "reason": str(exc)}, status=429)
+                        return
+                    except ChatBadQuote as exc:
+                        self._send_json({"ok": False, "reason": str(exc)}, status=400)
+                        return
+                    # id None: accepted long ago, already compacted away.
+                    self._send_json({"ok": True, "id": mid}, status=202)
+            elif action == "cancel":
+                mid = body.get("id")
+                if not chat_valid_id(mid):
+                    self._send_json({"ok": False, "reason": "bad id"}, status=400)
+                elif chat_cancel(mid):
+                    self._send_json({"ok": True})
+                else:
+                    self._send_json({"ok": False, "reason": "only a message still waiting to route, and not"
+                                     " being routed right now, can be cancelled"}, status=409)
+            else:
+                self._send_json({"ok": False, "reason": "not found"}, status=404)
+        except (OSError, ChatError) as exc:
+            self._send_json({"ok": False, "reason": str(exc)}, status=503)
+
     def _wants_json(self):
         """A portal caller (issue #787): it asks for JSON, so a refusal
         carries {"ok": false, "reason": ...} instead of a page to scrape."""
@@ -45655,6 +48536,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             else:
                 self._send_events(parse_topics(params.get("topics", [""])[0]))
             return
+        if parsed.path == CHAT_BASE or parsed.path.startswith(CHAT_BASE + "/"):
+            self._chat_get(parsed.path, params)
+            return
         message = ""
         kind = "ok"
         if "ok" in params:
@@ -45996,6 +48880,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 "<h1>403</h1><p>Cross-site request blocked.</p>",
                 status=403,
             )
+            return
+        if path.startswith(CHAT_API):
+            self._chat_post(path[len(CHAT_API):])
             return
         if path in (BASE + "/sk/enroll", BASE + "/sk/delete",
                     BASE + "/sk/answer"):

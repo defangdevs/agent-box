@@ -2213,6 +2213,10 @@ case "$cmd" in
     else
       echo "session '$name' ($what) added — the supervisor starts it within ~2s"
     fi
+    # A fresh session can stop at a prompt nobody sees (a folder-trust or
+    # sign-in dialog), and the parent is not told. Say so where the spawner
+    # reads it.
+    echo "note: a newly launched session may need handholding (e.g. a folder-trust prompt); check its pane shortly: tmux -L agent-box capture-pane -pt $name | tail -20"
     ;;
   rm)
     now=0

@@ -496,6 +496,424 @@ def capacity_check(sessions, targets=(), spawning=False, live=None, limit=None,
     return {"used": len(used), "max": limit}
 
 
+# Web chat store (the PWA entry point): one append-only JSON-lines log per
+# user, shared by the settings daemon (accepts messages, serves history) and
+# agent-box-chat (routes them, records replies). Spliced above both files, so
+# every global here carries a CHAT_ / chat_ prefix to stay clear of theirs.
+#
+# The log IS the durable inbox: a message is accepted when its "in" record is
+# on disk, before any routing happens, so a daemon, worker or session that is
+# down loses nothing. Records, one per line, each with "t" and "at":
+#
+#   head    {"epoch", "cids"}               first line; a new epoch = new file
+#   in      {"id", "text", "re", "cid", "rp"}  an owner message (re: the message it quotes;
+#                                           rp: the owner message a quoted ANSWER belongs to,
+#                                           resolved when the message is accepted)
+#   claim   {"id"}                          the worker is routing it; cannot be cancelled
+#   wait    {"id", "error"}                 routing failed (releases the claim); retried
+#   routed  {"id", "session", "action"}     the router delivered it
+#   cancel  {"id"}                          the owner withdrew a pending message
+#   ack     {"id"}                          the session started on it
+#   out     {"id", "re", "text"}            the session's answer to message re
+#
+# A record's position is its byte offset, which only grows, so a client asks
+# for "everything after N" with a seek. Compaction (past CHAT_MAX_BYTES) keeps
+# the newest messages plus every message still waiting to route, and starts a
+# new epoch; a client holding the old epoch reloads in full. The head of a
+# compacted log carries the client ids of the messages it dropped
+# (CHAT_KEEP_RECEIPTS of them), so a retry of an old send is still answered
+# with its original id instead of being queued twice.
+#
+# A record is written whole or not at all: a short write is rolled back, and
+# a torn last line left by a writer that died is cut off before the next
+# append, so it can never swallow the record written after it. A reader takes
+# the writer lock too (shared), so it never sees an append that is about to be
+# rolled back, and the log and its directory entry are synced before a send is
+# acknowledged.
+import fcntl as chat_fcntl
+import json as chat_json
+import os as chat_os
+import secrets as chat_secrets
+import sys as chat_sys
+import threading as chat_threading
+import time as chat_time
+
+CHAT_DIR = chat_os.path.join(chat_os.path.expanduser("~"), ".local/state/agent-box/chat")
+CHAT_MAX_BYTES = 4 * 1024 * 1024
+CHAT_KEEP_MESSAGES = 500
+CHAT_KEEP_RECEIPTS = 2000     # client ids remembered across compactions
+CHAT_MAX_PENDING = 200        # messages waiting to route before a send is refused
+CHAT_TEXT_MAX = 16000         # one owner message, in characters
+CHAT_REPLY_MAX = 64000        # one answer
+CHAT_ID_CHARS = "abcdefghijklmnopqrstuvwxyz0123456789"
+CHAT_TYPES = ("head", "in", "claim", "wait", "routed", "cancel", "ack", "out")
+
+
+class ChatError(Exception):
+    pass
+
+
+class ChatFull(ChatError):
+    """Too many messages are already waiting to route."""
+
+
+class ChatBadQuote(ChatError):
+    """The message a send quotes is gone, so the router could not be told
+    which session it continues."""
+
+
+def chat_paths():
+    return (chat_os.path.join(CHAT_DIR, "log.jsonl"),
+            chat_os.path.join(CHAT_DIR, "lock"))
+
+
+def chat_new_id(prefix):
+    return prefix + "".join(chat_secrets.choice(CHAT_ID_CHARS) for _ in range(20))
+
+
+def chat_valid_id(value):
+    return (isinstance(value, str) and 2 <= len(value) <= 64
+            and all(c in CHAT_ID_CHARS for c in value[1:]) and value[0] in "wo")
+
+
+def _chat_fsync_dir(path):
+    """Sync a directory, so an entry created or replaced in it survives a
+    crash. Only this directory, never the whole filesystem."""
+    fd = chat_os.open(path, chat_os.O_RDONLY | getattr(chat_os, "O_DIRECTORY", 0)
+                      | getattr(chat_os, "O_CLOEXEC", 0))
+    try:
+        chat_os.fsync(fd)
+    finally:
+        chat_os.close(fd)
+
+
+def _chat_sync_tree():
+    """Sync the log's directory and each directory above it up to the home,
+    so the log's entry, and the entry of every directory made for it, survive
+    a crash. Run on EVERY append, under the writer lock, rather than only when
+    a directory was just created: whether the directory exists says nothing
+    about whether an earlier writer finished (or got to) syncing it, and a
+    failed sync must fail the send again on retry, not be skipped."""
+    home = chat_os.path.expanduser("~")
+    directory = chat_os.path.dirname(chat_paths()[0])
+    for _ in range(6):
+        _chat_fsync_dir(directory)
+        parent = chat_os.path.dirname(directory)
+        if directory == home or parent == directory:
+            break
+        directory = parent
+
+
+def chat_ensure_dir():
+    chat_os.makedirs(CHAT_DIR, mode=0o700, exist_ok=True)
+    if chat_os.path.islink(CHAT_DIR):
+        raise ChatError("chat directory cannot be a symlink")
+    chat_os.chmod(CHAT_DIR, 0o700)
+
+
+def _chat_open(path, flags):
+    # O_NOFOLLOW: a symlink planted at the log or lock must not redirect writes.
+    fd = chat_os.open(path, flags | chat_os.O_NOFOLLOW | getattr(chat_os, "O_CLOEXEC", 0), 0o600)
+    return fd
+
+
+def chat_check_text(text):
+    """Text the log and the router can carry: no NUL (it ends up in argv when
+    the router starts a session) and valid Unicode (no lone surrogate)."""
+    if "\x00" in text:
+        raise ChatError("message contains a NUL character")
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        raise ChatError("message is not valid Unicode text")
+
+
+def _chat_line(record):
+    return (chat_json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n").encode()
+
+
+def _chat_write_all(fd, data):
+    view = memoryview(data)
+    while view:
+        written = chat_os.write(fd, view)
+        if written <= 0:
+            raise OSError("short write to the chat log")
+        view = view[written:]
+
+
+def _chat_write_head(fd, cids=(), kept=0):
+    head = {"t": "head", "at": int(chat_time.time()), "epoch": chat_new_id("w")[1:13]}
+    if cids:
+        head["cids"] = list(cids)
+    if kept:
+        head["kept"] = kept
+    _chat_write_all(fd, _chat_line(head))
+
+
+def _chat_repair_tail(fd, size):
+    """Cut a torn last line (a writer that died mid-record) so the next record
+    starts on a line of its own. Returns the new size. A record can be far
+    longer than any one read, so this walks back in chunks to the last newline
+    and only treats the start of the FILE as the start of the line."""
+    if size == 0:
+        return 0
+    end = size
+    while end > 0:
+        start = max(0, end - (1 << 16))
+        chat_os.lseek(fd, start, chat_os.SEEK_SET)
+        block = chat_os.read(fd, end - start)
+        if end == size and block.endswith(b"\n"):
+            return size
+        cut = block.rfind(b"\n")
+        if cut >= 0:
+            keep = start + cut + 1
+            chat_os.ftruncate(fd, keep)
+            return keep
+        end = start
+    chat_os.ftruncate(fd, 0)
+    return 0
+
+
+_chat_held = chat_threading.local()   # per thread: the writer lock is held, do not take it again
+
+
+def chat_locked(action):
+    """Run action() with the log's writer lock held (it may call
+    _chat_append_locked), so a read-check-append is atomic against every
+    other writer: the daemon, the worker and the reply command."""
+    chat_ensure_dir()
+    lock_fd = _chat_open(chat_paths()[1], chat_os.O_RDWR | chat_os.O_CREAT)
+    try:
+        chat_fcntl.flock(lock_fd, chat_fcntl.LOCK_EX)
+        _chat_held.depth = getattr(_chat_held, "depth", 0) + 1
+        try:
+            return action()
+        finally:
+            _chat_held.depth -= 1
+    finally:
+        chat_os.close(lock_fd)
+
+
+def _chat_shared_lock():
+    """A shared hold on the writer lock for one read; the fd to close, None
+    when this thread already holds the lock, or False when there is no lock
+    file: a writer creates the lock before the log, so no lock means no log
+    and the read is the empty first-use snapshot (opening the log anyway could
+    return a line the first writer is about to roll back)."""
+    if getattr(_chat_held, "depth", 0):
+        return None
+    try:
+        lock_fd = _chat_open(chat_paths()[1], chat_os.O_RDONLY)
+    except FileNotFoundError:
+        return False
+    try:
+        chat_fcntl.flock(lock_fd, chat_fcntl.LOCK_SH)
+    except BaseException:
+        chat_os.close(lock_fd)
+        raise
+    return lock_fd
+
+
+def chat_append(record):
+    """Append one record and return its offset. Creates the log (with its head
+    line) on first use, and compacts it when it has grown past CHAT_MAX_BYTES."""
+    return chat_locked(lambda: _chat_append_locked(record))
+
+
+def _chat_head():
+    """The log's first line as a dict ({} when there is none yet)."""
+    try:
+        fd = _chat_open(chat_paths()[0], chat_os.O_RDONLY)
+    except FileNotFoundError:
+        return {}
+    with chat_os.fdopen(fd, "rb") as handle:
+        try:
+            head = chat_json.loads(handle.readline())
+        except ValueError:
+            return {}
+    return head if isinstance(head, dict) else {}
+
+
+def _chat_append_locked(record):
+    if record.get("t") not in CHAT_TYPES or record.get("t") == "head":
+        raise ChatError("bad record type")
+    line = _chat_line(dict(record, at=int(chat_time.time())))
+    log = chat_paths()[0]
+    fd = _chat_open(log, chat_os.O_RDWR | chat_os.O_CREAT | chat_os.O_APPEND)
+    try:
+        size = _chat_repair_tail(fd, chat_os.fstat(fd).st_size)
+        if size == 0:
+            _chat_write_head(fd)
+        offset = chat_os.fstat(fd).st_size
+        try:
+            _chat_write_all(fd, line)
+            chat_os.fsync(fd)
+        except OSError:
+            # Never leave half a record behind: the next append would join it.
+            chat_os.ftruncate(fd, offset)
+            raise
+        size = offset + len(line)
+    finally:
+        chat_os.close(fd)
+    # The log's entry in its directory (and the directories above it), before
+    # the send is acknowledged. A failure raises: the record is on disk and
+    # visible, so a retry with the same client id is answered by chat_accept,
+    # which syncs again before it returns.
+    _chat_sync_tree()
+    # Compact past the size limit, but only once the log has grown by a real
+    # amount since the last rewrite: history that is retained on purpose (a
+    # pending message is never dropped) can sit above the limit, and rewriting
+    # it on every append would fsync megabytes under the writer lock each time.
+    if size > max(CHAT_MAX_BYTES, int(_chat_head().get("kept") or 0) + CHAT_MAX_BYTES // 2):
+        try:
+            _chat_compact(log)
+        except OSError as error:
+            # The record above is synced and the old log is still the
+            # authoritative copy: this append succeeded. A failed rewrite (no
+            # space for the temporary copy) is retried on the next append;
+            # failing the append would make a retry add the record twice.
+            print("agent-box-chat: compaction failed: %s" % error, file=chat_sys.stderr, flush=True)
+        # After compaction the record lives at a new offset in a new
+        # epoch; the caller only needs to know it is on disk.
+    return offset
+
+
+def chat_receipts():
+    """Client ids of messages a compaction dropped (from the head line)."""
+    log = chat_paths()[0]
+    try:
+        fd = _chat_open(log, chat_os.O_RDONLY)
+    except FileNotFoundError:
+        return []
+    with chat_os.fdopen(fd, "rb") as handle:
+        try:
+            cids = chat_json.loads(handle.readline()).get("cids") or []
+        except (ValueError, AttributeError):
+            return []
+    return [c for c in cids if isinstance(c, str)]
+
+
+def _chat_compact(log):
+    """Keep the newest CHAT_KEEP_MESSAGES messages, and every message still
+    waiting to route however old, with their records, under a new epoch.
+    Called with the lock held."""
+    records = chat_read(0)[2]
+    messages = chat_fold(records)
+    keep = {m["id"] for m in messages[-CHAT_KEEP_MESSAGES:]}
+    keep.update(m["id"] for m in messages if m["state"] == "pending")
+    dropped = [r.get("cid") for _, r in records
+               if r.get("t") == "in" and r.get("id") not in keep and r.get("cid")]
+    cids = (chat_receipts() + dropped)[-CHAT_KEEP_RECEIPTS:]
+    lines = []
+    for _, record in records:
+        owner = record.get("re") if record.get("t") == "out" else record.get("id")
+        if record.get("t") != "head" and owner in keep:
+            lines.append(_chat_line(record))
+    pending = log + ".%d.tmp" % chat_os.getpid()
+    fd = _chat_open(pending, chat_os.O_WRONLY | chat_os.O_CREAT | chat_os.O_TRUNC)
+    try:
+        # "kept": the bytes retained on purpose, which the next compaction
+        # measures its growth from.
+        _chat_write_head(fd, cids, kept=sum(len(line) for line in lines))
+        for line in lines:
+            _chat_write_all(fd, line)
+        chat_os.fsync(fd)
+    except BaseException:
+        chat_os.close(fd)
+        chat_os.unlink(pending)
+        raise
+    chat_os.close(fd)
+    chat_os.replace(pending, log)
+    _chat_fsync_dir(chat_os.path.dirname(log))
+
+
+def chat_read(after=0):
+    """(epoch, next_offset, [(offset, record)...]) for records after the
+    given offset. A missing log reads as empty with epoch "". A torn or
+    unparsable line is skipped, never fatal."""
+    log = chat_paths()[0]
+    lock_fd = _chat_shared_lock()
+    if lock_fd is False:
+        return "", 0, []
+    try:
+        return _chat_read_unlocked(log, after)
+    finally:
+        if lock_fd is not None:
+            chat_os.close(lock_fd)
+
+
+def _chat_read_unlocked(log, after):
+    try:
+        fd = _chat_open(log, chat_os.O_RDONLY)
+    except FileNotFoundError:
+        return "", 0, []
+    with chat_os.fdopen(fd, "rb") as handle:
+        head = handle.readline()
+        try:
+            epoch = str(chat_json.loads(head).get("epoch") or "")
+        except (ValueError, AttributeError):
+            epoch = ""
+        records = []
+        position = max(int(after or 0), len(head))
+        handle.seek(position)
+        for raw in handle:
+            offset, position = position, position + len(raw)
+            if not raw.endswith(b"\n"):
+                position = offset   # a write in flight: read it next time
+                break
+            try:
+                record = chat_json.loads(raw)
+            except ValueError:
+                continue
+            if isinstance(record, dict) and record.get("t") in CHAT_TYPES:
+                records.append((offset, record))
+        return epoch, position, records
+
+
+def chat_fingerprint():
+    """Changes whenever the log does (a new record or a compaction)."""
+    try:
+        st = chat_os.stat(chat_paths()[0])
+    except OSError:
+        return "none"
+    return "%d:%d:%d" % (st.st_ino, st.st_size, st.st_mtime_ns)
+
+
+def chat_fold(records):
+    """Messages in log order, each a dict with its state: the newest view of
+    every inbound message and the answers that quote it."""
+    messages = {}
+    order = []
+    for _, record in records:
+        kind, mid = record.get("t"), record.get("id")
+        if kind == "in" and mid not in messages:
+            messages[mid] = {"id": mid, "text": record.get("text") or "", "re": record.get("re"),
+                             "at": record.get("at"), "cid": record.get("cid"), "rp": record.get("rp"),
+                             "state": "pending",
+                             "session": None, "error": None, "acked": False, "cancelled": False,
+                             "claimed": False}
+            order.append(mid)
+        elif kind == "out":
+            parent = messages.get(record.get("re"))
+            if parent is not None:
+                parent.setdefault("answers", []).append(
+                    {"id": mid, "text": record.get("text") or "", "at": record.get("at")})
+        elif mid in messages:
+            message = messages[mid]
+            if kind == "claim" and message["state"] == "pending":
+                message["claimed"] = True
+            elif kind == "wait" and message["state"] == "pending":
+                message.update(error=record.get("error"), claimed=False)
+            elif kind == "routed":
+                message.update(state="routed", session=record.get("session"),
+                               action=record.get("action"), error=None, claimed=False)
+            elif kind == "cancel" and message["state"] == "pending" and not message["claimed"]:
+                message.update(state="cancelled", cancelled=True)
+            elif kind == "ack":
+                message["acked"] = True
+    return [messages[mid] for mid in order]
+
+
 # Per-user settings daemon for agent-box (issue #36).
 # (Run via pkgs.writers.writePython3Bin, which supplies the interpreter
 # shebang; no #! line here so it stays lint-clean.)
@@ -609,6 +1027,7 @@ import shutil
 import signal
 import socket
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -617,6 +1036,7 @@ import time
 import unicodedata
 import urllib.parse
 import urllib.request
+import zlib
 
 # The env store's format lives in ONE place (issue #212): src/lib/envstore.py,
 # which the generated module prepends to this file (see settingsDaemon in
@@ -3610,6 +4030,16 @@ CONNECT_NIX_FALLBACKS = (
     "~/.nix-profile/bin/nix",
 )
 
+# Where connect_flock_bin looks after the pane PATH (issue #1182). The
+# daemon's own PATH carries no util-linux on NixOS, so name the system
+# locations; tests replace the tuple with a stub.
+CONNECT_FLOCK_FALLBACKS = (
+    "/run/current-system/sw/bin/flock",
+    "/usr/bin/flock",
+    "/bin/flock",
+    "/nix/var/nix/profiles/default/bin/flock",
+)
+
 CONNECT_BINS = {}
 for _pair in os.environ.get("AGENT_BOX_CONNECT_BINS", "").split():
     if "=" in _pair:
@@ -5472,6 +5902,23 @@ def connect_state(flow, keys=None, tmux_state=None):
     }
 
 
+def connect_flock_bin(server_path=None):
+    """The flock an install runs under, or None (issue #1182).
+
+    The settings daemon's own PATH is not the pane's and, on NixOS, does not
+    carry util-linux, so look in the pane's PATH and the standard system
+    locations too. None fails the card: an unlocked add could race the
+    supervisor's profile repair, which is the bug the lock exists to stop.
+    """
+    candidates = [os.path.join(d, "flock")
+                  for d in (server_path or "").split(os.pathsep) if d]
+    candidates += list(CONNECT_FLOCK_FALLBACKS)
+    for cand in candidates:
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
 def connect_nix_bin(server_path=None):
     """The nix an install runs with, resolved at USE (issue #544).
 
@@ -5622,10 +6069,12 @@ def connect_start(flow):
             source = ["%s#%s" % (CONNECT_NIXPKGS, flow["attr"])]
         binary = os.path.join(
             os.path.expanduser("~"), ".nix-profile", "bin", flow["binary"])
-        # --profile names the profile explicitly for the same reason the
-        # path above does: ~/.nix-profile is what a session's PATH already
-        # looks in, so an install landing anywhere else would succeed and
-        # still leave the card saying "not installed".
+        # No --profile: naming ~/.nix-profile makes Nix treat it as a profile
+        # BASE NAME and detach it from the state-dir profile (issue #1182).
+        # A plain add follows ~/.nix-profile to the user's profile, which is
+        # what the binary path above and a session's PATH look in. The add
+        # runs under the harness install lock so the supervisor's profile
+        # repair (lib/agents.sh) cannot swap the profile under it.
         # Chained with && and NOT "|| exit 1", which is what the card was
         # really hiding behind (issue #544): `exit` leaves the whole shell,
         # so a failed install skipped the exit marker AND the linger sleep
@@ -5635,14 +6084,26 @@ def connect_start(flow):
         # cause, looked exactly like the button doing nothing. Falling
         # through to the marker instead lets $? carry the install's own
         # status, so the card reaches "failed" and shows connect_error().
+        home = os.path.expanduser("~")
+        lock = os.path.join(home, ".local", "state", "agent-box", "jit",
+                            "install.lock")
+        flock_bin = connect_flock_bin(server_path)
+        if not flock_bin:
+            state = connect_state(flow)
+            state["state"] = "failed"
+            state["error"] = ("%s is not installed, and flock was not found "
+                              "on this box to serialize the install with."
+                              % flow["label"])
+            return state
+        locked = "%s %s " % (shlex.quote(flock_bin), shlex.quote(lock))
         prelude = (
-            "echo '[agent-box] fetching %s — first use on this box, this "
-            "can take a few minutes'; NIXPKGS_ALLOW_UNFREE=1 %s profile add "
-            "--impure --profile %s %s && " % (
+            "mkdir -p %s; echo '[agent-box] fetching %s — first use on this "
+            "box, this can take a few minutes'; NIXPKGS_ALLOW_UNFREE=1 %s%s "
+            "profile add --impure %s && " % (
+                shlex.quote(os.path.dirname(lock)),
                 flow["label"],
+                locked,
                 shlex.quote(nix_bin),
-                shlex.quote(os.path.join(os.path.expanduser("~"),
-                                         ".nix-profile")),
                 " ".join(shlex.quote(a) for a in source)))
     inner = " ".join(shlex.quote(a) for a in [binary] + flow["start"])
     if flow_id == "whatsapp":
@@ -6071,7 +6532,7 @@ EVENTS_MAX_STREAMS = 8    # a stream costs a thread; past this, clients poll
 # is in flight, which is when the poll it replaces used to run: a render that
 # shows a busy card opens a CONNECT_ACTIVE window, a sample that still finds
 # one busy extends it, and once every card has settled sampling stops.
-EVENTS_TOPICS = ("sessions", "resources", "connect")
+EVENTS_TOPICS = ("sessions", "resources", "connect", "chat")
 EVENTS_RESOURCES_TICK = 5.0
 EVENTS_CONNECT_TICK = 2.5
 EVENTS_CONNECT_ACTIVE = 15.0
@@ -6287,11 +6748,16 @@ class SessionWatcher:
                     return
                 want_sessions = self.wants["sessions"] > 0
                 want_resources = self.wants["resources"] > 0
+                want_chat = self.wants["chat"] > 0
                 want_connect = (self.wants["connect"] > 0
                                 and time.monotonic() < self.connect_until)
             updates = {}
             if want_sessions:
                 updates["sessions"] = session_fingerprint()
+            # The web chat's log: a stat() per tick, only while an open app
+            # follows it. The app re-fetches what is new when this moves.
+            if want_chat:
+                updates["chat"] = json.dumps({"fp": chat_fingerprint()})
             now = time.monotonic()
             # A failure in either extra topic must not end this thread: it
             # would stay registered as running and no stream would ever
@@ -7233,6 +7699,8 @@ HOME_BODY = """<body class="ws" data-view="{view}">
   <span class="hint" tabindex="0"
         aria-label="Terminal mouse tip. Mouse wheel scrolls the pane's history. Hold Shift (Option on a Mac) while clicking and dragging to select and copy text."
         title="Mouse wheel scrolls the pane's history. Hold Shift (Option on a Mac) while clicking and dragging to select and copy text.">{icon_info}</span>
+  <a class="gear chat" href="{base}/chat/" title="Chat with this workspace (installable app)"
+     aria-label="Chat app">{icon_chat}</a>
   <a class="gear" href="{base}/" title="Settings" aria-label="Settings">{icon_gear}</a>
 </nav>
 <div id="session-editor" class="editor">
@@ -7533,6 +8001,26 @@ ICON_STAR_FILL = (
     '<path d="M8 .25a.75.75 0 0 1 .673.418l1.882 3.815 4.21.612a.75.75 0 0 1 .416 1.279l-3.046 '
     '2.97.719 4.192a.751.751 0 0 1-1.088.791L8 12.347l-3.766 1.98a.75.75 0 0 1-1.088-.79l.72'
     '-4.194L.818 6.374a.75.75 0 0 1 .416-1.28l4.21-.611L7.327.668A.75.75 0 0 1 8 .25Z"/></svg>'
+)
+ICON_CHAT = (
+    '<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">'
+    '<path d="M1 2.75C1 1.784 1.784 1 2.75 1h10.5c.966 0 1.75.784 1.75 1.75v7.5A1.75 1.75 0 0 1 '
+    '13.25 12H9.06l-2.573 2.573A1.458 1.458 0 0 1 4 13.543V12H2.75A1.75 1.75 0 0 1 1 10.25Zm1.75'
+    '-.25a.25.25 0 0 0-.25.25v7.5c0 .138.112.25.25.25h2a.75.75 0 0 1 .75.75v2.19l2.72-2.72a.749.749 '
+    '0 0 1 .53-.22h4.5a.25.25 0 0 0 .25-.25v-7.5a.25.25 0 0 0-.25-.25Z"/></svg>'
+)
+ICON_SEND = (
+    '<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">'
+    '<path d="M.989 8 .064 2.68a1.342 1.342 0 0 1 1.85-1.462l13.402 5.744a1.13 1.13 0 0 1 0 '
+    '2.076L1.913 14.782a1.343 1.343 0 0 1-1.85-1.463L.99 8Zm.603-5.288L2.38 7.25h4.87a.75.75 '
+    '0 0 1 0 1.5H2.38l-.788 4.538L13.929 8Z"/></svg>'
+)
+ICON_X = (
+    '<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">'
+    '<path d="M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.749.749 0 0 1 1.275.326.749.749 '
+    '0 0 1-.215.734L9.06 8l3.22 3.22a.749.749 0 0 1-.326 1.275.749.749 0 0 1-.734-.215L8 9.06'
+    'l-3.22 3.22a.751.751 0 0 1-1.042-.018.751.751 0 0 1-.018-1.042L6.94 8 3.72 4.78a.75.75 0 '
+    '0 1 0-1.06Z"/></svg>'
 )
 ICON_TRASH = (
     '<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">'
@@ -14304,6 +14792,7 @@ def render_home(message="", selected=None, kind="ok", view="tabs"):
             restart_banner=restart_html,
             icon_info=ICON_INFO,
             icon_gear=ICON_GEAR,
+            icon_chat=ICON_CHAT,
         )
         + SCRIPT
     )
@@ -15765,6 +16254,1134 @@ def receive_finalize(record, offset):
     return record
 
 
+# --- Web chat app (installable PWA) -------------------------------------
+# A phone-friendly entry point to this workspace: one flat conversation, like
+# the WhatsApp self-chat, whose messages the box's message router delivers to
+# the right session (agent-box-chat; lib/chat-store.py holds the log both
+# share). Everything lives under BASE, so it sits behind exactly the auth the
+# settings page does (portal cookie, login cookie or basic auth, in Caddy)
+# and its POSTs pass the same _same_origin CSRF guard. Nothing here is
+# reachable without the box's own login.
+#
+# This daemon only ACCEPTS a message (appends it to the log, durably, and
+# answers 202) and serves history. Routing can take minutes (a model call and
+# a session start) and runs in agent-box-chat serve, under the supervisor.
+CHAT_BASE = BASE + "/chat"
+CHAT_API = CHAT_BASE + "/api/"
+CHAT_BODY_MAX = 96 * 1024
+CHAT_HISTORY_MESSAGES = 200   # how far back a fresh app load goes
+CHAT_CID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
+CHAT_ICON_RE = re.compile(r"icon-(180|192|512)\.png")
+CHAT_HOST_RE = re.compile(r"[A-Za-z0-9.:-]{1,200}")
+CHAT_COLORS = ("#1f7a5a", "#2563eb", "#7c3aed", "#c2410c", "#0f766e", "#be123c", "#4d7c0f", "#a16207")
+CHAT_ICONS = {}
+
+CHAT_STYLE = """
+:root {
+  color-scheme: light dark;
+  --bg: #efeae2;
+  --panel: #f7f7f7;
+  --mine: #d9fdd3;
+  --theirs: #ffffff;
+  --field: #ffffff;
+  --ink: #111b21;
+  --muted: #667781;
+  --accent: #1f7a5a;
+  --quote: rgba(0, 0, 0, 0.05);
+  --err: #b3261e;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0b141a;
+    --panel: #202c33;
+    --mine: #005c4b;
+    --theirs: #202c33;
+    --field: #2a3942;
+    --ink: #e9edef;
+    --muted: #8696a0;
+    --accent: #53bdeb;
+    --quote: rgba(255, 255, 255, 0.07);
+    --err: #f28b82;
+  }
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body {
+  font: 16px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  background: var(--bg);
+  color: var(--ink);
+  -webkit-text-size-adjust: 100%;
+}
+#chat {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  height: 100dvh;
+  max-width: 900px;
+  margin: 0 auto;
+}
+header {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px;
+  padding-top: calc(10px + env(safe-area-inset-top));
+  background: var(--panel);
+  border-bottom: 1px solid rgba(127, 127, 127, 0.2);
+}
+header h1 {
+  flex: 1;
+  margin: 0;
+  font-size: 17px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+header h1 small { display: block; font-size: 12px; font-weight: 400; color: var(--muted); }
+#status { width: 10px; height: 10px; border-radius: 50%; background: var(--muted); flex: none; }
+#status.on { background: #25d366; }
+#status.off { background: var(--err); }
+header button, header a {
+  border: 0;
+  background: none;
+  color: var(--accent);
+  font: inherit;
+  font-size: 14px;
+  padding: 4px 6px;
+  cursor: pointer;
+  text-decoration: none;
+}
+#signin {
+  padding: 10px 14px;
+  background: var(--err);
+  color: #fff;
+  font-size: 14px;
+}
+#signin a { color: #fff; font-weight: 600; }
+#messages {
+  flex: 1;
+  overflow-y: auto;
+  padding: 12px 10px;
+  -webkit-overflow-scrolling: touch;
+}
+.row { display: flex; margin: 3px 0; }
+.row.mine { justify-content: flex-end; }
+.bubble {
+  max-width: min(85%, 640px);
+  padding: 6px 9px 4px;
+  border-radius: 10px;
+  background: var(--theirs);
+  box-shadow: 0 1px 0.5px rgba(0, 0, 0, 0.13);
+  overflow-wrap: anywhere;
+  cursor: pointer;
+  transition: box-shadow 0.3s;
+}
+.mine .bubble { background: var(--mine); }
+.bubble.flash, .row.flash .bubble { box-shadow: 0 0 0 3px var(--accent); }
+.body { white-space: pre-wrap; }
+.theirs .body { white-space: normal; }
+.body pre {
+  margin: 6px 0;
+  padding: 8px;
+  overflow-x: auto;
+  background: var(--quote);
+  border-radius: 6px;
+  white-space: pre;
+}
+.body code { font: 13px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; }
+.body a { color: var(--accent); }
+.q {
+  display: block;
+  width: 100%;
+  margin: 0 0 5px;
+  padding: 4px 8px;
+  border: 0;
+  border-left: 4px solid var(--accent);
+  border-radius: 6px;
+  background: var(--quote);
+  color: inherit;
+  font: inherit;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+.qwho { display: block; color: var(--accent); font-weight: 600; font-size: 12px; }
+.qtext { color: var(--muted); overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+.meta {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 8px;
+  margin-top: 2px;
+  font-size: 11px;
+  color: var(--muted);
+}
+.st { text-align: right; }
+.st.err { color: var(--err); }
+.tm, .meta .cancel { flex: none; white-space: nowrap; }
+.meta .cancel {
+  border: 0;
+  background: none;
+  color: var(--err);
+  font: inherit;
+  font-weight: 600;
+  padding: 0;
+  cursor: pointer;
+}
+.empty {
+  margin: 20vh auto 0;
+  max-width: 360px;
+  padding: 14px;
+  border-radius: 10px;
+  background: var(--panel);
+  color: var(--muted);
+  font-size: 14px;
+  text-align: center;
+}
+#quote {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px 0;
+  background: var(--panel);
+}
+#quote[hidden] { display: none; }
+#quote-text {
+  flex: 1;
+  padding: 4px 8px;
+  border-left: 4px solid var(--accent);
+  border-radius: 6px;
+  background: var(--quote);
+  color: var(--muted);
+  font-size: 13px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#quote-clear, #send {
+  flex: none;
+  display: grid;
+  place-items: center;
+  border: 0;
+  border-radius: 50%;
+  cursor: pointer;
+}
+#quote-clear { width: 28px; height: 28px; background: none; color: var(--muted); }
+#composer {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  padding: 8px 10px;
+  padding-bottom: calc(8px + env(safe-area-inset-bottom));
+  background: var(--panel);
+}
+#text {
+  flex: 1;
+  min-height: 42px;
+  max-height: 160px;
+  padding: 10px 14px;
+  border: 0;
+  border-radius: 21px;
+  background: var(--field);
+  color: var(--ink);
+  font: inherit;
+  resize: none;
+  outline: none;
+}
+#send { width: 42px; height: 42px; background: var(--accent); color: #fff; }
+svg { width: 18px; height: 18px; fill: currentColor; }
+"""
+
+CHAT_SCRIPT = """
+// The web chat app (served at <base>/chat/ by the settings daemon).
+//
+// One flat conversation with this workspace, like the WhatsApp self-chat: the
+// owner types, the box's message router picks the session, and the session's
+// answer comes back quoting the message it answers. Tap a bubble to quote it
+// in the next message; the router then continues that same session without a
+// model call.
+//
+// State lives on the box (the chat log). This page keeps only an outbox of
+// messages it has not yet seen accepted, in localStorage, so a message typed
+// while offline is sent when the connection returns and is never sent twice
+// (the server deduplicates on the client id). Every change to the outbox runs
+// inside a Web Lock, re-reads the stored outbox first and touches only its own
+// entry, and other tabs pick the change up from the storage event, so two open
+// tabs never drop each other's queued messages. If the browser refuses the
+// write (storage full), the in-memory outbox becomes the source of truth and
+// the queued messages are marked as not surviving a reload.
+(function () {
+  "use strict";
+  var root = document.getElementById("chat");
+  var api = root.getAttribute("data-api");
+  var list = document.getElementById("messages");
+  var form = document.getElementById("composer");
+  var input = document.getElementById("text");
+  var quoteBar = document.getElementById("quote");
+  var quoteText = document.getElementById("quote-text");
+  var statusDot = document.getElementById("status");
+  var notifyButton = document.getElementById("notify");
+  // Keyed by the absolute API URL: every workspace on this origin has its own
+  // outbox, so a queue typed in one can never be sent to another.
+  var storeKey = "agent-box-chat:" + new URL(api, location.href).href;
+  var TEXT_MAX = 16000;   // the server's CHAT_TEXT_MAX
+
+  var epoch = "";
+  var next = 0;
+  var records = [];
+  var quoting = null;
+  var outbox = loadOutbox();
+  var unsaved = false;      // the last outbox write was refused: memory is the only copy
+  var localOnly = {};       // cids only this tab holds (added while writes fail)
+  var removedHere = {};     // cids this tab discarded while writes fail
+  var seenAnswers = null;   // answer ids already shown; null until first load
+  var fetching = null;
+  var refetch = false;
+
+  function loadOutbox() {
+    try {
+      var value = JSON.parse(localStorage.getItem(storeKey + ":outbox") || "[]");
+      return Array.isArray(value) ? value : [];
+    } catch (e) {
+      return [];
+    }
+  }
+
+  // True when the write went through. localStorage can accept a small probe
+  // and still refuse the whole outbox, so the real write is the only test.
+  function saveOutbox() {
+    try {
+      localStorage.setItem(storeKey + ":outbox", JSON.stringify(outbox));
+      return true;
+    } catch (e) {
+      return false;   // private mode or full: the outbox lives in memory only
+    }
+  }
+
+  // Read-modify-write, atomic across tabs: it runs under a Web Lock (every tab
+  // of this workspace asks for the same one), starting from what is stored now
+  // rather than this tab's snapshot. While a write is failing, this tab's own
+  // list is the superset, so it is the base instead. Returns a promise; the
+  // change itself runs in one synchronous step.
+  function changeOutbox(change) {
+    function run() {
+      var items = unsaved ? outbox : loadOutbox();
+      var before = {};
+      items.forEach(function (o) { before[o.cid] = true; });
+      outbox = change(items) || items;
+      var after = {};
+      outbox.forEach(function (o) { after[o.cid] = true; });
+      unsaved = !saveOutbox();
+      if (!unsaved) {
+        localOnly = {};
+        removedHere = {};
+        return;
+      }
+      // Track what this tab changed that storage does not have, so a later
+      // storage event from another tab can be merged without resurrecting a
+      // draft that tab discarded, and without losing one only this tab holds.
+      var stored = {};
+      loadOutbox().forEach(function (o) { stored[o.cid] = true; });
+      outbox.forEach(function (o) { if (!stored[o.cid]) localOnly[o.cid] = true; });
+      Object.keys(before).forEach(function (cid) {
+        if (!after[cid]) { removedHere[cid] = true; delete localOnly[cid]; }
+      });
+    }
+    if (navigator.locks && navigator.locks.request) {
+      return navigator.locks.request(storeKey + ":outbox-lock", run);
+    }
+    return Promise.resolve().then(run);
+  }
+
+  window.addEventListener("storage", function (event) {
+    if (event.key !== storeKey + ":outbox") return;
+    var stored = loadOutbox();
+    if (unsaved) {
+      // What storage holds now (so a draft another tab discarded stays gone),
+      // minus what this tab discarded, plus what only this tab has.
+      var inStorage = {};
+      stored.forEach(function (o) { inStorage[o.cid] = true; });
+      var mine = outbox.filter(function (o) { return localOnly[o.cid] && !inStorage[o.cid]; });
+      outbox = stored.filter(function (o) { return !removedHere[o.cid]; }).concat(mine);
+    } else {
+      outbox = stored;
+    }
+    render();
+    flush();
+  });
+
+  function newCid() {
+    var bytes = new Uint8Array(12);
+    crypto.getRandomValues(bytes);
+    return Array.prototype.map.call(bytes, function (b) {
+      return ("0" + b.toString(16)).slice(-2);
+    }).join("");
+  }
+
+  // ------------------------------------------------------------ rendering
+
+  function el(tag, cls, text) {
+    var node = document.createElement(tag);
+    if (cls) node.className = cls;
+    if (text !== undefined) node.textContent = text;
+    return node;
+  }
+
+  // A small, safe Markdown subset for answers: fenced and inline code, bold,
+  // italics, bare links and line breaks. Everything is built as DOM nodes from
+  // text, never as HTML, so an answer cannot inject markup.
+  function renderText(container, text) {
+    var parts = String(text).split(/```/);
+    parts.forEach(function (part, i) {
+      if (i % 2 === 1) {
+        var pre = el("pre");
+        pre.appendChild(el("code", null, part.replace(/^[A-Za-z0-9_+-]*\\n/, "").replace(/\\n$/, "")));
+        container.appendChild(pre);
+      } else {
+        renderInline(container, part);
+      }
+    });
+  }
+
+  function renderInline(container, text) {
+    var pattern = /(`[^`\\n]+`)|(\\*\\*[^*\\n]+\\*\\*)|(https?:\\/\\/[^\\s<>()]+[^\\s<>().,;:!?'"])|(\\n)/g;
+    var last = 0;
+    var match;
+    while ((match = pattern.exec(text))) {
+      if (match.index > last) container.appendChild(document.createTextNode(text.slice(last, match.index)));
+      if (match[1]) {
+        container.appendChild(el("code", null, match[1].slice(1, -1)));
+      } else if (match[2]) {
+        container.appendChild(el("strong", null, match[2].slice(2, -2)));
+      } else if (match[3]) {
+        var a = el("a", null, match[3]);
+        a.href = match[3];
+        a.target = "_blank";
+        a.rel = "noopener noreferrer";
+        container.appendChild(a);
+      } else {
+        container.appendChild(el("br"));
+      }
+      last = pattern.lastIndex;
+    }
+    if (last < text.length) container.appendChild(document.createTextNode(text.slice(last)));
+  }
+
+  function fold() {
+    var byId = {};
+    var order = [];
+    var answers = {};
+    records.forEach(function (r) {
+      if (r.t === "in" && !byId[r.id]) {
+        byId[r.id] = {id: r.id, text: r.text || "", re: r.re, at: r.at, cid: r.cid, claimed: false,
+                      state: "pending", session: null, error: null, acked: false, answers: []};
+        order.push(r.id);
+      } else if (r.t === "out") {
+        var parent = byId[r.re];
+        if (parent) {
+          var answer = {id: r.id, text: r.text || "", at: r.at, re: r.re};
+          parent.answers.push(answer);
+          answers[r.id] = answer;
+        }
+      } else if (byId[r.id]) {
+        var m = byId[r.id];
+        if (r.t === "claim" && m.state === "pending") m.claimed = true;
+        else if (r.t === "wait" && m.state === "pending") { m.error = r.error; m.claimed = false; }
+        else if (r.t === "routed") { m.state = "routed"; m.session = r.session; m.error = null; m.claimed = false; }
+        else if (r.t === "cancel" && m.state === "pending" && !m.claimed) m.state = "cancelled";
+        else if (r.t === "ack") m.acked = true;
+      }
+    });
+    return {byId: byId, order: order, answers: answers};
+  }
+
+  function lookup(view, id) {
+    return view.byId[id] || view.answers[id] || null;
+  }
+
+  function clip(text, n) {
+    // Quotes and notifications show plain text: drop the Markdown markers.
+    text = String(text).replace(/```[A-Za-z0-9_+-]*/g, " ").replace(/\\*\\*|`/g, "").replace(/\\s+/g, " ").trim();
+    return text.length > n ? text.slice(0, n - 3) + "..." : text;
+  }
+
+  function quoteBlock(view, id) {
+    var target = lookup(view, id);
+    var block = el("button", "q");
+    block.type = "button";
+    block.appendChild(el("span", "qwho", target && view.answers[id] ? "Box" : "You"));
+    block.appendChild(el("span", "qtext", target ? clip(target.text, 140) : "(an older message)"));
+    block.addEventListener("click", function (event) {
+      event.stopPropagation();
+      var node = document.getElementById("m-" + id);
+      if (node) {
+        node.scrollIntoView({behavior: "smooth", block: "center"});
+        node.classList.add("flash");
+        setTimeout(function () { node.classList.remove("flash"); }, 1200);
+      }
+    });
+    return block;
+  }
+
+  function time(at) {
+    if (!at) return "";
+    var d = new Date(at * 1000);
+    var now = new Date();
+    var hm = d.toLocaleTimeString([], {hour: "2-digit", minute: "2-digit"});
+    return d.toDateString() === now.toDateString() ? hm : d.toLocaleDateString([], {month: "short", day: "numeric"}) + " " + hm;
+  }
+
+  function ownerStatus(m) {
+    if (m.state === "cancelled") return "cancelled";
+    if (m.state === "pending") return m.error && !m.claimed ? "waiting to route: " + m.error : "routing...";
+    var s = "to " + m.session;
+    if (m.answers.length) return s;
+    return m.acked ? s + " - working" : s;
+  }
+
+  function bubble(view, item, mine) {
+    var row = el("div", "row " + (mine ? "mine" : "theirs"));
+    row.id = "m-" + item.id;
+    var b = el("div", "bubble");
+    if (item.re) b.appendChild(quoteBlock(view, item.re));
+    var body = el("div", "body");
+    if (mine) body.textContent = item.text;
+    else renderText(body, item.text);
+    b.appendChild(body);
+    var meta = el("div", "meta");
+    if (mine && item.state !== undefined) {
+      var st = el("span", "st " + item.state + (item.error ? " err" : ""), ownerStatus(item));
+      meta.appendChild(st);
+      if (item.state === "pending" && item.error && !item.claimed) {
+        var cancel = el("button", "cancel", "Cancel");
+        cancel.type = "button";
+        cancel.addEventListener("click", function (event) {
+          event.stopPropagation();
+          post("cancel", {id: item.id}).then(sync, function (error) {
+            // 409: it was routed meanwhile; the refreshed history shows where.
+            if (error.message === "auth") authLost();
+            sync();
+          });
+        });
+        meta.appendChild(cancel);
+      }
+    }
+    meta.appendChild(el("span", "tm", time(item.at)));
+    b.appendChild(meta);
+    b.addEventListener("click", function (event) {
+      if (event.target.closest("a, button")) return;
+      startQuote(item.id, item.text);
+    });
+    row.appendChild(b);
+    return row;
+  }
+
+  function render() {
+    var view = fold();
+    var atBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 80;
+    var frag = document.createDocumentFragment();
+    var accepted = {};
+    view.order.forEach(function (id) {
+      var m = view.byId[id];
+      if (m.cid) accepted[m.cid] = true;
+      frag.appendChild(bubble(view, m, true));
+      m.answers.forEach(function (a) { frag.appendChild(bubble(view, a, false)); });
+    });
+    // Messages still on their way to the box.
+    outbox.forEach(function (o) {
+      if (accepted[o.cid]) return;
+      var row = bubble(view, {id: "local-" + o.cid, text: o.text, re: o.re, at: o.at}, true);
+      var meta = row.querySelector(".meta");
+      var tm = row.querySelector(".tm");
+      if (o.failed) {
+        // Refused for good (too long, bad text): it no longer blocks the
+        // queue, and the owner decides what to do with it.
+        meta.insertBefore(el("span", "st pending err", "not sent: " + o.failed), tm);
+        meta.insertBefore(outboxButton("Edit", function () {
+          input.value = o.text;
+          grow();
+          dropLocal(o.cid);
+          input.focus();
+        }), tm);
+        meta.insertBefore(outboxButton("Discard", function () { dropLocal(o.cid); }), tm);
+      } else {
+        var problem = quoteProblem(o);
+        if (problem && problem.broken) {
+          meta.insertBefore(el("span", "st pending err", "not sent: " + problem.broken), tm);
+          meta.insertBefore(outboxButton("Send without quote", function () {
+            changeOutbox(function (items) {
+              items.forEach(function (x) { if (x.cid === o.cid) x.re = null; });
+            }).then(outboxChanged, outboxChanged);
+          }), tm);
+          meta.insertBefore(outboxButton("Discard", function () { dropLocal(o.cid); }), tm);
+        } else {
+          meta.insertBefore(el("span", "st pending" + (unsaved ? " err" : ""),
+            unsaved ? "sending... (not saved: it will be lost if you close the app)" : "sending..."), tm);
+        }
+      }
+      frag.appendChild(row);
+    });
+    if (!view.order.length && !outbox.length) {
+      var empty = el("div", "empty");
+      empty.appendChild(el("p", null, "Send a message to this workspace. The box picks the session it belongs to, or starts a new one, and the answer appears here quoting your message."));
+      empty.appendChild(el("p", null, "Tap any message to reply to it: the reply goes to the same session."));
+      frag.appendChild(empty);
+    }
+    list.replaceChildren(frag);
+    if (atBottom || render.first !== false) list.scrollTop = list.scrollHeight;
+    render.first = false;
+    notifyNew(view);
+  }
+
+  function outboxButton(label, action) {
+    var button = el("button", "cancel", label);
+    button.type = "button";
+    button.addEventListener("click", function (event) {
+      event.stopPropagation();
+      action();
+    });
+    return button;
+  }
+
+  function dropLocal(cid) {
+    changeOutbox(function (items) {
+      return items.filter(function (o) { return o.cid !== cid; });
+    }).then(outboxChanged, outboxChanged);
+  }
+
+  // After an outbox change, whether or not the lock request succeeded: show
+  // what this tab holds and try to send.
+  function outboxChanged() {
+    render();
+    flush();
+  }
+
+  // ------------------------------------------------------------ quoting
+
+  function startQuote(id, text) {
+    quoting = id;
+    quoteText.textContent = clip(text, 160);
+    quoteBar.hidden = false;
+    input.focus();
+  }
+
+  document.getElementById("quote-clear").addEventListener("click", function () {
+    quoting = null;
+    quoteBar.hidden = true;
+  });
+
+  // ------------------------------------------------------------ network
+
+  function setStatus(ok) {
+    statusDot.className = ok ? "on" : "off";
+    statusDot.title = ok ? "Connected" : "Offline - messages wait here until the box is reachable";
+  }
+
+  function post(action, body) {
+    return fetch(api + action, {
+      method: "POST",
+      credentials: "same-origin",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify(body),
+    }).then(function (r) {
+      if (r.status === 401 || r.status === 403) throw new Error("auth");
+      if (r.ok) return r.json();
+      return r.json().catch(function () { return {}; }).then(function (body) {
+        var error = new Error("http " + r.status);
+        error.status = r.status;
+        error.reason = body.reason || "refused (" + r.status + ")";
+        throw error;
+      });
+    });
+  }
+
+  // A quote of a message that was itself still in the outbox carries its
+  // local id until that message is accepted. The accepted id replaces it (the
+  // acceptance below rewrites the queue, and history can map it too); until
+  // then the dependent message waits, and if the quoted one can never arrive
+  // the owner chooses: send without the quote, or discard. A local id is never
+  // sent: the box refuses it, and dropping the quote silently would lose the
+  // router's reply hint.
+  function resolveQuote(re) {
+    if (typeof re !== "string" || re.indexOf("local-") !== 0) return re;
+    var cid = re.slice(6);
+    for (var i = 0; i < records.length; i++) {
+      if (records[i].t === "in" && records[i].cid === cid) return records[i].id;
+    }
+    return null;
+  }
+
+  // null: ready to send. {wait: true}: the quoted message is still on its way.
+  // {broken: "..."}: it never will be, and the owner has to decide.
+  function quoteProblem(item) {
+    if (typeof item.re !== "string" || item.re.indexOf("local-") !== 0) return null;
+    if (resolveQuote(item.re)) return null;
+    var cid = item.re.slice(6);
+    var earlier = outbox.filter(function (o) { return o.cid === cid; })[0];
+    if (earlier) {
+      return earlier.failed || quoteProblem(earlier) ? {broken: "the message it quotes was not sent"} : {wait: true};
+    }
+    return {broken: "the message it quotes is no longer available"};
+  }
+
+  var flushing = false;
+  function flush() {
+    // The oldest message that can go now. One that is parked, or whose quote
+    // cannot be resolved, does not hold back the messages that do not depend on it.
+    var item = outbox.filter(function (o) { return !o.failed && !quoteProblem(o); })[0];
+    if (flushing || !item) return;
+    flushing = true;
+    post("send", {text: item.text, re: resolveQuote(item.re), cid: item.cid}).then(function (answer) {
+      var accepted = answer && answer.id ? answer.id : null;
+      // The message being composed may quote this one too.
+      if (quoting === "local-" + item.cid && accepted) quoting = accepted;
+      return changeOutbox(function (items) {
+        return items.filter(function (o) { return o.cid !== item.cid; }).map(function (o) {
+          // Later messages quoting this one now quote its accepted id. With no
+          // id (accepted long ago and compacted away) the local id stays and
+          // the dependent message asks the owner what to do.
+          if (o.re === "local-" + item.cid && accepted) o.re = accepted;
+          return o;
+        });
+      }).then(function () {
+        setStatus(true);
+        flushing = false;
+        sync();
+        flush();
+      });
+    }, function (error) {
+      flushing = false;
+      if (error.message === "auth") { setStatus(false); return authLost(); }
+      if (error.status === 400 || error.status === 413 || error.status === 415) {
+        // Refused for good: park it, so the messages behind it still go.
+        setStatus(true);
+        return changeOutbox(function (items) {
+          items.forEach(function (o) { if (o.cid === item.cid) o.failed = error.reason; });
+        }).then(function () {
+          render();
+          flush();
+        });
+      }
+      setStatus(!!error.status);
+      setTimeout(flush, error.status === 429 ? 30000 : 5000);
+    });
+  }
+
+  function sync() {
+    if (fetching) { refetch = true; return fetching; }
+    var url = api + "history?after=" + next + "&epoch=" + encodeURIComponent(epoch);
+    fetching = fetch(url, {credentials: "same-origin", cache: "no-store"}).then(function (r) {
+      if (r.status === 401 || r.status === 403) throw new Error("auth");
+      if (!r.ok) throw new Error("http " + r.status);
+      return r.json();
+    }).then(function (data) {
+      if (data.full) records = [];
+      epoch = data.epoch;
+      next = data.next;
+      records = records.concat(data.records);
+      setStatus(true);
+      render();
+    }, function (error) {
+      setStatus(false);
+      if (error.message === "auth") { authLost(); return; }
+      // The poll skips history while the event stream is open, and the stream
+      // only speaks when the log changes: without this, an answer announced
+      // by an event whose fetch failed stays hidden until the next change.
+      setTimeout(sync, 5000);
+    }).then(function () {
+      fetching = null;
+      if (refetch) { refetch = false; sync(); }
+    });
+    return fetching;
+  }
+
+  function authLost() {
+    // The box's login cookie expired (it lasts 30 days). A full navigation
+    // gets the browser's sign-in prompt; a fetch never shows one.
+    document.getElementById("signin").hidden = false;
+  }
+
+  var stream = null;
+  function listen() {
+    if (!window.EventSource || stream) return;
+    stream = new EventSource(api + "events");
+    stream.addEventListener("chat", function () { sync(); });
+    stream.onopen = function () { setStatus(true); };
+    stream.onerror = function () {
+      setStatus(false);
+      // The daemon caps open streams; when it is busy, fall back to polling.
+      if (stream.readyState === EventSource.CLOSED) { stream = null; setTimeout(listen, 10000); }
+    };
+  }
+
+  setInterval(function () { if (!stream || stream.readyState !== 1) sync(); flush(); }, 15000);
+  document.addEventListener("visibilitychange", function () {
+    if (!document.hidden) { sync(); flush(); }
+  });
+  window.addEventListener("online", function () { sync(); flush(); });
+
+  // ------------------------------------------------------------ composing
+
+  function grow() {
+    input.style.height = "auto";
+    input.style.height = Math.min(input.scrollHeight, 160) + "px";
+  }
+  input.addEventListener("input", function () {
+    input.setCustomValidity("");
+    grow();
+  });
+
+  function send() {
+    var text = input.value.trim();
+    if (!text) return;
+    if (text.length > TEXT_MAX) {
+      input.setCustomValidity("Too long: " + text.length + " characters, the limit is " + TEXT_MAX + ".");
+      input.reportValidity();
+      return;
+    }
+    var item = {cid: newCid(), text: text, re: quoting, at: Math.floor(Date.now() / 1000)};
+    input.value = "";
+    grow();
+    quoting = null;
+    quoteBar.hidden = true;
+    changeOutbox(function (items) { items.push(item); }).then(function () {
+      list.scrollTop = list.scrollHeight;
+      outboxChanged();
+    }, outboxChanged);
+  }
+
+  form.addEventListener("submit", function (event) {
+    event.preventDefault();
+    send();
+    input.focus();
+  });
+  input.addEventListener("keydown", function (event) {
+    // Enter sends on a keyboard; Shift+Enter is a new line. On a phone the
+    // return key stays a new line, and the send button sends.
+    if (event.key === "Enter" && !event.shiftKey && !event.isComposing && matchMedia("(pointer: fine)").matches) {
+      event.preventDefault();
+      send();
+    }
+  });
+
+  // ------------------------------------------------------------ notifications
+
+  var registration = null;
+  if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.register(root.getAttribute("data-sw"), {scope: "./"}).then(function (reg) {
+      registration = reg;
+    }, function () { /* the app still works without it */ });
+  }
+
+  function updateNotifyButton() {
+    var can = "Notification" in window;
+    notifyButton.hidden = !can || Notification.permission !== "default";
+  }
+  notifyButton.addEventListener("click", function () {
+    Notification.requestPermission().then(updateNotifyButton, updateNotifyButton);
+  });
+  updateNotifyButton();
+
+  function notifyNew(view) {
+    var ids = Object.keys(view.answers);
+    if (seenAnswers === null) {
+      seenAnswers = {};
+      ids.forEach(function (id) { seenAnswers[id] = true; });
+      return;
+    }
+    ids.forEach(function (id) {
+      if (seenAnswers[id]) return;
+      seenAnswers[id] = true;
+      if (!document.hidden || !("Notification" in window) || Notification.permission !== "granted") return;
+      var answer = view.answers[id];
+      var title = root.getAttribute("data-title");
+      var options = {body: clip(answer.text, 200), tag: id, data: {url: location.href}};
+      if (registration && registration.showNotification) registration.showNotification(title, options);
+      else new Notification(title, options);
+    });
+  }
+
+  // ------------------------------------------------------------ start
+
+  render.first = true;
+  sync().then(function () { flush(); listen(); });
+})();
+"""
+
+CHAT_SERVICE_WORKER = """
+// Service worker for the web chat app. Its scope is the app's own directory.
+//
+// It keeps the app usable offline: the page is fetched from the network and
+// the last good copy is served when the box cannot be reached, so the owner
+// can still open the app and queue a message (the page's outbox sends it
+// later). API calls always go to the network. A tap on a notification opens
+// or focuses the app.
+"use strict";
+var CACHE = "agent-box-chat-v1";
+
+// Install primes the cache with the app shell, so an app installed from its
+// first visit also opens offline: that visit navigated before this worker
+// existed, so no fetch below ever saw it. API calls stay network-only.
+self.addEventListener("install", function (event) {
+  event.waitUntil(caches.open(CACHE).then(function (cache) {
+    return cache.add(new Request(self.registration.scope, {credentials: "same-origin"}));
+  }).catch(function () { /* offline or signed out now: the first online visit fills it */ })
+    .then(function () { return self.skipWaiting(); }));
+});
+self.addEventListener("activate", function (event) {
+  event.waitUntil(caches.keys().then(function (keys) {
+    return Promise.all(keys.filter(function (k) { return k !== CACHE; }).map(function (k) {
+      return caches.delete(k);
+    }));
+  }).then(function () { return self.clients.claim(); }));
+});
+
+self.addEventListener("fetch", function (event) {
+  var request = event.request;
+  if (request.method !== "GET" || request.mode !== "navigate") return;
+  event.respondWith(fetch(request).then(function (response) {
+    if (response.ok) {
+      var copy = response.clone();
+      caches.open(CACHE).then(function (cache) { return cache.put(request, copy); })
+        .catch(function () { /* a full or missing cache only loses the offline copy */ });
+    }
+    return response;
+  }, function () {
+    return caches.match(request).then(function (cached) {
+      return cached || new Response("Offline", {status: 503, headers: {"Content-Type": "text/plain"}});
+    });
+  }));
+});
+
+self.addEventListener("push", function (event) {
+  var data = {};
+  try { data = event.data ? event.data.json() : {}; } catch (e) { data = {}; }
+  event.waitUntil(self.registration.showNotification(data.title || "Agent Box", {
+    body: data.body || "New answer",
+    tag: data.tag || undefined,
+    data: {url: self.registration.scope},
+  }));
+});
+
+self.addEventListener("notificationclick", function (event) {
+  event.notification.close();
+  var url = (event.notification.data && event.notification.data.url) || self.registration.scope;
+  event.waitUntil(self.clients.matchAll({type: "window", includeUncontrolled: true}).then(function (list) {
+    for (var i = 0; i < list.length; i++) {
+      if (list[i].url.indexOf(self.registration.scope) === 0 && "focus" in list[i]) return list[i].focus();
+    }
+    return self.clients.openWindow(url);
+  }));
+});
+"""
+
+CHAT_PAGE = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="robots" content="noindex">
+<meta name="theme-color" content="@COLOR@">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="@SHORT@">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<link rel="manifest" href="manifest.webmanifest" crossorigin="use-credentials">
+<link rel="apple-touch-icon" href="icon-180.png">
+<link rel="icon" href="icon-192.png">
+<title>@TITLE@</title>
+<style nonce="@NONCE@">@STYLE@</style>
+</head>
+<body>
+<div id="chat" data-api="api/" data-sw="sw.js" data-title="@TITLE@">
+<header>
+  <span id="status" title="Connecting"></span>
+  <h1>@USER@<small>@HOST@</small></h1>
+  <button type="button" id="notify" hidden>Notify me</button>
+  <a href="@WORKSPACE@" title="Open the terminal workspace">Terminal</a>
+</header>
+<div id="signin" hidden>Your sign-in to this box expired. <a href="./">Sign in again</a></div>
+<main id="messages" aria-live="polite"></main>
+<div id="quote" hidden><span id="quote-text"></span>
+  <button type="button" id="quote-clear" title="Do not quote" aria-label="Do not quote">@ICON_X@</button></div>
+<form id="composer" autocomplete="off">
+  <textarea id="text" rows="1" placeholder="Message" aria-label="Message" enterkeyhint="send"></textarea>
+  <button type="submit" id="send" title="Send" aria-label="Send">@ICON_SEND@</button>
+</form>
+</div>
+<script nonce="@NONCE@">@SCRIPT@</script>
+</body>
+</html>
+"""
+
+
+def chat_host(handler):
+    host = handler.headers.get("Host", "")
+    return host if CHAT_HOST_RE.fullmatch(host) else "agent-box"
+
+
+def chat_color(host):
+    """One colour per workspace, so two installed apps are told apart at a
+    glance on a home screen."""
+    digest = hashlib.sha256((USER + "@" + host).encode()).digest()
+    return CHAT_COLORS[digest[0] % len(CHAT_COLORS)]
+
+
+def chat_manifest(host):
+    color = chat_color(host)
+    return {
+        # id, start_url and scope are this workspace's own path: two
+        # workspaces on one box (two users) install as two apps.
+        "id": CHAT_BASE + "/",
+        "name": "%s @ %s" % (USER, host),
+        "short_name": USER[:12],
+        "description": "Messages to the %s workspace on %s" % (USER, host),
+        "start_url": CHAT_BASE + "/",
+        "scope": CHAT_BASE + "/",
+        "display": "standalone",
+        "background_color": color,
+        "theme_color": color,
+        "icons": [
+            {"src": "icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any maskable"},
+            {"src": "icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable"},
+        ],
+    }
+
+
+def chat_icon_png(size, color):
+    """A full-bleed square in the workspace colour with a white speech bubble,
+    drawn here (standard library only) so the page needs no binary asset. The
+    bubble stays inside the maskable safe zone. Cached per size and colour."""
+    key = (size, color)
+    if key in CHAT_ICONS:
+        return CHAT_ICONS[key]
+    bg = tuple(int(color[i:i + 2], 16) for i in (1, 3, 5))
+    ss = 2 if size <= 256 else 1
+    step = 1.0 / (size * ss)
+
+    def inside(x, y):
+        # Rounded rectangle body.
+        left, right, top, bottom, radius = 0.25, 0.75, 0.29, 0.64, 0.08
+        if left <= x <= right and top <= y <= bottom:
+            cx = min(max(x, left + radius), right - radius)
+            cy = min(max(y, top + radius), bottom - radius)
+            if (x - cx) ** 2 + (y - cy) ** 2 <= radius * radius:
+                for dot in (0.38, 0.5, 0.62):
+                    if (x - dot) ** 2 + (y - 0.465) ** 2 <= 0.035 ** 2:
+                        return False
+                return True
+            return False
+        # Tail: a triangle under the lower-left of the bubble.
+        if 0.64 <= y <= 0.75:
+            t = (y - 0.64) / 0.11
+            return 0.33 <= x <= 0.45 - 0.12 * t
+        return False
+    rows = bytearray()
+    for py in range(size):
+        rows.append(0)
+        for px in range(size):
+            hits = 0
+            for sy in range(ss):
+                for sx in range(ss):
+                    if inside((px * ss + sx + 0.5) * step, (py * ss + sy + 0.5) * step):
+                        hits += 1
+            a = hits / (ss * ss)
+            rows.extend(int(c + (255 - c) * a) for c in bg)
+
+    def chunk(tag, data):
+        return (struct.pack(">I", len(data)) + tag + data
+                + struct.pack(">I", zlib.crc32(tag + data) & 0xffffffff))
+    png = (b"\x89PNG\r\n\x1a\n"
+           + chunk(b"IHDR", struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0))
+           + chunk(b"IDAT", zlib.compress(bytes(rows), 9))
+           + chunk(b"IEND", b""))
+    CHAT_ICONS[key] = png
+    return png
+
+
+def chat_public(record):
+    """The fields a record may carry to the browser: an allow-list, so a field
+    added to the log later does not leak by being there."""
+    return {k: record[k] for k in ("t", "id", "text", "re", "at", "session", "action", "error", "cid")
+            if k in record}
+
+
+def chat_history(after, epoch):
+    # One read supplies the epoch AND the records of a delta, so a compaction
+    # between two reads can never pair the old epoch's offset with the new file.
+    # A client on another epoch (or with no cursor) gets a full load instead.
+    if epoch and after > 0:
+        current, end, records = chat_read(after)
+        if current == epoch:
+            return {"epoch": current, "next": end, "full": False,
+                    "records": [chat_public(r) for _, r in records]}
+    current, end, records = chat_read(0)
+    ins = [i for i, (_, r) in enumerate(records) if r.get("t") == "in"]
+    start = ins[-CHAT_HISTORY_MESSAGES] if len(ins) > CHAT_HISTORY_MESSAGES else 0
+    # A message still waiting to route stays visible however old it is:
+    # it blocks every later one, and its error and Cancel are the fix. So does
+    # the message a shown answer belongs to: the app cannot place an answer
+    # whose question it was not given.
+    shown = {r.get("id") for _, r in records[start:] if r.get("t") == "in"}
+    wanted = {m["id"] for m in chat_fold(records)
+              if m["state"] == "pending" and m["id"] not in shown}
+    wanted.update(r.get("re") for _, r in records[start:]
+                  if r.get("t") == "out" and r.get("re") not in shown)
+    older = [r for _, r in records[:start]
+             if (r.get("re") if r.get("t") == "out" else r.get("id")) in wanted]
+    return {"epoch": current, "next": end, "full": True,
+            "records": [chat_public(r) for r in older + [r for _, r in records[start:]]]}
+
+
+def chat_accept(text, quoted, cid):
+    """Append an owner message; the existing id when this client id was
+    already accepted (a retry after a lost response), or None when it was
+    accepted so long ago that a compaction dropped the message itself."""
+    def accept():
+        records = chat_read(0)[2]
+        if cid:
+            for _, record in reversed(records):
+                if record.get("t") == "in" and record.get("cid") == cid:
+                    # A retry: make sure the first attempt's directory sync
+                    # took before this one is acknowledged too.
+                    _chat_sync_tree()
+                    return record["id"]
+            if cid in chat_receipts():
+                return None
+        messages = chat_fold(records)
+        if sum(1 for m in messages if m["state"] == "pending") >= CHAT_MAX_PENDING:
+            raise ChatFull("%d messages are already waiting to route" % CHAT_MAX_PENDING)
+        parent = None
+        if isinstance(quoted, str) and quoted.startswith("o"):
+            # An answer quoted: pin the owner message it belongs to now, while
+            # the answer is still in the log. A compaction before the worker
+            # routes this message must not leave the router without the
+            # session the quote points at.
+            parent = next((m["id"] for m in messages
+                           if any(a["id"] == quoted for a in m.get("answers") or [])), None)
+            if parent is None:
+                raise ChatBadQuote("the answer you quoted is no longer available")
+        mid = chat_new_id("w")
+        _chat_append_locked({"t": "in", "id": mid, "text": text, "re": quoted, "cid": cid, "rp": parent})
+        return mid
+    return chat_locked(accept)
+
+
+def chat_cancel(mid):
+    """Withdraw a message still waiting to route. Under the log's lock, so it
+    cannot land while the worker has claimed the message for a route."""
+    def cancel():
+        for message in chat_fold(chat_read(0)[2]):
+            if message["id"] == mid:
+                if message["state"] != "pending" or message["claimed"]:
+                    return False
+                _chat_append_locked({"t": "cancel", "id": mid})
+                return True
+        return False
+    return chat_locked(cancel)
+
+
 class Handler(http.server.BaseHTTPRequestHandler):
     """Serve the authenticated settings UI and its actions."""
 
@@ -16510,6 +18127,130 @@ class Handler(http.server.BaseHTTPRequestHandler):
         finally:
             WATCHER.release(topics)
 
+    # ------------------------------------------------------------ web chat
+
+    def _chat_send(self, data, content_type, cache="no-cache", extra=None):
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", cache)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        for name, value in (extra or {}).items():
+            self.send_header(name, value)
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _chat_get(self, path, params):
+        rest = path[len(CHAT_BASE):]
+        host = chat_host(self)
+        if rest == "":
+            self._redirect(page=CHAT_BASE + "/")
+        elif rest == "/":
+            nonce = secrets.token_urlsafe(18)
+            title = html.escape("%s @ %s" % (USER, host))
+            page = (CHAT_PAGE.replace("@STYLE@", CHAT_STYLE).replace("@SCRIPT@", CHAT_SCRIPT)
+                    .replace("@NONCE@", nonce).replace("@TITLE@", title)
+                    .replace("@USER@", html.escape(USER)).replace("@HOST@", html.escape(host))
+                    .replace("@SHORT@", html.escape(USER[:12])).replace("@COLOR@", chat_color(host))
+                    .replace("@WORKSPACE@", html.escape(TERM_HOME))
+                    .replace("@ICON_X@", ICON_X).replace("@ICON_SEND@", ICON_SEND))
+            self._chat_send(page.encode("utf-8"), "text/html; charset=utf-8", "no-store", {
+                "Referrer-Policy": "no-referrer",
+                "Content-Security-Policy":
+                    "default-src 'none'; script-src 'nonce-%s'; style-src 'nonce-%s'; "
+                    "connect-src 'self'; img-src 'self'; manifest-src 'self'; worker-src 'self'; "
+                    "base-uri 'none'; form-action 'none'; frame-ancestors 'none'" % (nonce, nonce),
+            })
+        elif rest == "/manifest.webmanifest":
+            self._chat_send(json.dumps(chat_manifest(host)).encode(), "application/manifest+json")
+        elif rest == "/sw.js":
+            self._chat_send(CHAT_SERVICE_WORKER.encode("utf-8"), "text/javascript; charset=utf-8")
+        elif CHAT_ICON_RE.fullmatch(rest[1:]):
+            size = int(CHAT_ICON_RE.fullmatch(rest[1:]).group(1))
+            self._chat_send(chat_icon_png(size, chat_color(host)), "image/png", "max-age=86400")
+        elif rest == "/api/history":
+            try:
+                after = int(params.get("after", ["0"])[0] or "0")
+            except ValueError:
+                after = 0
+            try:
+                self._send_json(chat_history(after, params.get("epoch", [""])[0]))
+            except (OSError, ChatError) as exc:
+                self._send_json({"ok": False, "reason": str(exc)}, status=503)
+        elif rest == "/api/events":
+            self._send_events(("chat",))
+        else:
+            self._send_html("<h1>404</h1>", status=404)
+
+    def _chat_body(self):
+        """The JSON body of a chat API call, or None after answering the
+        error. JSON only: a cross-site form cannot send that content type
+        without a preflight, on top of the _same_origin guard already run."""
+        length = int(self.headers.get("Content-Length", "0") or "0")
+        if length > CHAT_BODY_MAX:
+            self.close_connection = True
+            self._send_json({"ok": False, "reason": "message too large"}, status=413)
+            return None
+        raw = self.rfile.read(length) if length else b""
+        if not self.headers.get("Content-Type", "").lower().startswith("application/json"):
+            self._send_json({"ok": False, "reason": "JSON body required"}, status=415)
+            return None
+        try:
+            body = json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            body = None
+        if not isinstance(body, dict):
+            self._send_json({"ok": False, "reason": "bad request"}, status=400)
+            return None
+        return body
+
+    def _chat_post(self, action):
+        body = self._chat_body()
+        if body is None:
+            return
+        try:
+            if action == "send":
+                text = body.get("text")
+                quoted = body.get("re")
+                cid = body.get("cid")
+                if not isinstance(text, str) or not text.strip():
+                    self._send_json({"ok": False, "reason": "empty message"}, status=400)
+                elif len(text) > CHAT_TEXT_MAX:
+                    self._send_json({"ok": False, "reason": "message too long"}, status=413)
+                elif quoted is not None and not chat_valid_id(quoted):
+                    self._send_json({"ok": False, "reason": "bad quote"}, status=400)
+                elif cid is not None and not (isinstance(cid, str) and CHAT_CID_RE.fullmatch(cid)):
+                    self._send_json({"ok": False, "reason": "bad client id"}, status=400)
+                else:
+                    try:
+                        chat_check_text(text)
+                    except ChatError as exc:
+                        self._send_json({"ok": False, "reason": str(exc)}, status=400)
+                        return
+                    try:
+                        mid = chat_accept(text.strip(), quoted, cid)
+                    except ChatFull as exc:
+                        self._send_json({"ok": False, "reason": str(exc)}, status=429)
+                        return
+                    except ChatBadQuote as exc:
+                        self._send_json({"ok": False, "reason": str(exc)}, status=400)
+                        return
+                    # id None: accepted long ago, already compacted away.
+                    self._send_json({"ok": True, "id": mid}, status=202)
+            elif action == "cancel":
+                mid = body.get("id")
+                if not chat_valid_id(mid):
+                    self._send_json({"ok": False, "reason": "bad id"}, status=400)
+                elif chat_cancel(mid):
+                    self._send_json({"ok": True})
+                else:
+                    self._send_json({"ok": False, "reason": "only a message still waiting to route, and not"
+                                     " being routed right now, can be cancelled"}, status=409)
+            else:
+                self._send_json({"ok": False, "reason": "not found"}, status=404)
+        except (OSError, ChatError) as exc:
+            self._send_json({"ok": False, "reason": str(exc)}, status=503)
+
     def _wants_json(self):
         """A portal caller (issue #787): it asks for JSON, so a refusal
         carries {"ok": false, "reason": ...} instead of a page to scrape."""
@@ -16992,6 +18733,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             else:
                 self._send_events(parse_topics(params.get("topics", [""])[0]))
             return
+        if parsed.path == CHAT_BASE or parsed.path.startswith(CHAT_BASE + "/"):
+            self._chat_get(parsed.path, params)
+            return
         message = ""
         kind = "ok"
         if "ok" in params:
@@ -17333,6 +19077,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 "<h1>403</h1><p>Cross-site request blocked.</p>",
                 status=403,
             )
+            return
+        if path.startswith(CHAT_API):
+            self._chat_post(path[len(CHAT_API):])
             return
         if path in (BASE + "/sk/enroll", BASE + "/sk/delete",
                     BASE + "/sk/answer"):

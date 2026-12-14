@@ -99,7 +99,7 @@ bursts coalesce into one. Watches are shared, never expire by default, and
 - A watch must carry `--when`/`--drop` rules (JSON predicates over payload
   paths; see `agent-box-webhook --help`). For a GitHub topic with no rules,
   `subscribe` fills in a default: opened/reopened issues and PRs, an
-  assignment or `@mention` of this box, a review verdict on a PR this box
+  assignment, `@mention` or review request of this box, a review verdict on a PR this box
   opened, and terminal CI failure. A non-GitHub source gets no default.
 - Watches on this box's own repos may be governed by the box configuration
   (`services.agent-box.webhook.watchPolicy`) and re-applied when the receiver
@@ -118,8 +118,10 @@ cached backend when available, then tries the installed harnesses in order
 (Claude, Codex, Antigravity). If a session you can message holds the
 object, the batch goes to it as a `routed:<name>` event (marked untrusted
 like any GitHub event) and nothing starts; a stopped or hibernated owner is
-woken. No claim is needed for this. When the owner cannot be messaged, or
-only an earlier session touched the object, the new worker's prompt lists
+woken. A live Claude Remote Control daemon conversation is eligible when its
+exact webhook peer and inbox can be verified; the relay asks a model to copy
+the untrusted event, so exact wording is not guaranteed. No claim is needed
+for this. When the owner cannot be messaged, or only an earlier session touched the object, the new worker's prompt lists
 those transcripts under `EARLIER WORK ON THESE EVENTS' OBJECT`: read the end
 of each file (`tail -c 20000 FILE`) before acting, and do not edit that
 session's worktree. If routing fails, the watch starts a session. The router

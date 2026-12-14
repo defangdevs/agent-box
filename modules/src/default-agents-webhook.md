@@ -23,6 +23,9 @@ note (it is shown with every delivery, so a later context still knows):
   finished workflow, green included ("did my merge pass?").
 - The default branch cannot be claimed. After a merge, re-subscribe with
   `--claim sha:<merge commit> --events ci-summary`.
+- The CLI refuses a claim if it cannot verify a live peer for this
+  conversation. That check is a snapshot, not a guarantee of later delivery,
+  so check the command's exit status (use pipefail when piping its output).
 - Subscriptions are per session and expire after an hour (`--ttl HOURS`).
 - In a Codex session, run `agent-box-webhook subscribe` from INSIDE the
   session: that starts the peer that delivers to it.
