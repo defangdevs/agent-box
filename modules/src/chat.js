@@ -578,6 +578,7 @@
     if (event.key === "Enter" && !event.shiftKey && !event.isComposing && matchMedia("(pointer: fine)").matches) {
       event.preventDefault();
       send();
+      input.focus();
     }
   });
 
