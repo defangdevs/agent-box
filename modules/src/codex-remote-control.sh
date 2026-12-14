@@ -299,9 +299,41 @@ EOF
 # Daemon-start chatter is a JSON blob that means nothing to a human; keep it
 # in the log the failure path points at rather than as the pane's first
 # impression.
-"$codex" app-server daemon start "$@" >/dev/null || { daemon_failed "start"; stop; exit 1; }
-"$codex" app-server daemon enable-remote-control >/dev/null \
-  || { daemon_failed "enable remote control"; stop; exit 1; }
+# A daemon command can lose its control websocket once in a while ("Connection
+# reset without closing handshake", issue #1186). That is an upstream Codex
+# bug (openai/codex#23954): the client should handle the reset and instead
+# exits non-zero with nothing wrong underneath. Retry ONLY when the command's
+# own error says so; any other failure (auth, missing binary, a real daemon
+# fault) goes straight to daemon_failed so triage is unchanged.
+# Start and enable are ONE startup operation: enabling remote control stops
+# the daemon and respawns it, so a retry of enablement alone can see the saved
+# setting already true, report success and leave no daemon running. A retry
+# therefore begins again at start.
+daemon_err=$(mktemp) || daemon_err=/dev/null
+daemon_run() {
+  daemon_step=$1
+  shift
+  "$@" >/dev/null 2>"$daemon_err" && return 0
+  cat "$daemon_err" >&2
+  return 1
+}
+daemon_startup() {
+  daemon_run start "$codex" app-server daemon start "$@" || return 1
+  daemon_run "enable remote control" "$codex" app-server daemon enable-remote-control
+}
+daemon_transient() {
+  grep -q 'Connection reset without closing handshake' "$daemon_err" 2>/dev/null
+}
+daemon_attempt=1
+while ! daemon_startup "$@"; do
+  if [ "$daemon_attempt" -ge 3 ] || ! daemon_transient; then
+    daemon_failed "$daemon_step"; stop; exit 1
+  fi
+  printf '%s\n' "  agent-box: codex daemon $daemon_step lost its websocket (try $daemon_attempt of 3); retrying." >&2
+  daemon_attempt=$((daemon_attempt + 1))
+  sleep 3
+done
+rm -f "$daemon_err"
 wake_task() {
   [ -n "$wake_thread" ] && [ -n "$wake_prompt" ] || return 0
   if "$codex" queue --thread "$wake_thread" --message "$wake_prompt" >/dev/null 2>&1; then
