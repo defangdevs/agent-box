@@ -1172,6 +1172,7 @@ start_session() {
   sjson="$($JQ -c --arg s "$sname" '.sessions[$s] // empty' "$REGISTRY_FILE")" || return 0
   [ -n "$sjson" ] || return 0
   agent="$($JQ -r '.agent // empty' <<<"$sjson")"
+  repair_nix_profile || true
   if ! bin="$(agent_bin "$agent")"; then
     # Not in the closure and not in the profile yet: fetch it now (issue
     # #416). This is the JIT half of the lazy-harness model — the box

@@ -2597,6 +2597,16 @@ CONNECT_NIX_FALLBACKS = (
     "~/.nix-profile/bin/nix",
 )
 
+# Where connect_flock_bin looks after the pane PATH (issue #1182). The
+# daemon's own PATH carries no util-linux on NixOS, so name the system
+# locations; tests replace the tuple with a stub.
+CONNECT_FLOCK_FALLBACKS = (
+    "/run/current-system/sw/bin/flock",
+    "/usr/bin/flock",
+    "/bin/flock",
+    "/nix/var/nix/profiles/default/bin/flock",
+)
+
 CONNECT_BINS = {}
 for _pair in os.environ.get("AGENT_BOX_CONNECT_BINS", "").split():
     if "=" in _pair:
@@ -4451,6 +4461,23 @@ def connect_state(flow, keys=None, tmux_state=None):
     }
 
 
+def connect_flock_bin(server_path=None):
+    """The flock an install runs under, or None (issue #1182).
+
+    The settings daemon's own PATH is not the pane's and, on NixOS, does not
+    carry util-linux, so look in the pane's PATH and the standard system
+    locations too. None fails the card: an unlocked add could race the
+    supervisor's profile repair, which is the bug the lock exists to stop.
+    """
+    candidates = [os.path.join(d, "flock")
+                  for d in (server_path or "").split(os.pathsep) if d]
+    candidates += list(CONNECT_FLOCK_FALLBACKS)
+    for cand in candidates:
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
 def connect_nix_bin(server_path=None):
     """The nix an install runs with, resolved at USE (issue #544).
 
@@ -4601,10 +4628,12 @@ def connect_start(flow):
             source = ["%s#%s" % (CONNECT_NIXPKGS, flow["attr"])]
         binary = os.path.join(
             os.path.expanduser("~"), ".nix-profile", "bin", flow["binary"])
-        # --profile names the profile explicitly for the same reason the
-        # path above does: ~/.nix-profile is what a session's PATH already
-        # looks in, so an install landing anywhere else would succeed and
-        # still leave the card saying "not installed".
+        # No --profile: naming ~/.nix-profile makes Nix treat it as a profile
+        # BASE NAME and detach it from the state-dir profile (issue #1182).
+        # A plain add follows ~/.nix-profile to the user's profile, which is
+        # what the binary path above and a session's PATH look in. The add
+        # runs under the harness install lock so the supervisor's profile
+        # repair (lib/agents.sh) cannot swap the profile under it.
         # Chained with && and NOT "|| exit 1", which is what the card was
         # really hiding behind (issue #544): `exit` leaves the whole shell,
         # so a failed install skipped the exit marker AND the linger sleep
@@ -4614,14 +4643,26 @@ def connect_start(flow):
         # cause, looked exactly like the button doing nothing. Falling
         # through to the marker instead lets $? carry the install's own
         # status, so the card reaches "failed" and shows connect_error().
+        home = os.path.expanduser("~")
+        lock = os.path.join(home, ".local", "state", "agent-box", "jit",
+                            "install.lock")
+        flock_bin = connect_flock_bin(server_path)
+        if not flock_bin:
+            state = connect_state(flow)
+            state["state"] = "failed"
+            state["error"] = ("%s is not installed, and flock was not found "
+                              "on this box to serialize the install with."
+                              % flow["label"])
+            return state
+        locked = "%s %s " % (shlex.quote(flock_bin), shlex.quote(lock))
         prelude = (
-            "echo '[agent-box] fetching %s — first use on this box, this "
-            "can take a few minutes'; NIXPKGS_ALLOW_UNFREE=1 %s profile add "
-            "--impure --profile %s %s && " % (
+            "mkdir -p %s; echo '[agent-box] fetching %s — first use on this "
+            "box, this can take a few minutes'; NIXPKGS_ALLOW_UNFREE=1 %s%s "
+            "profile add --impure %s && " % (
+                shlex.quote(os.path.dirname(lock)),
                 flow["label"],
+                locked,
                 shlex.quote(nix_bin),
-                shlex.quote(os.path.join(os.path.expanduser("~"),
-                                         ".nix-profile")),
                 " ".join(shlex.quote(a) for a in source)))
     inner = " ".join(shlex.quote(a) for a in [binary] + flow["start"])
     if flow_id == "whatsapp":
