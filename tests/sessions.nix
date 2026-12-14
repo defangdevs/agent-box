@@ -306,6 +306,11 @@ in
         machine.fail("test -e /home/agent/shdir/CLAUDE.md")
         machine.succeed(as_agent("agent-box-session rm sh"))
 
+        # A prompt nothing would read is refused, not stored (issue #1201).
+        machine.fail(as_agent("agent-box-session add shp --harness shell --prompt x"))
+        machine.fail(as_agent("agent-box-session add cdp --harness codex --daemon --prompt x"))
+        machine.fail("jq -e '.sessions.shp' /home/agent/.config/agent-box/sessions.json")
+
     # --- pre-accepted claude first-run dialogs ----------------------------
     with subtest("claude's startup dialogs are seeded, not asked"):
         # The boot "main" session is claude in $HOME, so the flags are already

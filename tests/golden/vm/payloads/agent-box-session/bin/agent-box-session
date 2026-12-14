@@ -1993,9 +1993,16 @@ case "$cmd" in
            exit 2 ;;
       esac
     fi
-    if [ "$remote_control_daemon" = true ] && [ "$harness" = claude ] \
-         && { [ "$has_prompt" = 1 ] || [ "$has_rprompt" = 1 ]; }; then
-      echo "Claude daemon mode cannot target one initial or resume prompt" >&2
+    # A daemon hosts app-created conversations and a shell has no agent to
+    # prompt, so a stored prompt would never be used (issue #1201): refuse it
+    # instead of accepting it silently.
+    if { [ "$has_prompt" = 1 ] || [ "$has_rprompt" = 1 ]; } \
+         && { [ "$remote_control_daemon" = true ] || [ "$harness" = shell ]; }; then
+      if [ "$harness" = shell ]; then
+        echo "A shell session cannot take an initial or resume prompt" >&2
+      else
+        echo "${harness^} daemon mode cannot target one initial or resume prompt" >&2
+      fi
       exit 2
     fi
     if [ "$remote_control_daemon" = true ] && [ "$harness" = claude ] && [ "$whatsapp" = true ]; then
