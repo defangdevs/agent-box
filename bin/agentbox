@@ -5654,12 +5654,41 @@ def rollback_to(profile, generation):
         if current is None:
             return False
         if current <= generation:
-            return current == generation
+            if current == generation:
+                discard_generations_after(profile, generation)
+                return True
+            return False
         run(nix_cmd("profile", "rollback", "--profile", str(profile)),
             check=False)
         if profile_generation(profile) == current:
             return False
     return False
+
+
+def discard_generations_after(profile, generation):
+    """Delete the generations NEWER than `generation` (the one just restored).
+
+    A rollback only moves the symlink back: the generation of the release
+    that failed stays, newer than the current one. The daily GC's
+    `--delete-generations +N` counts back from the CURRENT generation and
+    never touches newer ones, so without this every failed update leaves one
+    more rooted closure until a later update succeeds - and an update that
+    keeps failing never frees any of them. Best effort: a failure here only
+    keeps more.
+    """
+    profile = Path(profile)
+    newer = []
+    for link in profile.parent.glob(profile.name + "-*-link"):
+        m = re.fullmatch(re.escape(profile.name) + r"-(\d+)-link", link.name)
+        if m and int(m.group(1)) > generation:
+            newer.append(int(m.group(1)))
+    if not newer:
+        return
+    # Never the current one: only after the profile really is at `generation`.
+    if profile_generation(profile) != generation:
+        return
+    run(["nix-env", "--profile", str(profile), "--delete-generations",
+         *[str(n) for n in sorted(newer)]], check=False)
 
 
 def clear_staging(stage):
