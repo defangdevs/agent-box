@@ -17123,7 +17123,10 @@ CHAT_SCRIPT = """
     function fit() {
       var open = window.innerHeight - vv.height > 80;
       document.documentElement.classList.toggle("kbd", open);
+      // Safari scrolls the VISUAL viewport inside the layout one, so pin the
+      // app to where the visual viewport is, not to the page top.
       root.style.height = open ? vv.height + "px" : "";
+      root.style.transform = open ? "translateY(" + vv.offsetTop + "px)" : "";
       if (open) window.scrollTo(0, 0);
     }
     vv.addEventListener("resize", fit);
