@@ -9751,6 +9751,7 @@ CHAT_PAGE = """<!doctype html>
 </head>
 <body>
 <div id="chat" data-api="api/" data-sw="sw.js" data-title="@TITLE@">
+<div id="top">
 <header>
   <span id="status" title="Connecting"></span>
   <h1>@USER@<small>@HOST@</small></h1>
@@ -9758,13 +9759,16 @@ CHAT_PAGE = """<!doctype html>
   <a href="@WORKSPACE@" title="Open the terminal workspace">Terminal</a>
 </header>
 <div id="signin" hidden>Your sign-in to this box expired. <a href="./">Sign in again</a></div>
+</div>
 <main id="messages" aria-live="polite"></main>
+<div id="bottom">
 <div id="quote" hidden><span id="quote-text"></span>
   <button type="button" id="quote-clear" title="Do not quote" aria-label="Do not quote">@ICON_X@</button></div>
 <form id="composer" autocomplete="off">
   <textarea id="text" rows="1" placeholder="Message" aria-label="Message" enterkeyhint="enter"></textarea>
   <button type="submit" id="send" title="Send" aria-label="Send">@ICON_SEND@</button>
 </form>
+</div>
 </div>
 <script nonce="@NONCE@">@SCRIPT@</script>
 </body>

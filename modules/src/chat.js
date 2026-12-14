@@ -533,6 +533,25 @@
   });
   window.addEventListener("online", function () { sync(); flush(); });
 
+  // ------------------------------------------------------------ floating bars
+
+  // The header and composer float over the list (see chat.css); tell the list
+  // how tall they are, and keep the view pinned to the end if it was there.
+  var topBar = document.getElementById("top");
+  var bottomBar = document.getElementById("bottom");
+  function measureBars() {
+    var atEnd = list.scrollHeight - list.scrollTop - list.clientHeight < 80;
+    root.style.setProperty("--top-h", topBar.offsetHeight + "px");
+    root.style.setProperty("--bottom-h", bottomBar.offsetHeight + "px");
+    if (atEnd) list.scrollTop = list.scrollHeight;
+  }
+  if (window.ResizeObserver) {
+    var barObserver = new ResizeObserver(measureBars);
+    barObserver.observe(topBar);
+    barObserver.observe(bottomBar);
+  }
+  measureBars();
+
   // ------------------------------------------------------------ composing
 
   function grow() {

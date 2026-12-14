@@ -46086,8 +46086,7 @@ body {
   -webkit-text-size-adjust: 100%;
 }
 #chat {
-  display: flex;
-  flex-direction: column;
+  position: relative;
   height: 100%;
   height: 100dvh;
   max-width: 900px;
@@ -46099,8 +46098,25 @@ header {
   gap: 10px;
   padding: 10px 14px;
   padding-top: calc(10px + env(safe-area-inset-top));
-  background: var(--panel);
   border-bottom: 1px solid rgba(127, 127, 127, 0.2);
+}
+/* The header and the composer float over the message list, which scrolls
+   underneath them: translucent panels with a blur. chat.js sets
+   --top-h/--bottom-h to their heights so the first and last message can
+   still scroll clear of them. */
+#top, #bottom {
+  position: absolute;
+  left: 0;
+  right: 0;
+  z-index: 2;
+  background: rgba(247, 247, 247, 0.72);
+  -webkit-backdrop-filter: blur(14px) saturate(1.4);
+  backdrop-filter: blur(14px) saturate(1.4);
+}
+#top { top: 0; }
+#bottom { bottom: 0; }
+@supports (background: color-mix(in srgb, red 50%, transparent)) {
+  #top, #bottom { background: color-mix(in srgb, var(--panel) 72%, transparent); }
 }
 header h1 {
   flex: 1;
@@ -46133,9 +46149,9 @@ header button, header a {
 }
 #signin a { color: #fff; font-weight: 600; }
 #messages {
-  flex: 1;
+  height: 100%;
   overflow-y: auto;
-  padding: 12px 10px;
+  padding: calc(12px + var(--top-h, 60px)) 10px calc(12px + var(--bottom-h, 60px));
   -webkit-overflow-scrolling: touch;
 }
 .row { display: flex; margin: 3px 0; }
@@ -46217,7 +46233,6 @@ header button, header a {
   align-items: center;
   gap: 8px;
   padding: 6px 10px 0;
-  background: var(--panel);
 }
 #quote[hidden] { display: none; }
 #quote-text {
@@ -46247,7 +46262,6 @@ header button, header a {
   gap: 8px;
   padding: 8px 10px;
   padding-bottom: calc(8px + env(safe-area-inset-bottom));
-  background: var(--panel);
 }
 #text {
   flex: 1;
@@ -46802,6 +46816,25 @@ CHAT_SCRIPT = """
   });
   window.addEventListener("online", function () { sync(); flush(); });
 
+  // ------------------------------------------------------------ floating bars
+
+  // The header and composer float over the list (see chat.css); tell the list
+  // how tall they are, and keep the view pinned to the end if it was there.
+  var topBar = document.getElementById("top");
+  var bottomBar = document.getElementById("bottom");
+  function measureBars() {
+    var atEnd = list.scrollHeight - list.scrollTop - list.clientHeight < 80;
+    root.style.setProperty("--top-h", topBar.offsetHeight + "px");
+    root.style.setProperty("--bottom-h", bottomBar.offsetHeight + "px");
+    if (atEnd) list.scrollTop = list.scrollHeight;
+  }
+  if (window.ResizeObserver) {
+    var barObserver = new ResizeObserver(measureBars);
+    barObserver.observe(topBar);
+    barObserver.observe(bottomBar);
+  }
+  measureBars();
+
   // ------------------------------------------------------------ composing
 
   function grow() {
@@ -46981,6 +47014,7 @@ CHAT_PAGE = """<!doctype html>
 </head>
 <body>
 <div id="chat" data-api="api/" data-sw="sw.js" data-title="@TITLE@">
+<div id="top">
 <header>
   <span id="status" title="Connecting"></span>
   <h1>@USER@<small>@HOST@</small></h1>
@@ -46988,13 +47022,16 @@ CHAT_PAGE = """<!doctype html>
   <a href="@WORKSPACE@" title="Open the terminal workspace">Terminal</a>
 </header>
 <div id="signin" hidden>Your sign-in to this box expired. <a href="./">Sign in again</a></div>
+</div>
 <main id="messages" aria-live="polite"></main>
+<div id="bottom">
 <div id="quote" hidden><span id="quote-text"></span>
   <button type="button" id="quote-clear" title="Do not quote" aria-label="Do not quote">@ICON_X@</button></div>
 <form id="composer" autocomplete="off">
   <textarea id="text" rows="1" placeholder="Message" aria-label="Message" enterkeyhint="enter"></textarea>
   <button type="submit" id="send" title="Send" aria-label="Send">@ICON_SEND@</button>
 </form>
+</div>
 </div>
 <script nonce="@NONCE@">@SCRIPT@</script>
 </body>

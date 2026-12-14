@@ -34,8 +34,7 @@ body {
   -webkit-text-size-adjust: 100%;
 }
 #chat {
-  display: flex;
-  flex-direction: column;
+  position: relative;
   height: 100%;
   height: 100dvh;
   max-width: 900px;
@@ -47,8 +46,25 @@ header {
   gap: 10px;
   padding: 10px 14px;
   padding-top: calc(10px + env(safe-area-inset-top));
-  background: var(--panel);
   border-bottom: 1px solid rgba(127, 127, 127, 0.2);
+}
+/* The header and the composer float over the message list, which scrolls
+   underneath them: translucent panels with a blur. chat.js sets
+   --top-h/--bottom-h to their heights so the first and last message can
+   still scroll clear of them. */
+#top, #bottom {
+  position: absolute;
+  left: 0;
+  right: 0;
+  z-index: 2;
+  background: rgba(247, 247, 247, 0.72);
+  -webkit-backdrop-filter: blur(14px) saturate(1.4);
+  backdrop-filter: blur(14px) saturate(1.4);
+}
+#top { top: 0; }
+#bottom { bottom: 0; }
+@supports (background: color-mix(in srgb, red 50%, transparent)) {
+  #top, #bottom { background: color-mix(in srgb, var(--panel) 72%, transparent); }
 }
 header h1 {
   flex: 1;
@@ -81,9 +97,9 @@ header button, header a {
 }
 #signin a { color: #fff; font-weight: 600; }
 #messages {
-  flex: 1;
+  height: 100%;
   overflow-y: auto;
-  padding: 12px 10px;
+  padding: calc(12px + var(--top-h, 60px)) 10px calc(12px + var(--bottom-h, 60px));
   -webkit-overflow-scrolling: touch;
 }
 .row { display: flex; margin: 3px 0; }
@@ -165,7 +181,6 @@ header button, header a {
   align-items: center;
   gap: 8px;
   padding: 6px 10px 0;
-  background: var(--panel);
 }
 #quote[hidden] { display: none; }
 #quote-text {
@@ -195,7 +210,6 @@ header button, header a {
   gap: 8px;
   padding: 8px 10px;
   padding-bottom: calc(8px + env(safe-area-inset-bottom));
-  background: var(--panel);
 }
 #text {
   flex: 1;
