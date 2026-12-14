@@ -2330,7 +2330,7 @@ open(sys.argv[3], "w").write(header + yaml.safe_dump(data, sort_keys=True))' \
           jit-agents =
             pkgs.runCommand "agent-box-jit-agents"
               {
-                nativeBuildInputs = [ pkgs.bash pkgs.coreutils ];
+                nativeBuildInputs = [ pkgs.bash pkgs.coreutils pkgs.jq pkgs.gnugrep ];
                 src = ./modules/src;
                 tests = ./tests/test-jit-agents.sh;
               } ''
