@@ -27,6 +27,7 @@
 }
 * { box-sizing: border-box; }
 html, body { height: 100%; margin: 0; }
+html.kbd, html.kbd body { overflow: hidden; }
 body {
   font: 16px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   background: var(--bg);
@@ -197,6 +198,7 @@ header button, header a {
   padding-bottom: calc(8px + env(safe-area-inset-bottom));
   background: var(--panel);
 }
+html.kbd #composer { padding-bottom: 8px; }
 #text {
   flex: 1;
   min-height: 42px;

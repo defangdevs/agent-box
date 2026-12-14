@@ -614,6 +614,25 @@
     });
   }
 
+  // ------------------------------------------------------------ keyboard
+
+  // iOS Safari ignores interactive-widget: the keyboard covers the layout
+  // viewport and scrolls the page, which pushes the header off screen and
+  // leaves a gap under the composer. Size the app to the visual viewport.
+  (function fitKeyboard() {
+    var vv = window.visualViewport;
+    if (!vv) return;
+    function fit() {
+      var open = window.innerHeight - vv.height > 80;
+      document.documentElement.classList.toggle("kbd", open);
+      root.style.height = open ? vv.height + "px" : "";
+      if (open) window.scrollTo(0, 0);
+    }
+    vv.addEventListener("resize", fit);
+    vv.addEventListener("scroll", fit);
+    fit();
+  })();
+
   // ------------------------------------------------------------ start
 
   render.first = true;

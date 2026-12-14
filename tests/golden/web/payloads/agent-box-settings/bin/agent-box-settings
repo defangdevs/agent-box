@@ -16306,6 +16306,7 @@ CHAT_STYLE = """
 }
 * { box-sizing: border-box; }
 html, body { height: 100%; margin: 0; }
+html.kbd, html.kbd body { overflow: hidden; }
 body {
   font: 16px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   background: var(--bg);
@@ -16476,6 +16477,7 @@ header button, header a {
   padding-bottom: calc(8px + env(safe-area-inset-bottom));
   background: var(--panel);
 }
+html.kbd #composer { padding-bottom: 8px; }
 #text {
   flex: 1;
   min-height: 42px;
@@ -17109,6 +17111,25 @@ CHAT_SCRIPT = """
       else new Notification(title, options);
     });
   }
+
+  // ------------------------------------------------------------ keyboard
+
+  // iOS Safari ignores interactive-widget: the keyboard covers the layout
+  // viewport and scrolls the page, which pushes the header off screen and
+  // leaves a gap under the composer. Size the app to the visual viewport.
+  (function fitKeyboard() {
+    var vv = window.visualViewport;
+    if (!vv) return;
+    function fit() {
+      var open = window.innerHeight - vv.height > 80;
+      document.documentElement.classList.toggle("kbd", open);
+      root.style.height = open ? vv.height + "px" : "";
+      if (open) window.scrollTo(0, 0);
+    }
+    vv.addEventListener("resize", fit);
+    vv.addEventListener("scroll", fit);
+    fit();
+  })();
 
   // ------------------------------------------------------------ start
 
