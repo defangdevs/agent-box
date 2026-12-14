@@ -350,16 +350,16 @@ import time
 from urllib.request import urlopen
 
 
-REV = "1d352170c148a30e9bc52899cc22bbc7dd35c740"
+REV = "3b2255c613feb9151707b836634e0a32054f1ee7"
 FILES = {
-    "bridge.mjs": "675dc7140651dccb07d887ddc3b2cc8eb25a3df37881c5127788ed89bcf820f5",
-    "state.mjs": "01f0adde862c90284771ea1689a34a3fa1048d1fe2dea28b5214cc945539c799",
-    "package.json": "c7c62166105173f9863676029bf9d4dc49ea0f67a86de50a306029317cf68245",
+    "bridge.mjs": "d2339bf5f99e106c3f2314d772f31faa75cca701c8eeb34d3917ae66e7c0e715",
+    "state.mjs": "51813c1008ee2b88399275f665176cf6f5161d22dcb4a5a523e4d63c7e05b7ad",
+    "package.json": "8aa8c6f67f3fda36d1c745a1ba34b3b278bf98f3c21ca0dc80a92d4efc3ba15f",
     "package-lock.json": "90d22fc38b86ae7f3588505408e175e332145736a11b9da22c2dceb457747e21",
 }
 # local-router's single file, fetched with the bridge at the same REV. The
 # route subcommand loads it from the runtime directory.
-ROUTER_FILE = ("local-router/router.py", "285338d85139eacf22e2de8e5053367cfbfe04f5877022bffbc37163494dfc79")
+ROUTER_FILE = ("local-router/router.py", "3f4d198d031ff803cdadb36ada687bd7a26084b1acae9d6f5a7ea0ea4b4bc17f")
 HOME = Path.home()
 RUNTIME = HOME / ".local/share/local-whatsapp"
 STATE = HOME / ".local/state/local-whatsapp"
