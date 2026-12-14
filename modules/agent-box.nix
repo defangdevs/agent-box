@@ -37263,6 +37263,25 @@ SESSIONS_SECTION_TPL = """<section>
 # own, it is a thing you pick in the row above, and the two panels read in
 # the order the work happens. The note says which way the override runs,
 # because the session row now has two controls that both name a harness.
+# The secrets half of the Add profile form, drawn only when the box has a
+# secret broker. Same split as the edit pane: harness environment above, secrets
+# for tools here. Values reach the broker after the profile file is written.
+NEW_PROFILE_SECRETS = """<p class="sub-head">Secrets for tools</p>
+        <p class="note">Optional. Values the assistant never sees. It can only
+        ask a tool (<code>exec_with_secrets</code>) to run one command with
+        chosen secrets. A name can be a secret or a harness setting, not both.</p>
+        <div data-profile-secret-rows>
+          <div class="row env-row" data-profile-secret-row>
+            <input type="text" name="secret_key_0" placeholder="SECRET_NAME (optional)"
+                   pattern="[A-Za-z_][A-Za-z0-9_]*" autocomplete="off"
+                   aria-label="Secret name">
+            <input type="password" name="secret_value_0" placeholder="value"
+                   autocomplete="off" aria-label="Value for that secret">
+            <button type="button" class="btn" data-remove-profile-secret>Remove</button>
+          </div>
+        </div>
+        <button type="button" class="btn" data-add-profile-secret>Add secret</button>"""
+
 PROFILES_SECTION_TPL = """<section>
     <div class="sec-head">
       <h2 id="profiles">Profiles<a class="heading-anchor" href="#profiles" aria-label="Copy link to Profiles" title="Copy link to Profiles"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M7.775 3.275a3.25 3.25 0 0 1 4.596 0l.354.354a3.25 3.25 0 0 1 0 4.596l-2.25 2.25a3.25 3.25 0 0 1-4.596 0 .75.75 0 0 1 1.06-1.06 1.75 1.75 0 0 0 2.475 0l2.25-2.25a1.75 1.75 0 0 0 0-2.475l-.354-.354a1.75 1.75 0 0 0-2.475 0L7.7 5.47a.75.75 0 1 1-1.06-1.06Zm.45 9.45a3.25 3.25 0 0 1-4.596 0l-.354-.354a3.25 3.25 0 0 1 0-4.596l2.25-2.25a3.25 3.25 0 0 1 4.596 0 .75.75 0 0 1-1.06 1.06 1.75 1.75 0 0 0-2.475 0l-2.25 2.25a1.75 1.75 0 0 0 0 2.475l.354.354a1.75 1.75 0 0 0 2.475 0L8.3 10.53a.75.75 0 1 1 1.06 1.06Z"/></svg></a></h2>
@@ -37295,8 +37314,7 @@ PROFILES_SECTION_TPL = """<section>
         <p class="sub-head">Harness environment</p>
         <p class="note">Optional variables the assistant itself starts with:
         API keys, endpoint URLs and other settings that control how it runs.
-        The assistant and every tool it runs can read them. These are not
-        secrets for tools; add those to the profile after saving it.</p>
+        The assistant and every tool it runs can read them.</p>
         <div data-profile-env-rows>
           <div class="row env-row" data-profile-env-row>
             <input type="text" name="env_key_0" placeholder="KEY_NAME (optional)"
@@ -37308,6 +37326,7 @@ PROFILES_SECTION_TPL = """<section>
           </div>
         </div>
         <button type="button" class="btn" data-add-profile-env>Add setting</button>
+        {new_secrets}
         <p class="note">Saving a profile with the same name updates it.
         Leave an optional launch field blank to remove its current value.
         Sessions under the same account can access one another&rsquo;s values;
@@ -41585,10 +41604,11 @@ var qrcode = function() {
   // after removals so the server can pair blank values with the right keys.
   var profileEnvIndex = 0;
   document.addEventListener("click", function (e) {
-    var add = e.target.closest("[data-add-profile-env]");
+    var add = e.target.closest("[data-add-profile-env], [data-add-profile-secret]");
     if (add) {
-      var rows = add.parentElement.querySelector("[data-profile-env-rows]");
-      var row = rows.querySelector("[data-profile-env-row]").cloneNode(true);
+      var kind = add.hasAttribute("data-add-profile-secret") ? "secret" : "env";
+      var rows = add.parentElement.querySelector("[data-profile-" + kind + "-rows]");
+      var row = rows.querySelector("[data-profile-" + kind + "-row]").cloneNode(true);
       profileEnvIndex += 1;
       row.querySelectorAll("input").forEach(function (input) {
         input.name = input.name.replace(/_[0-9]+$/, "_" + profileEnvIndex);
@@ -41598,9 +41618,9 @@ var qrcode = function() {
       row.querySelector("input").focus();
       return;
     }
-    var remove = e.target.closest("[data-remove-profile-env]");
+    var remove = e.target.closest("[data-remove-profile-env], [data-remove-profile-secret]");
     if (!remove) { return; }
-    var row = remove.closest("[data-profile-env-row]");
+    var row = remove.closest("[data-profile-env-row], [data-profile-secret-row]");
     if (row.parentElement.children.length > 1) { row.remove(); }
     else { row.querySelectorAll("input").forEach(function (input) { input.value = ""; }); }
   });
@@ -41699,8 +41719,10 @@ var qrcode = function() {
            msg.textContent.indexOf("Profile saved, with a warning:") !== -1));
         if ((!creatingAutomation && !creatingProfile) || saved) {
           f.reset();
-          var rows = f.querySelectorAll("[data-profile-env-row]");
-          for (var i = 1; i < rows.length; i++) { rows[i].remove(); }
+          ["env", "secret"].forEach(function (kind) {
+            var rows = f.querySelectorAll("[data-profile-" + kind + "-row]");
+            for (var i = 1; i < rows.length; i++) { rows[i].remove(); }
+          });
           ed.hidden = true;
         }
       }
@@ -44483,6 +44505,7 @@ def render_page(message="", kind="ok", prefer_connect_feedback=False,
                                          read_profile_secrets(profiles),
                                          usage_unknown),
                 modelhints=render_model_hints(profiles),
+                new_secrets=NEW_PROFILE_SECRETS if secrets_enabled() else "",
             ) if want("profiles-list") else "",
             webhooks_section=webhooks_section,
             connect_section=connect_section,
@@ -49378,6 +49401,46 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     return
                 seen.add(env_key)
                 assignments.append((env_key, env_value.replace("\r\n", "\n").replace("\r", "\n")))
+            # Secrets for tools, from the Add profile form: validated with the
+            # rest so a bad row saves nothing, written to the broker once the
+            # profile file exists.
+            new_secrets = []
+            secret_indices = set()
+            for field in form:
+                match = re.fullmatch(r"secret_(?:key|value)_([0-9]+)", field)
+                if match:
+                    secret_indices.add(match.group(1))
+            existing_env = (read_profiles().get(name) or {}).get("env", {})
+            secret_seen = set()
+            for index in sorted(secret_indices, key=int):
+                secret_key = form.get("secret_key_" + index, [""])[0].strip()
+                secret_value = form.get("secret_value_" + index, [""])[0]
+                if not secret_key:
+                    if secret_value:
+                        self._send_html(render_page(
+                            "Enter a name for each secret value.",
+                            kind="error"), status=400)
+                        return
+                    continue
+                message = None
+                if not secrets_enabled():
+                    message = ("This box has no secret broker, so there is "
+                               "nowhere to keep a secret.")
+                elif not KEY_RE.match(secret_key):
+                    message = ("Invalid secret name. Use letters, digits and "
+                               "underscores; do not start with a digit.")
+                elif secret_key in secret_seen:
+                    message = "Each secret must have a different name."
+                elif secret_key in seen or secret_key in existing_env:
+                    message = ("%s is also a harness setting of profile %s. A "
+                               "name can be a secret or a harness setting, "
+                               "not both." % (secret_key, name))
+                if message:
+                    self._send_html(render_page(message, kind="error"), status=400)
+                    return
+                secret_seen.add(secret_key)
+                new_secrets.append((secret_key, secret_value.replace(
+                    "\r\n", "\n").replace("\r", "\n")))
             try:
                 profile_write(name, assignments, drop=drop)
             except EnvStoreError as exc:
@@ -49386,6 +49449,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                 kind="error"),
                     status=400)
                 return
+            for secret_key, secret_value in new_secrets:
+                ok, answer = secret_call(name, "set", secret_key, secret_value)
+                if not ok:
+                    self._send_html(render_page(
+                        "Profile saved, but secret %s was not: %s"
+                        % (secret_key, answer), kind="error"), status=400)
+                    return
             # The resolver has the last word on what this profile actually
             # starts, so a key its harness cannot use is reported HERE and not
             # at the next session start (codex has no --append-system-prompt).

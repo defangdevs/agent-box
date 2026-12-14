@@ -1454,10 +1454,11 @@
   // after removals so the server can pair blank values with the right keys.
   var profileEnvIndex = 0;
   document.addEventListener("click", function (e) {
-    var add = e.target.closest("[data-add-profile-env]");
+    var add = e.target.closest("[data-add-profile-env], [data-add-profile-secret]");
     if (add) {
-      var rows = add.parentElement.querySelector("[data-profile-env-rows]");
-      var row = rows.querySelector("[data-profile-env-row]").cloneNode(true);
+      var kind = add.hasAttribute("data-add-profile-secret") ? "secret" : "env";
+      var rows = add.parentElement.querySelector("[data-profile-" + kind + "-rows]");
+      var row = rows.querySelector("[data-profile-" + kind + "-row]").cloneNode(true);
       profileEnvIndex += 1;
       row.querySelectorAll("input").forEach(function (input) {
         input.name = input.name.replace(/_[0-9]+$/, "_" + profileEnvIndex);
@@ -1467,9 +1468,9 @@
       row.querySelector("input").focus();
       return;
     }
-    var remove = e.target.closest("[data-remove-profile-env]");
+    var remove = e.target.closest("[data-remove-profile-env], [data-remove-profile-secret]");
     if (!remove) { return; }
-    var row = remove.closest("[data-profile-env-row]");
+    var row = remove.closest("[data-profile-env-row], [data-profile-secret-row]");
     if (row.parentElement.children.length > 1) { row.remove(); }
     else { row.querySelectorAll("input").forEach(function (input) { input.value = ""; }); }
   });
@@ -1568,8 +1569,10 @@
            msg.textContent.indexOf("Profile saved, with a warning:") !== -1));
         if ((!creatingAutomation && !creatingProfile) || saved) {
           f.reset();
-          var rows = f.querySelectorAll("[data-profile-env-row]");
-          for (var i = 1; i < rows.length; i++) { rows[i].remove(); }
+          ["env", "secret"].forEach(function (kind) {
+            var rows = f.querySelectorAll("[data-profile-" + kind + "-row]");
+            for (var i = 1; i < rows.length; i++) { rows[i].remove(); }
+          });
           ed.hidden = true;
         }
       }

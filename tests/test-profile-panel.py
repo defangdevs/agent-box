@@ -861,7 +861,7 @@ class ProfilePanel(ProfileFixture):
             AGENT_BOX_CONNECT_BINS="claude=" + self.harness_stub(
                 "claude", CLAUDE_HELP))
         pane = module.PROFILES_SECTION_TPL.format(
-            base="/x", harnesses="", effort="", profiles="",
+            base="/x", harnesses="", effort="", profiles="", new_secrets="",
             modelhints=self.in_fixture(module.render_model_hints,
                                        module.read_profiles()))
         tag = re.search(r'<input[^>]*name="MODEL"[^>]*>', pane).group(0)
@@ -1582,6 +1582,42 @@ class ProfileSecrets(ProfileFixture):
                               key="T", value="1")
         self.assertEqual(status, 404)
         self.assertEqual(self.argv_log(), "")
+
+    def test_a_new_profile_can_carry_harness_settings_and_secrets(self):
+        module, base = self.secret_daemon()
+        status, _ = self.post(
+            base, "/profiles/set", name="fresh", HARNESS="claude",
+            env_key_0="ANTHROPIC_BASE_URL", env_value_0="https://x",
+            secret_key_0="GH_TOKEN", secret_value_0=self.SECRET,
+            secret_key_1="NPM_TOKEN", secret_value_1="npm-" + self.SECRET)
+        self.assertEqual(status, 303)
+        self.assertIn("ANTHROPIC_BASE_URL=", self.profile_text("fresh"))
+        self.assertNotIn("GH_TOKEN", self.profile_text("fresh"))
+        state = json.load(open(os.path.join(self.tmp.name, "secret-state.json")))
+        self.assertEqual(state["fresh"]["GH_TOKEN"], self.SECRET)
+        self.assertEqual(state["fresh"]["NPM_TOKEN"], "npm-" + self.SECRET)
+        self.assertNotIn(self.SECRET, self.argv_log())
+
+    def test_a_bad_secret_row_saves_nothing_on_a_new_profile(self):
+        _, base = self.secret_daemon()
+        for fields in (
+                {"secret_key_0": "1BAD", "secret_value_0": "v"},
+                {"secret_key_0": "", "secret_value_0": "orphan"},
+                {"secret_key_0": "A", "secret_value_0": "1",
+                 "secret_key_1": "A", "secret_value_1": "2"},
+                {"secret_key_0": "TOK", "secret_value_0": "1",
+                 "env_key_0": "TOK", "env_value_0": "2"}):
+            status, _ = self.post(base, "/profiles/set", name="fresh",
+                                  HARNESS="claude", **fields)
+            self.assertEqual(status, 400, fields)
+            self.assertIsNone(self.profile_text("fresh"), fields)
+
+    def test_the_add_form_offers_secrets_only_with_a_broker(self):
+        module, _ = self.secret_daemon()
+        page = module.render_page()
+        self.assertIn("data-profile-secret-rows", page)
+        bare = self.daemon(AGENT_BOX_SECRET_BIN="", AGENT_BOX_SECRET_SOCKET="")
+        self.assertNotIn("data-profile-secret-rows", bare.render_page())
 
     def test_an_unknown_watch_status_is_not_shown_as_unused(self):
         self.write_profile("triage", "HARNESS=claude\n")
