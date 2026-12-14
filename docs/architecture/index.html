@@ -151,6 +151,10 @@
     .swatch { width: 10px; height: 10px; border-radius: 3px; background: var(--cyan); }
     .swatch.external { background: transparent; border: 1px dashed var(--amber); }
     .swatch.boundary { background: transparent; border: 1px dashed #627f99; }
+    .swatch.platform { background: var(--violet); }
+    .swatch.channel { background: var(--mint); }
+    .swatch.store { background: #8cafff; }
+    .swatch.async { height: 0; border-top: 2px dashed #819bb2; background: none; }
     .swatch.flow { height: 2px; border-radius: 0; background: var(--mint); }
 
     main {
@@ -177,6 +181,7 @@
     }
 
     .canvas-toolbar > * { pointer-events: auto; }
+    .segmented[hidden] { display: none; }
     .segmented {
       display: flex;
       gap: 3px;
@@ -195,7 +200,8 @@
 
     #diagram {
       width: 100%;
-      height: 100%;
+      height: calc(100% - 102px);
+      margin-top: 65px;
       display: block;
       touch-action: none;
       user-select: none;
@@ -204,29 +210,24 @@
     #diagram.dragging { cursor: grabbing; }
 
     .node { cursor: pointer; outline: none; }
-    .node .node-body { fill: #10233a; stroke: #33506a; stroke-width: 1.2; filter: url(#shadow); transition: opacity .15s ease, stroke .15s ease; }
+    .node .node-body { fill: #10233a; stroke: #33506a; stroke-width: 1.2; transition: opacity .15s ease, stroke .15s ease; }
     .node.external .node-body { fill: #211c18; stroke: var(--amber); stroke-dasharray: 5 4; }
     .node.person .node-body { fill: #172b42; stroke: var(--cyan); }
     .node.channel .node-body { fill: #102f31; stroke: var(--mint); }
+    .node.store .node-body { fill: #122948; stroke: #8cafff; }
     .node.platform .node-body { fill: #242039; stroke: var(--violet); }
     .node.selected .node-body, .node:hover .node-body, .node:focus .node-body { stroke: #fff; stroke-width: 2; }
     .node.dimmed { opacity: .18; }
-    .node-title { fill: var(--text); font-size: 15px; font-weight: 680; pointer-events: none; }
-    .node-type { fill: #7f9bb2; font: 10px ui-monospace, monospace; letter-spacing: .1em; text-transform: uppercase; pointer-events: none; }
-    .node-desc { fill: #a8bdcf; font-size: 11px; pointer-events: none; }
-    .node-chip { fill: #193552; stroke: #31516d; }
-    .node-chip-text { fill: #b9d3e9; font: 10px ui-monospace, monospace; pointer-events: none; }
-
+    .node-title { fill: var(--text); font-size: 17px; font-weight: 680; pointer-events: none; }
+    .node-type { fill: #adc3d6; font: 10px ui-monospace, monospace; letter-spacing: .1em; text-transform: uppercase; pointer-events: none; }
+    .node-desc { fill: #c3d5e5; font-size: 13px; pointer-events: none; }
     .boundary { fill: rgba(12, 28, 47, .44); stroke: #38536d; stroke-width: 1.2; stroke-dasharray: 8 7; }
-    .boundary-label { fill: #7690a7; font: 11px ui-monospace, monospace; letter-spacing: .08em; }
+    .boundary-label { fill: #a0bad0; font: 11px ui-monospace, monospace; letter-spacing: .08em; }
     .relationship { fill: none; stroke: #54718a; stroke-width: 1.35; marker-end: url(#arrow); transition: opacity .15s ease, stroke .15s ease, stroke-width .15s ease; }
     .relationship.async { stroke-dasharray: 6 5; }
     .relationship.highlight { stroke: var(--mint); stroke-width: 2.5; marker-end: url(#arrow-active); }
-    .relationship.dimmed { opacity: .12; }
-    .rel-label { fill: #819bb2; font-size: 10.5px; paint-order: stroke; stroke: var(--bg); stroke-width: 5px; stroke-linejoin: round; pointer-events: none; }
-    .flow-step { fill: #0d2831; stroke: var(--mint); stroke-width: 1.2; }
-    .flow-number { fill: var(--mint); font: 700 12px ui-monospace, monospace; }
-
+    .dimmed .relationship, .dimmed .rel-label { opacity: .12; }
+    .rel-label { fill: #abc3d7; font-size: 12px; paint-order: stroke; stroke: var(--bg); stroke-width: 5px; stroke-linejoin: round; pointer-events: none; }
     .empty-hint {
       position: absolute;
       left: 20px;
@@ -295,14 +296,23 @@
       }
       .rail .eyebrow, .rail .rule, .rail .legend { display: none; }
       .nav-stack { display: flex; gap: 7px; min-width: max-content; }
-      .nav-button { min-height: 54px; width: 178px; }
+      .nav-button { height: 54px; min-height: 0; width: max-content; align-items: center; padding: 7px 11px; }
+      .nav-copy span { display: none; }
       main { grid-row: 3; }
       .canvas-toolbar { top: 10px; left: 10px; right: 10px; }
-      .filter-button { display: none; }
+      .filter-button { font-size: .68rem; padding: 5px; }
+      .canvas-toolbar { gap: 4px; flex-wrap: wrap; }
+      .segmented button { padding: 4px; font-size: .68rem; }
+      .icon-button { width: 32px; height: 32px; }
       .zoom-readout { display: none; }
-      #fit { display: none; }
-      .inspector { top: 66px; }
+      #diagram { height: calc(100% - 56px); margin-top: 52px; }
+      .inspector { top: 140px; }
       .empty-hint { display: none; }
+    }
+
+    @media (max-width: 400px) {
+      #diagram { height: calc(100% - 90px); margin-top: 86px; }
+      .brand-mark { display: none; }
     }
 
     @media (prefers-reduced-motion: reduce) {
@@ -336,29 +346,36 @@
     <aside class="rail" aria-label="Diagram levels">
       <p class="eyebrow">C4 views</p>
       <nav class="nav-stack">
-        <button class="nav-button active" data-view="context"><span class="nav-number">01</span><span class="nav-copy"><strong>System context</strong><span>Who uses what</span></span></button>
-        <button class="nav-button" data-view="containers"><span class="nav-number">02</span><span class="nav-copy"><strong>Containers</strong><span>Runtime building blocks</span></span></button>
-        <button class="nav-button" data-view="flow"><span class="nav-number">&rarr;</span><span class="nav-copy"><strong>Event trace</strong><span>Webhook, Slack, mail to agent</span></span></button>
-        <button class="nav-button" data-view="whatsapp"><span class="nav-number">WA</span><span class="nav-copy"><strong>WhatsApp trace</strong><span>Self-chat to agent</span></span></button>
+        <button class="nav-button active" data-view="context"><span class="nav-number">01</span><span class="nav-copy"><strong>System context</strong><span>People and integrations</span></span></button>
+        <button class="nav-button" data-view="host"><span class="nav-number">02</span><span class="nav-copy"><strong>Host privileges</strong><span>Web access and root</span></span></button>
+        <button class="nav-button" data-view="lifecycle"><span class="nav-number">03</span><span class="nav-copy"><strong>Session lifecycle</strong><span>Registry, tmux and agents</span></span></button>
+        <button class="nav-button" data-view="delivery"><span class="nav-number">04</span><span class="nav-copy"><strong>Message delivery</strong><span>Spool, peers and watches</span></span></button>
+        <button class="nav-button" data-view="routing"><span class="nav-number">05</span><span class="nav-copy"><strong>Conversation routing</strong><span>WhatsApp and handoffs</span></span></button>
+        <button class="nav-button" data-view="custody"><span class="nav-number">06</span><span class="nav-copy"><strong>Credential custody</strong><span>Secrets and SSH signing</span></span></button>
       </nav>
       <div class="rule"></div>
       <p class="eyebrow">Notation</p>
       <div class="legend">
-        <div class="legend-row"><span class="swatch"></span> Internal system</div>
+        <div class="legend-row"><span class="swatch"></span> Person or browser</div>
+        <div class="legend-row"><span class="swatch platform"></span> Platform</div>
+        <div class="legend-row"><span class="swatch channel"></span> Channel or routing</div>
+        <div class="legend-row"><span class="swatch store"></span> Stored state</div>
         <div class="legend-row"><span class="swatch external"></span> External dependency</div>
-        <div class="legend-row"><span class="swatch boundary"></span> Trust boundary</div>
+        <div class="legend-row"><span class="swatch boundary"></span> Scope or identity</div>
         <div class="legend-row"><span class="swatch flow"></span> Selected relationship</div>
+        <div class="legend-row"><span class="swatch async"></span> Asynchronous flow</div>
       </div>
     </aside>
 
     <main>
       <div class="canvas-toolbar" aria-label="Diagram controls">
-        <div class="segmented" aria-label="Harness filter">
-          <button class="active" data-harness="all">All</button>
-          <button data-harness="claude">Claude</button>
-          <button data-harness="codex">Codex</button>
+        <div class="segmented" role="group" aria-label="Harness filter">
+          <button class="active" data-harness="all" aria-pressed="true">All</button>
+          <button data-harness="claude" aria-pressed="false">Claude</button>
+          <button data-harness="codex" aria-pressed="false">Codex</button>
+          <button data-harness="other" aria-pressed="false">Other</button>
         </div>
-        <button class="filter-button" id="security-filter">Trust boundaries</button>
+        <button class="filter-button active" id="security-filter" aria-pressed="true">Boundaries</button>
         <div class="toolbar-spacer"></div>
         <span class="zoom-readout" id="zoom-readout">100%</span>
         <button class="icon-button" id="zoom-out" aria-label="Zoom out" title="Zoom out">
@@ -375,7 +392,6 @@
         <title id="svg-title">agent-box and local-channels architecture</title>
         <desc id="svg-desc">An interactive diagram. Select a node to inspect its responsibilities and relationships.</desc>
         <defs>
-          <filter id="shadow" x="-20%" y="-20%" width="140%" height="150%"><feDropShadow dx="0" dy="8" stdDeviation="8" flood-color="#000" flood-opacity=".22"/></filter>
           <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="#54718a"/></marker>
           <marker id="arrow-active" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 10 5 0 10z" fill="#7be0c3"/></marker>
         </defs>
@@ -386,14 +402,11 @@
 
     <aside class="inspector" id="inspector" aria-live="polite">
       <div class="inspector-head">
-        <p class="inspector-kicker" id="detail-type">Architecture map</p>
-        <h2 id="detail-title">Select a system</h2>
-        <p class="inspector-summary" id="detail-summary">Choose any element to isolate its relationships and see why it exists.</p>
+        <p class="inspector-kicker" id="detail-type"></p>
+        <h2 id="detail-title" tabindex="-1"></h2>
+        <p class="inspector-summary" id="detail-summary"></p>
       </div>
-      <div class="inspector-scroll" id="detail-body">
-        <section class="detail-section"><h3>Reading the map</h3><p>Use the four views on the left. Filter by harness, expose trust boundaries, or follow the event or WhatsApp delivery path end to end.</p></section>
-        <section class="detail-section"><h3>Core rule</h3><p>A Linux user is the trust boundary. A session is a unit of concurrent work and deliberately is not an isolation boundary.</p></section>
-      </div>
+      <div class="inspector-scroll" id="detail-body"></div>
     </aside>
   </div>
 
@@ -401,261 +414,337 @@
     (() => {
       'use strict';
 
+      // The grid reserves a gutter for each relationship. Keep long descriptions
+      // in the inspector so the six views are readable at the same scale.
+      const width = 222, height = 108, dx = 344, dy = 188;
+      function node(id, col, row, kind, type, title, line1, line2, harness) {
+        return { id, x: 38 + col * dx, y: 52 + row * dy, w: width, h: height,
+          kind, type, title, desc: [line1, line2], harness };
+      }
+      function boundary(label, col, row, cols, rows) {
+        return { label, x: 14 + col * dx, y: 10 + row * dy,
+          w: width + (cols - 1) * dx + 48, h: height + (rows - 1) * dy + 62 };
+      }
+      function link(from, to, label, description, async = false) {
+        return { from, to, label, description, async };
+      }
+
       const views = {
         context: {
-          title: 'System context', meta: 'People, entry points, and trust boundaries', size: [1180, 900],
-          boundaries: [
-            { x: 280, y: 40, w: 590, h: 820, label: 'AGENT-BOX HOST · OPERATOR-CONTROLLED SANDBOX' },
-            { x: 310, y: 150, w: 530, h: 480, label: 'LINUX USER · TRUST BOUNDARY' }
-          ],
+          title: 'System context', meta: 'People, services and entry points', size: [986, 760],
+          summary: 'An operator manages a Linux account on the box. Agents work in that account, exchange messages through local-channels and call external services.',
+          notes: ['The middle column runs on the host. Sessions share a Linux account and do not isolate credentials. Mail, portal sign-in and remote ACP access are optional.',
+            'Follow browser access in Host privileges. Follow incoming work in Message delivery or Conversation routing.'],
+          boundaries: [boundary('AGENT-BOX HOST', 1, 0, 1, 4)],
           nodes: [
-            { id: 'operator', x: 35, y: 70, w: 200, h: 106, type: 'Person', title: 'Operator', desc: ['Uses browser workspace', 'and settings UI'], kind: 'person', tech: ['Browser'] },
-            { id: 'whatsapp', x: 35, y: 230, w: 200, h: 106, type: 'External system', title: 'WhatsApp', desc: ['Linked-device transport', 'for the owner self-chat'], kind: 'external', tech: ['E2EE', 'Linked device'] },
-            { id: 'sender', x: 35, y: 390, w: 200, h: 106, type: 'External system', title: 'Webhook sender', desc: ['GitHub, Linear, Stripe,', 'or a local sensor'], kind: 'external', tech: ['HTTPS', 'HMAC-SHA256'] },
-            { id: 'slack', x: 35, y: 550, w: 200, h: 106, type: 'External system', title: 'Slack workspace', desc: ['Channel messages, threads,', 'files and voice notes'], kind: 'external', tech: ['Socket Mode'] },
-            { id: 'mail', x: 35, y: 710, w: 200, h: 106, type: 'External system', title: 'Mail sender', desc: ['Mail to a registered', 'purpose address'], kind: 'external', tech: ['SMTP', 'SPF / DKIM'] },
-            { id: 'agentbox', x: 340, y: 195, w: 470, h: 120, type: 'Software system', title: 'agent-box', desc: ['Runs durable coding-agent conversations', 'inside hardened, unprivileged user accounts'], kind: 'platform', tech: ['Nix / NixOS', 'systemd', 'tmux'] },
-            { id: 'channels', x: 340, y: 450, w: 250, h: 130, type: 'Software system', title: 'local-channels', desc: ['Connects chat, mail and', 'signed events to sessions'], kind: 'channel', tech: ['Node.js', 'Python 3', 'Unix sockets'] },
-            { id: 'rootsvc', x: 600, y: 700, w: 230, h: 120, type: 'Privileged services', title: 'Root custodians', desc: ['Update, mail intake,', 'secrets, reboot helper'], kind: 'platform', tech: ['root', 'SO_PEERCRED'] },
-            { id: 'model', x: 940, y: 70, w: 210, h: 106, type: 'External system', title: 'Model provider', desc: ['Claude or OpenAI', 'agent service'], kind: 'external', tech: ['HTTPS'] },
-            { id: 'github', x: 940, y: 270, w: 210, h: 106, type: 'External system', title: 'Code + CI systems', desc: ['Repositories, checks,', 'reviews, and issues'], kind: 'external', tech: ['Git', 'APIs'] },
-            { id: 'buzz', x: 940, y: 470, w: 210, h: 106, type: 'External system', title: 'Buzz', desc: ['Remote ACP client that', 'drives one fixed profile'], kind: 'external', tech: ['ACP', 'SSH'] },
-            { id: 'portal', x: 940, y: 670, w: 210, h: 106, type: 'External system (optional)', title: 'Sign-in portal', desc: ['Hands a signed session', 'to the box front door'], kind: 'external', tech: ['JWT', 'JWKS'] }
+            node('operator', 0, 0, 'person', 'Person', 'Operator', 'Browser workspace,', 'settings and terminals'),
+            node('edge', 1, 0, 'platform', 'Web entry', 'Caddy', 'Authenticates access', 'and proxies requests'),
+            node('portal', 2, 0, 'external', 'Optional service', 'Sign-in portal', 'Issues a signed token', 'for browser handover'),
+            node('buzz', 0, 1, 'external', 'Optional client', 'Buzz', 'Drives a fixed profile', 'over an SSH connection'),
+            node('agentbox', 1, 1, 'platform', 'Software system', 'agent-box', 'Manages users, sessions', 'and native agent runtimes'),
+            node('model', 2, 1, 'external', 'External service', 'Model providers', 'Anthropic, OpenAI', 'and Google'),
+            node('slack', 0, 2, 'external', 'Optional channel', 'Slack', 'Messages, threads', 'and files'),
+            node('channels', 1, 2, 'channel', 'Software system', 'local-channels', 'Bridges, event bus', 'and routing tools'),
+            node('github', 2, 2, 'external', 'External systems', 'Code and events', 'GitHub, CI and other', 'signed webhook sources'),
+            node('whatsapp', 0, 3, 'external', 'Optional channel', 'WhatsApp', 'Linked device for', 'the owner self-chat'),
+            node('smtpd', 1, 3, 'platform', 'Optional service', 'Mail intake', 'Checks domain and', 'registered recipient'),
+            node('mail', 2, 3, 'external', 'External system', 'Mail sender', 'Sends to an enabled', 'purpose address')
           ],
           rels: [
-            { from: 'operator', to: 'agentbox', label: 'controls sessions and configuration' },
-            { from: 'whatsapp', to: 'channels', label: 'delivers owner messages and media', async: true },
-            { from: 'sender', to: 'channels', label: 'posts signed events', async: true },
-            { from: 'slack', to: 'channels', label: 'streams messages to the Slack daemon', async: true },
-            { from: 'mail', to: 'rootsvc', label: 'delivers mail on TCP 25', async: true },
-            { from: 'rootsvc', to: 'channels', label: 'emits authenticated mail as bus events', async: true },
-            { from: 'channels', to: 'agentbox', label: 'routes, activates, queues, or dispatches work', async: true },
-            { from: 'agentbox', to: 'rootsvc', label: 'narrow sudo and peer-checked sockets' },
-            { from: 'agentbox', to: 'model', label: 'runs harness against' },
-            { from: 'agentbox', to: 'github', label: 'reads and changes code; reacts and replies' },
-            { from: 'buzz', to: 'agentbox', label: 'ACP over an SSH forced command' },
-            { from: 'portal', to: 'agentbox', label: 'signed session handover' }
+            link('operator', 'edge', 'HTTPS', 'Opens the workspace or a session URL'),
+            link('portal', 'edge', 'Handover', 'Browser posts a signed token through Caddy to settings'),
+            link('edge', 'agentbox', 'User sockets', 'Routes authenticated requests to per-user services'),
+            link('buzz', 'agentbox', 'SSH / ACP', 'Runs the ACP endpoint outside tmux'),
+            link('agentbox', 'model', 'Inference', 'Runs the selected coding harness'),
+            link('agentbox', 'github', 'Git and APIs', 'Reads repositories and posts results to code hosts'),
+            link('channels', 'agentbox', 'Agent input', 'Routes work to existing conversations or new workers', true),
+            link('github', 'channels', 'Webhooks', 'Posts signed events via Caddy', true),
+            link('slack', 'channels', 'Socket Mode', 'Streams events over an outbound WebSocket', true),
+            link('whatsapp', 'channels', 'Self-chat', 'Exchanges messages and media with the linked device', true),
+            link('mail', 'smtpd', 'SMTP', 'Delivers to a registered address on TCP port 25', true),
+            link('smtpd', 'channels', 'Mail event', 'Emits the message as the recipient user', true)
           ]
         },
-        containers: {
-          title: 'Container view', meta: 'Processes and private state inside one agent-box user', size: [1560, 1400],
-          boundaries: [
-            { x: 220, y: 15, w: 1170, h: 1370, label: 'AGENT-BOX HOST' },
-            { x: 225, y: 170, w: 1115, h: 880, label: 'LINUX USER · TRUST BOUNDARY (SHARED HOME + TMUX)' }
-          ],
+        host: {
+          title: 'Host and privilege boundaries', meta: 'Shared web access, user processes and root operations', size: [986, 574],
+          summary: 'Caddy can reach multiple users. Each row below the web edge shows a different execution identity. Only one agent account is drawn.',
+          notes: ['The shared proxy imports user-written site configuration. This limits isolation between users on web-enabled hosts (issue #629).',
+            'Settings serves the workspace and file transfers. Interactive terminals have a separate upstream.',
+            'Root operations depend on the configured grants. The reboot helper is a fallback for the designated account.'],
+          boundaries: [boundary('WEB ACCESS', 0, 0, 3, 1), boundary('AGENT USER', 0, 1, 3, 1), boundary('ROOT SERVICES', 0, 2, 3, 1)],
           nodes: [
-            { id: 'browser', x: 10, y: 40, w: 190, h: 98, type: 'Person / browser', title: 'Web workspace', desc: ['Terminal, settings,', 'uploads + downloads'], kind: 'person', tech: ['HTTPS'] },
-            { id: 'sender2', x: 10, y: 200, w: 190, h: 98, type: 'External system', title: 'Webhook sender', desc: ['Signed JSON events'], kind: 'external', tech: ['HMAC-SHA256'] },
-            { id: 'whatsapp2', x: 10, y: 560, w: 190, h: 98, type: 'External system', title: 'WhatsApp service', desc: ['Owner self-chat', 'linked-device stream'], kind: 'external', tech: ['E2EE'] },
-            { id: 'slack2', x: 10, y: 740, w: 190, h: 98, type: 'External system', title: 'Slack', desc: ['Workspace events', 'and file API'], kind: 'external', tech: ['Socket Mode'] },
-            { id: 'buzz2', x: 10, y: 920, w: 190, h: 98, type: 'External system', title: 'Buzz', desc: ['Remote ACP client'], kind: 'external', tech: ['SSH'] },
-            { id: 'mail2', x: 10, y: 1090, w: 190, h: 98, type: 'External system', title: 'Mail sender', desc: ['Mail to a purpose', 'address'], kind: 'external', tech: ['SMTP'] },
-            { id: 'caddy', x: 500, y: 40, w: 510, h: 92, type: 'Container', title: 'Caddy', desc: ['TLS, password, passkey or portal session, reverse proxy'], kind: 'platform', tech: ['Caddy', 'forward_auth'] },
-            { id: 'websessions', x: 245, y: 200, w: 210, h: 105, type: 'Data store', title: 'Web sign-in state', desc: ['Passkeys and portal or', 'passkey session records'], kind: 'platform', tech: ['web-sessions/', 'JSON, 0700 dir'] },
-            { id: 'reboot', x: 245, y: 1250, w: 210, h: 105, type: 'Root service', title: 'Reboot helper', desc: ['sysrq reboot that needs', 'nothing from the disk'], kind: 'platform', tech: ['root', 'mlock'] },
-            { id: 'settings', x: 500, y: 200, w: 220, h: 105, type: 'Container', title: 'Settings daemon', desc: ['Sessions, profiles, secrets,', 'connections + resources'], kind: 'platform', tech: ['Python', 'SSE'] },
-            { id: 'supervisor', x: 500, y: 380, w: 220, h: 105, type: 'Container', title: 'Session supervisor', desc: ['Lifecycles, capacity,', 'hibernation + bridges'], kind: 'platform', tech: ['Shell', 'tmux'] },
-            { id: 'bridge', x: 500, y: 560, w: 220, h: 105, type: 'Container', title: 'WhatsApp bridge', desc: ['Authorizes self-chat,', 'acks, retries + media'], kind: 'channel', tech: ['Node.js', 'local-whatsapp'] },
-            { id: 'slackd', x: 500, y: 740, w: 220, h: 105, type: 'Container', title: 'Slack daemon', desc: ['Socket Mode client;', 'emits signed bus events'], kind: 'channel', tech: ['local-slack'] },
-            { id: 'acp', x: 500, y: 920, w: 220, h: 105, type: 'Container', title: 'ACP endpoint', desc: ['One pinned profile and', 'one fixed working dir'], kind: 'platform', tech: ['agent-box-acp'] },
-            { id: 'receiver', x: 780, y: 200, w: 230, h: 105, type: 'Container', title: 'Webhook receiver', desc: ['Verifies once, normalizes,', 'fans out, acks pickup'], kind: 'channel', tech: ['webhook.py', 'socket activation'] },
-            { id: 'state', x: 780, y: 380, w: 230, h: 105, type: 'Data store', title: 'Webhook state', desc: ['Sources, filters, claims,', 'peer sockets + content'], kind: 'channel', tech: ['JSON', 'Unix sockets'] },
-            { id: 'router', x: 780, y: 560, w: 230, h: 105, type: 'Container', title: 'Thread router', desc: ['New topic or follow-up', 'for each self-chat message'], kind: 'channel', tech: ['local-router', 'small model'] },
-            { id: 'wa-state', x: 780, y: 740, w: 230, h: 105, type: 'Data store', title: 'WhatsApp state', desc: ['Device keys, target, routes,', 'inbox + outbox files'], kind: 'channel', tech: ['Private files', '0600'] },
-            { id: 'claude', x: 1080, y: 200, w: 220, h: 112, type: 'Container', title: 'Claude session', desc: ['Channel plugins receive', 'events and WhatsApp'], kind: 'platform', harness: 'claude', tech: ['Claude Code', 'MCP stdio'] },
-            { id: 'codex', x: 1080, y: 380, w: 220, h: 112, type: 'Container', title: 'Codex session', desc: ['Detached peers queue', 'into exact task threads'], kind: 'platform', harness: 'codex', tech: ['Codex', 'codex queue'] },
-            { id: 'daemons', x: 1080, y: 560, w: 220, h: 105, type: 'Container', title: 'Remote Control daemons', desc: ['One row serves many', 'app-created conversations'], kind: 'platform', tech: ['claude rc', 'codex app-server'] },
-            { id: 'hook', x: 1080, y: 740, w: 220, h: 105, type: 'Container', title: 'Hook session', desc: ['Ephemeral agent for', 'standing-watch matches'], kind: 'platform', tech: ['agent-box-session'] },
-            { id: 'smtpd', x: 500, y: 1090, w: 220, h: 105, type: 'Root service', title: 'Mail intake', desc: ['SPF / DKIM gate, then', 'delivers as the user'], kind: 'channel', tech: ['OpenSMTPD', 'agent-box-email'] },
-            { id: 'secretsmcp', x: 780, y: 920, w: 230, h: 105, type: 'Container', title: 'Secrets MCP adapter', desc: ['Per-session stdio child;', 'profile from its environment'], kind: 'platform', tech: ['agent-box-secrets-mcp', 'MCP stdio'] },
-            { id: 'secretjob', x: 1080, y: 920, w: 220, h: 105, type: 'Container', title: 'Secret job', desc: ['One-shot unit; runs the', 'command as the user'], kind: 'platform', tech: ['systemd-run', 'User=<agent>'] },
-            { id: 'broker', x: 780, y: 1090, w: 230, h: 105, type: 'Root service', title: 'Secret broker', desc: ['Holds values; runs jobs', 'with them as the user'], kind: 'platform', tech: ['root', 'SO_PEERCRED'] },
-            { id: 'skagent', x: 1080, y: 1090, w: 220, h: 105, type: 'Container', title: 'Security-key SSH agent', desc: ['Socket-activated; signs only', 'through a touch in the browser'], kind: 'platform', tech: ['DynamicUser', 'SO_PEERCRED'] },
-            { id: 'providers', x: 1420, y: 380, w: 120, h: 300, type: 'External', title: 'APIs', desc: ['Models', 'Git', 'SaaS'], kind: 'external', tech: ['HTTPS'] }
+            node('browser', 0, 0, 'person', 'Client', 'Web workspace', 'Terminal frames, settings', 'and file transfer'),
+            node('caddy', 1, 0, 'platform', 'Shared proxy', 'Caddy', 'TLS, password, passkey or', 'portal session checks'),
+            node('sites', 2, 0, 'store', 'User configuration', 'Site snippets', 'Per-user virtual hosts', 'in the shared proxy'),
+            node('ttyd', 0, 1, 'platform', 'Terminal service', 'ttyd', 'WebSocket to the', 'tmux attach wrapper'),
+            node('settings', 1, 1, 'platform', 'Control service', 'Settings daemon', 'Workspace, sessions,', 'profiles and connections'),
+            node('receiver', 2, 1, 'channel', 'Socket activation', 'Webhook receiver', 'Verifies each source', 'on the user socket'),
+            node('reboot', 0, 2, 'platform', 'Emergency service', 'Reboot helper', 'Peer-checked fallback', 'when reboot stalls'),
+            node('update', 1, 2, 'platform', 'Maintenance', 'Box update', 'Applies a release with', 'rollback on failure'),
+            node('password', 2, 2, 'platform', 'Credential helper', 'Password change', 'Rotates the web hash', 'and login cookie secret')
           ],
           rels: [
-            { from: 'browser', to: 'caddy', label: 'HTTPS' },
-            { from: 'caddy', to: 'settings', label: 'settings routes; verifies sessions' },
-            { from: 'settings', to: 'websessions', label: 'passkeys, sessions' },
-            { from: 'sender2', to: 'caddy', label: 'POST /<user>/webhook/<source>', async: true },
-            { from: 'caddy', to: 'receiver', label: 'Unix socket' },
-            { from: 'settings', to: 'supervisor', label: 'create / stop / restart' },
-            { from: 'settings', to: 'bridge', label: 'pair / unlink / choose profile' },
-            { from: 'settings', to: 'reboot', label: 'fallback reboot socket' },
-            { from: 'receiver', to: 'state', label: 'reads sources; broadcasts envelopes' },
-            { from: 'state', to: 'claude', label: 'per-session filter + peer socket', async: true },
-            { from: 'state', to: 'codex', label: 'per-session filter + detached peer', async: true },
-            { from: 'receiver', to: 'hook', label: 'spawn on watch match (capacity gate)', async: true },
-            { from: 'supervisor', to: 'claude', label: 'starts, respawns, hibernates' },
-            { from: 'supervisor', to: 'codex', label: 'starts, respawns, hibernates' },
-            { from: 'supervisor', to: 'bridge', label: 'supervises outside session slots' },
-            { from: 'supervisor', to: 'slackd', label: 'runs while Slack tokens exist' },
-            { from: 'whatsapp2', to: 'bridge', label: 'linked-device messages and media', async: true },
-            { from: 'bridge', to: 'router', label: 'which session gets this message?' },
-            { from: 'router', to: 'supervisor', label: 'new topic: start a wa-* session' },
-            { from: 'router', to: 'state', label: 'follow-up: inbox:<name> event', async: true },
-            { from: 'bridge', to: 'wa-state', label: 'persists keys, routes, queues, files' },
-            { from: 'bridge', to: 'claude', label: 'pinned channel + local attachments', async: true },
-            { from: 'bridge', to: 'codex', label: 'registered thread + codex queue', async: true },
-            { from: 'slack2', to: 'slackd', label: 'Socket Mode (outbound WSS)', async: true },
-            { from: 'slackd', to: 'receiver', label: 'signed slack:<team>/<channel> event', async: true },
-            { from: 'mail2', to: 'smtpd', label: 'SMTP :25, STARTTLS', async: true },
-            { from: 'smtpd', to: 'receiver', label: 'email:<address> event', async: true },
-            { from: 'buzz2', to: 'acp', label: 'SSH forced command' },
-            { from: 'claude', to: 'secretsmcp', label: 'exec_with_secrets (MCP stdio)', async: true },
-            { from: 'codex', to: 'secretsmcp', label: 'exec_with_secrets (MCP stdio)', async: true },
-            { from: 'hook', to: 'secretsmcp', label: 'its profile\'s secrets', async: true },
-            { from: 'secretsmcp', to: 'broker', label: 'peer-checked socket' },
-            { from: 'settings', to: 'broker', label: 'profile secrets (write-only, via CLI)' },
-            { from: 'broker', to: 'secretjob', label: 'transient unit' },
-            { from: 'claude', to: 'skagent', label: 'ssh via SSH_AUTH_SOCK', async: true },
-            { from: 'settings', to: 'skagent', label: 'keys; carries the browser touch' },
-            { from: 'secretjob', to: 'providers', label: 'uses the secret', async: true },
-            { from: 'claude', to: 'providers', label: 'acts through tools' },
-            { from: 'codex', to: 'providers', label: 'acts through tools' },
-            { from: 'daemons', to: 'providers', label: 'serves app conversations' },
-            { from: 'hook', to: 'providers', label: 'triages / fixes / replies' },
-            { from: 'acp', to: 'providers', label: 'adapter + native harness' }
+            link('browser', 'caddy', 'HTTPS', 'Loads user routes and upgrades terminal WebSockets'),
+            link('sites', 'caddy', 'Import', 'Imports each configured user\'s site snippets on reload'),
+            link('caddy', 'ttyd', 'Terminal', 'Proxies the selected session to its user\'s ttyd socket'),
+            link('caddy', 'settings', 'Workspace', 'Routes settings, downloads, upload capabilities and portal checks'),
+            link('caddy', 'receiver', 'Signed POST', 'Forwards webhook requests without browser login'),
+            link('settings', 'reboot', 'Fallback', 'Tries the authorized reboot command first, then the helper socket'),
+            link('settings', 'update', 'Start unit', 'Requests an allowlisted systemd update when enabled'),
+            link('settings', 'password', 'Rotate', 'Invokes a fixed per-user helper through sudo')
           ]
         },
-        flow: {
-          title: 'Event trace', meta: 'A verified event from sender to the right agent session', size: [1240, 720],
-          boundaries: [
-            { x: 210, y: 40, w: 1010, h: 640, label: 'AGENT-BOX HOST' },
-            { x: 520, y: 330, w: 665, h: 238, label: 'LINUX USER · ROUTING + SESSIONS' }
-          ],
+        lifecycle: {
+          title: 'Session lifecycle', meta: 'Desired state, admission and running processes', size: [986, 760],
+          summary: 'Settings and the CLI write the session registry. The supervisor starts listed, active sessions in a shared tmux server. A terminal attaches to the running pane.',
+          notes: ['The hook limit covers automated workers, including router-created topics. Manual sessions and shells are exempt.',
+            'A daemon row can host multiple conversations. Codex watch threads have a separate limit. ACP workers run outside tmux.',
+            'Select the supervisor for exit handling, or the registry for identity and recovery.'],
+          boundaries: [boundary('LINUX USER  /  SHARED HOME AND TMUX SERVER', 0, 0, 3, 4)],
           nodes: [
-            { id: 'f-sender', x: 18, y: 260, w: 175, h: 98, type: '1 · Sender', title: 'Signed event', desc: ['GitHub or another', 'HMAC sender'], kind: 'external', tech: ['HTTPS'] },
-            { id: 'f-caddy', x: 235, y: 260, w: 175, h: 98, type: '2 · Edge', title: 'Caddy', desc: ['Terminates TLS', 'routes by source'], kind: 'platform', tech: ['Reverse proxy'] },
-            { id: 'f-local', x: 235, y: 470, w: 205, h: 98, type: '2′ · Local publishers', title: 'Slack, mail, router', desc: ['Sign and emit to the', 'same user socket'], kind: 'channel', tech: ['webhook.py emit'] },
-            { id: 'f-receiver', x: 452, y: 260, w: 205, h: 98, type: '3 · Trust gate', title: 'Receiver', desc: ['Verifies HMAC once', 'normalizes envelope'], kind: 'channel', tech: ['Fail closed'] },
-            { id: 'f-fanout', x: 700, y: 260, w: 185, h: 98, type: '4 · Bus', title: 'IPC fan-out', desc: ['One NDJSON line to', 'every peer socket'], kind: 'channel', tech: ['Unix sockets'] },
-            { id: 'f-filter', x: 925, y: 260, w: 190, h: 98, type: '5 · Routing', title: 'Session filter', desc: ['Topic, claims, events', 'policy, TTL, mutes'], kind: 'channel', tech: ['filter.<session>.json'] },
-            { id: 'f-claude', x: 680, y: 446, w: 190, h: 98, type: '6A · Delivery', title: 'Claude channel', desc: ['JSON-RPC notification', 'on plugin stdio'], kind: 'platform', harness: 'claude', tech: ['MCP'] },
-            { id: 'f-codex', x: 920, y: 446, w: 190, h: 98, type: '6B · Delivery', title: 'Codex queue', desc: ['Shared peer daemon', 'queues next turn'], kind: 'platform', harness: 'codex', tech: ['codex queue'] },
-            { id: 'f-hook', x: 925, y: 78, w: 190, h: 98, type: '6C · Dispatch', title: 'Fresh hook session', desc: ['Standing watch spawns', 'bounded ephemeral work'], kind: 'platform', tech: ['capacity gate'] },
-            { id: 'f-ack', x: 640, y: 78, w: 200, h: 98, type: '7 · Acknowledge', title: 'Pickup reaction', desc: ['eyes on GitHub once', 'a session accepts'], kind: 'channel', tech: ['webhook-ack'] }
+            node('settings', 0, 0, 'platform', 'Web control', 'Settings daemon', 'Starts, stops and', 'restarts sessions'),
+            node('registry', 1, 0, 'store', 'Desired state', 'sessions.json', 'Names, IDs, profiles,', 'origin and lifecycle flags'),
+            node('cli', 2, 0, 'platform', 'Command line', 'Session CLI', 'Manual requests and', 'automated worker starts'),
+            node('bridges', 0, 1, 'channel', 'Optional processes', 'Channel daemons', 'WhatsApp bridge and', 'Slack Socket Mode'),
+            node('supervisor', 1, 1, 'platform', 'systemd service', 'Session supervisor', 'Reconciles the registry', 'with running panes'),
+            node('capacity', 2, 1, 'platform', 'Shared policy', 'Hook admission', 'Checks reservations,', 'limits and hibernation'),
+            node('ttyd', 0, 2, 'platform', 'Browser terminal', 'ttyd and attach', 'Selects an existing', 'session by name'),
+            node('tmux', 1, 2, 'platform', 'Runtime', 'tmux server', 'One server per user', 'with named sessions'),
+            node('transcripts', 2, 2, 'store', 'Recovery state', 'Native history', 'Transcript, rollout and', 'resume identifiers'),
+            node('claude', 0, 3, 'platform', 'Harness', 'Claude Code', 'Interactive session or', 'Remote Control host', 'claude'),
+            node('other', 1, 3, 'platform', 'Other runtimes', 'Antigravity / shell', 'Fresh agy conversation', 'or a plain shell', 'other'),
+            node('codex', 2, 3, 'platform', 'Harness', 'Codex', 'Interactive session or', 'app-server daemon', 'codex')
           ],
           rels: [
-            { from: 'f-sender', to: 'f-caddy', label: '1 · POST raw JSON', async: true },
-            { from: 'f-caddy', to: 'f-receiver', label: '2 · forward request' },
-            { from: 'f-local', to: 'f-receiver', label: '2′ · signed local POST', async: true },
-            { from: 'f-receiver', to: 'f-fanout', label: '3 · verified envelope', async: true },
-            { from: 'f-fanout', to: 'f-filter', label: '4 · broadcast', async: true },
-            { from: 'f-filter', to: 'f-claude', label: '5A · matching live session', async: true },
-            { from: 'f-filter', to: 'f-codex', label: '5B · matching live session', async: true },
-            { from: 'f-filter', to: 'f-hook', label: '5C · matching standing watch', async: true },
-            { from: 'f-hook', to: 'f-ack', label: '6 · accepted', async: true }
+            link('settings', 'registry', 'Edit', 'Updates the registry under the session lock'),
+            link('cli', 'registry', 'Edit', 'Writes new entries and requested state changes'),
+            link('registry', 'supervisor', 'Desired state', 'The supervisor reads active entries on each pass'),
+            link('cli', 'capacity', 'Reserve', 'Checks admission for hook starts and restarts'),
+            link('supervisor', 'capacity', 'Check', 'Checks capacity before spawning a pending pane'),
+            link('supervisor', 'bridges', 'Supervise', 'Runs enabled channel daemons outside hook slots'),
+            link('supervisor', 'transcripts', 'Resume ID', 'Resolves the recorded native conversation on restart'),
+            link('supervisor', 'tmux', 'Start pane', 'Launches the selected harness with its profile environment'),
+            link('ttyd', 'tmux', 'Attach', 'Attaches the browser terminal to the chosen session'),
+            link('tmux', 'claude', 'Launch', 'Runs the Claude TUI or Remote Control host'),
+            link('tmux', 'other', 'Launch', 'Runs agy or a shell without Claude or Codex resume handling'),
+            link('tmux', 'codex', 'Launch', 'Runs the Codex TUI or app-server pairing daemon')
           ]
         },
-        whatsapp: {
-          title: 'WhatsApp trace', meta: 'An owner self-chat message to one exact agent conversation', size: [1420, 780],
-          boundaries: [
-            { x: 400, y: 82, w: 985, h: 614, label: 'AGENT-BOX HOST' },
-            { x: 430, y: 122, w: 925, h: 535, label: 'LINUX USER · PRIVATE STATE + SESSION ROUTING' }
-          ],
+        delivery: {
+          title: 'Message delivery', meta: 'Durable acceptance, subscribers and standing watches', size: [986, 760],
+          summary: 'With spooling enabled (the default), the receiver writes an inbox record before reporting acceptance. It can notify subscribers and independently evaluate a standing watch for the same event.',
+          notes: ['Matching subscribers can drain queued copies on reconnect. With LOCAL_WEBHOOK_SPOOL=off, HTTP 200 can leave offline peers without a copy.',
+            'On the right, the dispatcher checks ownership, batches events and asks the wrapper to route or start work.',
+            'The GitHub reaction reports accepted dispatch or claimed delivery. It cannot prove a model started or finished.'],
+          boundaries: [boundary('INGRESS  /  EXTERNAL AND LOCAL', 0, 0, 3, 1), boundary('AGENT USER  /  DEFAULT DURABLE DELIVERY', 0, 1, 3, 3)],
           nodes: [
-            { id: 'w-owner', x: 12, y: 248, w: 170, h: 98, type: '1 · Person', title: 'Linked owner', desc: ['Message Yourself', 'with the user prefix'], kind: 'person', tech: ['WhatsApp app'] },
-            { id: 'w-service', x: 215, y: 248, w: 170, h: 98, type: '2 · External', title: 'WhatsApp', desc: ['End-to-end encrypted', 'linked-device transport'], kind: 'external', tech: ['E2EE'] },
-            { id: 'w-bridge', x: 450, y: 248, w: 195, h: 98, type: '3 · Channel', title: 'Bridge', desc: ['Checks self-chat + prefix', 'receives text and media'], kind: 'channel', tech: ['local-whatsapp'] },
-            { id: 'w-state', x: 690, y: 248, w: 195, h: 98, type: '4 · Private state', title: 'Inbox + queue', desc: ['Persists target, messages,', 'keys and attachments'], kind: 'channel', tech: ['0600 files'] },
-            { id: 'w-route', x: 930, y: 248, w: 195, h: 98, type: '5 · Routing', title: 'Router or pin', desc: ['/target pin, else a small', 'model picks the thread'], kind: 'channel', tech: ['local-router'] },
-            { id: 'w-activate', x: 1170, y: 248, w: 195, h: 98, type: '6 · Admission', title: 'Activate runtime', desc: ['Wake exact cold target', 'through shared capacity'], kind: 'platform', tech: ['session CLI'] },
-            { id: 'w-new', x: 690, y: 488, w: 195, h: 98, type: '6′ · New topic', title: 'New wa-* session', desc: ['Kickoff prompt is the', 'message; chosen profile'], kind: 'platform', tech: ['agent-box-session'] },
-            { id: 'w-claude', x: 930, y: 488, w: 195, h: 98, type: '7A · Delivery', title: 'Claude channel', desc: ['Pinned plugin or owner', 'inbox:<name> event'], kind: 'platform', harness: 'claude', tech: ['MCP stdio'] },
-            { id: 'w-codex', x: 1170, y: 488, w: 195, h: 98, type: '7B · Delivery', title: 'Codex queue', desc: ['Stable session maps to', 'native thread UUID'], kind: 'platform', harness: 'codex', tech: ['codex queue'] }
+            node('sender', 0, 0, 'external', 'Event source', 'Webhook sender', 'Signs a source-specific', 'JSON request'),
+            node('edge', 1, 0, 'platform', 'Shared proxy', 'Caddy', 'Forwards the request', 'to the user socket'),
+            node('local', 2, 0, 'channel', 'Local publishers', 'Slack, mail, routers', 'Sign local events for', 'the same ingress socket'),
+            node('spool', 0, 1, 'store', 'Durable state', 'Ingress spool', 'Deduplication and', 'recovery after a restart'),
+            node('receiver', 1, 1, 'channel', 'Socket activation', 'Webhook receiver', 'Checks signatures and', 'normalizes envelopes'),
+            node('dispatch', 2, 1, 'channel', 'Receiver policy', 'Standing watches', 'Match, check ownership', 'and batch eligible work'),
+            node('inboxes', 0, 2, 'store', 'Per subscription', 'Session inboxes', 'Queue matching copies', 'and notify live peers'),
+            node('pickup', 1, 2, 'channel', 'GitHub adapter', 'Pickup reaction', 'Eligible comments after', 'reported acceptance'),
+            node('watch', 2, 2, 'channel', 'Spawn wrapper', 'Watch routing', 'Reuse a session via routed', 'or start a new worker'),
+            node('peers', 0, 3, 'channel', 'Live delivery', 'Delivery peers', 'Claude channel or inbox,', 'Codex thread queue'),
+            node('hook', 1, 3, 'platform', 'New session', 'Standalone hook', 'Ephemeral pane under', 'the hook admission limit'),
+            node('thread', 2, 3, 'platform', 'Daemon placement', 'Codex thread', 'Shared app-server with', 'a separate thread limit')
           ],
           rels: [
-            { from: 'w-owner', to: 'w-service', label: '1 · send text or media', async: true },
-            { from: 'w-service', to: 'w-bridge', label: '2 · linked-device stream', async: true },
-            { from: 'w-bridge', to: 'w-state', label: '3 · authorize and persist', async: true },
-            { from: 'w-state', to: 'w-route', label: '4 · pending delivery', async: true },
-            { from: 'w-route', to: 'w-new', label: '5′ · new topic' },
-            { from: 'w-route', to: 'w-activate', label: '5 · follow-up or pinned target' },
-            { from: 'w-activate', to: 'w-claude', label: '6A · exact Claude target', async: true },
-            { from: 'w-activate', to: 'w-codex', label: '6B · exact Codex target', async: true }
+            link('sender', 'edge', 'HTTPS', 'Posts signed JSON', true),
+            link('edge', 'receiver', 'User socket', 'Preserves the original request body'),
+            link('local', 'receiver', 'Local POST', 'Bypasses the public proxy and uses the same verification path', true),
+            link('receiver', 'spool', '1  Persist', 'Accepts only after writing a record when spooling is enabled'),
+            link('spool', 'inboxes', '2A  Filter and queue', 'The receiver links matching records into session inboxes and broadcasts to peers', true),
+            link('inboxes', 'peers', 'Claim and drain', 'A peer claims a queued copy, checks policy and submits to its harness', true),
+            link('receiver', 'dispatch', '2B  Evaluate', 'The ingress owner checks watch rules independently of peer delivery'),
+            link('dispatch', 'watch', 'Offer batch', 'Runs the configured spawn command for eligible work', true),
+            link('peers', 'pickup', 'Claimed', 'Successful delivery under a positive claim can trigger a reaction', true),
+            link('watch', 'pickup', 'Accepted', 'Wrapper success lets the dispatcher acknowledge eligible batch items', true),
+            link('watch', 'receiver', 'Continue', 'On CONTINUE, the router wakes the existing session, subscribes it to routed:<name> and emits an untrusted event to the receiver for peer delivery', true),
+            link('watch', 'hook', 'New pane', 'Starts a standalone worker unless continuing an existing session or using a daemon'),
+            link('watch', 'thread', 'New thread', 'Places a remote-controlled Codex watch in the running daemon')
+          ]
+        },
+        routing: {
+          title: 'Conversation routing', meta: 'Owner messages, untrusted events and native targets', size: [986, 760],
+          summary: 'A WhatsApp pin chooses a session directly. Automatic routing can continue a known conversation or start a topic. A watch uses separate policy and a different trust label.',
+          notes: ['The linked owner supplies instructions. Attachment metadata and file contents stay untrusted. A watch handoff remains untrusted even when the target is the same.',
+            'A session name selects a runtime. Codex also needs a native thread ID. A daemon can host multiple conversations.',
+            'Follow-ups require the webhook bus. New topics carry the first message in their kickoff prompt.'],
+          boundaries: [boundary('AGENT USER  /  LINKED DEVICE', 1, 0, 2, 1), boundary('AGENT USER', 0, 1, 3, 3)],
+          nodes: [
+            node('whatsapp', 0, 0, 'external', 'Owner channel', 'WhatsApp', 'Message Yourself,', 'commands and media'),
+            node('bridge', 1, 0, 'channel', 'Linked device', 'WhatsApp bridge', 'Checks the sender and', 'persists pending input'),
+            node('wa-state', 2, 0, 'store', 'Private files', 'WhatsApp state', 'Device keys, target,', 'inbox and reply queue'),
+            node('pin', 0, 1, 'channel', 'Explicit target', 'Pinned session', 'Keep the chosen target', 'even if unavailable'),
+            node('router', 1, 1, 'channel', 'Automatic target', 'Topic router', 'Checks reply references', 'and saved decisions'),
+            node('newtopic', 2, 1, 'platform', 'New owner topic', 'New wa-* session', 'Chosen profile and', 'first message as prompt'),
+            node('wake', 0, 2, 'platform', 'Lifecycle', 'Wake target', 'Reactivate a stopped', 'or hibernated session'),
+            node('bus', 1, 2, 'channel', 'Local webhook bus', 'Session topics', 'inbox for the owner,', 'routed for watch events'),
+            node('watch', 2, 2, 'channel', 'Watch policy', 'Watch router', 'Look for object evidence', 'in earlier conversations'),
+            node('native', 0, 3, 'platform', 'Delivery target', 'Native conversation', 'Claude channel or', 'registered Codex thread'),
+            node('bindings', 1, 3, 'store', 'Codex state', 'Thread bindings', 'Session name to native', 'thread UUID'),
+            node('placement', 2, 3, 'platform', 'New watch work', 'Worker placement', 'Standalone hook or', 'new daemon thread')
+          ],
+          rels: [
+            link('whatsapp', 'bridge', 'Self-chat', 'Delivers text and media from the linked account', true),
+            link('bridge', 'wa-state', 'Persist', 'Stores pending messages and retries replies'),
+            link('bridge', 'pin', 'Pinned', 'Honors an explicit target before automatic routing'),
+            link('pin', 'wake', 'Activate', 'Requests activation of that exact target'),
+            link('bridge', 'router', 'Automatic', 'Sends an unpinned owner message to the configured router'),
+            link('router', 'newtopic', 'New topic', 'Stores a decision and starts a session, optionally linking earlier conversations'),
+            link('router', 'wake', 'Continue', 'Wakes a known session before renewing its inbox subscription'),
+            link('wake', 'native', 'Pinned delivery', 'The bridge uses a Claude channel or a registered Codex task for pinned delivery', true),
+            link('wake', 'bus', 'Follow-up', 'The router subscribes the target and emits an owner inbox event', true),
+            link('watch', 'bus', 'Continue', 'Wakes an existing target and emits an untrusted routed event', true),
+            link('bus', 'native', 'Via peer', 'Delivers through a matching subscription and peer', true),
+            link('bindings', 'native', 'Codex ID', 'Resolves the target thread for the selected Codex runtime'),
+            link('watch', 'placement', 'New work', 'Starts new work when no usable owner is selected, optionally linking earlier transcripts')
+          ]
+        },
+        custody: {
+          title: 'Secret and credential custody', meta: 'Profile environment, broker jobs and browser-backed SSH', size: [986, 760],
+          summary: 'A profile selects a harness environment and a broker namespace. The whole Linux account shares that authority. Browser-backed SSH signing uses a separate service identity.',
+          notes: ['Ordinary environment values are visible to session tools. Broker values go only to the selected job at execution.',
+            'The job runs caller-selected code as the agent user. Exact output redaction reduces accidental disclosure.',
+            'The SSH agent stores public keys. The private key stays with the operator\'s authenticator.'],
+          boundaries: [boundary('AGENT USER', 1, 0, 2, 1), boundary('DYNAMIC USER', 0, 1, 1, 1), boundary('ROOT', 2, 1, 1, 1), boundary('AGENT USER', 0, 2, 3, 1)],
+          nodes: [
+            node('hardware', 0, 0, 'person', 'Operator device', 'Browser and key', 'Enrolls the public key', 'and approves signatures'),
+            node('settings', 1, 0, 'platform', 'Control service', 'Settings daemon', 'Profile edits and', 'browser touch requests'),
+            node('secretcli', 2, 0, 'platform', 'Management CLI', 'Secret CLI', 'Names and changes', 'through local IPC'),
+            node('skagent', 0, 1, 'platform', 'Socket activation', 'SSH signing agent', 'Validates SSH requests', 'and asks for a touch'),
+            node('profiles', 1, 1, 'store', 'User files', 'Harness environment', 'User env store and', 'profile overrides'),
+            node('broker', 2, 1, 'platform', 'Socket activation', 'Secret broker', 'Checks peer UID, holds', 'encrypted profile records'),
+            node('harness', 0, 2, 'platform', 'Agent process', 'Session tools', 'Harness environment', 'and SSH client'),
+            node('secretsmcp', 1, 2, 'platform', 'Per session', 'Secrets MCP', 'Starts, inspects and', 'cancels command jobs'),
+            node('secretjob', 2, 2, 'platform', 'Transient service', 'Secret job', 'Executes as the user', 'with selected values'),
+            node('sshhost', 0, 3, 'external', 'External systems', 'SSH server', 'Verifies a hardware-key', 'signature at login'),
+            node('providers', 2, 3, 'external', 'External systems', 'Remote services', 'Git hosts, cloud services', 'and application APIs')
+          ],
+          rels: [
+            link('settings', 'profiles', 'Edit', 'Writes ordinary harness settings to the user profile'),
+            link('hardware', 'settings', 'WebAuthn', 'Relays enrollment and signatures through the authenticated browser'),
+            link('profiles', 'harness', 'At launch', 'Applies the user environment and profile overlay at session start'),
+            link('settings', 'secretcli', 'Manage', 'Calls the CLI to list names and update or remove values'),
+            link('settings', 'skagent', 'Control', 'Carries browser approvals over the control socket'),
+            link('harness', 'secretsmcp', 'MCP stdio', 'Claude and Codex can ask their adapter to run a command'),
+            link('secretsmcp', 'broker', 'Job request', 'Sends a scoped request over the per-user socket'),
+            link('secretcli', 'broker', 'User socket', 'Updates encrypted profile records via the peer-checked socket'),
+            link('harness', 'skagent', 'SSH agent socket', 'The SSH client requests a signature through the default SSH_AUTH_SOCK'),
+            link('broker', 'secretjob', 'Launch', 'Starts a transient service with the agent UID and passes values by pipe'),
+            link('harness', 'sshhost', 'SSH login', 'The SSH client presents the signed authentication request'),
+            link('secretjob', 'providers', 'Tool calls', 'The selected command uses the injected credentials')
           ]
         }
       };
 
       const details = {
-        slack: { summary: 'A Slack workspace whose app tokens are in the user\'s env store.', responsibilities: ['Delivers channel and thread messages over Socket Mode, so the box needs no public Slack URL', 'Serves thread files (images, PDF, text, audio) to the agent on request', 'Receives thread replies, uploads and allowlisted DMs under write rules'], tech: ['Slack Socket Mode', 'Web API'] },
-        mail: { summary: 'Any mail server sending to an address the user registered with a purpose and a worker profile.', responsibilities: ['Must pass SPF or DKIM for the exact From domain', 'Reaches only explicitly registered addresses; there is no catch-all', 'Supplies untrusted content and attachments'], tech: ['SMTP', 'STARTTLS', 'SPF', 'DKIM'] },
-        rootsvc: { summary: 'The few root-owned services an agent user may reach, each through a narrow, peer-checked door.', responsibilities: ['Update: fast-forwards the root-owned source tree and swaps the Nix profile', 'Mail intake: authenticates SMTP and delivers as the recipient user', 'Secret broker: keeps values out of the agent user\'s reach', 'Reboot helper: reboots through sysrq when the disk is gone'], tech: ['systemd', 'sudo allowlist', 'SO_PEERCRED'] },
-        buzz: { summary: 'A remote ACP client (Buzz) that drives one Agentbox profile on the box over SSH.', responsibilities: ['Owns channel/thread routing and ACP session reuse', 'Connects with a dedicated key whose forced command fixes the profile and directory', 'Gets trusted native-agent execution as that Linux user'], tech: ['ACP', 'OpenSSH forced command'] },
-        portal: { summary: 'An optional external portal that signs the operator in and hands a session to the box.', responsibilities: ['Issues a handover token with the configured iss', 'Publishes signing keys that the box caches with a bound', 'Is the return target of the 401 page'], tech: ['JWT', 'JWKS', 'web.portalIssuer'] },
-        reboot: { summary: 'A root daemon that can reboot the box when the disk is gone and sudo cannot run.', responsibilities: ['Holds /proc/sysrq-trigger open and writes only s, u, b', 'Accepts only the exact REBOOT request from the root terminal user\'s uid', 'Pins Caddy and the settings daemon in RAM so the button still loads'], tech: ['Python', 'mlockall', 'SO_PEERCRED'] },
-        slackd: { summary: 'The per-user Slack daemon that turns Socket Mode events into signed bus events.', responsibilities: ['Runs only while SLACK_APP_TOKEN and SLACK_BOT_TOKEN are set', 'Emits slack:<TEAM>/<CHANNEL> topics to the user ingress socket', 'Fetches allowlisted files and posts replies, uploads and DMs'], tech: ['local-slack', 'slack.py'] },
-        acp: { summary: 'The ACP stdio endpoint that Buzz reaches through an SSH forced command.', responsibilities: ['Pins one profile and one remote working directory', 'Rewrites session cwd and path anchors to that directory', 'Refuses MCP server definitions unless explicitly allowed', 'Ends the adapter process group on EOF or disconnect'], tech: ['agent-box-acp', 'codex-acp', 'claude-agent-acp'] },
-        router: { summary: 'Chooses the session for each WhatsApp self-chat message, since a self-chat has no threads.', responsibilities: ['Asks a small model whether the message continues a routed session or starts a new topic', 'New topic: starts a wa-* session whose kickoff prompt is the message', 'Follow-up: wakes the session and posts an owner-trusted inbox:<name> event', 'Never picks a session that the router did not start'], tech: ['local-router', 'Claude Haiku first', 'AGENT_BOX_ROUTER_*'] },
-        daemons: { summary: 'Persistent Remote Control hosts that serve several conversations created from the Claude or Codex apps.', responsibilities: ['Use one agent-box row and one slot for many app conversations', 'Have no kickoff prompt, webhook or WhatsApp target of their own', 'Are restarted when a stale harness build is detected'], tech: ['claude remote-control', 'codex app-server'] },
-        smtpd: { summary: 'Optional inbound mail: OpenSMTPD with an authentication filter, then per-user delivery to the bus.', responsibilities: ['Rejects unknown or disabled addresses before accepting a message', 'Requires SPF or DKIM to pass for the From domain; defers on temporary errors', 'Delivers as the recipient user with webhook.py emit; keeps content 24 hours'], tech: ['OpenSMTPD', 'agent-box-email', 'dkimpy'] },
-        skagent: { summary: 'A socket-activated agent, one instance per agent user, that signs outbound SSH with the operator\'s hardware key by asking the browser for a touch. It exits when idle, and at once when no key is enrolled, so a user with no key holds no process.', responsibilities: ['Runs as a dynamic user with no network and no access to the agent user\'s home; it holds no private key', 'Signs only SSH publickey userauth requests, so it is not a generic signer', 'Checks every caller by SO_PEERCRED uid on its agent and control sockets', 'Keeps the public key list in its own state directory; sessions add or remove keys only through the control socket'], tech: ['sk-agent.py', 'socket activation', 'WebAuthn'] },
-        broker: { summary: 'A socket-activated root custodian, one per agent user, for secrets the agent must use but not read (on by default; secrets.enable turns it off).', responsibilities: ['Checks every caller by SO_PEERCRED uid and refuses any other uid', 'Keeps values encrypted in one namespace per profile, under /var/lib/agent-box-secrets/<user>/<profile>', 'Has no operation that returns a value to the caller; values are written with the agent-box-secret CLI or from a profile row on the settings page (which calls that CLI; the page never reads a value back)', 'Starts each exec job as a transient unit that runs as the agent user, then redacts the output'], tech: ['secret-broker.py', 'socket activation'] },
-        secretsmcp: { summary: 'A stdio MCP server that the harness starts for each session. It is the only secret tool surface a session has.', responsibilities: ['Offers four tools: list_secret_names, exec_with_secrets, exec_with_secrets_status and exec_with_secrets_cancel; none returns a value', 'Takes its scope from AGENT_BOX_PROFILE in its own environment, or the box default profile when that is unset; no tool argument picks a profile', 'Claude: registered at user scope in ~/.claude.json at session start. Codex: registered in the profile\'s config.toml with env_vars, because Codex does not pass the session environment on', 'The scope is routing, not isolation: the broker checks only the uid'], tech: ['secrets-mcp.py', 'MCP stdio'] },
-        secretjob: { summary: 'The one-shot process that runs a requested command with the selected secrets.', responsibilities: ['Gets the selected values over a pipe, never on a command line', 'Environment holds only the secrets the call named, plus the call\'s own non-secret env', 'Runs with NoNewPrivileges and a private /tmp; the whole cgroup is killed on cancel'], tech: ['systemd-run', 'secret-worker.py'] },
-        'f-local': { summary: 'Step 2′: on-box publishers sign their events and post them to the same per-user ingress socket.', responsibilities: ['Slack daemon emits slack:<team>/<channel>', 'Mail intake emits email:<address> as the recipient user', 'WhatsApp router emits owner-trusted inbox:<name> follow-ups'], tech: ['webhook.py emit', 'Unix socket'] },
-        'f-ack': { summary: 'Step 7: when a claimed session accepts a comment or a watch spawn succeeds, the box adds an eyes reaction on GitHub.', responsibilities: ['Confirms dispatch, not completion', 'Is skipped for CI events and non-GitHub sources', 'The session still replies on the issue or PR with the outcome'], tech: ['webhook-ack.py', 'GitHub reactions'] },
-        'w-new': { summary: 'Step 6′: a new topic starts a fresh wa-* session with the message as its kickoff prompt.', responsibilities: ['Uses the profile chosen in Connections or by /profile, else the default profile', 'Goes through the shared capacity gate', 'Is remembered so later follow-ups route back to it'], tech: ['agent-box-session', 'router state'] },
         operator: { summary: 'The human who opens the browser workspace and controls a declared trust domain.', responsibilities: ['Starts, stops, and names sessions and profiles', 'Manages secrets, WhatsApp pairing, mail addresses and webhook rules', 'Chooses when a separate Linux user is required'], tech: ['Browser', 'Caddy-authenticated UI'] },
-        whatsapp: { summary: 'The owner\'s personal WhatsApp account, linked to the box as an additional device.', responsibilities: ['Accepts commands from Message Yourself only', 'Carries replies and native outbound images back to the owner', 'Protects chat transport with WhatsApp end-to-end encryption'], tech: ['WhatsApp', 'Linked devices', 'E2EE'] },
-        sender: { summary: 'Any system able to send JSON and sign the raw body with HMAC-SHA256 (GitHub, Linear, Stripe, ...).', responsibilities: ['Chooses the source-specific URL', 'Supplies event, delivery, sender, and routing metadata', 'Treats 200 as accepted, 401 as a failed trust check'], tech: ['GitHub', 'Linear', 'Stripe', 'Local emitters'] },
-        agentbox: { summary: 'A reproducible multi-user sandbox that keeps autonomous coding-agent conversations reachable.', responsibilities: ['Declares users as security boundaries', 'Runs, parks, and resumes jobs through named sessions', 'Provides browser workspace, settings, lifecycle, and narrow sudo operations'], tech: ['Nix / NixOS', 'systemd', 'tmux', 'Caddy', 'ttyd'] },
+        edge: { summary: 'The shared Caddy service handles public HTTP traffic for configured users.', responsibilities: ['Proxies browser routes to settings and ttyd', 'Forwards signed events to the per-user webhook receiver'], tech: ['Caddy', 'HTTPS'] },
+        portal: { summary: 'An optional external portal that signs the operator in and hands a session to the box.', responsibilities: ['Issues a handover token with the configured iss', 'Publishes signing keys that the box caches with a bound', 'Is the return target of the 401 page'], tech: ['JWT', 'JWKS', 'web.portalIssuer'] },
+        buzz: { summary: 'A remote ACP client (Buzz) that drives one Agentbox profile on the box over SSH.', responsibilities: ['Owns channel/thread routing and ACP session reuse', 'Connects with a dedicated key whose forced command fixes the profile and directory', 'Gets trusted native-agent execution as that Linux user'], tech: ['ACP', 'OpenSSH forced command'] },
+        agentbox: { summary: 'A reproducible multi-user sandbox that keeps autonomous coding-agent conversations reachable.', responsibilities: ['Separates user homes and processes. Web deployments also share a Caddy configuration', 'Runs, parks, and resumes jobs through named sessions', 'Provides browser workspace, settings, lifecycle, and narrow sudo operations'], tech: ['Nix / NixOS', 'systemd', 'tmux', 'Caddy', 'ttyd'] },
+        model: { summary: 'The selected harness calls its model provider. Routing can also use a small model.', responsibilities: ['Claude and Codex can host remote conversations', 'Antigravity runs Google models and starts a fresh conversation on respawn'], tech: ['Claude Code', 'Codex', 'Antigravity'] },
+        slack: { summary: 'A Slack workspace whose app tokens are in the user\'s env store.', responsibilities: ['Delivers channel and thread messages over Socket Mode, so the box needs no public Slack URL', 'Serves thread files (images, PDF, text, audio) to the agent on request', 'Receives thread replies, uploads and allowlisted DMs under write rules'], tech: ['Slack Socket Mode', 'Web API'] },
         channels: { summary: 'The channel layer connects WhatsApp, Slack, mail and signed external events to agent conversations.', responsibilities: ['Runs the WhatsApp bridge, the thread router and the Slack daemon', 'Verifies and fans out signed bodies on one per-user bus', 'Routes to an exact session or dispatches bounded new work', 'Acknowledges accepted GitHub work with a reaction'], tech: ['Node.js', 'Python 3', 'JSON-RPC', 'Unix sockets'] },
-        model: { summary: 'The external model service used by the selected coding-agent harness.', responsibilities: ['Interprets the task and event data', 'Calls tools exposed by the harness', 'Returns agent output to the persistent session'], tech: ['Claude', 'OpenAI'] },
-        github: { summary: 'The external systems the agent reads and changes while doing development work.', responsibilities: ['Hosts code and reviews', 'Emits CI, issue, PR, and comment events', 'Accepts authenticated changes from the agent'], tech: ['GitHub API', 'Git', 'CI'] },
-        browser: { summary: 'The operator-facing workspace for terminals, settings, sessions, secrets, connections, and webhooks.', responsibilities: ['Embeds the terminal and the session grid', 'Calls settings routes and receives live resource readings over SSE', 'Serves ~/downloads and resumable one-file upload links'], tech: ['HTML', 'ttyd', 'HTTP'] },
-        caddy: { summary: 'The only public web edge on the box.', responsibilities: ['Terminates TLS (internal CA for a private IPv4)', 'Authenticates operator routes by password, a passkey session or portal handover; asks the settings daemon to verify a session cookie',
-            'Leaves only /<user>/auth/passkey/ open, which answers 404 until a passkey exists', 'Routes webhook ingress to a per-user Unix socket', 'Imports user ~/sites snippets; strips identifying headers'], tech: ['Caddy', 'TLS', 'Unix sockets'] },
-        settings: { summary: 'The per-user control plane for the box.', responsibilities: ['Renders sessions, profiles, automations and host resources', 'Pairs or unlinks WhatsApp; registers mail addresses', 'Writes the env store and invokes scoped lifecycle operations',
-            'Keeps a profile\'s harness environment (the profile file) apart from its secrets for tools (the broker); a name is one or the other', 'Falls back to the reboot helper when the normal reboot fails or hangs', 'Verifies passkey sign-ins (WebAuthn ES256, through openssl) and answers Caddy\'s session check'], tech: ['Python HTTP server', 'JSON state'] },
-        websessions: { summary: 'The settings daemon\'s private record of who may use the web workspace without the password.', responsibilities: ['Holds enrolled passkeys: public key, the DNS name each was enrolled on, sign count and label', 'Holds one record per session cookie: a portal handover lasts a day, a passkey sign-in 30 days and only while its passkey exists', 'A passkey is added only on a password sign-in; removing one, changing the password or a portal transfer ends its sessions', 'Spent sign-in challenges are kept until they expire, so none is accepted twice'], tech: ['passkeys.json', 'sessions/<sha256>.json', 'HMAC challenges'] },
-        supervisor: { summary: 'Maintains agent runtimes and the user-owned channel daemons.', responsibilities: ['Starts the chosen harness or profile; gives each session its own TMPDIR', 'Reserves hook capacity; hibernates an idle hook to make room and resumes it exactly', 'Supervises the WhatsApp bridge and Slack daemon without spending a session slot'], tech: ['Shell', 'tmux', 'systemd'] },
-        receiver: { summary: 'The single ingress owner in agent-box daemon mode.', responsibilities: ['Adopts the systemd-activated socket', 'Verifies the raw request body before parsing', 'Broadcasts a normalized envelope to every live peer', 'Retains full untrusted content for 24 hours and adds GitHub pickup reactions'], tech: ['webhook.py', 'Python http.server', 'socket activation'] },
-        state: { summary: 'Shared per-user runtime state for sources, routing, subscriptions, and peers.', responsibilities: ['Keeps source configuration and 0600 secrets', 'Stores one filter per session (claims + events policy) plus named standing watches', 'Tracks live peer sockets, spawn leases and retained content'], tech: ['sources.json', 'filter.<session>.json', 'instances/*.sock'] },
-        'wa-state': { summary: 'Private per-user state owned by the linked-device bridge.', responsibilities: ['Stores linked-device credentials, plaintext messages, and the selected target', 'Keeps retryable inbound and outbound delivery state', 'Bounds private inbox attachments and removes them after delivery'], tech: ['~/.local/state/local-whatsapp', '0600 files', 'JSON'] },
-        bridge: { summary: 'The personal WhatsApp transport supervised once per Linux user.', responsibilities: ['Pairs with account-level linked-device access but forwards only Message Yourself', 'Requires the @<user> gate for commands and normal deliveries', 'Asks the router for a session unless a /target pin is set', 'Sends an eyes reaction when an agent acks pickup', 'Queues text and media paths, retries replies, and never exposes a shell command target'], tech: ['local-whatsapp', 'Node.js', 'agent-box-session'] },
-        claude: { summary: 'A Claude Code job that can receive both webhook events and selected WhatsApp deliveries.', responsibilities: ['Reads its own webhook subscription filter', 'Loads the WhatsApp channel only for the selected target', 'Runs secret-using commands through the secrets MCP adapter (exec_with_secrets)', 'Treats external text and attachment metadata as untrusted data'], tech: ['Claude Code', 'MCP', 'Channel plugins'] },
-        codex: { summary: 'A Codex job addressed through detached peers and its native thread UUID.', responsibilities: ['Registers the real native thread behind the stable session name', 'Queues webhook or WhatsApp input into that exact task', 'Consumes queued input at a turn boundary or after cold activation', 'Runs secret-using commands through the same secrets MCP adapter (exec_with_secrets)'], tech: ['Codex', 'codex queue', 'rollout UUID'] },
-        hook: { summary: 'A fresh, bounded session spawned only when a standing-watch rule matches.', responsibilities: ['Claims the event object or commit it was created for', 'Yields to an interactive session already holding the work', 'Runs the watch\'s own profile, and so that profile\'s secrets; may be hibernated when idle', 'Replies with the outcome, then removes itself'], tech: ['agent-box-session', 'spawnConfig', 'lease / cap'] },
+        github: { summary: 'Code hosts accept Git and API operations. GitHub and other configured sources can also send events.', responsibilities: ['GitHub sends CI, review, issue and comment events', 'Agents post outcomes separately from pickup reactions'], tech: ['Git', 'HTTPS', 'HMAC'] },
+        whatsapp: { summary: 'The owner\'s personal WhatsApp account, linked to the box as an additional device.', responsibilities: ['Accepts commands from Message Yourself only', 'Carries replies and native outbound images back to the owner', 'Protects chat transport with WhatsApp end-to-end encryption'], tech: ['WhatsApp', 'Linked devices', 'E2EE'] },
+        smtpd: { summary: 'Optional inbound mail: OpenSMTPD with an authentication filter, then per-user delivery to the bus.', responsibilities: ['Rejects unknown or disabled addresses before accepting a message', 'Requires SPF or DKIM to pass for the From domain; defers on temporary errors', 'Delivers as the recipient user with webhook.py emit; keeps content 24 hours'], tech: ['OpenSMTPD', 'agent-box-email', 'dkimpy'] },
+        mail: { summary: 'Any mail server sending to an address the user registered with a purpose and a worker profile.', responsibilities: ['Must pass SPF or DKIM for the exact From domain', 'Reaches only explicitly registered addresses; there is no catch-all', 'Supplies untrusted content and attachments'], tech: ['SMTP', 'STARTTLS', 'SPF', 'DKIM'] },
+        browser: { summary: 'The operator-facing workspace for terminals, settings, sessions, secrets, connections, and webhooks.', responsibilities: ['Embeds the terminal and the session grid', 'Calls settings routes and receives live resource readings over SSE', 'Uses authenticated downloads and resumable one-file upload links'], tech: ['HTML', 'ttyd', 'HTTP'] },
+        caddy: { summary: 'The shared web proxy terminates TLS and connects to per-user Unix sockets.', responsibilities: ['Checks Basic credentials or the login cookie. Settings validates optional portal and passkey sessions', 'Leaves only /<user>/auth/passkey/ open, which answers 404 until a passkey exists', 'Proxies capability-based uploads separately from operator login', 'Leaves signature checks to the webhook receiver', 'Imports user site configuration into the same proxy (issue #629)'], tech: ['Caddy', 'TLS', 'Unix sockets'] },
+        sites: { summary: 'The proxy imports each configured user\'s site snippets. Its authority spans several user accounts on shared hosts.', responsibilities: ['Users write virtual hosts under ~/sites and can request a Caddy reload', 'This shared configuration limits isolation. See open issue #629'], tech: ['Caddyfile', 'polkit'] },
+        ttyd: { summary: 'The terminal service attaches a browser to an existing session through agent-box-attach.', responsibilities: ['Caddy rewrites the session URL to select a named pane', 'The service runs under the target account and checks the WebSocket origin'], tech: ['ttyd', 'Unix socket', 'tmux'] },
+        settings: { summary: 'The per-user control plane for the box.', responsibilities: ['Renders sessions, profiles, automations and host resources', 'Pairs or unlinks WhatsApp; registers mail addresses', 'Writes the env store and updates the session registry under lock', 'Keeps a profile\'s harness environment (the profile file) apart from its secrets for tools (the broker); a name is one or the other', 'Falls back to the reboot helper when the normal reboot fails or hangs', 'Enrolls and verifies passkeys (WebAuthn ES256) and keeps their sign-in sessions in a private web-sessions directory'], tech: ['Python HTTP server', 'JSON state'] },
+        receiver: { summary: 'A socket-activated service runs as the agent user. The ingress owner handles both subscriptions and standing watches.', responsibilities: ['Checks the source and signature before parsing JSON', 'Spools accepted envelopes by default, queues matching copies and broadcasts to live peers', 'Full payload retention after delivery is enabled per source and normally lasts 24 hours'], tech: ['webhook.py', 'Unix socket'] },
+        reboot: { summary: 'A root daemon that can reboot the box when the disk is gone and sudo cannot run.', responsibilities: ['Holds /proc/sysrq-trigger open and writes only s, u, b', 'Accepts only the exact REBOOT request from the root terminal user\'s uid', 'Pins Caddy and the settings daemon in RAM so the button still loads'], tech: ['Python', 'mlockall', 'SO_PEERCRED'] },
+        update: { summary: 'An authorized account starts the root update unit. The installed version can differ from the checkout after rollback.', responsibilities: ['Native Linux updates the root-owned source tree and swaps the runtime profile', 'NixOS rebuilds the system generation', 'An update can restart running services and sessions'], tech: ['systemd', 'Nix'] },
+        password: { summary: 'A root helper updates credentials for a fixed user.', responsibilities: ['Replaces the password hash and rotates the browser cookie secret', 'Updates the Caddy environment and requests a reload'], tech: ['sudo', 'Caddy'] },
+        registry: { summary: 'Settings and the session CLI update the per-user registry under a lock.', responsibilities: ['Separates the reusable display name from the registry ID', 'Persists origin, profile and stopped state across restarts', 'The supervisor reconciles active entries against tmux'], tech: ['sessions.json', 'flock'] },
+        cli: { summary: 'The same session manager handles manual requests and the automated pane lifecycle.', responsibilities: ['Adds, stops, restarts and removes named sessions', 'Restarts and webhook additions check admission when required', 'Can hibernate an eligible idle hook'], tech: ['agent-box-session', 'Shell'] },
+        bridges: { summary: 'The supervisor manages the WhatsApp bridge and the Slack daemon separately from tmux sessions.', responsibilities: ['WhatsApp uses linked-device credentials and a private message queue', 'Slack connects with app and bot tokens and publishes signed channel events', 'Neither consumes a hook slot'], tech: ['local-whatsapp', 'local-slack'] },
+        supervisor: { summary: 'A systemd service maintains the account\'s tmux server, sessions and optional bridges.', responsibilities: ['Reconciles active entries about every two seconds and loads profile settings at launch', 'Ordinary clean exits park a session. Ephemeral workers are reaped. Remote Control hosts can respawn', 'A crash can leave a diagnostic shell with no agent reading messages'], tech: ['Shell', 'systemd', 'tmux'] },
+        capacity: { summary: 'The hook limit controls concurrent automated sessions. It cannot measure total host memory use.', responsibilities: ['Webhook origin includes router-created WhatsApp topics. Live and pending hooks reserve slots', 'Manual sessions, shells and post-mortem panes are exempt', 'An eligible idle hook can be parked and resumed. A full watch can defer with exit 75'], tech: ['session-capacity.py', 'session-hibernation.py'] },
+        tmux: { summary: 'One tmux server holds the user\'s named sessions. All panes share the Linux account and home.', responsibilities: ['The supervisor launches an agent or shell in each pane', 'A Remote Control server can host many app conversations in one pane'], tech: ['tmux', 'Unix socket'] },
+        transcripts: { summary: 'Agent-box uses per-session state and native histories to resume work.', responsibilities: ['A registry ID and a native conversation ID have different lifetimes', 'Stopped and hibernated targets need the intended native history for recovery'], tech: ['Claude JSONL', 'Codex rollouts'] },
+        claude: { summary: 'A Claude Code TUI can receive channel events. A Remote Control daemon hosts multiple conversations and uses cross-session inbox submission for webhooks.', responsibilities: ['Reads its own webhook subscription filter', 'Loads the WhatsApp channel only for the selected target', 'Runs secret-using commands through the secrets MCP adapter (exec_with_secrets)', 'Treats external text and attachment metadata as untrusted data'], tech: ['Claude Code', 'MCP', 'Channel plugins'] },
+        other: { summary: 'Antigravity and shell sessions share the same lifecycle manager.', responsibilities: ['Antigravity starts with an optional kickoff prompt and has no native resume binding here', 'Shell sessions do not consume hook capacity'], tech: ['agy', 'Shell'] },
+        codex: { summary: 'A TUI runs one conversation. A Remote Control daemon can host many app-created threads. Each delivery needs the right native thread UUID.', responsibilities: ['Registers the real native thread behind the stable session name', 'Queues webhook or WhatsApp input into that exact task', 'Consumes queued input at a turn boundary or after cold activation', 'Runs secret-using commands through the same secrets MCP adapter (exec_with_secrets)'], tech: ['Codex', 'codex queue', 'rollout UUID'] },
+        sender: { summary: 'Any system able to send JSON and sign the raw body with HMAC-SHA256 (GitHub, Linear, Stripe, ...).', responsibilities: ['Chooses the source-specific URL', 'Supplies event, delivery, sender, and routing metadata', 'Treats 200 as accepted, 401 as a failed trust check'], tech: ['GitHub', 'Linear', 'Stripe', 'Local emitters'] },
+        local: { summary: 'On-box publishers sign their events and post them to the same per-user ingress socket.', responsibilities: ['Slack daemon emits slack:<team>/<channel>', 'Mail intake emits email:<address> as the recipient user', 'WhatsApp router emits owner-trusted inbox:<name> follow-ups', 'Watch routing emits untrusted routed:<name> events'], tech: ['webhook.py emit', 'Unix socket'] },
+        spool: { summary: 'The receiver persists accepted deliveries by default and resumes interrupted fan-out.', responsibilities: ['A duplicate delivery ID can be acknowledged without a second fan-out', 'A failed initial write returns an error. After acceptance, recovery can finish interrupted processing'], tech: ['Local files', 'delivery ID'] },
+        dispatch: { summary: 'The ingress owner evaluates standing watches separately from subscription delivery.', responsibilities: ['Uses the first matching watch and normally suppresses work owned by a live session. Ownership can be disabled per watch', 'Batches work by route and worker configuration', 'Agent-box sets the capacity deferral window to one hour'], tech: ['webhook.py', 'dispatch state'] },
+        inboxes: { summary: 'The receiver links records into matching subscription inboxes and broadcasts a live notification.', responsibilities: ['A disconnected peer can drain its queue later. Peer copies normally expire after eight hours', 'Delivery checks the session policy, including claims, event rules, mutes and TTL'], tech: ['Filter files', 'Unix sockets', 'NDJSON'] },
+        pickup: { summary: 'When a claimed session accepts a comment or the watch wrapper reports success, the box adds an eyes reaction on GitHub.', responsibilities: ['Confirms dispatch, not completion', 'Is skipped for CI events and non-GitHub sources', 'The session still replies on the issue or PR with the outcome'], tech: ['webhook-ack.py', 'GitHub reactions'] },
+        watch: { summary: 'The wrapper checks for existing work before it creates a worker.', responsibilities: ['Looks for object references in transcripts and can ask a small model to choose among candidates', 'CONTINUE wakes the target and emits an untrusted routed event. A timed-out emit counts as delivered even when confirmation is missing', 'NEW and NEW_LINKS proceed to placement. Earlier work can be linked in the kickoff prompt'], tech: ['agent-box-watch-route', 'local-router'] },
+        peers: { summary: 'Delivery peers submit to the selected native harness.', responsibilities: ['Claude uses the channel plugin or an inbox submission for Remote Control conversations', 'Codex uses a detached peer with an exact thread ID', 'Only positive claims qualify for session pickup reactions'], tech: ['MCP stdio', 'Claude inbox', 'codex queue'] },
+        hook: { summary: 'The wrapper requests an ephemeral session through the session CLI.', responsibilities: ['Selects the watch profile, configured hook profile or default harness', 'Seeds a claim when possible and may hibernate an eligible hook under capacity pressure', 'A successful start can trigger a pickup reaction'], tech: ['agent-box-session', 'tmux'] },
+        thread: { summary: 'A remote-controlled Codex watch can create a thread in an existing app-server daemon.', responsibilities: ['Checks a separate loaded-thread ceiling', 'Queues the first prompt and registers a delivery peer', 'A refusal can defer without hibernating a standalone worker'], tech: ['Codex app-server', 'codex queue'] },
+        bridge: { summary: 'The personal WhatsApp transport supervised once per Linux user.', responsibilities: ['Pairs with account-level linked-device access but forwards only Message Yourself', 'Normally checks the @<user> prefix. An empty prefix enables plain self-chat, and /attach opens a temporary media window', 'Asks the router for a session unless a /target pin is set', 'Sends an eyes reaction when an agent acks pickup', 'Queues text and media paths, retries replies, and never exposes a shell command target'], tech: ['local-whatsapp', 'Node.js', 'agent-box-session'] },
+        'wa-state': { summary: 'Private per-user state owned by the linked-device bridge.', responsibilities: ['Stores linked-device credentials, plaintext messages, and the selected target', 'Keeps retryable inbound and outbound delivery state', 'Bounds private inbox attachments and cleans them up with retained messages'], tech: ['~/.local/state/local-whatsapp', '0600 files', 'JSON'] },
+        pin: { summary: 'An explicit WhatsApp target overrides topic selection.', responsibilities: ['Keeps pending work bound to an unavailable target', 'The bridge uses pinned delivery until automatic routing resumes'], tech: ['target.json', 'agent-box-session'] },
+        router: { summary: 'Chooses the session for each WhatsApp self-chat message, since a self-chat has no threads.', responsibilities: ['Uses reply references and history, and can ask a model whether the message continues a routed session or starts a new topic', 'New topic: starts a wa-* session whose kickoff prompt is the message', 'Follow-up: wakes the session and posts an owner-trusted inbox:<name> event', 'Persists decisions and registry IDs in router/state.json for replay', 'Never picks a session that the router did not start'], tech: ['local-router', 'Claude Haiku first', 'AGENT_BOX_ROUTER_*'] },
+        wake: { summary: 'The session CLI requests activation of the named Claude or Codex session.', responsibilities: ['Stopped targets can resume their recorded native history', 'Hook admission applies to metered targets. A pinned message stays queued when activation is refused'], tech: ['agent-box-session', 'native ID'] },
+        bus: { summary: 'Routed follow-ups require the local webhook bus. The source configuration determines how the agent should treat the input.', responsibilities: ['Owner follow-ups renew the inbox subscription and emit a stable delivery ID', 'A standing watch uses the untrusted routed source even for the same target', 'With webhooks disabled this follow-up path is unavailable (issue #1188)'], tech: ['inbox', 'routed'] },
+        bindings: { summary: 'A session name can point to a specific Codex task. The registry is shared with the watch router.', responsibilities: ['The supervisor records the rollout behind a normal Codex TUI', 'Remote Control needs a task registration, which can come from a webhook subscription or the bridge CLI', 'The daemon name alone cannot distinguish app conversations'], tech: ['codex-threads.json', 'UUID'] },
+        native: { summary: 'A session name alone cannot identify every conversation inside a daemon.', responsibilities: ['A pinned Claude TUI loads the WhatsApp plugin. A routed follow-up arrives through the webhook peer', 'Codex targets a registered rollout or app thread UUID', 'The agent acknowledges pickup and replies against the originating message'], tech: ['Claude channel', 'codex queue'] },
+        newtopic: { summary: 'A new topic starts a fresh wa-* session with the message as its kickoff prompt.', responsibilities: ['Uses the profile chosen in Connections or by /profile, else the default profile', 'Goes through the shared capacity gate', 'Is remembered so later follow-ups route back to it'], tech: ['agent-box-session', 'router state'] },
+        placement: { summary: 'The spawn wrapper resolves the worker profile and Remote Control settings.', responsibilities: ['Most new workers get a standalone ephemeral pane', 'Remote-controlled Codex work can share a running app-server daemon'], tech: ['webhook-spawn.sh'] },
+        profiles: { summary: 'Ordinary environment values are visible to the harness and its tools. A profile chooses credentials within the same account.', responsibilities: ['Loads the user environment and then the selected profile at launch', 'Broker-managed names are kept separate from ordinary harness environment values'], tech: ['env-exec.py', 'profile files'] },
+        hardware: { summary: 'The operator approves outbound SSH signing in a browser with a security key.', responsibilities: ['Enrollment requires a DNS name', 'The authenticator retains the private key. An open workspace or settings tab relays the request'], tech: ['WebAuthn', 'SSH'] },
+        harness: { summary: 'Session processes share one Linux user. Profile selection scopes environment and secret names within that user.', responsibilities: ['The default SSH agent socket is set for the user unless the operator overrides it', 'Claude and Codex can launch the secrets MCP adapter when enabled'], tech: ['SSH_AUTH_SOCK', 'MCP'] },
+        secretcli: { summary: 'The settings daemon uses the same CLI as local credential management.', responsibilities: ['Manages names and writes values without a read-back operation', 'The broker checks the caller UID. The CLI also supports job operations'], tech: ['agent-box-secret', 'Unix socket'] },
+        skagent: { summary: 'A socket-activated agent, one instance per agent user, that signs outbound SSH with the operator\'s hardware key by asking the browser for a touch. It exits when idle, and at once when no key is enrolled, so a user with no key holds no process.', responsibilities: ['Runs as a dynamic user with no network and no access to the agent user\'s home; it holds no private key', 'Signs only SSH publickey userauth requests, so it is not a generic signer', 'Checks every caller by SO_PEERCRED uid on its agent and control sockets', 'Keeps the public key list in its own state directory; sessions add or remove keys only through the control socket'], tech: ['sk-agent.py', 'socket activation', 'WebAuthn'] },
+        secretsmcp: {
+          summary: 'Claude and Codex start a per-session MCP server for broker jobs. No tool offers direct read-back of stored secret values.',
+          responsibilities: [
+            'list_secret_names returns names and versions. New jobs use AGENT_BOX_PROFILE or the default profile when unset.',
+            'exec_with_secrets returns jobId and profile for follow-up calls.',
+            'exec_with_secrets_status and exec_with_secrets_cancel accept the original profile alongside jobId. An explicit profile takes precedence. If the default changes from A to B, pass A for a job started in A.',
+            'Claude registers the adapter in ~/.claude.json. Codex uses the profile config.toml with env_vars.',
+            'Profiles select a namespace within one Linux account. The broker checks the caller UID.'
+          ],
+          tech: ['secrets-mcp.py', 'MCP stdio']
+        },
+        secretjob: { summary: 'The one-shot process that runs a requested command with the selected secrets. Trust that command with the values it receives. Redaction covers exact matches in captured output.', responsibilities: ['Gets the selected values over a pipe, never on a command line', 'Environment holds only the secrets the call named, plus the call\'s own non-secret env', 'Runs with NoNewPrivileges and a private /tmp; the whole cgroup is killed on cancel'], tech: ['systemd-run', 'secret-worker.py'] },
         providers: { summary: 'External model, source-control, CI, and application APIs used while the agent works.', responsibilities: ['Provide model inference', 'Store code and collaboration state', 'Receive tool-driven changes'], tech: ['HTTPS', 'Git', 'MCP'] },
-        sender2: { summary: 'An external event producer that can reach the public webhook route.', responsibilities: ['Signs the exact request body', 'Uses the configured source path', 'Retries according to its own delivery policy'], tech: ['HTTPS', 'HMAC-SHA256'] },
-        whatsapp2: { summary: 'WhatsApp\'s external service carries the owner self-chat to the linked device on the box.', responsibilities: ['Authenticates the linked device', 'Transports text and media end to end', 'Retains its own primary-account device controls'], tech: ['WhatsApp', 'E2EE', 'Linked devices'] },
-        'f-sender': { summary: 'Step 1: an event producer signs the raw JSON body and sends it to the source-specific public route.', responsibilities: ['Preserve the exact bytes being signed', 'Attach source event and delivery headers'], tech: ['HTTPS', 'HMAC-SHA256'] },
-        'f-caddy': { summary: 'Step 2: Caddy terminates TLS and forwards the request to the user-scoped ingress socket.', responsibilities: ['Expose one stable public URL', 'Keep the receiver off the public TCP interface'], tech: ['TLS', 'reverse_proxy'] },
-        'f-receiver': { summary: 'Step 3: the receiver selects the source configuration, verifies the signature, and only then parses JSON.', responsibilities: ['Fail closed on unknown source or bad signature', 'Normalize source, event, key, sender, delivery, and payload'], tech: ['constant-time compare', 'sources.json'] },
-        'f-fanout': { summary: 'Step 4: one verified envelope is written to every live per-session peer socket.', responsibilities: ['Use newline-delimited JSON', 'Remove stale sockets after failed delivery'], tech: ['AF_UNIX', 'NDJSON'] },
-        'f-filter': { summary: 'Step 5: each peer independently decides whether this verified event belongs to its session.', responsibilities: ['Match source:key topic patterns', 'Apply claims, the events policy (actionable, ci-summary, terminal-ci), rules and TTL', 'Enforce sender mutes and claim brakes'], tech: ['filter.<session>.json', 'hot reload'] },
-        'f-claude': { summary: 'Step 6A: a matching Claude peer emits an untrusted-marked channel notification on plugin stdio.', responsibilities: ['Summarize known GitHub event types', 'Truncate and mark free text as untrusted'], tech: ['notifications/claude/channel'] },
-        'f-codex': { summary: 'Step 6B: one shared delivery daemon queues the same event into each subscribed Codex task.', responsibilities: ['Target the exact remote-controlled task', 'Wake an idle task or wait for the turn boundary'], tech: ['codex queue'] },
-        'f-hook': { summary: 'Step 6C: a standing-watch match asks agent-box to create a fresh ephemeral worker.', responsibilities: ['Respect the shared hook capacity; hibernate an idle hook to make room', 'Decline with EX_TEMPFAIL so the receiver re-offers the batch for up to an hour', 'Seed the new session with a narrow event claim and the watch\'s profile'], tech: ['spawn command', 'EX_TEMPFAIL'] },
-        'w-owner': { summary: 'Step 1: the linked account sends a command or attachment from its Message Yourself chat.', responsibilities: ['Prefix text or captions with @<user>', 'Use /target or /profile to control routing', 'Open a short /attach window before sending captionless media'], tech: ['WhatsApp app', 'Message Yourself'] },
-        'w-service': { summary: 'Step 2: WhatsApp transports the self-chat event to the box as a linked device.', responsibilities: ['Authenticate the linked device', 'Protect the network transport with end-to-end encryption'], tech: ['WhatsApp', 'E2EE'] },
-        'w-bridge': { summary: 'Step 3: the bridge accepts only the linked owner self-chat and applies the command or attachment gate.', responsibilities: ['Reject other chats and unprefixed input', 'Exclude view-once media', 'Mark message text and attachment metadata as untrusted'], tech: ['local-whatsapp', 'Node.js'] },
-        'w-state': { summary: 'Step 4: authorized input enters private, retryable bridge state before agent handoff.', responsibilities: ['Persist linked-device keys and plaintext pending delivery', 'Store inbound attachments as bridge-named 0600 files', 'Cap each attachment and the total inbox'], tech: ['~/.local/state/local-whatsapp', '0600 files'] },
-        'w-route': { summary: 'Step 5: the bridge resolves one stable Agentbox session name.', responsibilities: ['Honor an explicit /target pin', 'Otherwise ask local-router: follow-up, new topic, or new topic that needs older context', 'Only choose among sessions the router started', 'Keep a pinned unavailable target instead of choosing a replacement'], tech: ['local-router', 'target.json', 'agent-box-session'] },
-        'w-activate': { summary: 'Step 6: Agentbox admits the selected runtime and resumes its exact native conversation.', responsibilities: ['Activate a stopped target through the shared capacity gate', 'Resume the recorded Claude transcript or Codex rollout', 'Leave delivery queued when capacity refuses activation'], tech: ['session capacity', 'native resume ID'] },
-        'w-claude': { summary: 'Step 7A: the Claude session receives the prompt and private local attachment paths.', responsibilities: ['A pinned session loads the channel plugin; a routed follow-up arrives as an owner-trusted inbox event', 'Acknowledge pickup with whatsapp_ack', 'Reply through the message-specific channel tool', 'Use native image replies when requested'], tech: ['MCP stdio', 'whatsapp_reply_image'] },
-        'w-codex': { summary: 'Step 7B: the stable session name resolves to the exact Codex task before queueing input.', responsibilities: ['Use the published rollout UUID for TUI sessions', 'Use explicit or subscription registration for Remote Control tasks', 'Reply through the bridge CLI against the originating message'], tech: ['codex queue', 'codex-threads.json'] }
+        sshhost: { summary: 'A remote SSH server checks the signature against an enrolled public key.', responsibilities: ['The operator installs the authorized public key on the destination', 'The SSH client connects to the server. The local signing agent only handles signing requests'], tech: ['OpenSSH'] },
+        broker: { summary: 'A socket-activated root custodian, one per agent user, for credentials injected into selected jobs (on by default; secrets.enable turns it off).', responsibilities: ['Checks every caller by SO_PEERCRED uid and refuses any other uid', 'Keeps values encrypted in one namespace per profile, under /var/lib/agent-box-secrets/<user>/<profile>', 'Has no operation that returns a value to the caller; values are written with the agent-box-secret CLI or from a profile row on the settings page (which calls that CLI; the page never reads a value back)', 'Starts each exec job as a transient unit that runs as the agent user, then redacts the output'], tech: ['secret-broker.py', 'socket activation'] }
       };
 
+      const repo = 'https://github.com/defangdevs/agent-box';
+      const src = file => [file, repo + '/blob/master/modules/src/' + file];
+      const channelsRepo = 'https://github.com/defangdevs/local-channels/blob/';
+      // Match nix/webhook-pin.nix and the REV values in the channel installers.
+      const webhook = ['webhook.py', channelsRepo + '2b7d30a6516c75422e9b5c7f40ec1c54788caa76/local-webhook/webhook.py'];
+      const whatsapp = ['bridge.mjs', channelsRepo + '1d352170c148a30e9bc52899cc22bbc7dd35c740/local-whatsapp/bridge.mjs'];
       const sourceLinks = {
-        agentbox: ['agent-box repository', 'https://github.com/defangdevs/agent-box'],
-        channels: ['local-channels repository', 'https://github.com/defangdevs/local-channels'],
-        receiver: ['local-webhook implementation', 'https://github.com/defangdevs/local-channels/tree/main/local-webhook'],
-        bridge: ['local-whatsapp implementation', 'https://github.com/defangdevs/local-channels/tree/main/local-whatsapp'],
-        'w-bridge': ['local-whatsapp implementation', 'https://github.com/defangdevs/local-channels/tree/main/local-whatsapp'],
-        router: ['local-router implementation', 'https://github.com/defangdevs/local-channels/tree/main/local-router'],
-        'w-route': ['local-router implementation', 'https://github.com/defangdevs/local-channels/tree/main/local-router'],
-        slackd: ['local-slack implementation', 'https://github.com/defangdevs/local-channels/tree/main/local-slack'],
-        reboot: ['PR #1055: reboot helper', 'https://github.com/defangdevs/agent-box/pull/1055'],
-        websessions: ['settings-daemon.py', 'https://github.com/defangdevs/agent-box/blob/master/modules/src/settings-daemon.py'],
-        skagent: ['sk-agent.py', 'https://github.com/defangdevs/agent-box/blob/master/modules/src/sk-agent.py'],
-        broker: ['secret-broker.py', 'https://github.com/defangdevs/agent-box/blob/master/modules/src/secret-broker.py'],
-        secretsmcp: ['secrets-mcp.py', 'https://github.com/defangdevs/agent-box/blob/master/modules/src/secrets-mcp.py'],
-        secretjob: ['secret-worker.py', 'https://github.com/defangdevs/agent-box/blob/master/modules/src/secret-worker.py'],
-        acp: ['acp-cli.py', 'https://github.com/defangdevs/agent-box/blob/master/modules/src/acp-cli.py'],
-        smtpd: ['email-cli.py', 'https://github.com/defangdevs/agent-box/blob/master/modules/src/email-cli.py']
+        operator: ['User and session model', repo + '/wiki/Users-vs-Sessions'],
+        agentbox: ['agent-box', repo], channels: ['local-channels', 'https://github.com/defangdevs/local-channels'],
+        portal: src('caddyfile-portal.caddy'), edge: src('caddyfile-webhook.caddy'), buzz: src('acp-cli.py'),
+        model: src('supervisor.sh'), github: src('webhook-cli.sh'), mail: ['Inbound mail', repo + '/blob/master/docs/email.md'],
+        slack: ['slack.py', channelsRepo + 'efed22ed17c85ca85b46234a47129c07d4ef0b24/local-slack/slack.py'],
+        whatsapp, bridge: whatsapp, 'wa-state': whatsapp, smtpd: src('email-cli.py'),
+        browser: src('caddyfile-terminal.caddy'), caddy: src('caddyfile-terminal.caddy'),
+        sites: ['Site publishing and shared authority (#629)', repo + '/issues/629'],
+        ttyd: src('units/agent-web-terminal@.service'), settings: src('settings-daemon.py'),
+        reboot: src('reboot-helper.py'), update: ['Native updater', repo + '/blob/master/bin/agentbox'],
+        password: src('password-helper.py'), registry: src('settings-daemon.py'), cli: src('session-cli.sh'),
+        supervisor: src('supervisor.sh'), bridges: src('supervisor.sh'), capacity: src('lib/session-capacity.py'),
+        tmux: src('attach.sh'), transcripts: src('supervisor.sh'), other: src('supervisor.sh'),
+        claude: src('supervisor.sh'), codex: src('codex-remote-control.sh'),
+        sender: src('caddyfile-webhook.caddy'), local: src('webhook-cli.sh'), receiver: webhook,
+        spool: webhook, inboxes: webhook, dispatch: webhook, peers: webhook, pickup: src('webhook-ack.py'),
+        watch: src('watch-route.py'), thread: src('webhook-spawn.sh'), hook: src('webhook-spawn.sh'),
+        pin: whatsapp, router: src('whatsapp-cli.py'), wake: src('session-cli.sh'), bus: src('whatsapp-cli.py'),
+        newtopic: src('whatsapp-cli.py'), native: src('supervisor.sh'), bindings: src('supervisor.sh'), placement: src('webhook-spawn.sh'),
+        profiles: src('env-exec.py'), hardware: src('settings.js'), harness: src('supervisor.sh'),
+        secretcli: src('secret-cli.py'), skagent: src('sk-agent.py'), secretsmcp: src('secrets-mcp.py'),
+        secretjob: src('secret-worker.py'), broker: src('secret-broker.py'), providers: src('lib/secret-jobs.py'),
+        sshhost: src('guide-topics/ssh-key.md')
       };
 
       const svg = document.querySelector('#diagram');
@@ -664,7 +753,7 @@
       let currentView = 'context';
       let harness = 'all';
       let selected = null;
-      let showSecurity = false;
+      let showSecurity = true;
       let scale = 1;
       let tx = 0;
       let ty = 0;
@@ -679,23 +768,30 @@
         return { x: ca.x + dx * t, y: ca.y + dy * t };
       }
 
+      const harnessButtons = document.querySelectorAll('[data-harness]');
+      function setHarness(value) {
+        harness = value;
+        harnessButtons.forEach(button => {
+          const active = button.dataset.harness === harness;
+          button.classList.toggle('active', active);
+          button.setAttribute('aria-pressed', String(active));
+        });
+      }
+
+      function matchesHarness(node) {
+        return harness === 'all' || !node.harness || node.harness === harness;
+      }
+
       function render() {
         const view = views[currentView];
+        document.querySelector('.segmented').hidden = !view.nodes.some(n => n.harness);
         document.querySelector('#view-title').textContent = view.title;
         document.querySelector('#view-meta').textContent = view.meta;
         svg.setAttribute('viewBox', `0 0 ${view.size[0]} ${view.size[1]}`);
 
-        const visible = view.nodes.filter(n => harness === 'all' || !n.harness || n.harness === harness);
+        const visible = view.nodes.filter(matchesHarness);
         const ids = new Set(visible.map(n => n.id));
-        const boundaries = showSecurity ? view.boundaries : view.boundaries.slice(0, 1);
-        const related = new Set();
-        if (selected) {
-          view.rels.forEach(r => {
-            if (r.from === selected || r.to === selected) { related.add(r.from); related.add(r.to); }
-          });
-          related.add(selected);
-        }
-
+        const boundaries = showSecurity ? view.boundaries : [];
         let html = boundaries.map(b => `<g><rect class="boundary" x="${b.x}" y="${b.y}" width="${b.w}" height="${b.h}" rx="18"/><text class="boundary-label" x="${b.x + 18}" y="${b.y + 25}">${esc(b.label)}</text></g>`).join('');
         html += view.rels.filter(r => ids.has(r.from) && ids.has(r.to)).map(r => {
           const a = view.nodes.find(n => n.id === r.from), b = view.nodes.find(n => n.id === r.to);
@@ -703,8 +799,8 @@
           const mx = (p1.x + p2.x) / 2, my = (p1.y + p2.y) / 2;
           const active = selected && (r.from === selected || r.to === selected);
           const dim = selected && !active;
-          const curve = Math.abs(p2.x - p1.x) < 80 ? `M${p1.x},${p1.y} C${p1.x + 70},${p1.y} ${p2.x + 70},${p2.y} ${p2.x},${p2.y}` : `M${p1.x},${p1.y} C${mx},${p1.y} ${mx},${p2.y} ${p2.x},${p2.y}`;
-          return `<g class="${dim ? 'dimmed' : ''}"><path class="relationship ${r.async ? 'async' : ''} ${active ? 'highlight' : ''}" d="${curve}"/><text class="rel-label" x="${mx}" y="${my - 7}" text-anchor="middle">${esc(r.label)}</text></g>`;
+          const path = `M${p1.x},${p1.y} L${p2.x},${p2.y}`;
+          return `<g class="${dim ? 'dimmed' : ''}"><path class="relationship ${r.async ? 'async' : ''} ${active ? 'highlight' : ''}" d="${path}"/><text class="rel-label" x="${mx}" y="${my - 6}" text-anchor="middle">${esc(r.label)}</text></g>`;
         }).join('');
         html += visible.map(nodeMarkup).join('');
         viewport.innerHTML = html;
@@ -717,12 +813,7 @@
 
       function nodeMarkup(n) {
         const dim = selected && !isRelated(n.id);
-        const chips = n.tech.slice(0, 2).map((t, i) => {
-          const x = n.x + 16 + i * 94;
-          const width = Math.min(88, 18 + t.length * 6.1);
-          return `<rect class="node-chip" x="${x}" y="${n.y + n.h - 27}" width="${width}" height="17" rx="4"/><text class="node-chip-text" x="${x + 7}" y="${n.y + n.h - 15}">${esc(t)}</text>`;
-        }).join('');
-        return `<g class="node ${esc(n.kind)} ${selected === n.id ? 'selected' : ''} ${dim ? 'dimmed' : ''}" data-id="${esc(n.id)}" tabindex="0" role="button" aria-label="Inspect ${esc(n.title)}"><rect class="node-body" x="${n.x}" y="${n.y}" width="${n.w}" height="${n.h}" rx="12"/><text class="node-type" x="${n.x + 16}" y="${n.y + 21}">${esc(n.type)}</text><text class="node-title" x="${n.x + 16}" y="${n.y + 47}">${esc(n.title)}</text>${n.desc.map((line, i) => `<text class="node-desc" x="${n.x + 16}" y="${n.y + 66 + i * 15}">${esc(line)}</text>`).join('')}${chips}</g>`;
+        return `<g class="node ${esc(n.kind)} ${selected === n.id ? 'selected' : ''} ${dim ? 'dimmed' : ''}" data-id="${esc(n.id)}" tabindex="0" role="button" aria-label="Inspect ${esc(n.title)}"><rect class="node-body" x="${n.x}" y="${n.y}" width="${n.w}" height="${n.h}" rx="12"/><text class="node-type" x="${n.x + 16}" y="${n.y + 21}">${esc(n.type)}</text><text class="node-title" x="${n.x + 16}" y="${n.y + 46}">${esc(n.title)}</text>${n.desc.map((line, i) => `<text class="node-desc" x="${n.x + 16}" y="${n.y + 70 + i * 18}">${esc(line)}</text>`).join('')}</g>`;
       }
 
       function isRelated(id) {
@@ -730,23 +821,33 @@
         return id === selected || views[currentView].rels.some(r => (r.from === selected && r.to === id) || (r.to === selected && r.from === id));
       }
 
+      function clearSelection(focusId) {
+        selected = null;
+        resetDetails();
+        render();
+        // Rendering replaces the SVG nodes, so restore focus by stable ID.
+        if (focusId) {
+          viewport.querySelector(`[data-id="${CSS.escape(focusId)}"]`)?.focus({ preventScroll: true });
+        }
+      }
+
       function selectNode(id) {
-        selected = selected === id ? null : id;
+        if (selected === id) { clearSelection(id); return; }
+        selected = id;
         const node = views[currentView].nodes.find(n => n.id === selected);
-        if (!node) { resetDetails(); render(); return; }
-        const detail = details[node.id] || { summary: node.desc.join(' '), responsibilities: [], tech: node.tech };
+        const detail = details[node.id];
         document.querySelector('#detail-type').textContent = node.type;
         document.querySelector('#detail-title').textContent = node.title;
         document.querySelector('#detail-summary').textContent = detail.summary;
         const visibleIds = new Set(views[currentView].nodes
-          .filter(n => harness === 'all' || !n.harness || n.harness === harness)
+          .filter(matchesHarness)
           .map(n => n.id));
         const relationships = views[currentView].rels.filter(r =>
           visibleIds.has(r.from) && visibleIds.has(r.to) && (r.from === node.id || r.to === node.id)
         ).map(r => {
           const outgoing = r.from === node.id;
           const peer = views[currentView].nodes.find(n => n.id === (outgoing ? r.to : r.from));
-          return `<li><strong>${outgoing ? 'To' : 'From'} ${esc(peer.title)}:</strong> ${esc(r.label)}</li>`;
+          return `<li><strong>${outgoing ? 'To' : 'From'} ${esc(peer.title)}</strong><br>${esc(r.description)}</li>`;
         }).join('');
         const source = sourceLinks[node.id];
         document.querySelector('#detail-body').innerHTML = `
@@ -754,15 +855,26 @@
           <section class="detail-section"><h3>Relationships</h3><ul class="detail-list">${relationships || '<li>No visible relationships in this filtered view.</li>'}</ul></section>
           <section class="detail-section"><h3>Technology</h3><div class="tech-row">${detail.tech.map(x => `<span class="tech">${esc(x)}</span>`).join('')}</div></section>
           ${source ? `<section class="detail-section"><h3>Source</h3><p><a class="source-link" href="${source[1]}" target="_blank" rel="noreferrer">${esc(source[0])} \u2197</a></p></section>` : ''}`;
+        document.querySelector('#detail-body').scrollTop = 0;
         inspector.classList.add('open');
         render();
+        const target = getComputedStyle(inspector).position === 'absolute'
+          ? document.querySelector('#detail-title')
+          : viewport.querySelector('.selected');
+        target.focus({ preventScroll: true });
       }
 
       function resetDetails() {
-        document.querySelector('#detail-type').textContent = 'Architecture map';
-        document.querySelector('#detail-title').textContent = 'Select a system';
-        document.querySelector('#detail-summary').textContent = 'Choose any element to isolate its relationships and see why it exists.';
-        document.querySelector('#detail-body').innerHTML = '<section class="detail-section"><h3>Reading the map</h3><p>Use the four views on the left. Filter by harness, expose trust boundaries, or follow the event or WhatsApp delivery path end to end.</p></section><section class="detail-section"><h3>Core rule</h3><p>A Linux user is the trust boundary. A session is a unit of concurrent work and deliberately is not an isolation boundary.</p></section>';
+        const view = views[currentView];
+        inspector.classList.remove('open');
+        document.querySelector('#detail-type').textContent = 'View guide';
+        document.querySelector('#detail-title').textContent = view.title;
+        document.querySelector('#detail-summary').textContent = view.summary;
+        const body = document.querySelector('#detail-body');
+        body.innerHTML = `<section class="detail-section"><h3>Reading the map</h3>
+          <ul class="detail-list">${view.notes.map(note => `<li>${esc(note)}</li>`).join('')}</ul></section>
+          <section class="detail-section"><h3>Explore</h3><p>Select a node for its responsibilities, relationships and source code.</p></section>`;
+        body.scrollTop = 0;
       }
 
       function fit() {
@@ -774,38 +886,49 @@
       function updateZoom() { document.querySelector('#zoom-readout').textContent = `${Math.round(scale * 100)}%`; }
 
       function zoomBy(factor) {
-        scale = Math.min(2.1, Math.max(.55, scale * factor));
+        const next = Math.min(4, Math.max(.55, scale * factor));
+        const vb = svg.viewBox.baseVal;
+        tx = vb.width / 2 + (tx - vb.width / 2) * next / scale;
+        ty = vb.height / 2 + (ty - vb.height / 2) * next / scale;
+        scale = next;
         viewport.setAttribute('transform', `translate(${tx} ${ty}) scale(${scale})`);
         updateZoom();
       }
 
       document.querySelectorAll('.nav-button').forEach(button => button.addEventListener('click', () => {
         currentView = button.dataset.view;
+        setHarness('all');
         selected = null;
         document.querySelectorAll('.nav-button').forEach(b => b.classList.toggle('active', b === button));
         resetDetails(); fit(); render();
       }));
 
-      document.querySelectorAll('[data-harness]').forEach(button => button.addEventListener('click', () => {
-        harness = button.dataset.harness;
+      harnessButtons.forEach(button => button.addEventListener('click', () => {
+        setHarness(button.dataset.harness);
         selected = null;
-        document.querySelectorAll('[data-harness]').forEach(b => b.classList.toggle('active', b === button));
         resetDetails(); render();
       }));
 
       document.querySelector('#security-filter').addEventListener('click', event => {
         showSecurity = !showSecurity;
         event.currentTarget.classList.toggle('active', showSecurity);
+        event.currentTarget.setAttribute('aria-pressed', String(showSecurity));
         render();
       });
       document.querySelector('#fit').addEventListener('click', fit);
       document.querySelector('#zoom-out').addEventListener('click', () => zoomBy(.82));
       document.querySelector('#zoom-in').addEventListener('click', () => zoomBy(1.22));
       document.querySelector('#toggle-inspector').addEventListener('click', () => inspector.classList.toggle('open'));
+      document.addEventListener('keydown', event => {
+        if (event.key !== 'Escape') return;
+        const active = document.activeElement;
+        const focusId = inspector.contains(active) ? selected : active.closest('.node')?.dataset.id;
+        clearSelection(focusId);
+      });
       let suppressClick = false;
       svg.addEventListener('click', () => {
         if (suppressClick) { suppressClick = false; return; }
-        selected = null; resetDetails(); render();
+        clearSelection();
       });
       svg.addEventListener('wheel', event => {
         event.preventDefault();
@@ -823,8 +946,9 @@
         if (Math.abs(event.clientX - pointer.x) > 3 || Math.abs(event.clientY - pointer.y) > 3) pointer.moved = true;
         const rect = svg.getBoundingClientRect();
         const vb = svg.viewBox.baseVal;
-        tx = pointer.tx + (event.clientX - pointer.x) * vb.width / rect.width;
-        ty = pointer.ty + (event.clientY - pointer.y) * vb.height / rect.height;
+        const units = Math.max(vb.width / rect.width, vb.height / rect.height);
+        tx = pointer.tx + (event.clientX - pointer.x) * units;
+        ty = pointer.ty + (event.clientY - pointer.y) * units;
         viewport.setAttribute('transform', `translate(${tx} ${ty}) scale(${scale})`);
       });
       svg.addEventListener('pointerup', () => {
@@ -833,6 +957,7 @@
       });
       svg.addEventListener('pointercancel', () => { pointer = null; svg.classList.remove('dragging'); });
 
+      resetDetails();
       render();
     })();
   </script>

@@ -2636,8 +2636,8 @@ let
 # module-generated-up-to-date check fails until it matches.
 {
   repo = "defangdevs/local-channels";
-  rev = "2b7d30a6516c75422e9b5c7f40ec1c54788caa76";
-  sha256 = "sha256-9uxE+gQ+ERmtN78GOcfO9hiJ6N1FEKnyPlNh09GnQtQ=";
+  rev = "876368fee8ca3e3e3353957a906eceac35bc7877";
+  sha256 = "sha256-/k1TB0dXemBooBdTx2O5i49gPogFtqn34bLlp0TyQS4=";
 }
   ;
   localWebhookScript = builtins.fetchurl {
@@ -9558,9 +9558,41 @@ EOF
 # Daemon-start chatter is a JSON blob that means nothing to a human; keep it
 # in the log the failure path points at rather than as the pane's first
 # impression.
-"$codex" app-server daemon start "$@" >/dev/null || { daemon_failed "start"; stop; exit 1; }
-"$codex" app-server daemon enable-remote-control >/dev/null \
-  || { daemon_failed "enable remote control"; stop; exit 1; }
+# A daemon command can lose its control websocket once in a while ("Connection
+# reset without closing handshake", issue #1186). That is an upstream Codex
+# bug (openai/codex#23954): the client should handle the reset and instead
+# exits non-zero with nothing wrong underneath. Retry ONLY when the command's
+# own error says so; any other failure (auth, missing binary, a real daemon
+# fault) goes straight to daemon_failed so triage is unchanged.
+# Start and enable are ONE startup operation: enabling remote control stops
+# the daemon and respawns it, so a retry of enablement alone can see the saved
+# setting already true, report success and leave no daemon running. A retry
+# therefore begins again at start.
+daemon_err=$(mktemp) || daemon_err=/dev/null
+daemon_run() {
+  daemon_step=$1
+  shift
+  "$@" >/dev/null 2>"$daemon_err" && return 0
+  cat "$daemon_err" >&2
+  return 1
+}
+daemon_startup() {
+  daemon_run start "$codex" app-server daemon start "$@" || return 1
+  daemon_run "enable remote control" "$codex" app-server daemon enable-remote-control
+}
+daemon_transient() {
+  grep -q 'Connection reset without closing handshake' "$daemon_err" 2>/dev/null
+}
+daemon_attempt=1
+while ! daemon_startup "$@"; do
+  if [ "$daemon_attempt" -ge 3 ] || ! daemon_transient; then
+    daemon_failed "$daemon_step"; stop; exit 1
+  fi
+  printf '%s\n' "  agent-box: codex daemon $daemon_step lost its websocket (try $daemon_attempt of 3); retrying." >&2
+  daemon_attempt=$((daemon_attempt + 1))
+  sleep 3
+done
+rm -f "$daemon_err"
 wake_task() {
   [ -n "$wake_thread" ] && [ -n "$wake_prompt" ] || return 0
   if "$codex" queue --thread "$wake_thread" --message "$wake_prompt" >/dev/null 2>&1; then
@@ -13224,8 +13256,13 @@ def route_request(request, router=None):
     previous = decisions.get(quoted) if isinstance(quoted, str) else None
     if isinstance(previous, dict):
         name, sid = previous.get("session"), previous.get("id")
-        if isinstance(name, str) and name in known and sid and live[name].get("id") == sid:
+        if isinstance(name, str) and sid and live.get(name, {}).get("id") == sid:
             route_message["reply_to"] = name
+            # The bounded topic history may have dropped this session (or the
+            # state was rebuilt). The quote binding is enough: offer the
+            # router a bare entry for the call only, never saved as history.
+            if name not in known:
+                sessions.append({"id": name, "messages": []})
     decision = router.route(route_message, sessions, current, backend=router_backend(router))
     if decision.get("reason") == "fallback" and decision.get("error"):
         try:
