@@ -9864,22 +9864,30 @@ def chat_public(record):
 
 
 def chat_history(after, epoch):
+    # One read supplies the epoch AND the records of a delta, so a compaction
+    # between two reads can never pair the old epoch's offset with the new file.
+    # A client on another epoch (or with no cursor) gets a full load instead.
+    if epoch and after > 0:
+        current, end, records = chat_read(after)
+        if current == epoch:
+            return {"epoch": current, "next": end, "full": False,
+                    "records": [chat_public(r) for _, r in records]}
     current, end, records = chat_read(0)
-    if not current or epoch != current or after <= 0:
-        ins = [i for i, (_, r) in enumerate(records) if r.get("t") == "in"]
-        start = ins[-CHAT_HISTORY_MESSAGES] if len(ins) > CHAT_HISTORY_MESSAGES else 0
-        # A message still waiting to route stays visible however old it is:
-        # it blocks every later one, and its error and Cancel are the fix.
-        shown = {r.get("id") for _, r in records[start:] if r.get("t") == "in"}
-        waiting = {m["id"] for m in chat_fold(records)
-                   if m["state"] == "pending" and m["id"] not in shown}
-        older = [r for _, r in records[:start]
-                 if (r.get("re") if r.get("t") == "out" else r.get("id")) in waiting]
-        return {"epoch": current, "next": end, "full": True,
-                "records": [chat_public(r) for r in older + [r for _, r in records[start:]]]}
-    current, end, records = chat_read(after)
-    return {"epoch": current, "next": end, "full": False,
-            "records": [chat_public(r) for _, r in records]}
+    ins = [i for i, (_, r) in enumerate(records) if r.get("t") == "in"]
+    start = ins[-CHAT_HISTORY_MESSAGES] if len(ins) > CHAT_HISTORY_MESSAGES else 0
+    # A message still waiting to route stays visible however old it is:
+    # it blocks every later one, and its error and Cancel are the fix. So does
+    # the message a shown answer belongs to: the app cannot place an answer
+    # whose question it was not given.
+    shown = {r.get("id") for _, r in records[start:] if r.get("t") == "in"}
+    wanted = {m["id"] for m in chat_fold(records)
+              if m["state"] == "pending" and m["id"] not in shown}
+    wanted.update(r.get("re") for _, r in records[start:]
+                  if r.get("t") == "out" and r.get("re") not in shown)
+    older = [r for _, r in records[:start]
+             if (r.get("re") if r.get("t") == "out" else r.get("id")) in wanted]
+    return {"epoch": current, "next": end, "full": True,
+            "records": [chat_public(r) for r in older + [r for _, r in records[start:]]]}
 
 
 def chat_accept(text, quoted, cid):
@@ -9891,13 +9899,27 @@ def chat_accept(text, quoted, cid):
         if cid:
             for _, record in reversed(records):
                 if record.get("t") == "in" and record.get("cid") == cid:
+                    # A retry: make sure the first attempt's directory sync
+                    # took before this one is acknowledged too.
+                    _chat_sync_tree()
                     return record["id"]
             if cid in chat_receipts():
                 return None
-        if sum(1 for m in chat_fold(records) if m["state"] == "pending") >= CHAT_MAX_PENDING:
+        messages = chat_fold(records)
+        if sum(1 for m in messages if m["state"] == "pending") >= CHAT_MAX_PENDING:
             raise ChatFull("%d messages are already waiting to route" % CHAT_MAX_PENDING)
+        parent = None
+        if isinstance(quoted, str) and quoted.startswith("o"):
+            # An answer quoted: pin the owner message it belongs to now, while
+            # the answer is still in the log. A compaction before the worker
+            # routes this message must not leave the router without the
+            # session the quote points at.
+            parent = next((m["id"] for m in messages
+                           if any(a["id"] == quoted for a in m.get("answers") or [])), None)
+            if parent is None:
+                raise ChatBadQuote("the answer you quoted is no longer available")
         mid = chat_new_id("w")
-        _chat_append_locked({"t": "in", "id": mid, "text": text, "re": quoted, "cid": cid})
+        _chat_append_locked({"t": "in", "id": mid, "text": text, "re": quoted, "cid": cid, "rp": parent})
         return mid
     return chat_locked(accept)
 
@@ -10765,6 +10787,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         mid = chat_accept(text.strip(), quoted, cid)
                     except ChatFull as exc:
                         self._send_json({"ok": False, "reason": str(exc)}, status=429)
+                        return
+                    except ChatBadQuote as exc:
+                        self._send_json({"ok": False, "reason": str(exc)}, status=400)
                         return
                     # id None: accepted long ago, already compacted away.
                     self._send_json({"ok": True, "id": mid}, status=202)

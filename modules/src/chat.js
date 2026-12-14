@@ -37,6 +37,8 @@
   var quoting = null;
   var outbox = loadOutbox();
   var unsaved = false;      // the last outbox write was refused: memory is the only copy
+  var localOnly = {};       // cids only this tab holds (added while writes fail)
+  var removedHere = {};     // cids this tab discarded while writes fail
   var seenAnswers = null;   // answer ids already shown; null until first load
   var fetching = null;
   var refetch = false;
@@ -69,8 +71,26 @@
   function changeOutbox(change) {
     function run() {
       var items = unsaved ? outbox : loadOutbox();
+      var before = {};
+      items.forEach(function (o) { before[o.cid] = true; });
       outbox = change(items) || items;
+      var after = {};
+      outbox.forEach(function (o) { after[o.cid] = true; });
       unsaved = !saveOutbox();
+      if (!unsaved) {
+        localOnly = {};
+        removedHere = {};
+        return;
+      }
+      // Track what this tab changed that storage does not have, so a later
+      // storage event from another tab can be merged without resurrecting a
+      // draft that tab discarded, and without losing one only this tab holds.
+      var stored = {};
+      loadOutbox().forEach(function (o) { stored[o.cid] = true; });
+      outbox.forEach(function (o) { if (!stored[o.cid]) localOnly[o.cid] = true; });
+      Object.keys(before).forEach(function (cid) {
+        if (!after[cid]) { removedHere[cid] = true; delete localOnly[cid]; }
+      });
     }
     if (navigator.locks && navigator.locks.request) {
       return navigator.locks.request(storeKey + ":outbox-lock", run);
@@ -82,10 +102,12 @@
     if (event.key !== storeKey + ":outbox") return;
     var stored = loadOutbox();
     if (unsaved) {
-      // Keep what only this tab holds, add what the other tab stored.
-      var have = {};
-      outbox.forEach(function (o) { have[o.cid] = true; });
-      outbox = outbox.concat(stored.filter(function (o) { return !have[o.cid]; }));
+      // What storage holds now (so a draft another tab discarded stays gone),
+      // minus what this tab discarded, plus what only this tab has.
+      var inStorage = {};
+      stored.forEach(function (o) { inStorage[o.cid] = true; });
+      var mine = outbox.filter(function (o) { return localOnly[o.cid] && !inStorage[o.cid]; });
+      outbox = stored.filter(function (o) { return !removedHere[o.cid]; }).concat(mine);
     } else {
       outbox = stored;
     }
@@ -294,7 +316,7 @@
           meta.insertBefore(outboxButton("Send without quote", function () {
             changeOutbox(function (items) {
               items.forEach(function (x) { if (x.cid === o.cid) x.re = null; });
-            }).then(function () { render(); flush(); });
+            }).then(outboxChanged, outboxChanged);
           }), tm);
           meta.insertBefore(outboxButton("Discard", function () { dropLocal(o.cid); }), tm);
         } else {
@@ -329,7 +351,14 @@
   function dropLocal(cid) {
     changeOutbox(function (items) {
       return items.filter(function (o) { return o.cid !== cid; });
-    }).then(function () { render(); flush(); });
+    }).then(outboxChanged, outboxChanged);
+  }
+
+  // After an outbox change, whether or not the lock request succeeded: show
+  // what this tab holds and try to send.
+  function outboxChanged() {
+    render();
+    flush();
   }
 
   // ------------------------------------------------------------ quoting
@@ -459,7 +488,11 @@
       render();
     }, function (error) {
       setStatus(false);
-      if (error.message === "auth") authLost();
+      if (error.message === "auth") { authLost(); return; }
+      // The poll skips history while the event stream is open, and the stream
+      // only speaks when the log changes: without this, an answer announced
+      // by an event whose fetch failed stays hidden until the next change.
+      setTimeout(sync, 5000);
     }).then(function () {
       fetching = null;
       if (refetch) { refetch = false; sync(); }
@@ -517,10 +550,9 @@
     quoting = null;
     quoteBar.hidden = true;
     changeOutbox(function (items) { items.push(item); }).then(function () {
-      render();
       list.scrollTop = list.scrollHeight;
-      flush();
-    });
+      outboxChanged();
+    }, outboxChanged);
   }
 
   form.addEventListener("submit", function (event) {

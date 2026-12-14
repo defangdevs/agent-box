@@ -8,7 +8,15 @@
 "use strict";
 var CACHE = "agent-box-chat-v1";
 
-self.addEventListener("install", function () { self.skipWaiting(); });
+// Install primes the cache with the app shell, so an app installed from its
+// first visit also opens offline: that visit navigated before this worker
+// existed, so no fetch below ever saw it. API calls stay network-only.
+self.addEventListener("install", function (event) {
+  event.waitUntil(caches.open(CACHE).then(function (cache) {
+    return cache.add(new Request(self.registration.scope, {credentials: "same-origin"}));
+  }).catch(function () { /* offline or signed out now: the first online visit fills it */ })
+    .then(function () { return self.skipWaiting(); }));
+});
 self.addEventListener("activate", function (event) {
   event.waitUntil(caches.keys().then(function (keys) {
     return Promise.all(keys.filter(function (k) { return k !== CACHE; }).map(function (k) {

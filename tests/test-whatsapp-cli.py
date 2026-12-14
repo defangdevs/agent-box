@@ -501,6 +501,11 @@ class WhatsAppRouteTest(unittest.TestCase):
         retry = FakeRouter({"action": "CONTINUE", "session": "wa-vat", "links": [], "topic": "t", "reason": "llm"})
         self.assertEqual(self.cli.route_request(self.REQUEST, retry)["reason"], "llm")
 
+    def test_a_channel_that_is_not_a_string_reads_as_whatsapp(self):
+        for value in ([], {}, 7, None, "telegram", "web"):
+            want = "web" if value == "web" else "whatsapp"
+            self.assertEqual(self.cli.request_channel({"channel": value}), want)
+
     def test_a_follow_up_says_so_when_the_webhook_bus_is_not_installed(self):
         # webhook.enable off: agent-box-webhook is on no PATH, so every retry
         # would fail the same cryptic way. Fail first, with the reason.

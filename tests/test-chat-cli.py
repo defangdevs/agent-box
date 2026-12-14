@@ -312,21 +312,53 @@ class ChatTest(unittest.TestCase):
         self.accept("one")
         self.assertEqual([r["text"] for _, r in self.cli.chat_read(0)[2]], ["one"])
 
-    def test_a_new_log_and_a_compacted_one_are_synced_into_their_directory(self):
+    def test_every_append_syncs_the_log_directory_and_the_ones_above_it(self):
         synced = []
         real = self.cli._chat_fsync_dir
         self.cli._chat_fsync_dir = lambda path: (synced.append(path), real(path))[1]
         self.accept("one")
         directory = os.path.dirname(self.cli.chat_paths()[0])
-        self.assertIn(directory, synced)
-        # The directories the first send created are synced into their parents.
+        # The log's directory, and the ones made for it, up the tree.
+        self.assertEqual(synced[0], directory)
         self.assertIn(str(self.home / ".local/state/agent-box"), synced)
+        self.assertIn(str(self.home / ".local"), synced)
+        # Not only the first time: whether a directory exists proves nothing
+        # about whether an earlier writer got its entry to disk.
         del synced[:]
         self.accept("two")
-        self.assertEqual(synced, [])   # an ordinary append creates no entry
+        self.assertEqual(synced[0], directory)
+
+    def test_a_failed_directory_sync_fails_the_send_and_is_tried_again_on_the_next(self):
+        real = self.cli._chat_fsync_dir
+        calls = []
+
+        def flaky(path):
+            calls.append(path)
+            if len(calls) == 1:
+                raise OSError(5, "Input/output error")
+            return real(path)
+
+        self.cli._chat_fsync_dir = flaky
+        with self.assertRaises(OSError):
+            self.accept("one")      # the send is not acknowledged
+        self.accept("two")          # the retry syncs again, and succeeds
+        self.assertGreater(len(calls), 1)
+        self.assertEqual([r["text"] for _, r in self.cli.chat_read(0)[2]], ["one", "two"])
+
+    def test_a_failed_compaction_does_not_fail_the_append_that_triggered_it(self):
         self.cli.CHAT_MAX_BYTES = 500
-        self.accept("x" * 600)
-        self.assertIn(directory, synced)   # the replaced log
+        self.accept("a" * 100)
+        with mock.patch.object(self.cli, "_chat_compact", side_effect=OSError(28, "No space left on device")):
+            with mock.patch("sys.stderr", new_callable=io.StringIO) as err:
+                self.cli.chat_append({"t": "in", "id": "wbig", "text": "b" * 600, "re": None, "cid": None})
+        # The record is on disk exactly once: a retry would have added it twice.
+        self.assertEqual([r["id"] for _, r in self.cli.chat_read(0)[2] if r["id"] == "wbig"], ["wbig"])
+        self.assertIn("compaction failed", err.getvalue())
+
+    def test_a_read_with_no_lock_file_is_the_empty_first_use_snapshot(self):
+        self.accept("one")
+        os.unlink(self.cli.chat_paths()[1])
+        self.assertEqual(self.cli.chat_read(0), ("", 0, []))
 
     def test_a_reader_waits_for_a_writer_instead_of_seeing_an_append_in_flight(self):
         import threading

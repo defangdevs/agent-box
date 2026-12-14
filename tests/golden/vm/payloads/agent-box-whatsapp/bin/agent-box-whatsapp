@@ -803,7 +803,7 @@ def request_channel(request):
     web chat (agent-box-chat) says "web". Anything else reads as whatsapp, which
     is what every request meant before a second channel existed."""
     channel = request.get("channel") if isinstance(request, dict) else None
-    return channel if channel in CHANNEL_PREFIXES else "whatsapp"
+    return channel if isinstance(channel, str) and channel in CHANNEL_PREFIXES else "whatsapp"
 
 
 # Session names the router gives a new topic, per channel: the prefix tells the

@@ -214,6 +214,57 @@ class ChatApi(unittest.TestCase):
         self.assertEqual(shown, [ids[0], ids[2], ids[3]])
         self.assertIn(("wait", ids[0]), [(r["t"], r["id"]) for r in records])
 
+    def test_a_delta_and_its_epoch_come_from_one_read(self):
+        # A compaction between two reads must never pair the old epoch's offset
+        # with the new file: the epoch the client gets is the epoch of the read
+        # that supplied the records.
+        _, one = self.send("one")
+        data = self.history()
+        reads = []
+        real = self.module.chat_read
+
+        def reading(after=0):
+            reads.append(after)
+            return real(after)
+
+        self.module.chat_read = reading
+        self.module.chat_history(data["next"], data["epoch"])
+        self.assertEqual(reads, [data["next"]])     # one read, from the cursor
+        del reads[:]
+        stale = self.module.chat_history(data["next"], "an-older-epoch")
+        self.assertTrue(stale["full"])
+        self.assertEqual(reads[-1], 0)
+
+    def test_a_fresh_load_includes_the_message_a_shown_answer_belongs_to(self):
+        self.module.CHAT_HISTORY_MESSAGES = 2
+        ids = [self.send("m%d" % n)[1]["id"] for n in range(4)]
+        for mid in ids:
+            self.module.chat_append({"t": "routed", "id": mid, "session": "web-x", "action": "NEW"})
+        # An answer to the OLDEST message arrives after the window moved on.
+        self.module.chat_append({"t": "out", "id": "oanswer1", "re": ids[0], "text": "late answer"})
+        records = self.history()["records"]
+        self.assertIn(ids[0], [r["id"] for r in records if r["t"] == "in"])
+        self.assertIn("oanswer1", [r["id"] for r in records if r["t"] == "out"])
+
+    def test_quoting_an_answer_pins_the_message_it_belongs_to(self):
+        _, one = self.send("one")
+        self.module.chat_append({"t": "routed", "id": one["id"], "session": "web-x", "action": "NEW"})
+        self.module.chat_append({"t": "out", "id": "oanswer1", "re": one["id"], "text": "an answer"})
+        status, two = self.send("follow up", re="oanswer1")
+        self.assertEqual(status, 202)
+        message = [m for m in self.module.chat_fold(self.module.chat_read(0)[2]) if m["id"] == two["id"]][0]
+        self.assertEqual((message["re"], message["rp"]), ("oanswer1", one["id"]))
+
+    def test_quoting_an_answer_that_is_gone_is_refused_not_sent_unquoted(self):
+        status, body = self.send("follow up", re="oneverexisted")
+        self.assertEqual(status, 400)
+        self.assertIn("no longer available", body["reason"])
+        self.assertEqual(self.history()["records"], [])
+
+    def test_the_service_worker_primes_its_cache_when_it_installs(self):
+        _, body, _ = self.call("sw.js")
+        self.assertIn(b"cache.add(", body)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -8,7 +8,9 @@
 # down loses nothing. Records, one per line, each with "t" and "at":
 #
 #   head    {"epoch", "cids"}               first line; a new epoch = new file
-#   in      {"id", "text", "re", "cid"}     an owner message (re: the message it quotes)
+#   in      {"id", "text", "re", "cid", "rp"}  an owner message (re: the message it quotes;
+#                                           rp: the owner message a quoted ANSWER belongs to,
+#                                           resolved when the message is accepted)
 #   claim   {"id"}                          the worker is routing it; cannot be cancelled
 #   wait    {"id", "error"}                 routing failed (releases the claim); retried
 #   routed  {"id", "session", "action"}     the router delivered it
@@ -34,6 +36,7 @@ import fcntl as chat_fcntl
 import json as chat_json
 import os as chat_os
 import secrets as chat_secrets
+import sys as chat_sys
 import threading as chat_threading
 import time as chat_time
 
@@ -54,6 +57,11 @@ class ChatError(Exception):
 
 class ChatFull(ChatError):
     """Too many messages are already waiting to route."""
+
+
+class ChatBadQuote(ChatError):
+    """The message a send quotes is gone, so the router could not be told
+    which session it continues."""
 
 
 def chat_paths():
@@ -81,20 +89,28 @@ def _chat_fsync_dir(path):
         chat_os.close(fd)
 
 
+def _chat_sync_tree():
+    """Sync the log's directory and each directory above it up to the home,
+    so the log's entry, and the entry of every directory made for it, survive
+    a crash. Run on EVERY append, under the writer lock, rather than only when
+    a directory was just created: whether the directory exists says nothing
+    about whether an earlier writer finished (or got to) syncing it, and a
+    failed sync must fail the send again on retry, not be skipped."""
+    home = chat_os.path.expanduser("~")
+    directory = chat_os.path.dirname(chat_paths()[0])
+    for _ in range(6):
+        _chat_fsync_dir(directory)
+        parent = chat_os.path.dirname(directory)
+        if directory == home or parent == directory:
+            break
+        directory = parent
+
+
 def chat_ensure_dir():
-    # Directories this call creates are synced into their parents, so the log
-    # cannot be acknowledged inside a directory a crash would forget.
-    missing = []
-    probe = CHAT_DIR
-    while not chat_os.path.lexists(probe):
-        missing.append(probe)
-        probe = chat_os.path.dirname(probe)
     chat_os.makedirs(CHAT_DIR, mode=0o700, exist_ok=True)
     if chat_os.path.islink(CHAT_DIR):
         raise ChatError("chat directory cannot be a symlink")
     chat_os.chmod(CHAT_DIR, 0o700)
-    for created in reversed(missing):
-        _chat_fsync_dir(chat_os.path.dirname(created))
 
 
 def _chat_open(path, flags):
@@ -181,14 +197,17 @@ def chat_locked(action):
 
 
 def _chat_shared_lock():
-    """A shared hold on the writer lock for one read; the fd to close, or None
-    when this thread already holds the lock, or no writer has ever run."""
+    """A shared hold on the writer lock for one read; the fd to close, None
+    when this thread already holds the lock, or False when there is no lock
+    file: a writer creates the lock before the log, so no lock means no log
+    and the read is the empty first-use snapshot (opening the log anyway could
+    return a line the first writer is about to roll back)."""
     if getattr(_chat_held, "depth", 0):
         return None
     try:
         lock_fd = _chat_open(chat_paths()[1], chat_os.O_RDONLY)
     except FileNotFoundError:
-        return None
+        return False
     try:
         chat_fcntl.flock(lock_fd, chat_fcntl.LOCK_SH)
     except BaseException:
@@ -222,7 +241,6 @@ def _chat_append_locked(record):
         raise ChatError("bad record type")
     line = _chat_line(dict(record, at=int(chat_time.time())))
     log = chat_paths()[0]
-    created = not chat_os.path.lexists(log)
     fd = _chat_open(log, chat_os.O_RDWR | chat_os.O_CREAT | chat_os.O_APPEND)
     try:
         size = _chat_repair_tail(fd, chat_os.fstat(fd).st_size)
@@ -239,15 +257,24 @@ def _chat_append_locked(record):
         size = offset + len(line)
     finally:
         chat_os.close(fd)
-    if created:
-        # The file's own entry in its directory, before the send is acknowledged.
-        _chat_fsync_dir(chat_os.path.dirname(log))
+    # The log's entry in its directory (and the directories above it), before
+    # the send is acknowledged. A failure raises: the record is on disk and
+    # visible, so a retry with the same client id is answered by chat_accept,
+    # which syncs again before it returns.
+    _chat_sync_tree()
     # Compact past the size limit, but only once the log has grown by a real
     # amount since the last rewrite: history that is retained on purpose (a
     # pending message is never dropped) can sit above the limit, and rewriting
     # it on every append would fsync megabytes under the writer lock each time.
     if size > max(CHAT_MAX_BYTES, int(_chat_head().get("kept") or 0) + CHAT_MAX_BYTES // 2):
-        _chat_compact(log)
+        try:
+            _chat_compact(log)
+        except OSError as error:
+            # The record above is synced and the old log is still the
+            # authoritative copy: this append succeeded. A failed rewrite (no
+            # space for the temporary copy) is retried on the next append;
+            # failing the append would make a retry add the record twice.
+            print("agent-box-chat: compaction failed: %s" % error, file=chat_sys.stderr, flush=True)
         # After compaction the record lives at a new offset in a new
         # epoch; the caller only needs to know it is on disk.
     return offset
@@ -308,6 +335,8 @@ def chat_read(after=0):
     unparsable line is skipped, never fatal."""
     log = chat_paths()[0]
     lock_fd = _chat_shared_lock()
+    if lock_fd is False:
+        return "", 0, []
     try:
         return _chat_read_unlocked(log, after)
     finally:
@@ -361,7 +390,8 @@ def chat_fold(records):
         kind, mid = record.get("t"), record.get("id")
         if kind == "in" and mid not in messages:
             messages[mid] = {"id": mid, "text": record.get("text") or "", "re": record.get("re"),
-                             "at": record.get("at"), "cid": record.get("cid"), "state": "pending",
+                             "at": record.get("at"), "cid": record.get("cid"), "rp": record.get("rp"),
+                             "state": "pending",
                              "session": None, "error": None, "acked": False, "cancelled": False,
                              "claimed": False}
             order.append(mid)

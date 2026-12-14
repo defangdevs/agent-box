@@ -70,7 +70,9 @@ def answer_parent(messages, mid):
 def route_request(messages, message):
     quoted = message.get("re")
     if isinstance(quoted, str) and quoted.startswith("o"):
-        quoted = answer_parent(messages, quoted)
+        # The parent was pinned when the message was accepted; the lookup is
+        # only for messages accepted before that was recorded.
+        quoted = message.get("rp") or answer_parent(messages, quoted)
     recent = []
     for earlier in messages:
         if earlier["id"] == message["id"]:

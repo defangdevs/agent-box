@@ -506,7 +506,9 @@ def capacity_check(sessions, targets=(), spawning=False, live=None, limit=None,
 # down loses nothing. Records, one per line, each with "t" and "at":
 #
 #   head    {"epoch", "cids"}               first line; a new epoch = new file
-#   in      {"id", "text", "re", "cid"}     an owner message (re: the message it quotes)
+#   in      {"id", "text", "re", "cid", "rp"}  an owner message (re: the message it quotes;
+#                                           rp: the owner message a quoted ANSWER belongs to,
+#                                           resolved when the message is accepted)
 #   claim   {"id"}                          the worker is routing it; cannot be cancelled
 #   wait    {"id", "error"}                 routing failed (releases the claim); retried
 #   routed  {"id", "session", "action"}     the router delivered it
@@ -532,6 +534,7 @@ import fcntl as chat_fcntl
 import json as chat_json
 import os as chat_os
 import secrets as chat_secrets
+import sys as chat_sys
 import threading as chat_threading
 import time as chat_time
 
@@ -552,6 +555,11 @@ class ChatError(Exception):
 
 class ChatFull(ChatError):
     """Too many messages are already waiting to route."""
+
+
+class ChatBadQuote(ChatError):
+    """The message a send quotes is gone, so the router could not be told
+    which session it continues."""
 
 
 def chat_paths():
@@ -579,20 +587,28 @@ def _chat_fsync_dir(path):
         chat_os.close(fd)
 
 
+def _chat_sync_tree():
+    """Sync the log's directory and each directory above it up to the home,
+    so the log's entry, and the entry of every directory made for it, survive
+    a crash. Run on EVERY append, under the writer lock, rather than only when
+    a directory was just created: whether the directory exists says nothing
+    about whether an earlier writer finished (or got to) syncing it, and a
+    failed sync must fail the send again on retry, not be skipped."""
+    home = chat_os.path.expanduser("~")
+    directory = chat_os.path.dirname(chat_paths()[0])
+    for _ in range(6):
+        _chat_fsync_dir(directory)
+        parent = chat_os.path.dirname(directory)
+        if directory == home or parent == directory:
+            break
+        directory = parent
+
+
 def chat_ensure_dir():
-    # Directories this call creates are synced into their parents, so the log
-    # cannot be acknowledged inside a directory a crash would forget.
-    missing = []
-    probe = CHAT_DIR
-    while not chat_os.path.lexists(probe):
-        missing.append(probe)
-        probe = chat_os.path.dirname(probe)
     chat_os.makedirs(CHAT_DIR, mode=0o700, exist_ok=True)
     if chat_os.path.islink(CHAT_DIR):
         raise ChatError("chat directory cannot be a symlink")
     chat_os.chmod(CHAT_DIR, 0o700)
-    for created in reversed(missing):
-        _chat_fsync_dir(chat_os.path.dirname(created))
 
 
 def _chat_open(path, flags):
@@ -679,14 +695,17 @@ def chat_locked(action):
 
 
 def _chat_shared_lock():
-    """A shared hold on the writer lock for one read; the fd to close, or None
-    when this thread already holds the lock, or no writer has ever run."""
+    """A shared hold on the writer lock for one read; the fd to close, None
+    when this thread already holds the lock, or False when there is no lock
+    file: a writer creates the lock before the log, so no lock means no log
+    and the read is the empty first-use snapshot (opening the log anyway could
+    return a line the first writer is about to roll back)."""
     if getattr(_chat_held, "depth", 0):
         return None
     try:
         lock_fd = _chat_open(chat_paths()[1], chat_os.O_RDONLY)
     except FileNotFoundError:
-        return None
+        return False
     try:
         chat_fcntl.flock(lock_fd, chat_fcntl.LOCK_SH)
     except BaseException:
@@ -720,7 +739,6 @@ def _chat_append_locked(record):
         raise ChatError("bad record type")
     line = _chat_line(dict(record, at=int(chat_time.time())))
     log = chat_paths()[0]
-    created = not chat_os.path.lexists(log)
     fd = _chat_open(log, chat_os.O_RDWR | chat_os.O_CREAT | chat_os.O_APPEND)
     try:
         size = _chat_repair_tail(fd, chat_os.fstat(fd).st_size)
@@ -737,15 +755,24 @@ def _chat_append_locked(record):
         size = offset + len(line)
     finally:
         chat_os.close(fd)
-    if created:
-        # The file's own entry in its directory, before the send is acknowledged.
-        _chat_fsync_dir(chat_os.path.dirname(log))
+    # The log's entry in its directory (and the directories above it), before
+    # the send is acknowledged. A failure raises: the record is on disk and
+    # visible, so a retry with the same client id is answered by chat_accept,
+    # which syncs again before it returns.
+    _chat_sync_tree()
     # Compact past the size limit, but only once the log has grown by a real
     # amount since the last rewrite: history that is retained on purpose (a
     # pending message is never dropped) can sit above the limit, and rewriting
     # it on every append would fsync megabytes under the writer lock each time.
     if size > max(CHAT_MAX_BYTES, int(_chat_head().get("kept") or 0) + CHAT_MAX_BYTES // 2):
-        _chat_compact(log)
+        try:
+            _chat_compact(log)
+        except OSError as error:
+            # The record above is synced and the old log is still the
+            # authoritative copy: this append succeeded. A failed rewrite (no
+            # space for the temporary copy) is retried on the next append;
+            # failing the append would make a retry add the record twice.
+            print("agent-box-chat: compaction failed: %s" % error, file=chat_sys.stderr, flush=True)
         # After compaction the record lives at a new offset in a new
         # epoch; the caller only needs to know it is on disk.
     return offset
@@ -806,6 +833,8 @@ def chat_read(after=0):
     unparsable line is skipped, never fatal."""
     log = chat_paths()[0]
     lock_fd = _chat_shared_lock()
+    if lock_fd is False:
+        return "", 0, []
     try:
         return _chat_read_unlocked(log, after)
     finally:
@@ -859,7 +888,8 @@ def chat_fold(records):
         kind, mid = record.get("t"), record.get("id")
         if kind == "in" and mid not in messages:
             messages[mid] = {"id": mid, "text": record.get("text") or "", "re": record.get("re"),
-                             "at": record.get("at"), "cid": record.get("cid"), "state": "pending",
+                             "at": record.get("at"), "cid": record.get("cid"), "rp": record.get("rp"),
+                             "state": "pending",
                              "session": None, "error": None, "acked": False, "cancelled": False,
                              "claimed": False}
             order.append(mid)
@@ -16503,6 +16533,8 @@ CHAT_SCRIPT = """
   var quoting = null;
   var outbox = loadOutbox();
   var unsaved = false;      // the last outbox write was refused: memory is the only copy
+  var localOnly = {};       // cids only this tab holds (added while writes fail)
+  var removedHere = {};     // cids this tab discarded while writes fail
   var seenAnswers = null;   // answer ids already shown; null until first load
   var fetching = null;
   var refetch = false;
@@ -16535,8 +16567,26 @@ CHAT_SCRIPT = """
   function changeOutbox(change) {
     function run() {
       var items = unsaved ? outbox : loadOutbox();
+      var before = {};
+      items.forEach(function (o) { before[o.cid] = true; });
       outbox = change(items) || items;
+      var after = {};
+      outbox.forEach(function (o) { after[o.cid] = true; });
       unsaved = !saveOutbox();
+      if (!unsaved) {
+        localOnly = {};
+        removedHere = {};
+        return;
+      }
+      // Track what this tab changed that storage does not have, so a later
+      // storage event from another tab can be merged without resurrecting a
+      // draft that tab discarded, and without losing one only this tab holds.
+      var stored = {};
+      loadOutbox().forEach(function (o) { stored[o.cid] = true; });
+      outbox.forEach(function (o) { if (!stored[o.cid]) localOnly[o.cid] = true; });
+      Object.keys(before).forEach(function (cid) {
+        if (!after[cid]) { removedHere[cid] = true; delete localOnly[cid]; }
+      });
     }
     if (navigator.locks && navigator.locks.request) {
       return navigator.locks.request(storeKey + ":outbox-lock", run);
@@ -16548,10 +16598,12 @@ CHAT_SCRIPT = """
     if (event.key !== storeKey + ":outbox") return;
     var stored = loadOutbox();
     if (unsaved) {
-      // Keep what only this tab holds, add what the other tab stored.
-      var have = {};
-      outbox.forEach(function (o) { have[o.cid] = true; });
-      outbox = outbox.concat(stored.filter(function (o) { return !have[o.cid]; }));
+      // What storage holds now (so a draft another tab discarded stays gone),
+      // minus what this tab discarded, plus what only this tab has.
+      var inStorage = {};
+      stored.forEach(function (o) { inStorage[o.cid] = true; });
+      var mine = outbox.filter(function (o) { return localOnly[o.cid] && !inStorage[o.cid]; });
+      outbox = stored.filter(function (o) { return !removedHere[o.cid]; }).concat(mine);
     } else {
       outbox = stored;
     }
@@ -16760,7 +16812,7 @@ CHAT_SCRIPT = """
           meta.insertBefore(outboxButton("Send without quote", function () {
             changeOutbox(function (items) {
               items.forEach(function (x) { if (x.cid === o.cid) x.re = null; });
-            }).then(function () { render(); flush(); });
+            }).then(outboxChanged, outboxChanged);
           }), tm);
           meta.insertBefore(outboxButton("Discard", function () { dropLocal(o.cid); }), tm);
         } else {
@@ -16795,7 +16847,14 @@ CHAT_SCRIPT = """
   function dropLocal(cid) {
     changeOutbox(function (items) {
       return items.filter(function (o) { return o.cid !== cid; });
-    }).then(function () { render(); flush(); });
+    }).then(outboxChanged, outboxChanged);
+  }
+
+  // After an outbox change, whether or not the lock request succeeded: show
+  // what this tab holds and try to send.
+  function outboxChanged() {
+    render();
+    flush();
   }
 
   // ------------------------------------------------------------ quoting
@@ -16925,7 +16984,11 @@ CHAT_SCRIPT = """
       render();
     }, function (error) {
       setStatus(false);
-      if (error.message === "auth") authLost();
+      if (error.message === "auth") { authLost(); return; }
+      // The poll skips history while the event stream is open, and the stream
+      // only speaks when the log changes: without this, an answer announced
+      // by an event whose fetch failed stays hidden until the next change.
+      setTimeout(sync, 5000);
     }).then(function () {
       fetching = null;
       if (refetch) { refetch = false; sync(); }
@@ -16983,10 +17046,9 @@ CHAT_SCRIPT = """
     quoting = null;
     quoteBar.hidden = true;
     changeOutbox(function (items) { items.push(item); }).then(function () {
-      render();
       list.scrollTop = list.scrollHeight;
-      flush();
-    });
+      outboxChanged();
+    }, outboxChanged);
   }
 
   form.addEventListener("submit", function (event) {
@@ -17058,7 +17120,15 @@ CHAT_SERVICE_WORKER = """
 "use strict";
 var CACHE = "agent-box-chat-v1";
 
-self.addEventListener("install", function () { self.skipWaiting(); });
+// Install primes the cache with the app shell, so an app installed from its
+// first visit also opens offline: that visit navigated before this worker
+// existed, so no fetch below ever saw it. API calls stay network-only.
+self.addEventListener("install", function (event) {
+  event.waitUntil(caches.open(CACHE).then(function (cache) {
+    return cache.add(new Request(self.registration.scope, {credentials: "same-origin"}));
+  }).catch(function () { /* offline or signed out now: the first online visit fills it */ })
+    .then(function () { return self.skipWaiting(); }));
+});
 self.addEventListener("activate", function (event) {
   event.waitUntil(caches.keys().then(function (keys) {
     return Promise.all(keys.filter(function (k) { return k !== CACHE; }).map(function (k) {
@@ -17238,22 +17308,30 @@ def chat_public(record):
 
 
 def chat_history(after, epoch):
+    # One read supplies the epoch AND the records of a delta, so a compaction
+    # between two reads can never pair the old epoch's offset with the new file.
+    # A client on another epoch (or with no cursor) gets a full load instead.
+    if epoch and after > 0:
+        current, end, records = chat_read(after)
+        if current == epoch:
+            return {"epoch": current, "next": end, "full": False,
+                    "records": [chat_public(r) for _, r in records]}
     current, end, records = chat_read(0)
-    if not current or epoch != current or after <= 0:
-        ins = [i for i, (_, r) in enumerate(records) if r.get("t") == "in"]
-        start = ins[-CHAT_HISTORY_MESSAGES] if len(ins) > CHAT_HISTORY_MESSAGES else 0
-        # A message still waiting to route stays visible however old it is:
-        # it blocks every later one, and its error and Cancel are the fix.
-        shown = {r.get("id") for _, r in records[start:] if r.get("t") == "in"}
-        waiting = {m["id"] for m in chat_fold(records)
-                   if m["state"] == "pending" and m["id"] not in shown}
-        older = [r for _, r in records[:start]
-                 if (r.get("re") if r.get("t") == "out" else r.get("id")) in waiting]
-        return {"epoch": current, "next": end, "full": True,
-                "records": [chat_public(r) for r in older + [r for _, r in records[start:]]]}
-    current, end, records = chat_read(after)
-    return {"epoch": current, "next": end, "full": False,
-            "records": [chat_public(r) for _, r in records]}
+    ins = [i for i, (_, r) in enumerate(records) if r.get("t") == "in"]
+    start = ins[-CHAT_HISTORY_MESSAGES] if len(ins) > CHAT_HISTORY_MESSAGES else 0
+    # A message still waiting to route stays visible however old it is:
+    # it blocks every later one, and its error and Cancel are the fix. So does
+    # the message a shown answer belongs to: the app cannot place an answer
+    # whose question it was not given.
+    shown = {r.get("id") for _, r in records[start:] if r.get("t") == "in"}
+    wanted = {m["id"] for m in chat_fold(records)
+              if m["state"] == "pending" and m["id"] not in shown}
+    wanted.update(r.get("re") for _, r in records[start:]
+                  if r.get("t") == "out" and r.get("re") not in shown)
+    older = [r for _, r in records[:start]
+             if (r.get("re") if r.get("t") == "out" else r.get("id")) in wanted]
+    return {"epoch": current, "next": end, "full": True,
+            "records": [chat_public(r) for r in older + [r for _, r in records[start:]]]}
 
 
 def chat_accept(text, quoted, cid):
@@ -17265,13 +17343,27 @@ def chat_accept(text, quoted, cid):
         if cid:
             for _, record in reversed(records):
                 if record.get("t") == "in" and record.get("cid") == cid:
+                    # A retry: make sure the first attempt's directory sync
+                    # took before this one is acknowledged too.
+                    _chat_sync_tree()
                     return record["id"]
             if cid in chat_receipts():
                 return None
-        if sum(1 for m in chat_fold(records) if m["state"] == "pending") >= CHAT_MAX_PENDING:
+        messages = chat_fold(records)
+        if sum(1 for m in messages if m["state"] == "pending") >= CHAT_MAX_PENDING:
             raise ChatFull("%d messages are already waiting to route" % CHAT_MAX_PENDING)
+        parent = None
+        if isinstance(quoted, str) and quoted.startswith("o"):
+            # An answer quoted: pin the owner message it belongs to now, while
+            # the answer is still in the log. A compaction before the worker
+            # routes this message must not leave the router without the
+            # session the quote points at.
+            parent = next((m["id"] for m in messages
+                           if any(a["id"] == quoted for a in m.get("answers") or [])), None)
+            if parent is None:
+                raise ChatBadQuote("the answer you quoted is no longer available")
         mid = chat_new_id("w")
-        _chat_append_locked({"t": "in", "id": mid, "text": text, "re": quoted, "cid": cid})
+        _chat_append_locked({"t": "in", "id": mid, "text": text, "re": quoted, "cid": cid, "rp": parent})
         return mid
     return chat_locked(accept)
 
@@ -18139,6 +18231,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         mid = chat_accept(text.strip(), quoted, cid)
                     except ChatFull as exc:
                         self._send_json({"ok": False, "reason": str(exc)}, status=429)
+                        return
+                    except ChatBadQuote as exc:
+                        self._send_json({"ok": False, "reason": str(exc)}, status=400)
                         return
                     # id None: accepted long ago, already compacted away.
                     self._send_json({"ok": True, "id": mid}, status=202)
