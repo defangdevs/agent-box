@@ -35,6 +35,9 @@
   var RASTER = {"image/png": 1, "image/jpeg": 1, "image/gif": 1, "image/webp": 1};
   var chips = document.getElementById("chips");
   var attachButton = document.getElementById("attach");
+  var micButton = document.getElementById("mic");
+  var AUDIO = {"audio/webm": 1, "audio/ogg": 1, "audio/mp4": 1, "audio/mpeg": 1, "audio/wav": 1};
+  var recording = null;     // the live recording: {recorder, stream, chunks, timer, started, cancelled}
   var fileInput = document.getElementById("file");
   var staged = [];          // files picked for the next message: {file, error, url}
   var sending = false;      // uploading the staged files
@@ -204,6 +207,7 @@
         else if (r.t === "routed") { m.state = "routed"; m.session = r.session; m.error = null; m.claimed = false; }
         else if (r.t === "cancel" && m.state === "pending" && !m.claimed) m.state = "cancelled";
         else if (r.t === "ack") m.acked = true;
+        else if (r.t === "transcript") m.transcript = r.text || "";
       }
     });
     return {byId: byId, order: order, answers: answers};
@@ -217,6 +221,7 @@
     // What stands for a message in a quote or a notification: its text, or
     // the names of its files when it has none.
     if (item.text) return item.text;
+    if (item.transcript) return item.transcript;
     return (item.files || []).map(function (f) { return f.name; }).join(", ");
   }
 
@@ -234,7 +239,9 @@
     files.forEach(function (f) {
       if (!f || typeof f.id !== "string") return;
       var url = api + "media/" + encodeURIComponent(f.id);
-      if (RASTER[f.type]) {
+      if (AUDIO[f.type]) {
+        box.appendChild(audioPlayer(f, url));
+      } else if (RASTER[f.type]) {
         var a = el("a", "thumb");
         a.href = url;
         a.target = "_blank";
@@ -255,6 +262,37 @@
       }
     });
     return box;
+  }
+
+  // A voice message plays from a blob: the page fetches the bytes with its own
+  // sign-in and gives the player a blob URL, so the box serves audio as a plain
+  // download like every other file and no range requests are needed.
+  function audioPlayer(f, url) {
+    var row = el("div", "voice");
+    var play = el("button", "play", "\u25b6 " + (f.name || "voice message"));
+    play.type = "button";
+    var audio = null;
+    play.addEventListener("click", function (event) {
+      event.stopPropagation();
+      if (audio) { if (audio.paused) audio.play(); else audio.pause(); return; }
+      play.disabled = true;
+      fetch(url, {credentials: "same-origin"}).then(function (r) {
+        if (!r.ok) throw new Error("http " + r.status);
+        return r.arrayBuffer();
+      }).then(function (bytes) {
+        audio = new Audio(URL.createObjectURL(new Blob([bytes], {type: f.type})));
+        audio.addEventListener("play", function () { play.textContent = "\u275a\u275a " + (f.name || "voice message"); });
+        audio.addEventListener("pause", function () { play.textContent = "\u25b6 " + (f.name || "voice message"); });
+        audio.addEventListener("ended", function () { play.textContent = "\u25b6 " + (f.name || "voice message"); });
+        play.disabled = false;
+        return audio.play();
+      }).catch(function () {
+        play.disabled = false;
+        play.textContent = "Could not play";
+      });
+    });
+    row.appendChild(play);
+    return row;
   }
 
   function clip(text, n) {
@@ -324,6 +362,9 @@
         });
         meta.appendChild(cancel);
       }
+    }
+    if (mine && item.transcript !== undefined && (item.files || []).some(function (f) { return AUDIO[f.type]; })) {
+      b.insertBefore(el("div", "transcript", item.transcript || "(no speech recognised)"), b.querySelector(".meta") || null);
     }
     meta.appendChild(el("span", "tm", time(item.at)));
     b.appendChild(meta);
@@ -738,6 +779,73 @@
     if (chipNote) chips.appendChild(el("div", "chip bad", chipNote));
     chips.hidden = !staged.length && !chipNote;
   }
+
+  // ---------------------------------------------------------- voice messages
+
+  var RECORD_MAX = 5 * 60 * 1000;   // five minutes: the box transcribes at most 15, and a note stays short
+  function recorderType() {
+    var wanted = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4", "audio/ogg;codecs=opus"];
+    for (var i = 0; i < wanted.length; i++) {
+      if (window.MediaRecorder && MediaRecorder.isTypeSupported && MediaRecorder.isTypeSupported(wanted[i])) return wanted[i];
+    }
+    return "";
+  }
+
+  function micState(text) {
+    micButton.classList.toggle("on", !!recording);
+    micButton.title = recording ? "Stop and attach the recording" : "Record a voice message";
+    micButton.setAttribute("aria-label", micButton.title);
+    if (text !== undefined) note(text);
+  }
+
+  function stopRecording(cancel) {
+    if (!recording) return;
+    recording.cancelled = !!cancel;
+    clearInterval(recording.timer);
+    if (recording.recorder.state !== "inactive") recording.recorder.stop();
+  }
+
+  function startRecording() {
+    chipNote = "";
+    navigator.mediaDevices.getUserMedia({audio: true}).then(function (stream) {
+      var type = recorderType();
+      var recorder = type ? new MediaRecorder(stream, {mimeType: type}) : new MediaRecorder(stream);
+      var state = {recorder: recorder, stream: stream, chunks: [], started: Date.now(), cancelled: false, timer: 0};
+      recording = state;
+      recorder.addEventListener("dataavailable", function (event) { if (event.data && event.data.size) state.chunks.push(event.data); });
+      recorder.addEventListener("stop", function () {
+        clearInterval(state.timer);
+        state.stream.getTracks().forEach(function (t) { t.stop(); });
+        recording = null;
+        var blob = new Blob(state.chunks, {type: recorder.mimeType || type || "audio/webm"});
+        if (state.cancelled || !blob.size) { micState(""); return; }
+        var ext = /mp4/.test(blob.type) ? "m4a" : /ogg/.test(blob.type) ? "ogg" : "webm";
+        var stamp = new Date().toISOString().slice(0, 16).replace(/[-:T]/g, "");
+        micState("");
+        stage([new File([blob], "voice-" + stamp + "." + ext, {type: blob.type})]);
+      });
+      recorder.start();
+      state.timer = setInterval(function () {
+        var seconds = Math.floor((Date.now() - state.started) / 1000);
+        note("Recording " + Math.floor(seconds / 60) + ":" + ("0" + (seconds % 60)).slice(-2) + " - tap the mic to stop");
+        if (Date.now() - state.started >= RECORD_MAX) stopRecording(false);
+      }, 500);
+      micState("Recording 0:00 - tap the mic to stop");
+    }).catch(function (error) {
+      recording = null;
+      micState(error && error.name === "NotAllowedError"
+        ? "The microphone is blocked. Allow it for this site in the browser settings."
+        : "Could not start the microphone.");
+    });
+  }
+
+  if (!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia && window.MediaRecorder)) {
+    micButton.hidden = true;
+  }
+  micButton.addEventListener("click", function () {
+    if (recording) stopRecording(false);
+    else if (!sending) startRecording();
+  });
 
   attachButton.addEventListener("click", function () { fileInput.click(); });
   fileInput.addEventListener("change", function () {

@@ -20,6 +20,8 @@
 #   routed  {"id", "session", "action"}     the router delivered it
 #   cancel  {"id"}                          the owner withdrew a pending message
 #   ack     {"id"}                          the session started on it
+#   transcript {"id", "text"}               what a voice message in it says, made on this box by the
+#                                           worker before routing (empty: no speech found)
 #   out     {"id", "re", "text", "files"}   the session's answer to message re
 #
 # Attachments live OUTSIDE the log, one file per attachment under media/, named
@@ -65,7 +67,7 @@ CHAT_MEDIA_MAX = 10 * 1024 * 1024   # one attachment, in bytes
 CHAT_MEDIA_COUNT = 5                # attachments on one message or answer
 CHAT_MEDIA_GRACE = 24 * 3600        # an unreferenced upload is kept this long (a send may still follow)
 CHAT_NAME_MAX = 120
-CHAT_TYPES = ("head", "in", "claim", "wait", "routed", "cancel", "ack", "out")
+CHAT_TYPES = ("head", "in", "claim", "wait", "routed", "cancel", "ack", "transcript", "out")
 
 
 class ChatError(Exception):
@@ -92,6 +94,12 @@ def chat_new_id(prefix):
 
 CHAT_RASTER = ("image/png", "image/jpeg", "image/gif", "image/webp")
 CHAT_RASTER_EXT = {"image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp"}
+# Voice messages: the containers a browser's MediaRecorder (webm/opus, ogg, mp4/aac)
+# and a phone's voice memo (mp3, wav) produce. The type is only a hint for the
+# player and the transcriber; audio is still served as a download.
+CHAT_AUDIO = ("audio/webm", "audio/ogg", "audio/mp4", "audio/mpeg", "audio/wav")
+CHAT_AUDIO_EXT = {"audio/webm": "webm", "audio/ogg": "ogg", "audio/mp4": "m4a", "audio/mpeg": "mp3",
+                  "audio/wav": "wav"}
 CHAT_MEDIA_RE = chat_re.compile(r"f[a-z0-9]{20}\.[a-z0-9]{1,8}")
 
 
@@ -104,8 +112,8 @@ def chat_valid_media(value):
 
 
 def chat_sniff(head):
-    """The type of a file from its first bytes: a common raster image type, or
-    the generic binary type. The client's idea of the type is never used."""
+    """The type of a file from its first bytes: a common raster image or audio
+    type, or the generic binary type. The client's idea of the type is never used."""
     if head[:8] == b"\x89PNG\r\n\x1a\n":
         return "image/png"
     if head[:3] == b"\xff\xd8\xff":
@@ -114,6 +122,16 @@ def chat_sniff(head):
         return "image/gif"
     if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
         return "image/webp"
+    if head[:4] == b"\x1a\x45\xdf\xa3":
+        return "audio/webm"
+    if head[:4] == b"OggS":
+        return "audio/ogg"
+    if head[4:8] == b"ftyp":
+        return "audio/mp4"
+    if head[:3] == b"ID3" or head[:2] in (b"\xff\xfb", b"\xff\xf3", b"\xff\xf2"):
+        return "audio/mpeg"
+    if head[:4] == b"RIFF" and head[8:12] == b"WAVE":
+        return "audio/wav"
     return "application/octet-stream"
 
 
@@ -167,7 +185,7 @@ def chat_media_store(source, name, size_hint=None):
     chat_os.close(fd)
     kind = chat_sniff(head)
     clean = chat_clean_name(name)
-    final = "%s.%s" % (ident, CHAT_RASTER_EXT.get(kind) or chat_extension(clean))
+    final = "%s.%s" % (ident, CHAT_RASTER_EXT.get(kind) or CHAT_AUDIO_EXT.get(kind) or chat_extension(clean))
     chat_os.rename(partial, chat_os.path.join(directory, final))
     _chat_fsync_dir(directory)
     return {"id": final, "name": clean, "type": kind, "size": total}
@@ -613,6 +631,8 @@ def chat_fold(records):
                 message.update(state="cancelled", cancelled=True)
             elif kind == "ack":
                 message["acked"] = True
+            elif kind == "transcript":
+                message["transcript"] = record.get("text") or ""
     return [messages[mid] for mid in order]
 
 
@@ -660,6 +680,12 @@ ROUTER_INPUT = 300_000     # the router reads at most 400,000 characters of JSON
 IDLE_TICK = 1.0
 RECENT = 50                # answers handed to the router as history
 CHAT_BIN = "agent-box-chat"
+# Voice messages are turned into text on this box, with the same transcriber and
+# the same defaults as the WhatsApp bridge (a multilingual model, language found
+# by the model), because the router decides from words.
+TRANSCRIBE_TIMEOUT = 600
+TRANSCRIBE_MODEL = os.environ.get("AGENT_BOX_CHAT_TRANSCRIBE_MODEL", "").strip() or "base"
+NO_SPEECH = "(no speech was recognised in this voice message)"
 
 
 def route_bin():
@@ -701,6 +727,60 @@ def describe_files(files):
     return "; ".join(parts)
 
 
+def audio_files(message):
+    return [e for e in message.get("files") or []
+            if isinstance(e, dict) and chat_valid_media(e.get("id")) and e.get("type") in CHAT_AUDIO]
+
+
+def transcribe(path):
+    """The words in one audio file, from agent-box-transcribe in its own process
+    group; raises ChatError when it fails. A recording it had to cut short is a
+    failure too, so a long note is never routed as if it were whole."""
+    binary = os.environ.get("AGENT_BOX_TRANSCRIBE_BIN", "").strip() or shutil.which("agent-box-transcribe")
+    if not binary:
+        raise ChatError("agent-box-transcribe is not on PATH")
+    proc = subprocess.Popen([binary, "--model", TRANSCRIBE_MODEL, "--lang", "auto", path],
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True, start_new_session=True)
+    try:
+        out, err = proc.communicate(timeout=TRANSCRIBE_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        proc.communicate()
+        raise ChatError("transcription took longer than %d s" % TRANSCRIBE_TIMEOUT)
+    if "WARNING: the audio is longer than" in (err or ""):
+        raise ChatError("the voice message is too long to transcribe completely; send a shorter one")
+    if proc.returncode != 0:
+        detail = (err or out or "").strip().splitlines()
+        raise ChatError((detail[-1] if detail else "transcriber exit %d" % proc.returncode)[-300:])
+    return " ".join((out or "").split())
+
+
+def transcribe_message(message):
+    """Record what the voice message says, once, before routing. The text is
+    written to the log, so a retry of a failed route never transcribes again.
+    Several clips join in order. Returns the message with its transcript."""
+    if "transcript" in message or not audio_files(message):
+        return message
+    texts = [transcribe(os.path.join(chat_media_dir(), entry["id"])) for entry in audio_files(message)]
+    text = "\n".join(t for t in texts if t)
+    chat_append({"t": "transcript", "id": message["id"], "text": text})
+    return dict(message, transcript=text)
+
+
+def spoken_text(message):
+    """The message text the router and the session get: what was typed, and the
+    transcript marked as speech. What a clip says is the owner's own words, but
+    it is data from a recogniser, so it is labelled and never trusted blindly."""
+    if "transcript" not in message:
+        return message["text"]
+    spoken = "[voice message, transcribed on this box] " + (message["transcript"] or NO_SPEECH)
+    return (message["text"] + "\n" + spoken) if message["text"] else spoken
+
+
 def route_request(messages, message):
     quoted = message.get("re")
     if isinstance(quoted, str) and quoted.startswith("o"):
@@ -716,7 +796,7 @@ def route_request(messages, message):
                            "reply": earlier["answers"][-1]["text"][:2000]})
     request = {
         "channel": "web",
-        "message": {"id": message["id"], "text": message["text"], "ts": message.get("at"),
+        "message": {"id": message["id"], "text": spoken_text(message), "ts": message.get("at"),
                     "attachments": describe_files(message.get("files")),
                     "reply_to_message": quoted if isinstance(quoted, str) and quoted.startswith("w") else None},
         "reply": "%s reply %s" % (CHAT_BIN, message["id"]),
@@ -799,6 +879,7 @@ def serve_once(state):
     if not claimed:
         return 0
     try:
+        pending = transcribe_message(pending)
         session, action = run_route(route_request(messages, pending))
     except (ChatError, OSError, subprocess.SubprocessError) as error:
         detail = str(error) or error.__class__.__name__

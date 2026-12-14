@@ -17,6 +17,8 @@
 #   routed  {"id", "session", "action"}     the router delivered it
 #   cancel  {"id"}                          the owner withdrew a pending message
 #   ack     {"id"}                          the session started on it
+#   transcript {"id", "text"}               what a voice message in it says, made on this box by the
+#                                           worker before routing (empty: no speech found)
 #   out     {"id", "re", "text", "files"}   the session's answer to message re
 #
 # Attachments live OUTSIDE the log, one file per attachment under media/, named
@@ -62,7 +64,7 @@ CHAT_MEDIA_MAX = 10 * 1024 * 1024   # one attachment, in bytes
 CHAT_MEDIA_COUNT = 5                # attachments on one message or answer
 CHAT_MEDIA_GRACE = 24 * 3600        # an unreferenced upload is kept this long (a send may still follow)
 CHAT_NAME_MAX = 120
-CHAT_TYPES = ("head", "in", "claim", "wait", "routed", "cancel", "ack", "out")
+CHAT_TYPES = ("head", "in", "claim", "wait", "routed", "cancel", "ack", "transcript", "out")
 
 
 class ChatError(Exception):
@@ -89,6 +91,12 @@ def chat_new_id(prefix):
 
 CHAT_RASTER = ("image/png", "image/jpeg", "image/gif", "image/webp")
 CHAT_RASTER_EXT = {"image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp"}
+# Voice messages: the containers a browser's MediaRecorder (webm/opus, ogg, mp4/aac)
+# and a phone's voice memo (mp3, wav) produce. The type is only a hint for the
+# player and the transcriber; audio is still served as a download.
+CHAT_AUDIO = ("audio/webm", "audio/ogg", "audio/mp4", "audio/mpeg", "audio/wav")
+CHAT_AUDIO_EXT = {"audio/webm": "webm", "audio/ogg": "ogg", "audio/mp4": "m4a", "audio/mpeg": "mp3",
+                  "audio/wav": "wav"}
 CHAT_MEDIA_RE = chat_re.compile(r"f[a-z0-9]{20}\.[a-z0-9]{1,8}")
 
 
@@ -101,8 +109,8 @@ def chat_valid_media(value):
 
 
 def chat_sniff(head):
-    """The type of a file from its first bytes: a common raster image type, or
-    the generic binary type. The client's idea of the type is never used."""
+    """The type of a file from its first bytes: a common raster image or audio
+    type, or the generic binary type. The client's idea of the type is never used."""
     if head[:8] == b"\x89PNG\r\n\x1a\n":
         return "image/png"
     if head[:3] == b"\xff\xd8\xff":
@@ -111,6 +119,16 @@ def chat_sniff(head):
         return "image/gif"
     if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
         return "image/webp"
+    if head[:4] == b"\x1a\x45\xdf\xa3":
+        return "audio/webm"
+    if head[:4] == b"OggS":
+        return "audio/ogg"
+    if head[4:8] == b"ftyp":
+        return "audio/mp4"
+    if head[:3] == b"ID3" or head[:2] in (b"\xff\xfb", b"\xff\xf3", b"\xff\xf2"):
+        return "audio/mpeg"
+    if head[:4] == b"RIFF" and head[8:12] == b"WAVE":
+        return "audio/wav"
     return "application/octet-stream"
 
 
@@ -164,7 +182,7 @@ def chat_media_store(source, name, size_hint=None):
     chat_os.close(fd)
     kind = chat_sniff(head)
     clean = chat_clean_name(name)
-    final = "%s.%s" % (ident, CHAT_RASTER_EXT.get(kind) or chat_extension(clean))
+    final = "%s.%s" % (ident, CHAT_RASTER_EXT.get(kind) or CHAT_AUDIO_EXT.get(kind) or chat_extension(clean))
     chat_os.rename(partial, chat_os.path.join(directory, final))
     _chat_fsync_dir(directory)
     return {"id": final, "name": clean, "type": kind, "size": total}
@@ -610,4 +628,6 @@ def chat_fold(records):
                 message.update(state="cancelled", cancelled=True)
             elif kind == "ack":
                 message["acked"] = True
+            elif kind == "transcript":
+                message["transcript"] = record.get("text") or ""
     return [messages[mid] for mid in order]

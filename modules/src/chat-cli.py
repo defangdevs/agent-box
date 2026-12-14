@@ -42,6 +42,12 @@ ROUTER_INPUT = 300_000     # the router reads at most 400,000 characters of JSON
 IDLE_TICK = 1.0
 RECENT = 50                # answers handed to the router as history
 CHAT_BIN = "agent-box-chat"
+# Voice messages are turned into text on this box, with the same transcriber and
+# the same defaults as the WhatsApp bridge (a multilingual model, language found
+# by the model), because the router decides from words.
+TRANSCRIBE_TIMEOUT = 600
+TRANSCRIBE_MODEL = os.environ.get("AGENT_BOX_CHAT_TRANSCRIBE_MODEL", "").strip() or "base"
+NO_SPEECH = "(no speech was recognised in this voice message)"
 
 
 def route_bin():
@@ -83,6 +89,60 @@ def describe_files(files):
     return "; ".join(parts)
 
 
+def audio_files(message):
+    return [e for e in message.get("files") or []
+            if isinstance(e, dict) and chat_valid_media(e.get("id")) and e.get("type") in CHAT_AUDIO]
+
+
+def transcribe(path):
+    """The words in one audio file, from agent-box-transcribe in its own process
+    group; raises ChatError when it fails. A recording it had to cut short is a
+    failure too, so a long note is never routed as if it were whole."""
+    binary = os.environ.get("AGENT_BOX_TRANSCRIBE_BIN", "").strip() or shutil.which("agent-box-transcribe")
+    if not binary:
+        raise ChatError("agent-box-transcribe is not on PATH")
+    proc = subprocess.Popen([binary, "--model", TRANSCRIBE_MODEL, "--lang", "auto", path],
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True, start_new_session=True)
+    try:
+        out, err = proc.communicate(timeout=TRANSCRIBE_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        proc.communicate()
+        raise ChatError("transcription took longer than %d s" % TRANSCRIBE_TIMEOUT)
+    if "WARNING: the audio is longer than" in (err or ""):
+        raise ChatError("the voice message is too long to transcribe completely; send a shorter one")
+    if proc.returncode != 0:
+        detail = (err or out or "").strip().splitlines()
+        raise ChatError((detail[-1] if detail else "transcriber exit %d" % proc.returncode)[-300:])
+    return " ".join((out or "").split())
+
+
+def transcribe_message(message):
+    """Record what the voice message says, once, before routing. The text is
+    written to the log, so a retry of a failed route never transcribes again.
+    Several clips join in order. Returns the message with its transcript."""
+    if "transcript" in message or not audio_files(message):
+        return message
+    texts = [transcribe(os.path.join(chat_media_dir(), entry["id"])) for entry in audio_files(message)]
+    text = "\n".join(t for t in texts if t)
+    chat_append({"t": "transcript", "id": message["id"], "text": text})
+    return dict(message, transcript=text)
+
+
+def spoken_text(message):
+    """The message text the router and the session get: what was typed, and the
+    transcript marked as speech. What a clip says is the owner's own words, but
+    it is data from a recogniser, so it is labelled and never trusted blindly."""
+    if "transcript" not in message:
+        return message["text"]
+    spoken = "[voice message, transcribed on this box] " + (message["transcript"] or NO_SPEECH)
+    return (message["text"] + "\n" + spoken) if message["text"] else spoken
+
+
 def route_request(messages, message):
     quoted = message.get("re")
     if isinstance(quoted, str) and quoted.startswith("o"):
@@ -98,7 +158,7 @@ def route_request(messages, message):
                            "reply": earlier["answers"][-1]["text"][:2000]})
     request = {
         "channel": "web",
-        "message": {"id": message["id"], "text": message["text"], "ts": message.get("at"),
+        "message": {"id": message["id"], "text": spoken_text(message), "ts": message.get("at"),
                     "attachments": describe_files(message.get("files")),
                     "reply_to_message": quoted if isinstance(quoted, str) and quoted.startswith("w") else None},
         "reply": "%s reply %s" % (CHAT_BIN, message["id"]),
@@ -181,6 +241,7 @@ def serve_once(state):
     if not claimed:
         return 0
     try:
+        pending = transcribe_message(pending)
         session, action = run_route(route_request(messages, pending))
     except (ChatError, OSError, subprocess.SubprocessError) as error:
         detail = str(error) or error.__class__.__name__

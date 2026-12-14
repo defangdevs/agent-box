@@ -517,5 +517,93 @@ class ChatTest(unittest.TestCase):
         self.assertEqual(left, sorted([kept["id"], fresh["id"]]))   # a recent upload may still be sent
 
 
+    WEBM = b"\x1a\x45\xdf\xa3" + b"\x00" * 40
+
+    def fake_transcriber(self, body):
+        script = self.home / "agent-box-transcribe"
+        script.write_text("#!%s\nimport os, sys\nopen(os.environ['FAKE_TRANSCRIBE_LOG'], 'a').write(' '.join(sys.argv[1:]) + '\\n')\n%s\n"
+                          % (sys.executable, body))
+        script.chmod(0o700)
+        patcher = mock.patch.dict(os.environ, {"AGENT_BOX_TRANSCRIBE_BIN": str(script),
+                                               "FAKE_TRANSCRIBE_LOG": str(self.home / "transcribe.log")})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def voice(self, text=""):
+        clip = self.cli.chat_media_store(io.BytesIO(self.WEBM), "voice-1.webm")
+        mid = self.cli.chat_new_id("w")
+        self.cli.chat_append({"t": "in", "id": mid, "text": text, "files": [clip]})
+        return mid, clip
+
+    def test_audio_is_recognised_from_its_bytes_not_its_name(self):
+        clip = self.cli.chat_media_store(io.BytesIO(self.WEBM), "notes.txt")
+        self.assertEqual((clip["type"], clip["id"].rsplit(".", 1)[1]), ("audio/webm", "webm"))
+        for head, kind in ((b"OggS" + b"\0" * 12, "audio/ogg"), (b"\0\0\0\x18ftypM4A ", "audio/mp4"),
+                           (b"ID3\x04" + b"\0" * 12, "audio/mpeg"), (b"RIFF\0\0\0\0WAVE", "audio/wav")):
+            self.assertEqual(self.cli.chat_sniff(head), kind)
+
+    def test_a_voice_message_is_transcribed_before_it_is_routed(self):
+        self.fake_transcriber("print('  new   topic: buy milk ')")
+        mid, clip = self.voice()
+        self.drain()
+        (request,) = self.requests()
+        self.assertEqual(request["message"]["text"], "[voice message, transcribed on this box] new topic: buy milk")
+        self.assertEqual(self.messages()[0]["transcript"], "new topic: buy milk")
+        args = (self.home / "transcribe.log").read_text().split()
+        self.assertEqual(args[:4], ["--model", "base", "--lang", "auto"])
+        self.assertEqual(args[4], os.path.join(self.cli.chat_media_dir(), clip["id"]))
+
+    def test_typed_text_and_a_transcript_are_both_routed(self):
+        self.fake_transcriber("print('hello there')")
+        self.voice("context first")
+        self.drain()
+        self.assertEqual(self.requests()[0]["message"]["text"],
+                         "context first\n[voice message, transcribed on this box] hello there")
+
+    def test_a_failed_transcription_routes_nothing_and_is_retried_without_overtaking(self):
+        self.fake_transcriber("sys.exit('whisper broke')")
+        self.voice()
+        later = self.accept("second")
+        self.drain()
+        self.assertEqual(self.requests(), [])
+        self.assertEqual(self.messages()[0]["error"], "whisper broke")
+        self.assertEqual(self.messages()[1]["id"], later)
+        self.assertEqual(self.messages()[1]["state"], "pending")
+
+    def test_a_transcript_is_made_once_across_route_retries(self):
+        self.fake_transcriber("print('hi')")
+        self.voice()
+        self.mode.write_text("fail")
+        state = self.drain(rounds=2)
+        self.mode.write_text("ok")
+        state["retry_at"] = 0
+        self.drain(state)
+        self.assertEqual(len((self.home / "transcribe.log").read_text().splitlines()), 1)
+        self.assertEqual(len(self.requests()), 2)
+
+    def test_silence_is_routed_with_a_marker_so_the_session_can_say_so(self):
+        self.fake_transcriber("print('')")
+        self.voice()
+        self.drain()
+        self.assertEqual(self.requests()[0]["message"]["text"],
+                         "[voice message, transcribed on this box] " + self.cli.NO_SPEECH)
+
+    def test_a_clip_cut_short_is_not_routed_as_if_whole(self):
+        self.fake_transcriber("print('WARNING: the audio is longer than 15 minutes', file=sys.stderr); print('part')")
+        self.voice()
+        self.drain(rounds=1)
+        self.assertEqual(self.requests(), [])
+        self.assertIn("too long", self.messages()[0]["error"])
+
+    def test_a_message_without_audio_never_starts_the_transcriber(self):
+        self.fake_transcriber("print('x')")
+        self.accept("plain")
+        shot = self.cli.chat_media_store(io.BytesIO(self.PNG), "a.png")
+        self.cli.chat_append({"t": "in", "id": self.cli.chat_new_id("w"), "text": "pic", "files": [shot]})
+        self.drain()
+        self.assertFalse((self.home / "transcribe.log").exists())
+        self.assertEqual(len(self.requests()), 2)
+
+
 if __name__ == "__main__":
     unittest.main()
