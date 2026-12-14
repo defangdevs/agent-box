@@ -369,11 +369,11 @@
 
     <main>
       <div class="canvas-toolbar" aria-label="Diagram controls">
-        <div class="segmented" aria-label="Harness filter">
-          <button class="active" data-harness="all">All</button>
-          <button data-harness="claude">Claude</button>
-          <button data-harness="codex">Codex</button>
-          <button data-harness="other">Other</button>
+        <div class="segmented" role="group" aria-label="Harness filter">
+          <button class="active" data-harness="all" aria-pressed="true">All</button>
+          <button data-harness="claude" aria-pressed="false">Claude</button>
+          <button data-harness="codex" aria-pressed="false">Codex</button>
+          <button data-harness="other" aria-pressed="false">Other</button>
         </div>
         <button class="filter-button active" id="security-filter" aria-pressed="true">Boundaries</button>
         <div class="toolbar-spacer"></div>
@@ -403,7 +403,7 @@
     <aside class="inspector" id="inspector" aria-live="polite">
       <div class="inspector-head">
         <p class="inspector-kicker" id="detail-type"></p>
-        <h2 id="detail-title"></h2>
+        <h2 id="detail-title" tabindex="-1"></h2>
         <p class="inspector-summary" id="detail-summary"></p>
       </div>
       <div class="inspector-scroll" id="detail-body"></div>
@@ -532,8 +532,8 @@
         },
         delivery: {
           title: 'Message delivery', meta: 'Durable acceptance, subscribers and standing watches', size: [986, 760],
-          summary: 'The receiver writes an inbox record before reporting acceptance. It can notify subscribers and independently evaluate a standing watch for the same event.',
-          notes: ['Matching subscriptions on the left get durable copies. A live peer can drain immediately or reconnect later.',
+          summary: 'With spooling enabled (the default), the receiver writes an inbox record before reporting acceptance. It can notify subscribers and independently evaluate a standing watch for the same event.',
+          notes: ['Matching subscribers can drain queued copies on reconnect. With LOCAL_WEBHOOK_SPOOL=off, HTTP 200 can leave offline peers without a copy.',
             'On the right, the dispatcher checks ownership, batches events and asks the wrapper to route or start work.',
             'The GitHub reaction reports accepted dispatch or claimed delivery. It cannot prove a model started or finished.'],
           boundaries: [boundary('INGRESS  /  EXTERNAL AND LOCAL', 0, 0, 3, 1), boundary('AGENT USER  /  DEFAULT DURABLE DELIVERY', 0, 1, 3, 3)],
@@ -562,6 +562,7 @@
             link('dispatch', 'watch', 'Offer batch', 'Runs the configured spawn command for eligible work', true),
             link('peers', 'pickup', 'Claimed', 'Successful delivery under a positive claim can trigger a reaction', true),
             link('watch', 'pickup', 'Accepted', 'Wrapper success lets the dispatcher acknowledge eligible batch items', true),
+            link('watch', 'receiver', 'Continue', 'On CONTINUE, the router wakes the existing session, subscribes it to routed:<name> and emits an untrusted event to the receiver for peer delivery', true),
             link('watch', 'hook', 'New pane', 'Starts a standalone worker unless continuing an existing session or using a daemon'),
             link('watch', 'thread', 'New thread', 'Places a remote-controlled Codex watch in the running daemon')
           ]
@@ -697,7 +698,17 @@
         harness: { summary: 'Session processes share one Linux user. Profile selection scopes environment and secret names within that user.', responsibilities: ['The default SSH agent socket is set for the user unless the operator overrides it', 'Claude and Codex can launch the secrets MCP adapter when enabled'], tech: ['SSH_AUTH_SOCK', 'MCP'] },
         secretcli: { summary: 'The settings daemon uses the same CLI as local credential management.', responsibilities: ['Manages names and writes values without a read-back operation', 'The broker checks the caller UID. The CLI also supports job operations'], tech: ['agent-box-secret', 'Unix socket'] },
         skagent: { summary: 'A socket-activated agent, one instance per agent user, that signs outbound SSH with the operator\'s hardware key by asking the browser for a touch. It exits when idle, and at once when no key is enrolled, so a user with no key holds no process.', responsibilities: ['Runs as a dynamic user with no network and no access to the agent user\'s home; it holds no private key', 'Signs only SSH publickey userauth requests, so it is not a generic signer', 'Checks every caller by SO_PEERCRED uid on its agent and control sockets', 'Keeps the public key list in its own state directory; sessions add or remove keys only through the control socket'], tech: ['sk-agent.py', 'socket activation', 'WebAuthn'] },
-        secretsmcp: { summary: 'A stdio MCP server that the harness starts for each session. It exposes the broker job interface to Claude and Codex.', responsibilities: ['Offers four tools: list_secret_names, exec_with_secrets, exec_with_secrets_status and exec_with_secrets_cancel; none returns a value', 'Takes its scope from AGENT_BOX_PROFILE in its own environment, or the box default profile when that is unset; no tool argument picks a profile', 'Claude: registered at user scope in ~/.claude.json at session start. Codex: registered in the profile\'s config.toml with env_vars, because Codex does not pass the session environment on', 'The scope is routing, not isolation: the broker checks only the uid'], tech: ['secrets-mcp.py', 'MCP stdio'] },
+        secretsmcp: {
+          summary: 'Claude and Codex start a per-session MCP server for broker jobs. No tool offers direct read-back of stored secret values.',
+          responsibilities: [
+            'list_secret_names returns names and versions. New jobs use AGENT_BOX_PROFILE or the default profile when unset.',
+            'exec_with_secrets returns jobId and profile for follow-up calls.',
+            'exec_with_secrets_status and exec_with_secrets_cancel accept the original profile alongside jobId. An explicit profile takes precedence. If the default changes from A to B, pass A for a job started in A.',
+            'Claude registers the adapter in ~/.claude.json. Codex uses the profile config.toml with env_vars.',
+            'Profiles select a namespace within one Linux account. The broker checks the caller UID.'
+          ],
+          tech: ['secrets-mcp.py', 'MCP stdio']
+        },
         secretjob: { summary: 'The one-shot process that runs a requested command with the selected secrets. Trust that command with the values it receives. Redaction covers exact matches in captured output.', responsibilities: ['Gets the selected values over a pipe, never on a command line', 'Environment holds only the secrets the call named, plus the call\'s own non-secret env', 'Runs with NoNewPrivileges and a private /tmp; the whole cgroup is killed on cancel'], tech: ['systemd-run', 'secret-worker.py'] },
         providers: { summary: 'External model, source-control, CI, and application APIs used while the agent works.', responsibilities: ['Provide model inference', 'Store code and collaboration state', 'Receive tool-driven changes'], tech: ['HTTPS', 'Git', 'MCP'] },
         sshhost: { summary: 'A remote SSH server checks the signature against an enrolled public key.', responsibilities: ['The operator installs the authorized public key on the destination', 'The SSH client connects to the server. The local signing agent only handles signing requests'], tech: ['OpenSSH'] },
@@ -757,6 +768,16 @@
         return { x: ca.x + dx * t, y: ca.y + dy * t };
       }
 
+      const harnessButtons = document.querySelectorAll('[data-harness]');
+      function setHarness(value) {
+        harness = value;
+        harnessButtons.forEach(button => {
+          const active = button.dataset.harness === harness;
+          button.classList.toggle('active', active);
+          button.setAttribute('aria-pressed', String(active));
+        });
+      }
+
       function matchesHarness(node) {
         return harness === 'all' || !node.harness || node.harness === harness;
       }
@@ -800,10 +821,20 @@
         return id === selected || views[currentView].rels.some(r => (r.from === selected && r.to === id) || (r.to === selected && r.from === id));
       }
 
+      function clearSelection(focusId) {
+        selected = null;
+        resetDetails();
+        render();
+        // Rendering replaces the SVG nodes, so restore focus by stable ID.
+        if (focusId) {
+          viewport.querySelector(`[data-id="${CSS.escape(focusId)}"]`)?.focus({ preventScroll: true });
+        }
+      }
+
       function selectNode(id) {
-        selected = selected === id ? null : id;
+        if (selected === id) { clearSelection(id); return; }
+        selected = id;
         const node = views[currentView].nodes.find(n => n.id === selected);
-        if (!node) { resetDetails(); render(); return; }
         const detail = details[node.id];
         document.querySelector('#detail-type').textContent = node.type;
         document.querySelector('#detail-title').textContent = node.title;
@@ -827,7 +858,10 @@
         document.querySelector('#detail-body').scrollTop = 0;
         inspector.classList.add('open');
         render();
-        viewport.querySelector('.selected').focus({ preventScroll: true });
+        const target = getComputedStyle(inspector).position === 'absolute'
+          ? document.querySelector('#detail-title')
+          : viewport.querySelector('.selected');
+        target.focus({ preventScroll: true });
       }
 
       function resetDetails() {
@@ -863,17 +897,15 @@
 
       document.querySelectorAll('.nav-button').forEach(button => button.addEventListener('click', () => {
         currentView = button.dataset.view;
-        harness = 'all';
-        document.querySelectorAll('[data-harness]').forEach(b => b.classList.toggle('active', b.dataset.harness === harness));
+        setHarness('all');
         selected = null;
         document.querySelectorAll('.nav-button').forEach(b => b.classList.toggle('active', b === button));
         resetDetails(); fit(); render();
       }));
 
-      document.querySelectorAll('[data-harness]').forEach(button => button.addEventListener('click', () => {
-        harness = button.dataset.harness;
+      harnessButtons.forEach(button => button.addEventListener('click', () => {
+        setHarness(button.dataset.harness);
         selected = null;
-        document.querySelectorAll('[data-harness]').forEach(b => b.classList.toggle('active', b === button));
         resetDetails(); render();
       }));
 
@@ -888,12 +920,15 @@
       document.querySelector('#zoom-in').addEventListener('click', () => zoomBy(1.22));
       document.querySelector('#toggle-inspector').addEventListener('click', () => inspector.classList.toggle('open'));
       document.addEventListener('keydown', event => {
-        if (event.key === 'Escape') { selected = null; resetDetails(); render(); }
+        if (event.key !== 'Escape') return;
+        const active = document.activeElement;
+        const focusId = inspector.contains(active) ? selected : active.closest('.node')?.dataset.id;
+        clearSelection(focusId);
       });
       let suppressClick = false;
       svg.addEventListener('click', () => {
         if (suppressClick) { suppressClick = false; return; }
-        selected = null; resetDetails(); render();
+        clearSelection();
       });
       svg.addEventListener('wheel', event => {
         event.preventDefault();
