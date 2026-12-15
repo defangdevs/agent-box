@@ -463,7 +463,18 @@
     if ((item.files || []).length) b.appendChild(filesBlock(item.files));
     var meta = el("div", "meta");
     if (mine && item.state !== undefined) {
-      var st = el("span", "st " + item.state + (item.error ? " err" : ""), ownerStatus(item));
+      var routed = item.state === "routed" && item.session;
+      var st = el("span", "st " + item.state + (item.error ? " err" : ""), routed ? "to " : ownerStatus(item));
+      if (routed) {
+        // The session name links to that session's terminal tab, one level above /chat/.
+        var link = el("a", "open", item.session);
+        link.href = "../" + encodeURIComponent(item.session) + "/";
+        link.target = "_blank";
+        link.rel = "noopener";
+        link.addEventListener("click", function (event) { event.stopPropagation(); });
+        st.appendChild(link);
+        if (item.acked && !item.answers.length) st.appendChild(document.createTextNode(" - working"));
+      }
       meta.appendChild(st);
       if (item.state === "pending" && item.error && !item.claimed) {
         var cancel = el("button", "cancel", "Cancel");
