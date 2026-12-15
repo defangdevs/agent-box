@@ -2014,6 +2014,9 @@ let
     install -m444 ${pkgs.writeText "agent-box-settings@.service" ''
       [Unit]
       Description=Per-user secrets settings page for %i
+      # /var/lib/agent-box-sites/%i is the custom-domain snippet dir (issue #1235);
+      # it exists wherever this unit does (tmpfiles creates it with the web vhost).
+      #
       # agent-box@%i is ordered BEFORE this, not merely wanted: /run/agent-box-%i
       # is that unit's RuntimeDirectory (nothing else creates it — no tmpfiles rule
       # on either backend), and it is listed in ReadWritePaths below. A path in
@@ -2051,7 +2054,7 @@ let
       EnvironmentFile=-/etc/agent-box/units/agent-box-settings-%i.local.env
       ExecStart=agent-box-settings
       ProtectSystem=strict
-      ReadWritePaths=/home/%i /run/agent-box-%i /var/lib/agent-box-web
+      ReadWritePaths=/home/%i /run/agent-box-%i /var/lib/agent-box-web /var/lib/agent-box-sites/%i
       ProtectHome=false
       PrivateDevices=true
       ProtectKernelTunables=true
@@ -31466,6 +31469,7 @@ import hashlib
 import hmac
 import html
 import http.server
+import ipaddress
 import json
 import mimetypes
 import os
@@ -36701,6 +36705,318 @@ def restart_all():
             sys.stderr.write("restart_all: pid %d: %s\n" % (pid, exc))
 
 
+# Custom domain (issue #1235). The primary address of the box is fixed by the
+# root-owned config; this lets the user serve the same pages on a name of
+# their own with no root. The daemon writes ONE Caddy snippet into the
+# caddy-readable ~/sites backing dir and reloads caddy (the polkit grant that
+# ~/sites already relies on). The snippet imports the (agent_box_ui) snippet
+# of the generated Caddyfile, so the terminal, settings and downloads answer
+# on the new name exactly as they do on the primary. The portal handover
+# stays on the primary address.
+SITES_DIR = os.environ.get("AGENT_BOX_SITES_DIR", "")
+WEB_DOMAIN = os.environ.get("AGENT_BOX_WEB_DOMAIN", "")
+WEB_ALIASES = [a.lower() for a in
+               os.environ.get("AGENT_BOX_WEB_ALIASES", "").split(",") if a]
+CUSTOM_DOMAIN_FILE = "agent-box-domain.caddy"
+CUSTOM_DOMAIN_MARK = "# agent-box custom domain: "
+_DOMAIN_LABEL = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
+_domain_lock = threading.Lock()
+
+
+def normalize_custom_domain(raw):
+    """The lower-case DNS name, or an error string beginning "!".
+
+    Strict on purpose: the name is written into a Caddyfile, so anything but
+    letters, digits, hyphens and dots is refused instead of escaped.
+    """
+    name = (raw or "").strip().lower().rstrip(".")
+    if not name or len(name) > 253:
+        return "!Enter a DNS name such as box.example.com."
+    labels = name.split(".")
+    if len(labels) < 2 or not all(_DOMAIN_LABEL.fullmatch(x) for x in labels):
+        return ("!Use a DNS name with at least two parts, such as "
+                "box.example.com. Letters, digits and hyphens only.")
+    if labels[-1].isdigit():
+        return "!An IP address is not a DNS name."
+    if name == WEB_DOMAIN.lower() or name in WEB_ALIASES:
+        return "!The box already serves %s." % name
+    return name
+
+
+def custom_domain_path():
+    return os.path.join(SITES_DIR, CUSTOM_DOMAIN_FILE)
+
+
+def read_custom_domain_file():
+    """(text, error). text is None when the file is absent; error is a
+    message when it exists but cannot be read, so callers refuse to replace
+    it instead of crashing the page."""
+    # O_NOFOLLOW: a dangling symlink is an entry that is not ours, not an
+    # absent one. O_NONBLOCK: a named pipe with no writer must not hang the
+    # page; the fstat below then refuses anything but a regular file.
+    try:
+        fd = os.open(custom_domain_path(),
+                     os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return None, ""
+    except OSError as exc:
+        return None, "%s cannot be read (%s)." % (
+            CUSTOM_DOMAIN_FILE, exc.strerror or "not a regular file")
+    try:
+        with os.fdopen(fd, encoding="utf-8") as handle:
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                return None, ("%s is not a regular file, so it was left "
+                              "alone." % CUSTOM_DOMAIN_FILE)
+            return handle.read(), ""
+    except (OSError, UnicodeDecodeError) as exc:
+        return None, "%s cannot be read (%s)." % (
+            CUSTOM_DOMAIN_FILE, getattr(exc, "strerror", None) or "not text")
+
+
+def custom_domain_conflict(text):
+    """Message when an existing file is not ours to replace or delete."""
+    if text is not None and not text.startswith(CUSTOM_DOMAIN_MARK):
+        return ("%s in ~/sites was not written by Settings, so it was left "
+                "alone. Rename or remove it first." % CUSTOM_DOMAIN_FILE)
+    return ""
+
+
+def current_custom_domain():
+    """The name in the snippet this daemon wrote, or "" when there is none."""
+    text, _error = read_custom_domain_file()
+    if not text or not text.startswith(CUSTOM_DOMAIN_MARK):
+        return ""
+    name = text.split("\n", 1)[0][len(CUSTOM_DOMAIN_MARK):]
+    return name if normalize_custom_domain(name) == name else ""
+
+
+def box_ipv4():
+    """The IPv4 address the DNS record must point at, or "" if unknown."""
+    try:
+        socket.inet_aton(WEB_DOMAIN)
+        return WEB_DOMAIN
+    except OSError:
+        pass
+    try:
+        return socket.gethostbyname(WEB_DOMAIN) if WEB_DOMAIN else ""
+    except OSError:
+        return ""
+
+
+def private_web_domain():
+    """True when the primary address is one no public CA validates: then the
+    custom name must use caddy's own CA too, as the primary does."""
+    try:
+        ip = ipaddress.ip_address(WEB_DOMAIN)
+    except ValueError:
+        return False
+    if ip.version != 4:
+        return False
+    # Explicit ranges, as the renderers use: `is_private` also covers the
+    # documentation ranges, which are not what a box on a public IP is.
+    return any(ip in ipaddress.ip_network(net) for net in (
+        "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10",
+        "127.0.0.0/8", "169.254.0.0/16"))
+
+
+_DNS_ABSENT = {getattr(socket, n) for n in
+               ("EAI_NONAME", "EAI_NODATA", "EAI_ADDRFAMILY")
+               if hasattr(socket, n)}
+
+
+def dns_points_here(name):
+    """(ok, problem). Every A answer must be this box and no AAAA may exist:
+    a stale record sends some clients (and the CA) to another server."""
+    here = box_ipv4()
+    found = {}
+    for family, label in ((socket.AF_INET, "A"), (socket.AF_INET6, "AAAA")):
+        try:
+            infos = socket.getaddrinfo(name, 443, family, socket.SOCK_STREAM)
+        except socket.gaierror as exc:
+            # Only a definite "no such record" counts as absence. A resolver
+            # failure (timeout, SERVFAIL) proves nothing about the AAAA.
+            if exc.errno not in _DNS_ABSENT:
+                return False, ("The %s lookup failed (%s). Try again in a "
+                               "moment." % (label, exc.strerror or exc))
+            infos = []
+        except OSError as exc:
+            return False, ("The %s lookup failed (%s). Try again in a "
+                           "moment." % (label, exc.strerror or exc))
+        found[label] = sorted({info[4][0] for info in infos})
+    if found["A"] != [here]:
+        return False, ("DNS answered A: %s." % (", ".join(found["A"])
+                                                or "nothing"))
+    if found["AAAA"]:
+        return False, ("Remove the AAAA record (%s); only the A record may "
+                       "point at this box." % ", ".join(found["AAAA"]))
+    return True, ""
+
+
+def caddy_reload():
+    """True when caddy accepted the new configuration. A reload of an invalid
+    Caddyfile is refused and leaves the running configuration in place. The
+    timeout outlasts systemd's own 90 s limit on the reload job, so the answer
+    is the job's final result and not a guess."""
+    # The bound path first: a native box's runtime ships no systemctl.
+    systemctl = (SYSTEMCTL or shutil.which("systemctl")
+                 or "/run/current-system/sw/bin/systemctl")
+    try:
+        proc = subprocess.run([systemctl, "reload", "caddy.service"],
+                              check=False, capture_output=True, timeout=150)
+    except (OSError, subprocess.SubprocessError) as exc:
+        sys.stderr.write("custom_domain: reload: %s\n" % exc)
+        return False
+    sys.stderr.write("custom_domain: reload rc=%d\n" % proc.returncode)
+    return proc.returncode == 0
+
+
+def _write_custom_domain(text):
+    """Replace the snippet atomically; None removes it."""
+    path = custom_domain_path()
+    if text is None:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(path)
+        return
+    fd, tmp = tempfile.mkstemp(dir=SITES_DIR, prefix=".domain-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
+def custom_domain_snippet(name):
+    tls = "internal_ca" if private_web_domain() else "acme_alpn_only"
+    return (
+        CUSTOM_DOMAIN_MARK + name + "\n"
+        "# Written by Settings -> Maintenance -> Custom domain. Remove it\n"
+        "# there, or delete this file and reload caddy.\n"
+        + name + " {\n"
+        "  import " + tls + "\n"
+        "  import agent_box_ui\n"
+        "}\n")
+
+
+def _restore_custom_domain(previous):
+    """True when the file is back as it was (or was never there)."""
+    try:
+        _write_custom_domain(previous)
+    except OSError:
+        return False
+    return True
+
+
+def set_custom_domain(raw):
+    """(message, kind) for the page. Refuses a name whose DNS does not point
+    at this box yet: asking Let's Encrypt for a certificate before that only
+    burns its failed-validation quota."""
+    if not SITES_DIR:
+        return "Custom domains are not available on this box.", "error"
+    name = normalize_custom_domain(raw)
+    if name.startswith("!"):
+        return name[1:], "error"
+    ok, problem = dns_points_here(name)
+    if not ok:
+        return ("%s does not point at this box yet. Create the A record "
+                "%s -> %s, wait for DNS, and try again. %s"
+                % (name, name, box_ipv4() or "(unknown)", problem), "error")
+    with _domain_lock:
+        previous, error = read_custom_domain_file()
+        error = error or custom_domain_conflict(previous)
+        if error:
+            return error, "error"
+        try:
+            _write_custom_domain(custom_domain_snippet(name))
+        except OSError as exc:
+            return "Could not write the Caddy snippet: %s." % exc.strerror, "error"
+        if caddy_reload():
+            if private_web_domain():
+                return ("Caddy accepted %s. This box is on a private address, "
+                        "so its certificate comes from Caddy's own CA and "
+                        "browsers must trust it." % name, "ok")
+            return ("Caddy accepted %s. HTTPS can take a few minutes to "
+                    "become available while the certificate is issued."
+                    % name, "ok")
+        # Caddy refused the file (or is not reachable): put things back so a
+        # later, unrelated reload cannot trip over it.
+        if _restore_custom_domain(previous):
+            return ("Caddy did not accept the new name, so nothing changed.",
+                    "error")
+        return ("Caddy did not accept the new name, and the old snippet "
+                "could not be restored: %s is still the rejected one. Fix or "
+                "delete it in ~/sites." % CUSTOM_DOMAIN_FILE, "error")
+
+
+def clear_custom_domain(shown=None):
+    """`shown` is the name the user's form displayed; when it is given and no
+    longer matches, nothing is removed (another tab changed it)."""
+    if not SITES_DIR:
+        return "Custom domains are not available on this box.", "error"
+    with _domain_lock:
+        previous, error = read_custom_domain_file()
+        error = error or custom_domain_conflict(previous)
+        if error:
+            return error, "error"
+        if shown is not None and shown != current_custom_domain():
+            return ("The custom domain changed since this page loaded. It is "
+                    "now %s. Check it and press Remove again."
+                    % (current_custom_domain() or "empty"), "error")
+        try:
+            _write_custom_domain(None)
+        except OSError as exc:
+            return "Could not remove the snippet: %s." % exc.strerror, "error"
+        if caddy_reload():
+            return "The custom domain is removed.", "ok"
+        # Keep Remove available: the live config may still serve the name.
+        if _restore_custom_domain(previous):
+            return ("Caddy did not reload, so the name is still served. "
+                    "Try Remove again.", "error")
+    return ("The snippet is gone but Caddy did not reload; the name may "
+            "still be served until the next reload.", "error")
+
+
+def render_domain_row():
+    if not SITES_DIR:
+        return ""
+    name = current_custom_domain()
+    ip = box_ipv4()
+    record = ("Create this DNS record at your DNS provider: <code>A</code> "
+              "record for your name, pointing at <code>%s</code>. "
+              % html.escape(ip)) if ip else ""
+    if name:
+        state = ("Serving <a href=\"https://%s/\">%s</a>. " %
+                 (html.escape(name), html.escape(name)))
+        clear = ("""<form method="post" action="%s/domain" data-native
+              onsubmit="return confirm('Stop serving this name?');">
+          <input type="hidden" name="action" value="clear">
+          <input type="hidden" name="shown" value="%s">
+          <button type="submit" class="btn danger-btn">Remove</button>
+        </form>""" % (html.escape(BASE), html.escape(name)))
+    else:
+        state, clear = "", ""
+    return """<li>
+        <span class="dz"><strong>Custom domain</strong>
+        <span class="note">Serve this box on a name of your own, in addition
+        to its main address. {state}{record}Saving checks that the name
+        resolves to this box, then asks Caddy to accept it; the
+        certificate is issued on the first visit. Sign-in through the portal
+        stays on the main address.</span></span>
+        <form method="post" action="{base}/domain" data-native>
+          <input type="hidden" name="action" value="set">
+          <input type="text" name="name" placeholder="box.example.com"
+                 value="{value}" maxlength="253" spellcheck="false"
+                 autocomplete="off" required>
+          <button type="submit" class="btn" data-busy-label="Checking&hellip;">Save</button>
+        </form>
+        {clear}
+      </li>""".format(state=state, record=record, base=html.escape(BASE),
+                      value=html.escape(name), clear=clear)
+
+
 def update_box():
     """Trigger the box update oneshot via the allowlisted sudo command.
     --no-block (baked into UPDATE_CMD) means this returns immediately;
@@ -38314,6 +38630,7 @@ BODY = """<main>
           <button type="submit" class="btn danger-btn">Restart all sessions</button>
         </form>
       </li>
+      {domain_row}
       {update_row}
       {reboot_row}
     </ul>
@@ -43130,7 +43447,7 @@ var qrcode = function() {
         // Said whether or not WebAuthn is available: on plain HTTP at an IP
         // address it is not, and the reason is still the address.
         if (add && hostIsIp()) {
-          say("Adding a security key needs this box to be opened by a DNS name, not an IP address.");
+          say("Adding a security key needs this box to be opened by a DNS name, not an IP address. Point a name at this box under Maintenance → Custom domain, then open the box at that name.");
         }
       }
       if (base() && !loaded) { loaded = true; void refresh(); }
@@ -45351,6 +45668,7 @@ def render_page(message="", kind="ok", prefer_connect_feedback=False,
             ) + (render_sk_section() if want("sk-section") else ""),
             # Neither row is a region a partial render can keep, and each
             # asks systemd for its unit's state.
+            domain_row=render_domain_row() if sections is None else "",
             update_row=(
                 UPDATE_ROW.format(base=html.escape(BASE), update_line=render_update_line())
                 if UPDATE_CMD and sections is None else ""
@@ -51769,6 +52087,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
             # EnvironmentFiles, which per-session restarts can't.
             restart_all()
             self._redirect("ok=restarted")
+        elif path == BASE + "/domain" and SITES_DIR:
+            if form.get("action", [""])[0] == "clear":
+                message, kind = clear_custom_domain(
+                    form.get("shown", [""])[0])
+            else:
+                message, kind = set_custom_domain(form.get("name", [""])[0])
+            self._send_html(render_page(message, kind=kind),
+                            status=200 if kind == "ok" else 400)
         elif path == BASE + "/update" and UPDATE_CMD:
             update_box()
             self._redirect("ok=update")
@@ -52714,7 +53040,18 @@ if __name__ == "__main__":
           respond 404
         }
 
-        @DOMAIN@ {
+        # Everything the primary address serves lives in this snippet, so a name the
+        # user adds at runtime (Settings -> Maintenance -> Custom domain, issue #1235)
+        # can serve the same terminal, settings and downloads without root:
+        #
+        #     custom.example.com {
+        #       import acme_alpn_only
+        #       import agent_box_ui
+        #     }
+        #
+        # The primary block that imports it follows the per-user routes below. TLS is
+        # chosen by each importing block, never here.
+        (agent_box_ui) {
           # Delete separately: adding this to the block below would defer all of its
           # headers and override the downloads route's stricter CSP.
           header {
@@ -52723,7 +53060,6 @@ if __name__ == "__main__":
           }
           # Access log to the journal — the fail2ban jail counts 401s here.
           log
-          import @TLS_POLICY@
           # zstd only (no gzip fallback): the terminal, settings and downloads
           # payloads here are all served to browsers new enough to run this
           # page's JS in the first place, and zstd's default level is cheap on
@@ -52788,11 +53124,23 @@ if __name__ == "__main__":
           # brace. Nothing is missing here.
       ''
       + lib.concatMapStringsSep "\n"
-          (name: indent "  " (webhookCaddyBlock name + portalCaddyBlock name
+          (name: indent "  " (webhookCaddyBlock name
                               + terminalCaddyBlock name)) terminalUsers
       + "\n"
       + lib.optionalString (rootUser != null) (indent "  " (rootBlock rootUser))
       + "}\n\n"
+      + lib.replaceStrings [ "@DOMAIN@" "@TLS_POLICY@" "@PORTAL_ROUTES@" ]
+          [ cfg.web.domain
+            (if webDomainIsPrivateIpv4 then "internal_ca"
+             else if webDomainIsIpv4 then "acme_ip_shortlived" else "acme_alpn_only")
+            # The portal handover stays on the primary address only; it is not
+            # part of the (agent_box_ui) snippet a custom name imports.
+            (lib.concatMapStrings (name: indent "  " (portalCaddyBlock name)) terminalUsers) ] ''
+        @DOMAIN@ {
+          import @TLS_POLICY@
+        @PORTAL_ROUTES@  import agent_box_ui
+        }
+      '' + "\n"
       + lib.concatMapStrings (alias:
         lib.replaceStrings [ "@ALIAS@" "@DOMAIN@" "@WEBHOOK_ROUTES@" ]
           [ alias cfg.web.domain
@@ -53126,6 +53474,13 @@ if __name__ == "__main__":
             # what needs to know where the tree is. The same dir the
             # tmpfiles rule creates and ~/downloads points at.
             + "AGENT_BOX_DOWNLOADS_DIR=${downloadsDirOf name}\n"
+            # The custom-domain card (issue #1235) writes its Caddy snippet
+            # into this user's ~/sites backing dir and must refuse the names
+            # the Caddyfile already serves.
+            + "AGENT_BOX_SITES_DIR=/var/lib/agent-box-sites/${name}\n"
+            + "AGENT_BOX_WEB_DOMAIN=${cfg.web.domain}\n"
+            + lib.optionalString (webAliases != [ ])
+                "AGENT_BOX_WEB_ALIASES=${lib.concatStringsSep "," webAliases}\n"
             + lib.optionalString (name == rootUser) (
                 # This daemon also serves the vhost root: GET / picks a
                 # user (with one terminal user, the norm, it redirects

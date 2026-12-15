@@ -1,0 +1,4 @@
+@DOMAIN@ {
+  import @TLS_POLICY@
+@PORTAL_ROUTES@  import agent_box_ui
+}
