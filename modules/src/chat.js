@@ -20,6 +20,7 @@
   var root = document.getElementById("chat");
   var api = root.getAttribute("data-api");
   var list = document.getElementById("messages");
+  var workspace = document.getElementById("workspace");
   var form = document.getElementById("composer");
   var input = document.getElementById("text");
   var quoteBar = document.getElementById("quote");
@@ -466,9 +467,9 @@
       var routed = item.state === "routed" && item.session;
       var st = el("span", "st " + item.state + (item.error ? " err" : ""), routed ? "to " : ownerStatus(item));
       if (routed) {
-        // The session name links to that session's terminal tab, one level above /chat/.
+        // The session name links to its tab in the terminal workspace.
         var link = el("a", "open", item.session);
-        link.href = "../" + encodeURIComponent(item.session) + "/";
+        link.href = workspace.getAttribute("href") + "?tab=" + encodeURIComponent(item.session);
         link.target = "_blank";
         link.rel = "noopener";
         link.addEventListener("click", function (event) { event.stopPropagation(); });
