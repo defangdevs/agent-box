@@ -13775,6 +13775,16 @@ def route_request(request, router=None):
             # router a bare entry for the call only, never saved as history.
             if name not in known:
                 sessions.append({"id": name, "messages": []})
+    # The router state can be lost (a deleted or unreadable state.json), and
+    # then the quote above finds no decision. A channel that keeps its own log
+    # (the chat app) names the quoted message's session. It is only a hint:
+    # the session must still be a live router candidate. A decision that exists
+    # but names a replaced session is not overridden.
+    named = message.get("reply_to_session")
+    if not isinstance(previous, dict) and isinstance(named, str) and named in live:
+        route_message["reply_to"] = named
+        if named not in known:
+            sessions.append({"id": named, "messages": []})
     decision = router.route(route_message, sessions, current, backend=router_backend(router))
     if decision.get("reason") == "fallback" and decision.get("error"):
         try:
@@ -13984,6 +13994,11 @@ def route_request(messages, message):
         # The parent was pinned when the message was accepted; the lookup is
         # only for messages accepted before that was recorded.
         quoted = message.get("rp") or answer_parent(messages, quoted)
+    # The chat log records which session each routed message went to, and it
+    # outlives the router's own state. Pass that session along, so a quote
+    # still reaches its session when the router has forgotten the decision.
+    parent = find(messages, quoted) if isinstance(quoted, str) else None
+    quoted_session = parent.get("session") if parent and parent.get("state") == "routed" else None
     recent = []
     for earlier in messages:
         if earlier["id"] == message["id"]:
@@ -13995,7 +14010,8 @@ def route_request(messages, message):
         "channel": "web",
         "message": {"id": message["id"], "text": message["text"], "ts": message.get("at"),
                     "attachments": "",
-                    "reply_to_message": quoted if isinstance(quoted, str) and quoted.startswith("w") else None},
+                    "reply_to_message": quoted if isinstance(quoted, str) and quoted.startswith("w") else None,
+                    "reply_to_session": quoted_session if isinstance(quoted_session, str) else None},
         "reply": "%s reply %s" % (CHAT_BIN, message["id"]),
         "ack": "%s ack %s" % (CHAT_BIN, message["id"]),
         "recent": recent[-RECENT:],
