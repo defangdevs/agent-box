@@ -21,6 +21,7 @@ import tempfile
 import threading
 import unittest
 import urllib.error
+import urllib.parse
 import urllib.request
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
@@ -246,6 +247,31 @@ class ChatApi(unittest.TestCase):
         self.assertIn(ids[0], [r["id"] for r in records if r["t"] == "in"])
         self.assertIn("oanswer1", [r["id"] for r in records if r["t"] == "out"])
 
+    def test_a_live_update_carries_the_question_of_a_late_answer(self):
+        self.module.CHAT_HISTORY_MESSAGES = 2
+        ids = [self.send("m%d" % n)[1]["id"] for n in range(4)]
+        for mid in ids:
+            self.module.chat_append({"t": "routed", "id": mid, "session": "web-x", "action": "NEW"})
+        first = self.history()
+        self.assertNotIn(ids[0], [r["id"] for r in first["records"] if r["t"] == "in"])
+        # The answer to the oldest message arrives after the first load.
+        self.module.chat_append({"t": "out", "id": "oanswer1", "re": ids[0], "text": "late answer"})
+        data = self.history(first["next"], first["epoch"])
+        self.assertFalse(data["full"])
+        self.assertEqual([r["id"] for r in data["records"]], ["oanswer1"])
+        self.assertIn(ids[0], [r["id"] for r in data["older"] if r["t"] == "in"])
+
+    def test_a_live_update_needs_no_second_read_for_a_new_message(self):
+        _, one = self.send("one")
+        data = self.history()
+        _, two = self.send("two")
+        reads = []
+        real = self.module.chat_read
+        self.module.chat_read = lambda after=0: (reads.append(after), real(after))[1]
+        update = self.module.chat_history(data["next"], data["epoch"])
+        self.assertEqual(reads, [data["next"]])
+        self.assertEqual(update["older"], [])
+
     def test_quoting_an_answer_pins_the_message_it_belongs_to(self):
         _, one = self.send("one")
         self.module.chat_append({"t": "routed", "id": one["id"], "session": "web-x", "action": "NEW"})
@@ -264,6 +290,101 @@ class ChatApi(unittest.TestCase):
     def test_the_service_worker_primes_its_cache_when_it_installs(self):
         _, body, _ = self.call("sw.js")
         self.assertIn(b"cache.add(", body)
+
+    PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+
+    def upload(self, data, name="shot.png", length=None, site="same-origin", header=True):
+        req = urllib.request.Request(self.base + "api/upload", data=data, method="POST")
+        req.add_header("Content-Type", "image/png")
+        if header:
+            req.add_header("X-Chat-Name", urllib.parse.quote(name))
+        if site:
+            req.add_header("Sec-Fetch-Site", site)
+        if length is not None:
+            req.add_header("Content-Length", str(length))
+        try:
+            response = urllib.request.urlopen(req)
+            return response.status, json.loads(response.read())
+        except urllib.error.HTTPError as exc:
+            raw = exc.read()
+            return exc.code, json.loads(raw) if raw.startswith(b"{") else {}
+
+    def test_upload_then_send_carries_files_that_the_box_described(self):
+        status, body = self.upload(self.PNG, name="a b/\u00e9.png")
+        self.assertEqual(status, 201)
+        file = body["file"]
+        self.assertEqual((file["type"], file["size"], file["name"]), ("image/png", len(self.PNG), "\u00e9.png"))
+        status, sent = self.send("", files=[{"id": file["id"], "name": "mine.png", "type": "text/html"}], cid="f1")
+        self.assertEqual(status, 202)
+        record = self.history()["records"][0]
+        self.assertEqual(record["files"], [{"id": file["id"], "name": "mine.png", "type": "image/png",
+                                            "size": len(self.PNG)}])
+
+    def test_upload_is_bounded_before_the_body_is_read_and_needs_the_guards(self):
+        big = self.module.CHAT_MEDIA_MAX + 1
+        status, body = self.upload(b"x", length=big)    # claims big, sends one byte
+        self.assertEqual(status, 413)
+        self.assertEqual(self.upload(self.PNG, site="cross-site")[0], 403)
+        self.assertEqual(self.upload(self.PNG, header=False)[0], 400)
+        self.assertEqual(self.upload(b"")[0], 400)
+        media = os.path.join(self.module.CHAT_DIR, "media")
+        self.assertEqual(os.listdir(media) if os.path.isdir(media) else [], [])
+
+    def test_send_refuses_a_missing_or_invented_file_and_too_many(self):
+        self.assertEqual(self.send("hi", files=[{"id": "fabcdefghijklmnopqrst.png"}])[0], 400)
+        self.assertEqual(self.send("hi", files=[{"id": "../../log.jsonl"}])[0], 400)
+        self.assertEqual(self.send("hi", files="x")[0], 400)
+        ids = [self.upload(self.PNG)[1]["file"]["id"] for _ in range(6)]
+        self.assertEqual(self.send("hi", files=[{"id": i} for i in ids])[0], 400)
+        self.assertEqual(self.send("hi", files=[{"id": i} for i in ids[:5]])[0], 202)
+
+    def test_media_is_served_hardened_and_only_rasters_inline(self):
+        png = self.upload(self.PNG, name="p.png")[1]["file"]
+        page = self.upload(b"<html><script>alert(1)</script>", name="x.html")[1]["file"]
+        svg = self.upload(b"<svg xmlns='http://www.w3.org/2000/svg'/>", name="x.svg")[1]["file"]
+        self.send("", files=[png, page, svg])
+        status, body, headers = self.call("api/media/" + png["id"])
+        self.assertEqual((status, body, headers["Content-Type"]), (200, self.PNG, "image/png"))
+        self.assertTrue(headers["Content-Disposition"].startswith("inline;"))
+        self.assertEqual(headers["X-Content-Type-Options"], "nosniff")
+        self.assertEqual(headers["Cache-Control"], "private, no-store")
+        self.assertIn("sandbox", headers["Content-Security-Policy"])
+        status, _, headers = self.call("api/media/" + png["id"] + "?download=1")
+        self.assertTrue(headers["Content-Disposition"].startswith("attachment;"))
+        for other in (page, svg):
+            status, _, headers = self.call("api/media/" + other["id"])
+            self.assertEqual(headers["Content-Type"], "application/octet-stream")
+            self.assertTrue(headers["Content-Disposition"].startswith("attachment;"))
+            self.assertEqual(headers["X-Content-Type-Options"], "nosniff")
+        self.assertEqual(self.call("api/media/../log.jsonl")[0], 404)
+        self.assertEqual(self.call("api/media/fabcdefghijklmnopqrst.png")[0], 404)
+
+    def test_a_voice_recording_is_stored_as_audio_and_served_as_a_download(self):
+        webm = b"\x1a\x45\xdf\xa3" + b"\x00" * 40
+        clip = self.upload(webm, name="voice-1.webm")[1]["file"]
+        self.assertEqual((clip["type"], clip["id"].endswith(".webm")), ("audio/webm", True))
+        self.assertEqual(self.send("", files=[clip], cid="v1")[0], 202)
+        status, body, headers = self.call("api/media/" + clip["id"])
+        self.assertEqual((status, body, headers["Content-Type"]), (200, webm, "application/octet-stream"))
+        self.assertTrue(headers["Content-Disposition"].startswith("attachment;"))
+        # the transcript the worker records reaches the app, and only its text
+        self.module.chat_append({"t": "transcript", "id": self.history()["records"][0]["id"], "text": "hello"})
+        records = self.history()["records"]
+        self.assertEqual([(r["t"], r.get("text")) for r in records][-1], ("transcript", "hello"))
+
+    def test_the_page_has_the_microphone_control_and_allows_blob_audio(self):
+        _, body, headers = self.call("")
+        self.assertIn('id="mic"', body.decode())
+        self.assertIn("media-src blob:", headers["Content-Security-Policy"])
+
+    def test_the_page_has_the_attach_controls_and_blob_previews(self):
+        _, body, headers = self.call("")
+        self.assertIn('id="attach"', body.decode())
+        self.assertIn("img-src 'self' blob:", headers["Content-Security-Policy"])
+
+    def test_the_service_worker_never_touches_media(self):
+        _, body, _ = self.call("sw.js")
+        self.assertIn(b'request.mode !== "navigate"', body)
 
 
 if __name__ == "__main__":

@@ -30,11 +30,23 @@
   // outbox, so a queue typed in one can never be sent to another.
   var storeKey = "agent-box-chat:" + new URL(api, location.href).href;
   var TEXT_MAX = 16000;   // the server's CHAT_TEXT_MAX
+  var FILE_MAX = 10 * 1024 * 1024;   // the server's CHAT_MEDIA_MAX
+  var FILE_COUNT = 5;                // the server's CHAT_MEDIA_COUNT
+  var RASTER = {"image/png": 1, "image/jpeg": 1, "image/gif": 1, "image/webp": 1};
+  var chips = document.getElementById("chips");
+  var attachButton = document.getElementById("attach");
+  var micButton = document.getElementById("mic");
+  var AUDIO = {"audio/webm": 1, "audio/ogg": 1, "audio/mp4": 1, "audio/mpeg": 1, "audio/wav": 1};
+  var recording = null;     // the live recording: {recorder, stream, chunks, timer, started, cancelled}
+  var fileInput = document.getElementById("file");
+  var staged = [];          // files picked for the next message: {file, error, url}
+  var sending = false;      // uploading the staged files
 
   var epoch = "";
   var next = 0;
   var records = [];
   var quoting = null;
+  var quoteVersion = 0;     // bumped when the owner picks or clears a quote, not when an id is remapped
   var outbox = loadOutbox();
   var unsaved = false;      // the last outbox write was refused: memory is the only copy
   var localOnly = {};       // cids only this tab holds (added while writes fail)
@@ -132,9 +144,12 @@
     return node;
   }
 
-  // A small, safe Markdown subset for answers: fenced and inline code, bold,
-  // italics, bare links and line breaks. Everything is built as DOM nodes from
-  // text, never as HTML, so an answer cannot inject markup.
+  // A small, safe Markdown subset for answers. Blocks: fenced code, headings
+  // (# to ###), bullet and numbered lists, block quotes and paragraphs. Inline:
+  // code, bold, italics, [text](http-link), bare links and line breaks.
+  // Everything is built as DOM nodes from text, never as HTML, so an answer
+  // cannot inject markup. Anything else (tables, images, nesting) shows as the
+  // plain text it is.
   function renderText(container, text) {
     var parts = String(text).split(/```/);
     parts.forEach(function (part, i) {
@@ -143,13 +158,90 @@
         pre.appendChild(el("code", null, part.replace(/^[A-Za-z0-9_+-]*\n/, "").replace(/\n$/, "")));
         container.appendChild(pre);
       } else {
-        renderInline(container, part);
+        renderBlocks(container, part);
       }
     });
   }
 
+  var BLOCK = {
+    heading: /^(#{1,3})[ \t]+(.+?)[ \t#]*$/,
+    bullet: /^[ \t]{0,3}[-*+][ \t]+(.*)$/,
+    number: /^[ \t]{0,3}\d{1,9}[.)][ \t]+(.*)$/,
+    quote: /^[ \t]{0,3}>[ \t]?(.*)$/,
+  };
+
+  function renderBlocks(container, text) {
+    var lines = text.replace(/^\n+|\n+$/g, "").split("\n");
+    var i = 0;
+    while (i < lines.length) {
+      var line = lines[i];
+      var m;
+      if (line.trim() === "") {
+        i++;
+      } else if ((m = BLOCK.heading.exec(line))) {
+        renderInline(container.appendChild(el("div", "h h" + m[1].length)), m[2]);
+        i++;
+      } else if (BLOCK.bullet.test(line) || BLOCK.number.test(line)) {
+        var kind = BLOCK.bullet.test(line) ? "bullet" : "number";
+        var list = el(kind === "bullet" ? "ul" : "ol");
+        while (i < lines.length && (m = BLOCK[kind].exec(lines[i]))) {
+          renderInline(list.appendChild(el("li")), m[1]);
+          i++;
+        }
+        container.appendChild(list);
+      } else if (BLOCK.quote.test(line)) {
+        var quote = el("blockquote");
+        var inner = [];
+        while (i < lines.length && (m = BLOCK.quote.exec(lines[i]))) {
+          inner.push(m[1]);
+          i++;
+        }
+        renderInline(quote, inner.join("\n"));
+        container.appendChild(quote);
+      } else {
+        var para = [];
+        while (i < lines.length && lines[i].trim() !== "" && !BLOCK.heading.test(lines[i]) &&
+               !BLOCK.bullet.test(lines[i]) && !BLOCK.number.test(lines[i]) && !BLOCK.quote.test(lines[i])) {
+          para.push(lines[i]);
+          i++;
+        }
+        renderInline(container.appendChild(el("p")), para.join("\n"));
+      }
+    }
+  }
+
+  function link(container, href, label) {
+    var a = el("a", null, label);
+    a.href = href;
+    a.target = "_blank";
+    a.rel = "noopener noreferrer";
+    container.appendChild(a);
+  }
+
+  // Your own messages stay literal text (no Markdown), but bare URLs are links.
+  function linkify(container, text) {
+    text = String(text);
+    var pattern = /https?:\/\/(?:[^\s<>()"]|\([^\s<>()"]{0,500}\)){0,2000}(?:[^\s<>()"'.,;:!?]|\([^\s<>()"]{0,500}\))/gi;
+    var last = 0;
+    var match;
+    while ((match = pattern.exec(text))) {
+      if (match.index > last) container.appendChild(document.createTextNode(text.slice(last, match.index)));
+      link(container, match[0], match[0]);
+      last = pattern.lastIndex;
+    }
+    if (last < text.length) container.appendChild(document.createTextNode(text.slice(last)));
+  }
+
   function renderInline(container, text) {
-    var pattern = /(`[^`\n]+`)|(\*\*[^*\n]+\*\*)|(https?:\/\/[^\s<>()]+[^\s<>().,;:!?'"])|(\n)/g;
+    var pattern = new RegExp([
+      "(`[^`\\n]+`)",                                  // 1 code
+      "(\\*\\*[^*\\n]+\\*\\*)",                        // 2 bold
+      "(\\[[^\\]\\n]+\\]\\(https?:\\/\\/[^\\s()<>]+\\))", // 3 [text](url)
+      "(https?:\\/\\/[^\\s<>()]+[^\\s<>().,;:!?'\"])",   // 4 bare link
+      "((?:^|[\\s(])\\*[^*\\s][^*\\n]*?\\*(?![\\w*]))",  // 5 *italic*
+      "((?:^|[\\s(])_[^_\\s][^_\\n]*?_(?![\\w]))",     // 6 _italic_
+      "(\\n)",                                        // 7 line break
+    ].join("|"), "g");
     var last = 0;
     var match;
     while ((match = pattern.exec(text))) {
@@ -159,11 +251,18 @@
       } else if (match[2]) {
         container.appendChild(el("strong", null, match[2].slice(2, -2)));
       } else if (match[3]) {
-        var a = el("a", null, match[3]);
-        a.href = match[3];
-        a.target = "_blank";
-        a.rel = "noopener noreferrer";
-        container.appendChild(a);
+        var split = match[3].lastIndexOf("](");
+        link(container, match[3].slice(split + 2, -1), match[3].slice(1, split));
+      } else if (match[4]) {
+        link(container, match[4], match[4]);
+      } else if (match[5]) {
+        var star = match[5].indexOf("*");
+        if (star > 0) container.appendChild(document.createTextNode(match[5].slice(0, star)));
+        container.appendChild(el("em", null, match[5].slice(star + 1, -1)));
+      } else if (match[6]) {
+        var lead = match[6].indexOf("_");
+        if (lead > 0) container.appendChild(document.createTextNode(match[6].slice(0, lead)));
+        container.appendChild(el("em", null, match[6].slice(lead + 1, -1)));
       } else {
         container.appendChild(el("br"));
       }
@@ -178,13 +277,13 @@
     var answers = {};
     records.forEach(function (r) {
       if (r.t === "in" && !byId[r.id]) {
-        byId[r.id] = {id: r.id, text: r.text || "", re: r.re, at: r.at, cid: r.cid, claimed: false,
+        byId[r.id] = {id: r.id, text: r.text || "", files: r.files || [], re: r.re, at: r.at, cid: r.cid, claimed: false,
                       state: "pending", session: null, error: null, acked: false, answers: []};
         order.push(r.id);
       } else if (r.t === "out") {
         var parent = byId[r.re];
         if (parent) {
-          var answer = {id: r.id, text: r.text || "", at: r.at, re: r.re};
+          var answer = {id: r.id, text: r.text || "", files: r.files || [], at: r.at, re: r.re};
           parent.answers.push(answer);
           answers[r.id] = answer;
         }
@@ -195,6 +294,7 @@
         else if (r.t === "routed") { m.state = "routed"; m.session = r.session; m.error = null; m.claimed = false; }
         else if (r.t === "cancel" && m.state === "pending" && !m.claimed) m.state = "cancelled";
         else if (r.t === "ack") m.acked = true;
+        else if (r.t === "transcript") m.transcript = r.text || "";
       }
     });
     return {byId: byId, order: order, answers: answers};
@@ -204,9 +304,94 @@
     return view.byId[id] || view.answers[id] || null;
   }
 
+  function ofItem(item) {
+    // What stands for a message in a quote or a notification: its text, or
+    // the names of its files when it has none.
+    if (item.text) return item.text;
+    if (item.transcript) return item.transcript;
+    return (item.files || []).map(function (f) { return f.name; }).join(", ");
+  }
+
+  function sizeText(n) {
+    if (n < 1024) return n + " B";
+    if (n < 1024 * 1024) return Math.round(n / 1024) + " KB";
+    return (n / (1024 * 1024)).toFixed(1) + " MB";
+  }
+
+  // Attachments of a message. The box decides what shows inline: only a
+  // common raster image (its own check of the file's bytes) is an <img>;
+  // everything else is a download chip. The names are text, never markup.
+  function filesBlock(files) {
+    var box = el("div", "files");
+    files.forEach(function (f) {
+      if (!f || typeof f.id !== "string") return;
+      var url = api + "media/" + encodeURIComponent(f.id);
+      if (AUDIO[f.type]) {
+        box.appendChild(audioPlayer(f, url));
+      } else if (RASTER[f.type]) {
+        var a = el("a", "thumb");
+        a.href = url;
+        a.target = "_blank";
+        a.rel = "noopener noreferrer";
+        var img = el("img");
+        img.src = url;
+        img.alt = f.name || "image";
+        img.loading = "lazy";
+        a.appendChild(img);
+        box.appendChild(a);
+      } else {
+        var d = el("a", "file");
+        d.href = url + "?download=1";
+        d.setAttribute("download", f.name || "file");
+        d.appendChild(el("span", "nm", f.name || "file"));
+        d.appendChild(el("span", "sz", sizeText(f.size || 0)));
+        box.appendChild(d);
+      }
+    });
+    return box;
+  }
+
+  // A voice message plays from a blob: the page fetches the bytes with its own
+  // sign-in and gives the player a blob URL, so the box serves audio as a plain
+  // download like every other file and no range requests are needed.
+  var audioCache = {};   // attachment url -> {audio, objectUrl}: one blob per clip, however often the rows are rebuilt
+  function audioPlayer(f, url) {
+    var row = el("div", "voice");
+    var play = el("button", "play", "\u25b6 " + (f.name || "voice message"));
+    play.type = "button";
+    var audio = null;
+    function bind(a) {
+      audio = a;
+      a.addEventListener("play", function () { play.textContent = "\u275a\u275a " + (f.name || "voice message"); });
+      a.addEventListener("pause", function () { play.textContent = "\u25b6 " + (f.name || "voice message"); });
+      a.addEventListener("ended", function () { play.textContent = "\u25b6 " + (f.name || "voice message"); });
+      if (!a.paused) play.textContent = "\u275a\u275a " + (f.name || "voice message");
+    }
+    if (audioCache[url]) bind(audioCache[url]);
+    play.addEventListener("click", function (event) {
+      event.stopPropagation();
+      if (audio) { if (audio.paused) audio.play(); else audio.pause(); return; }
+      play.disabled = true;
+      fetch(url, {credentials: "same-origin"}).then(function (r) {
+        if (!r.ok) throw new Error("http " + r.status);
+        return r.arrayBuffer();
+      }).then(function (bytes) {
+        audioCache[url] = new Audio(URL.createObjectURL(new Blob([bytes], {type: f.type})));
+        bind(audioCache[url]);
+        play.disabled = false;
+        return audio.play();
+      }).catch(function () {
+        play.disabled = false;
+        play.textContent = "Could not play";
+      });
+    });
+    row.appendChild(play);
+    return row;
+  }
+
   function clip(text, n) {
     // Quotes and notifications show plain text: drop the Markdown markers.
-    text = String(text).replace(/```[A-Za-z0-9_+-]*/g, " ").replace(/\*\*|`/g, "").replace(/\s+/g, " ").trim();
+    text = String(text).replace(/```[A-Za-z0-9_+-]*/g, " ").replace(/\[([^\]\n]+)\]\(https?:\/\/[^\s()]+\)/g, "$1").replace(/^[ \t]*(#{1,3}[ \t]+|>[ \t]?)/gm, "").replace(/\*\*|`/g, "").replace(/\s+/g, " ").trim();
     return text.length > n ? text.slice(0, n - 3) + "..." : text;
   }
 
@@ -215,7 +400,7 @@
     var block = el("button", "q");
     block.type = "button";
     block.appendChild(el("span", "qwho", target && view.answers[id] ? "Box" : "You"));
-    block.appendChild(el("span", "qtext", target ? clip(target.text, 140) : "(an older message)"));
+    block.appendChild(el("span", "qtext", target ? clip(ofItem(target), 140) : "(an older message)"));
     block.addEventListener("click", function (event) {
       event.stopPropagation();
       var node = document.getElementById("m-" + id);
@@ -244,15 +429,38 @@
     return m.acked ? s + " - working" : s;
   }
 
+  // tap-to-reply begin
+  // A tap on a bubble quotes it. The decision waits a moment: a double-click
+  // (its second click cancels the first) selects a word, and a tap inside
+  // selected text clears the selection only after the click event, so the
+  // selection is read when the timer fires, not at click time. Text that is
+  // still selected then is a selection, not a tap.
+  var TAP_DELAY = 250;
+  function tapToReply(item) {
+    var timer = null;
+    return function (event) {
+      if (event.target.closest("a, button")) return;
+      if (timer !== null) { clearTimeout(timer); timer = null; return; }
+      timer = setTimeout(function () {
+        timer = null;
+        var sel = window.getSelection && window.getSelection();
+        if (sel && !sel.isCollapsed && sel.toString().length > 0) return;
+        startQuote(item.id, ofItem(item));
+      }, TAP_DELAY);
+    };
+  }
+  // tap-to-reply end
+
   function bubble(view, item, mine) {
     var row = el("div", "row " + (mine ? "mine" : "theirs"));
     row.id = "m-" + item.id;
     var b = el("div", "bubble");
     if (item.re) b.appendChild(quoteBlock(view, item.re));
     var body = el("div", "body");
-    if (mine) body.textContent = item.text;
+    if (mine) linkify(body, item.text);
     else renderText(body, item.text);
-    b.appendChild(body);
+    if (body.childNodes.length || !(item.files || []).length) b.appendChild(body);
+    if ((item.files || []).length) b.appendChild(filesBlock(item.files));
     var meta = el("div", "meta");
     if (mine && item.state !== undefined) {
       var st = el("span", "st " + item.state + (item.error ? " err" : ""), ownerStatus(item));
@@ -271,12 +479,12 @@
         meta.appendChild(cancel);
       }
     }
+    if (mine && item.transcript !== undefined && (item.files || []).some(function (f) { return AUDIO[f.type]; })) {
+      b.insertBefore(el("div", "transcript", item.transcript || "(no speech recognised)"), b.querySelector(".meta") || null);
+    }
     meta.appendChild(el("span", "tm", time(item.at)));
     b.appendChild(meta);
-    b.addEventListener("click", function (event) {
-      if (event.target.closest("a, button")) return;
-      startQuote(item.id, item.text);
-    });
+    b.addEventListener("click", tapToReply(item));
     row.appendChild(b);
     return row;
   }
@@ -295,7 +503,7 @@
     // Messages still on their way to the box.
     outbox.forEach(function (o) {
       if (accepted[o.cid]) return;
-      var row = bubble(view, {id: "local-" + o.cid, text: o.text, re: o.re, at: o.at}, true);
+      var row = bubble(view, {id: "local-" + o.cid, text: o.text, files: o.files, re: o.re, at: o.at}, true);
       var meta = row.querySelector(".meta");
       var tm = row.querySelector(".tm");
       if (o.failed) {
@@ -303,7 +511,20 @@
         // queue, and the owner decides what to do with it.
         meta.insertBefore(el("span", "st pending err", "not sent: " + o.failed), tm);
         meta.insertBefore(outboxButton("Edit", function () {
+          var back = o.files || [];
+          if (staged.length + back.length > FILE_COUNT) {
+            note("Cannot edit: the message has " + back.length + " files and the composer already holds " +
+                 staged.length + " (at most " + FILE_COUNT + "). Send or remove some first.");
+            return;
+          }
           input.value = o.text;
+          // Files the box already holds go back as chips that need no upload.
+          var gone = /no longer on the box/.test(o.failed || "");
+          back.forEach(function (f) {
+            staged.push({file: {name: f.name, size: f.size, type: f.type}, url: null,
+                         error: gone ? "expired: remove it and attach it again" : null, uploaded: gone ? null : f});
+          });
+          renderChips();
           grow();
           dropLocal(o.cid);
           input.focus();
@@ -365,6 +586,7 @@
 
   function startQuote(id, text) {
     quoting = id;
+    quoteVersion++;
     quoteText.textContent = clip(text, 160);
     quoteBar.hidden = false;
     input.focus();
@@ -372,6 +594,7 @@
 
   document.getElementById("quote-clear").addEventListener("click", function () {
     quoting = null;
+    quoteVersion++;
     quoteBar.hidden = true;
   });
 
@@ -436,7 +659,7 @@
     var item = outbox.filter(function (o) { return !o.failed && !quoteProblem(o); })[0];
     if (flushing || !item) return;
     flushing = true;
-    post("send", {text: item.text, re: resolveQuote(item.re), cid: item.cid}).then(function (answer) {
+    post("send", {text: item.text, files: item.files, re: resolveQuote(item.re), cid: item.cid}).then(function (answer) {
       var accepted = answer && answer.id ? answer.id : null;
       // The message being composed may quote this one too.
       if (quoting === "local-" + item.cid && accepted) quoting = accepted;
@@ -483,7 +706,15 @@
       if (data.full) records = [];
       epoch = data.epoch;
       next = data.next;
-      records = records.concat(data.records);
+      // Questions of answers that arrived in this update, which the first
+      // load left out as too old: they go in front, and only the ones the
+      // app does not hold already.
+      var held = {};
+      records.forEach(function (r) { if (r.t === "in") held[r.id] = true; });
+      var older = (data.older || []).filter(function (r) {
+        return !held[r.t === "out" ? r.re : r.id];
+      });
+      records = older.concat(records, data.records);
       setStatus(true);
       render();
     }, function (error) {
@@ -525,6 +756,25 @@
   });
   window.addEventListener("online", function () { sync(); flush(); });
 
+  // ------------------------------------------------------------ floating bars
+
+  // The header and composer float over the list (see chat.css); tell the list
+  // how tall they are, and keep the view pinned to the end if it was there.
+  var topBar = document.getElementById("top");
+  var bottomBar = document.getElementById("bottom");
+  function measureBars() {
+    var atEnd = list.scrollHeight - list.scrollTop - list.clientHeight < 80;
+    root.style.setProperty("--top-h", topBar.offsetHeight + "px");
+    root.style.setProperty("--bottom-h", bottomBar.offsetHeight + "px");
+    if (atEnd) list.scrollTop = list.scrollHeight;
+  }
+  if (window.ResizeObserver) {
+    var barObserver = new ResizeObserver(measureBars);
+    barObserver.observe(topBar);
+    barObserver.observe(bottomBar);
+  }
+  measureBars();
+
   // ------------------------------------------------------------ composing
 
   function grow() {
@@ -538,22 +788,264 @@
 
   function send() {
     var text = input.value.trim();
-    if (!text) return;
+    if (sending || (!text && !staged.length)) return;
     if (text.length > TEXT_MAX) {
       input.setCustomValidity("Too long: " + text.length + " characters, the limit is " + TEXT_MAX + ".");
       input.reportValidity();
       return;
     }
+    if (staged.some(function (s) { return s.error; })) return;
+    var quoteAtSend = quoteVersion;
     var item = {cid: newCid(), text: text, re: quoting, at: Math.floor(Date.now() / 1000)};
-    input.value = "";
-    grow();
-    quoting = null;
-    quoteBar.hidden = true;
-    changeOutbox(function (items) { items.push(item); }).then(function () {
-      list.scrollTop = list.scrollHeight;
-      outboxChanged();
-    }, outboxChanged);
+    function clearDraft() {
+      // Text or a quote changed while the files were uploading is the next
+      // draft: only what was submitted is cleared.
+      if (input.value.trim() === text) {
+        input.value = "";
+        // iOS keeps a dictation session open across a programmatic clear and
+        // types the rest of the phrase into the emptied field. Blurring ends it;
+        // the submit handler focuses the field again.
+        input.blur();
+        grow();
+      }
+      if (quoteVersion === quoteAtSend) {
+        quoting = null;
+        quoteBar.hidden = true;
+      }
+    }
+    function queue() {
+      clearDraft();
+      changeOutbox(function (items) { items.push(item); }).then(function () {
+        list.scrollTop = list.scrollHeight;
+        outboxChanged();
+      }, outboxChanged);
+    }
+    if (!staged.length) { queue(); return; }
+    // A message with files is never queued offline (the files live only in
+    // this page until the box holds them): it is sent now, in order, and if
+    // the box cannot be reached the draft and its chips stay, with the reason.
+    if (outbox.some(function (o) { return !o.failed; })) {
+      note("Earlier messages are still sending. Send this one when they are through.");
+      return;
+    }
+    sending = true;
+    renderChips();
+    var batch = staged.slice();   // a file picked during the upload is the next draft
+    batch.reduce(function (chain, s) {
+      return chain.then(function () {
+        if (s.uploaded) return null;
+        return upload(s.file).then(function (file) { s.uploaded = file; });
+      });
+    }, Promise.resolve()).then(function () {
+      item.files = batch.map(function (s) { return s.uploaded; });
+      // The same attempt keeps its id, so a send whose answer was lost is not
+      // sent twice; an edited draft is a new message.
+      var key = JSON.stringify([text, item.re, item.files.map(function (f) { return f.id; })]);
+      if (!attempt || attempt.key !== key) attempt = {key: key, cid: item.cid};
+      return post("send", {text: text, files: item.files, re: resolveQuote(item.re), cid: attempt.cid});
+    }).then(function () {
+      attempt = null;
+      batch.forEach(function (s) { if (s.url) URL.revokeObjectURL(s.url); });
+      staged = staged.filter(function (s) { return batch.indexOf(s) < 0; });
+      sending = false;
+      chipNote = "";
+      clearDraft();
+      renderChips();
+      sync();
+    }, function (error) {
+      sending = false;
+      if (error && error.message === "auth") { authLost(); }
+      if (error && /no longer on the box/.test(error.reason || "")) {
+        // The box swept an upload before the send: a chip with its file goes up
+        // again next time; one restored from the box has nothing to send.
+        batch.forEach(function (s) {
+          if (s.file instanceof Blob) delete s.uploaded;
+          else { s.error = "expired: remove it and attach it again"; delete s.uploaded; }
+        });
+      }
+      note("Not sent: " + ((error && error.reason) || "is the box reachable? Your message and files are still here. Send again."));
+      renderChips();
+    });
   }
+  var attempt = null;
+
+  function upload(file) {
+    return fetch(api + "upload", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: {"Content-Type": "application/octet-stream", "X-Chat-Name": encodeURIComponent(file.name || "file")},
+      body: file,
+    }).then(function (r) {
+      if (r.status === 401 || r.status === 403) throw new Error("auth");
+      return r.json().catch(function () { return {}; }).then(function (body) {
+        if (r.ok && body.file) return body.file;
+        var error = new Error("http " + r.status);
+        error.reason = body.reason || "upload refused (" + r.status + ")";
+        throw error;
+      });
+    });
+  }
+
+  function note(text) {
+    chipNote = text;
+    renderChips();
+  }
+  var chipNote = "";
+
+  function stage(files) {
+    chipNote = "";
+    Array.prototype.forEach.call(files, function (file) {
+      // A live or starting recording holds the last slot for its clip.
+      if (staged.length >= FILE_COUNT - (recording || starting ? 1 : 0)) { chipNote = "At most " + FILE_COUNT + " files per message."; return; }
+      var entry = {file: file, error: null, url: null};
+      if (file.size > FILE_MAX) entry.error = "larger than " + (FILE_MAX / (1024 * 1024)) + " MB";
+      else if (!file.size) entry.error = "empty";
+      if (RASTER[file.type] && !entry.error) entry.url = URL.createObjectURL(file);
+      staged.push(entry);
+    });
+    renderChips();
+  }
+
+  function renderChips() {
+    chips.replaceChildren();
+    staged.forEach(function (s, i) {
+      var chip = el("div", "chip" + (s.error ? " bad" : ""));
+      if (s.url) {
+        var img = el("img");
+        img.src = s.url;
+        img.alt = "";
+        chip.appendChild(img);
+      }
+      chip.appendChild(el("span", "nm", s.file.name || "file"));
+      chip.appendChild(el("span", s.error ? "why" : "sz", s.error || sizeText(s.file.size)));
+      var remove = el("button");
+      remove.type = "button";
+      remove.title = "Remove";
+      remove.setAttribute("aria-label", "Remove " + (s.file.name || "file"));
+      remove.disabled = sending;
+      remove.textContent = "\u00d7";
+      remove.addEventListener("click", function () {
+        if (s.url) URL.revokeObjectURL(s.url);
+        staged.splice(staged.indexOf(s), 1);
+        renderChips();
+      });
+      chip.appendChild(remove);
+      chips.appendChild(chip);
+    });
+    if (chipNote) chips.appendChild(el("div", "chip bad", chipNote));
+    chips.hidden = !staged.length && !chipNote;
+  }
+
+  // ---------------------------------------------------------- voice messages
+
+  var RECORD_MAX = 5 * 60 * 1000;   // five minutes: the box transcribes at most 15, and a note stays short
+  function recorderType() {
+    var wanted = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4", "audio/ogg;codecs=opus"];
+    for (var i = 0; i < wanted.length; i++) {
+      if (window.MediaRecorder && MediaRecorder.isTypeSupported && MediaRecorder.isTypeSupported(wanted[i])) return wanted[i];
+    }
+    return "";
+  }
+
+  function micState(text) {
+    micButton.classList.toggle("on", !!recording);
+    micButton.title = recording ? "Stop and attach the recording" : "Record a voice message";
+    micButton.setAttribute("aria-label", micButton.title);
+    if (text !== undefined) note(text);
+  }
+
+  function stopRecording(cancel) {
+    if (!recording) return;
+    recording.cancelled = !!cancel;
+    clearInterval(recording.timer);
+    if (recording.recorder.state !== "inactive") recording.recorder.stop();
+  }
+
+  var starting = false;   // getUserMedia is pending: a second tap must not start a second recorder
+  function startRecording() {
+    chipNote = "";
+    if (starting) return;
+    if (staged.length >= FILE_COUNT) { note("At most " + FILE_COUNT + " files per message. Remove one first."); return; }
+    starting = true;
+    navigator.mediaDevices.getUserMedia({audio: true}).then(function (stream) {
+      var recorder, type = recorderType();
+      try {
+        recorder = type ? new MediaRecorder(stream, {mimeType: type}) : new MediaRecorder(stream);
+        recorder.start();
+      } catch (e) {
+        stream.getTracks().forEach(function (t) { t.stop(); });
+        throw e;
+      }
+      starting = false;
+      var state = {recorder: recorder, stream: stream, chunks: [], started: Date.now(), cancelled: false, timer: 0};
+      recording = state;
+      recorder.addEventListener("dataavailable", function (event) { if (event.data && event.data.size) state.chunks.push(event.data); });
+      recorder.addEventListener("stop", function () {
+        clearInterval(state.timer);
+        state.stream.getTracks().forEach(function (t) { t.stop(); });
+        recording = null;
+        var blob = new Blob(state.chunks, {type: recorder.mimeType || type || "audio/webm"});
+        if (state.cancelled || !blob.size) { micState(""); return; }
+        var ext = /mp4/.test(blob.type) ? "m4a" : /ogg/.test(blob.type) ? "ogg" : "webm";
+        var stamp = new Date().toISOString().slice(0, 16).replace(/[-:T]/g, "");
+        micState("");
+        stage([new File([blob], "voice-" + stamp + "." + ext, {type: blob.type})]);
+      });
+      state.timer = setInterval(function () {
+        var seconds = Math.floor((Date.now() - state.started) / 1000);
+        note("Recording " + Math.floor(seconds / 60) + ":" + ("0" + (seconds % 60)).slice(-2) + " - tap the mic to stop");
+        if (Date.now() - state.started >= RECORD_MAX) stopRecording(false);
+      }, 500);
+      micState("Recording 0:00 - tap the mic to stop");
+    }).catch(function (error) {
+      starting = false;
+      recording = null;
+      micState(error && error.name === "NotAllowedError"
+        ? "The microphone is blocked. Allow it for this site in the browser settings."
+        : "Could not start the microphone.");
+    });
+  }
+
+  if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia && window.MediaRecorder) {
+    micButton.addEventListener("click", function () {
+      if (recording) stopRecording(false);
+      else if (!sending) startRecording();
+    });
+  } else {
+    micButton.hidden = true;
+  }
+
+  attachButton.addEventListener("click", function () { fileInput.click(); });
+  fileInput.addEventListener("change", function () {
+    stage(fileInput.files);
+    fileInput.value = "";
+  });
+  // Paste of an image (or file) from the clipboard. Pasted text still pastes.
+  input.addEventListener("paste", function (event) {
+    var files = event.clipboardData && event.clipboardData.files;
+    if (files && files.length) {
+      event.preventDefault();
+      stage(files);
+    }
+  });
+  // Drag and drop anywhere on the page.
+  function hasFiles(event) {
+    return event.dataTransfer && Array.prototype.indexOf.call(event.dataTransfer.types || [], "Files") >= 0;
+  }
+  document.addEventListener("dragover", function (event) {
+    if (!hasFiles(event)) return;
+    event.preventDefault();
+    document.body.id = "dropzone";
+  });
+  document.addEventListener("dragleave", function (event) {
+    if (event.target === document.documentElement || !event.relatedTarget) document.body.removeAttribute("id");
+  });
+  document.addEventListener("drop", function (event) {
+    document.body.removeAttribute("id");
+    if (!hasFiles(event)) return;
+    event.preventDefault();
+    stage(event.dataTransfer.files);
+  });
 
   form.addEventListener("submit", function (event) {
     event.preventDefault();
@@ -566,6 +1058,7 @@
     if (event.key === "Enter" && !event.shiftKey && !event.isComposing && matchMedia("(pointer: fine)").matches) {
       event.preventDefault();
       send();
+      input.focus();
     }
   });
 
@@ -600,7 +1093,7 @@
       if (!document.hidden || !("Notification" in window) || Notification.permission !== "granted") return;
       var answer = view.answers[id];
       var title = root.getAttribute("data-title");
-      var options = {body: clip(answer.text, 200), tag: id, data: {url: location.href}};
+      var options = {body: clip(ofItem(answer) || "Sent a file", 200), tag: id, data: {url: location.href}};
       if (registration && registration.showNotification) registration.showNotification(title, options);
       else new Notification(title, options);
     });

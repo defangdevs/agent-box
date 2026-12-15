@@ -33,7 +33,6 @@ uses. The receiving session sees it labelled untrusted, like any GitHub event.
 
 import fcntl
 import hashlib
-import importlib.util
 import json
 import os
 import stat
@@ -44,6 +43,7 @@ import socket
 import string
 import subprocess
 import sys
+import tempfile
 import time
 from urllib.request import urlopen
 
@@ -488,11 +488,7 @@ def deliverable(candidate):
     """Can a message reach this session by name? Claude sessions with the webhook
     channel can; a Codex session needs its thread registered."""
     if candidate["harness"] == "codex":
-        try:
-            thread = json.loads(CODEX_THREADS.read_text())[candidate["id"]]["thread"]
-        except (OSError, ValueError, KeyError, TypeError):
-            return False
-        return isinstance(thread, str) and bool(re.fullmatch(r"[0-9a-fA-F-]{36}", thread))
+        return rc_codex_thread(CODEX_THREADS, candidate["id"]) is not None
     return True
 
 
@@ -539,16 +535,15 @@ def load_router():
         pending = target.with_name("router.py.%d.tmp" % os.getpid())
         pending.write_bytes(content)
         pending.replace(target)
-    spec = importlib.util.spec_from_file_location("local_router", str(target))
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    return rc_import_router(target)
 
 
 def backends_for(router):
-    """Use the WhatsApp probe if warm, then the remaining installed harnesses."""
-    name = os.environ.get("AGENT_BOX_ROUTER_BACKEND", "auto").strip().lower() or "auto"
-    model = os.environ.get("AGENT_BOX_ROUTER_MODEL", "").strip()
+    """Use the WhatsApp probe if warm, then the remaining installed harnesses.
+    The setting is the one the WhatsApp router reads (rc_backend_setting)."""
+    name, model = rc_backend_setting()
+    if name == "none":
+        return
     names = (name,)
     if name == "auto":
         names = tuple(n for n in router.DEFAULT_ORDER if shutil.which(n))
@@ -592,11 +587,8 @@ def ensure_routed_source():
     sources = WEBHOOK_STATE / "sources.json"
 
     def good():
-        try:
-            entry = json.loads(sources.read_text())["sources"]["routed"]
-        except (OSError, ValueError, KeyError, TypeError):
-            return False
-        if not isinstance(entry, dict) or entry.get("trust") == "owner":
+        entry = rc_source_entry(sources, "routed")
+        if entry is None or entry.get("trust") == "owner":
             return False
         return (entry.get("keyPath"), entry.get("format"), entry.get("retainPayload")) == ("session", "generic", True)
     if good():
@@ -767,10 +759,34 @@ def links_text(result):
     return "\n".join(lines)
 
 
+def use_private_tmp():
+    """The receiver unit runs with ProtectSystem=strict, no TMPDIR and no
+    writable /tmp, so the router's tempfile.TemporaryDirectory() (its model call
+    runs in an empty temp cwd) raised, ask() swallowed it, and every batch came
+    back "no-answer" and started a worker: the router never once chose a session.
+    Keep temp files under our own state directory, which the unit can write."""
+    directory = STATE / "tmp"
+    try:
+        # STATE first and private, so umask 022 cannot leave it 0755.
+        STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+        directory.mkdir(mode=0o700, exist_ok=True)
+        # Really create and remove an entry: os.access passes on a full
+        # filesystem. Unusable: keep the default temp-dir fallback.
+        with tempfile.TemporaryDirectory(dir=str(directory)):
+            pass
+    except OSError:
+        return
+    tempfile.tempdir = str(directory)
+
+
 def main():
     if len(sys.argv) < 2 or sys.argv[1] not in ("route", "links"):
         raise RuntimeError("usage: agent-box-watch-route route < batch.json | links < decision.json")
     data = json.loads(sys.stdin.read(2_000_000) or "{}")
+    try:
+        use_private_tmp()
+    except OSError as error:
+        log("no private temp directory: %s" % str(error)[:200])
     if sys.argv[1] == "links":
         print(links_text(data))
         return

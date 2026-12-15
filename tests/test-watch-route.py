@@ -16,11 +16,13 @@ from pathlib import Path
 import sys
 import tempfile
 import time
+import types
 import unittest
 from unittest import mock
 
 
 SOURCE = Path(__file__).resolve().parent.parent / "modules/src/watch-route.py"
+ROUTER_LIB = Path(__file__).resolve().parent.parent / "modules/src/lib/router-common.py"
 THREAD = "11111111-2222-3333-4444-555555555555"
 CLAUDE_ID = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
 HOOK_ID = "99999999-8888-7777-6666-555555555555"
@@ -30,9 +32,10 @@ def load(home):
     os.environ["HOME"] = str(home)
     os.environ.pop("CLAUDE_CONFIG_DIR", None)
     os.environ.pop("LOCAL_WEBHOOK_STATE_DIR", None)
-    spec = importlib.util.spec_from_file_location("watch_route_under_test", SOURCE)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    module = types.ModuleType("watch_route_under_test")
+    module.__file__ = str(SOURCE)
+    code = ROUTER_LIB.read_text() + "\n\n" + SOURCE.read_text()
+    exec(compile(code, str(SOURCE), "exec"), module.__dict__)
     return module
 
 
@@ -143,6 +146,31 @@ class WatchRouteTest(unittest.TestCase):
         return {"id": "b1", "source": "github", "key": "acme/widgets", "topic": "github:acme/widgets",
                 "event": "issue_comment", "text": "[acme/widgets] comment on PR #42: please rebase",
                 "meta": dict({"number": "42"}, **meta)}
+
+    def test_temp_files_go_to_the_state_directory_not_a_read_only_tmp(self):
+        # The receiver unit has no writable /tmp and no TMPDIR: the router's
+        # TemporaryDirectory() raised there and every batch fell back to NEW.
+        self.addCleanup(setattr, tempfile, "tempdir", tempfile.tempdir)
+        tempfile.tempdir = None
+        self.wr.use_private_tmp()
+        self.assertEqual(Path(tempfile.gettempdir()), self.wr.STATE / "tmp")
+        with tempfile.TemporaryDirectory() as made:
+            self.assertEqual(Path(made).parent, self.wr.STATE / "tmp")
+        self.assertEqual((self.wr.STATE / "tmp").stat().st_mode & 0o777, 0o700)
+
+    def test_private_tmp_keeps_state_private_and_falls_back_when_unusable(self):
+        self.addCleanup(setattr, tempfile, "tempdir", tempfile.tempdir)
+        old = os.umask(0o022)
+        self.addCleanup(os.umask, old)
+        tempfile.tempdir = None
+        self.wr.use_private_tmp()
+        self.assertEqual(self.wr.STATE.stat().st_mode & 0o777, 0o700)
+        (self.wr.STATE / "tmp").chmod(0o500)
+        self.addCleanup((self.wr.STATE / "tmp").chmod, 0o700)
+        tempfile.tempdir = None
+        self.wr.use_private_tmp()
+        if os.geteuid() != 0:
+            self.assertIsNone(tempfile.tempdir)
 
     def test_routed_source_uses_configured_webhook_state(self):
         state = self.home / "custom-webhook"

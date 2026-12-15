@@ -14,6 +14,7 @@
     { "name": "AGENT_BOX_ROUTED_WORKER_BIN", "kind": "bin", "program": "agent-box-routed-worker" },
     { "name": "AGENT_BOX_CHAT_BIN", "kind": "bin", "program": "agent-box-chat" },
     { "name": "AGENT_BOX_SLACK_BIN", "kind": "bin", "program": "agent-box-slack" },
+    { "name": "AGENT_BOX_SESSION_HOOK_BIN", "kind": "bin", "program": "agent-box-claude-session-start-hook" },
     { "name": "LOCAL_WEBHOOK_ACK_CMD", "kind": "bin", "program": "agent-box-webhook-ack", "condition": "webhook" }
   ],
   "execStart": [

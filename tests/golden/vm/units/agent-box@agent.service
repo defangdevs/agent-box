@@ -18,6 +18,7 @@ Environment="AGENT_BOX_NIX_BIN=/nix/store/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-nix-2
 Environment="AGENT_BOX_PROFILE_BIN=/nix/store/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-agent-box-profile/bin/agent-box-profile"
 Environment="AGENT_BOX_RESTART_NOTICE=auto"
 Environment="AGENT_BOX_ROUTED_WORKER_BIN=/nix/store/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-agent-box-routed-worker/bin/agent-box-routed-worker"
+Environment="AGENT_BOX_SESSION_HOOK_BIN=/nix/store/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-agent-box-claude-session-start-hook"
 Environment="AGENT_BOX_SLACK_BIN=/nix/store/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-agent-box-slack/bin/agent-box-slack"
 Environment="AGENT_BOX_WHATSAPP_BIN=/nix/store/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-agent-box-whatsapp/bin/agent-box-whatsapp"
 Environment="CURL_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt"

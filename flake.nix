@@ -2197,6 +2197,21 @@ open(sys.argv[3], "w").write(header + yaml.safe_dump(data, sort_keys=True))' \
               touch "$out"
             '';
 
+          # Tap-to-reply vs text selection in chat.js, run in a stub browser.
+          chat-tap =
+            pkgs.runCommand "agent-box-chat-tap"
+              {
+                nativeBuildInputs = [ pkgs.nodejs ];
+                test = ./tests/test-chat-tap.cjs;
+                script = ./modules/src/chat.js;
+              } ''
+              mkdir -p repo/tests repo/modules/src
+              cp "$test" repo/tests/test-chat-tap.cjs
+              cp "$script" repo/modules/src/chat.js
+              node repo/tests/test-chat-tap.cjs
+              touch "$out"
+            '';
+
           assemble-module-escaping =
             pkgs.runCommand "agent-box-assemble-module-escaping"
               {
@@ -2345,7 +2360,7 @@ open(sys.argv[3], "w").write(header + yaml.safe_dump(data, sort_keys=True))' \
           jit-agents =
             pkgs.runCommand "agent-box-jit-agents"
               {
-                nativeBuildInputs = [ pkgs.bash pkgs.coreutils ];
+                nativeBuildInputs = [ pkgs.bash pkgs.coreutils pkgs.jq pkgs.gnugrep ];
                 src = ./modules/src;
                 tests = ./tests/test-jit-agents.sh;
               } ''
@@ -3060,9 +3075,11 @@ open(sys.argv[3], "w").write(header + yaml.safe_dump(data, sort_keys=True))' \
               {
                 nativeBuildInputs = [ pkgs.python3 ];
                 cli = ./modules/src/watch-route.py;
+                routerLib = ./modules/src/lib/router-common.py;
                 tests = ./tests/test-watch-route.py;
               } ''
-              install -d repo/modules/src repo/tests
+              install -d repo/modules/src/lib repo/tests
+              cp "$routerLib" repo/modules/src/lib/router-common.py
               cp "$cli" repo/modules/src/watch-route.py
               cp "$tests" repo/tests/test-watch-route.py
               python3 repo/tests/test-watch-route.py > log 2>&1 || {
@@ -3134,6 +3151,7 @@ open(sys.argv[3], "w").write(header + yaml.safe_dump(data, sort_keys=True))' \
                 nativeBuildInputs = [ pkgs.python3 pkgs.bash pkgs.coreutils pkgs.gnugrep pkgs.findutils pkgs.jq ];
                 cli = ./modules/src/whatsapp-cli.py;
                 workerLib = ./modules/src/lib/routed-worker.py;
+                routerLib = ./modules/src/lib/router-common.py;
                 envstore = ./modules/src/lib/envstore.py;
                 supervisor = ./modules/src/supervisor.sh;
                 agentsLib = ./modules/src/lib/agents.sh;
@@ -3149,6 +3167,7 @@ open(sys.argv[3], "w").write(header + yaml.safe_dump(data, sort_keys=True))' \
               cp "$workerLib" repo/modules/src/lib/routed-worker.py
               cp "$cli" repo/modules/src/whatsapp-cli.py
               cp "$envstore" repo/modules/src/lib/envstore.py
+              cp "$routerLib" repo/modules/src/lib/router-common.py
               cp "$tests" repo/tests/test-whatsapp-cli.py
               python3 repo/tests/test-whatsapp-cli.py > log 2>&1 || {
                 cat log
@@ -3170,7 +3189,7 @@ open(sys.argv[3], "w").write(header + yaml.safe_dump(data, sort_keys=True))' \
                 cat log
                 exit 1
               }
-              bash "$agySupervisorTests" "$supervisor" "$agentsLib" >> log 2>&1 || {
+              bash "$agySupervisorTests" "$supervisor" "$agentsLib" "$sessionStartHook" >> log 2>&1 || {
                 cat log
                 exit 1
               }
@@ -3214,11 +3233,13 @@ open(sys.argv[3], "w").write(header + yaml.safe_dump(data, sort_keys=True))' \
                 cli = ./tests/golden/vm/payloads/agent-box-session/bin/agent-box-session;
                 router = ./modules/src/whatsapp-cli.py;
                 workerLib = ./modules/src/lib/routed-worker.py;
+                routerLib = ./modules/src/lib/router-common.py;
                 envstore = ./modules/src/lib/envstore.py;
                 tests = ./tests/test-whatsapp-session.py;
               } ''
               install -d repo/tests/golden/vm/payloads/agent-box-session/bin repo/tests repo/modules/src/lib
               cp "$cli" repo/tests/golden/vm/payloads/agent-box-session/bin/agent-box-session
+              cp "$routerLib" repo/modules/src/lib/router-common.py
               cp "$router" repo/modules/src/whatsapp-cli.py
               cp "$workerLib" repo/modules/src/lib/routed-worker.py
               cp "$envstore" repo/modules/src/lib/envstore.py

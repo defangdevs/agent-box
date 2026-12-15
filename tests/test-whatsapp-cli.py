@@ -15,13 +15,14 @@ from unittest import mock
 
 ENVSTORE = Path(__file__).resolve().parent.parent / "modules/src/lib/envstore.py"
 WORKER = ENVSTORE.with_name("routed-worker.py")
+ROUTER_LIB = Path(__file__).resolve().parent.parent / "modules/src/lib/router-common.py"
 SOURCE = Path(__file__).resolve().parent.parent / "modules/src/whatsapp-cli.py"
 
 
 def load_cli():
     module = types.ModuleType("whatsapp_cli_under_test")
     module.__file__ = str(SOURCE)
-    code = "\n\n".join(path.read_text() for path in (ENVSTORE, WORKER, SOURCE))
+    code = "\n\n".join(path.read_text() for path in (ENVSTORE, ROUTER_LIB, WORKER, SOURCE))
     exec(compile(code, str(SOURCE), "exec"), module.__dict__)
     return module
 
@@ -378,6 +379,24 @@ class WhatsAppRouteTest(unittest.TestCase):
         self.cli.route_request(request, router)
         self.assertEqual(router.calls[0]["message"].get("reply_to"), "wa-vat")
         self.assertEqual([s["id"] for s in router.calls[0]["sessions"]], ["wa-vat"])
+
+    def test_named_quote_session_works_when_router_state_was_lost(self):
+        for named, saved, live_names, expected in [
+            ("wa-vat", None, ["wa-vat"], "wa-vat"),
+            ("wa-gone", None, ["wa-vat"], None),
+            (["bad"], None, ["wa-vat"], None),
+            # A recorded decision for a replaced session still wins over the name.
+            ("wa-vat", {"session": "wa-vat", "id": "old"}, ["wa-vat"], None),
+        ]:
+            with self.subTest(named=named, saved=saved):
+                self.live([{"name": n, "id": "v1", "harness": "claude", "stopped": False} for n in live_names])
+                self.cli.write_private(self.cli.ROUTE_STATE, {"current": None, "sessions": {},
+                                       "decisions": {"M1": saved} if saved else {}})
+                router = FakeRouter({"action": "CONTINUE", "session": "wa-vat", "links": [], "reason": "reply-hint"})
+                request = dict(self.REQUEST, message=dict(self.REQUEST["message"], reply_to_message="M1",
+                                                          reply_to_session=named))
+                self.cli.route_request(request, router)
+                self.assertEqual(router.calls[0]["message"].get("reply_to"), expected)
 
     def test_existing_owner_source_is_not_set_up_again(self):
         sources = self.root / ".local/state/local-webhook/sources.json"

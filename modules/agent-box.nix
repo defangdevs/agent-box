@@ -1362,7 +1362,8 @@ let
       takes the code Google shows, or from inside the session's own terminal. A
       bare `GEMINI_API_KEY` does nothing: agy also needs `"modelProvider":
       "gemini"` in `~/.gemini/antigravity-cli/settings.json`. Sign out with
-      `/logout` inside agy. An ordinary agy session starts a new conversation on respawn.
+      `/logout` inside agy. It has no Remote Control, WhatsApp or webhook channel,
+      and a respawn resumes the session's tracked conversation via `--conversation`.
       [WhatsApp routing](whatsapp.md) can run managed Antigravity workers that
       resume their saved conversation. A profile's MODEL maps to `--model`
       and EFFORT to `--effort`; SYSTEM_PROMPT is ignored. agy reads
@@ -2965,6 +2966,82 @@ if __name__ == "__main__":
   # SINGLE file (the contract at the top of this one), so a real site-packages
   # library would mean building a derivation to hold one 200-line file. When a
   # third library appears, that trade flips.
+  # The mechanism the two message routers share (agent-box-whatsapp and
+  # agent-box-watch-route); each keeps its own policy.
+  routerLib = ''
+# What the two message routers share (agent-box-whatsapp, which also serves the
+# web chat, and agent-box-watch-route for standing-watch GitHub events).
+#
+# Both route a message to a session that already holds the topic, or start a
+# new one. They differ in POLICY: which sessions are candidates, the prompt,
+# and the trust of the bus source (`inbox` is owner-trusted, `routed` is not).
+# That stays in each script. The MECHANISM below used to be written twice and
+# had started to drift: loading the pinned router, reading the backend
+# settings, finding a Codex thread, preparing the subscribe environment and
+# reading a bus source's record. Every function takes what it needs as an
+# argument and reads no module global, so splicing this file above a script
+# cannot collide with its names. Prefix: rc_.
+
+import importlib.util
+import json
+import os
+import re
+import subprocess
+
+
+def rc_import_router(path):
+    """Load local-router's one file from PATH as a module."""
+    spec = importlib.util.spec_from_file_location("local_router", str(path))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def rc_backend_setting():
+    """(backend name, model) from AGENT_BOX_ROUTER_BACKEND / _MODEL.
+    The name is lower-cased and defaults to "auto"; the model may be empty."""
+    name = os.environ.get("AGENT_BOX_ROUTER_BACKEND", "auto").strip().lower() or "auto"
+    return name, os.environ.get("AGENT_BOX_ROUTER_MODEL", "").strip()
+
+
+def rc_codex_thread(threads_file, name):
+    """The Codex thread id registered for session NAME, or None."""
+    try:
+        with open(threads_file) as handle:
+            thread = json.load(handle)[name]["thread"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return thread if isinstance(thread, str) and re.fullmatch(r"[0-9a-fA-F-]{36}", thread) else None
+
+
+def rc_delivery_env(name, thread=None):
+    """The environment `agent-box-webhook subscribe` runs in so the subscription
+    belongs to session NAME (and to its Codex thread, when there is one)."""
+    env = dict(os.environ, LOCAL_WEBHOOK_SESSION="%s-%s" % (os.environ.get("USER") or "", name))
+    env.pop("LOCAL_WEBHOOK_CODEX_THREAD", None)
+    if thread:
+        env["LOCAL_WEBHOOK_CODEX_THREAD"] = thread
+    return env
+
+
+def rc_subscribe(webhook_bin, source, name, ttl_hours, note, env):
+    """Renew SOURCE:NAME for the session. Raises CalledProcessError on failure."""
+    return subprocess.run([webhook_bin, "subscribe", "%s:%s" % (source, name), "--ttl", str(ttl_hours),
+                           "--note", note],
+                          capture_output=True, text=True, timeout=60, check=True, env=env)
+
+
+def rc_source_entry(sources_file, source):
+    """The configured record of bus SOURCE in local-webhook's sources.json, or
+    None. The caller decides what makes the record acceptable (trust, keyPath)."""
+    try:
+        with open(sources_file) as handle:
+            entry = json.load(handle)["sources"][source]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return entry if isinstance(entry, dict) else None
+  '';
+
   envStoreLib = ''
 # The env store: ONE implementation of the KEY=value file format that
 # ~/.config/agent-box/env and ~/.config/agent-box/profiles/<name>.env are
@@ -7426,15 +7503,24 @@ def capacity_check(sessions, targets=(), spawning=False, live=None, limit=None,
 # down loses nothing. Records, one per line, each with "t" and "at":
 #
 #   head    {"epoch", "cids"}               first line; a new epoch = new file
-#   in      {"id", "text", "re", "cid", "rp"}  an owner message (re: the message it quotes;
+#   in      {"id", "text", "re", "cid", "rp", "files"}  an owner message (re: the message it quotes;
 #                                           rp: the owner message a quoted ANSWER belongs to,
-#                                           resolved when the message is accepted)
+#                                           resolved when the message is accepted; files: the
+#                                           attachments, see below)
 #   claim   {"id"}                          the worker is routing it; cannot be cancelled
 #   wait    {"id", "error"}                 routing failed (releases the claim); retried
 #   routed  {"id", "session", "action"}     the router delivered it
 #   cancel  {"id"}                          the owner withdrew a pending message
 #   ack     {"id"}                          the session started on it
-#   out     {"id", "re", "text"}            the session's answer to message re
+#   transcript {"id", "text"}               what a voice message in it says, made on this box by the
+#                                           worker before routing (empty: no speech found)
+#   out     {"id", "re", "text", "files"}   the session's answer to message re
+#
+# Attachments live OUTSIDE the log, one file per attachment under media/, named
+# by a generated id plus an extension taken from the sniffed type (never from
+# the client). A record holds only {"id", "name", "type", "size"} per file:
+# the name is kept for display, the type is what the box found in the first
+# bytes. Compaction removes a media file once no kept record names it.
 #
 # A record's position is its byte offset, which only grows, so a client asks
 # for "everything after N" with a seek. Compaction (past CHAT_MAX_BYTES) keeps
@@ -7450,10 +7536,13 @@ def capacity_check(sessions, targets=(), spawning=False, live=None, limit=None,
 # the writer lock too (shared), so it never sees an append that is about to be
 # rolled back, and the log and its directory entry are synced before a send is
 # acknowledged.
+import contextlib as chat_contextlib
 import fcntl as chat_fcntl
 import json as chat_json
 import os as chat_os
+import re as chat_re
 import secrets as chat_secrets
+import stat as chat_stat
 import sys as chat_sys
 import threading as chat_threading
 import time as chat_time
@@ -7466,7 +7555,11 @@ CHAT_MAX_PENDING = 200        # messages waiting to route before a send is refus
 CHAT_TEXT_MAX = 16000         # one owner message, in characters
 CHAT_REPLY_MAX = 64000        # one answer
 CHAT_ID_CHARS = "abcdefghijklmnopqrstuvwxyz0123456789"
-CHAT_TYPES = ("head", "in", "claim", "wait", "routed", "cancel", "ack", "out")
+CHAT_MEDIA_MAX = 10 * 1024 * 1024   # one attachment, in bytes
+CHAT_MEDIA_COUNT = 5                # attachments on one message or answer
+CHAT_MEDIA_GRACE = 24 * 3600        # an unreferenced upload is kept this long (a send may still follow)
+CHAT_NAME_MAX = 120
+CHAT_TYPES = ("head", "in", "claim", "wait", "routed", "cancel", "ack", "transcript", "out")
 
 
 class ChatError(Exception):
@@ -7489,6 +7582,214 @@ def chat_paths():
 
 def chat_new_id(prefix):
     return prefix + "".join(chat_secrets.choice(CHAT_ID_CHARS) for _ in range(20))
+
+
+CHAT_RASTER = ("image/png", "image/jpeg", "image/gif", "image/webp")
+CHAT_RASTER_EXT = {"image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp"}
+# Voice messages: the containers a browser's MediaRecorder (webm/opus, ogg, mp4/aac)
+# and a phone's voice memo (mp3, wav) produce. The type is only a hint for the
+# player and the transcriber; audio is still served as a download.
+CHAT_AUDIO = ("audio/webm", "audio/ogg", "audio/mp4", "audio/mpeg", "audio/wav")
+CHAT_AUDIO_EXT = {"audio/webm": "webm", "audio/ogg": "ogg", "audio/mp4": "m4a", "audio/mpeg": "mp3",
+                  "audio/wav": "wav"}
+CHAT_MEDIA_RE = chat_re.compile(r"f[a-z0-9]{20}\.[a-z0-9]{1,8}")
+
+
+def chat_media_dir():
+    return chat_os.path.join(CHAT_DIR, "media")
+
+
+def chat_media_dir_checked():
+    """The media directory, refused when it is a symlink (as the chat directory
+    is), so stored media can never resolve outside the store."""
+    directory = chat_media_dir()
+    try:
+        if chat_stat.S_ISLNK(chat_os.lstat(directory).st_mode):
+            raise ChatError("the chat media directory is a symlink")
+    except FileNotFoundError:
+        pass
+    return directory
+
+
+def chat_valid_media(value):
+    return isinstance(value, str) and CHAT_MEDIA_RE.fullmatch(value) is not None
+
+
+def chat_sniff(head):
+    """The type of a file from its first bytes: a common raster image or audio
+    type, or the generic binary type. The client's idea of the type is never used."""
+    if head[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    if head[:3] == b"\xff\xd8\xff":
+        return "image/jpeg"
+    if head[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
+    if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return "image/webp"
+    if head[:4] == b"\x1a\x45\xdf\xa3":
+        return "audio/webm"
+    if head[:4] == b"OggS":
+        return "audio/ogg"
+    if head[4:8] == b"ftyp":
+        return "audio/mp4"
+    if head[:3] == b"ID3" or head[:2] in (b"\xff\xfb", b"\xff\xf3", b"\xff\xf2"):
+        return "audio/mpeg"
+    if head[:4] == b"RIFF" and head[8:12] == b"WAVE":
+        return "audio/wav"
+    return "application/octet-stream"
+
+
+def chat_clean_name(name):
+    """A client's file name, for display only: no path, no control characters
+    or brackets (it is quoted into a prompt), a bounded length."""
+    name = str(name or "").replace("\\", "/").rsplit("/", 1)[-1]
+    name = "".join(c if c.isprintable() and c not in "[]\x7f" else "_" for c in name).strip()
+    return name[:CHAT_NAME_MAX] or "file"
+
+
+def chat_extension(name):
+    ext = chat_os.path.splitext(name)[1][1:].lower()
+    return ext if chat_re.fullmatch(r"[a-z0-9]{1,8}", ext) else "bin"
+
+
+def chat_media_store(source, name, size_hint=None):
+    """Store the bytes read from SOURCE (a binary file object) as a new media
+    file and return its record: {"id", "name", "type", "size"}. Refuses more
+    than CHAT_MEDIA_MAX bytes while reading, never after. The extension of a
+    raster image comes from its sniffed type; anything else keeps a safe
+    extension of the name and is only ever served as a download."""
+    if size_hint is not None and size_hint > CHAT_MEDIA_MAX:
+        raise ChatError("file larger than %d MB" % (CHAT_MEDIA_MAX // (1024 * 1024)))
+    directory = chat_media_dir_checked()
+    chat_os.makedirs(directory, mode=0o700, exist_ok=True)
+    chat_ensure_dir()
+    chat_os.chmod(directory, 0o700)
+    ident = chat_new_id("f")
+    partial = chat_os.path.join(directory, ident + ".part")
+    fd = _chat_open(partial, chat_os.O_WRONLY | chat_os.O_CREAT | chat_os.O_EXCL)
+    total, head = 0, b""
+    try:
+        while True:
+            block = source.read(1 << 16)
+            if not block:
+                break
+            total += len(block)
+            if total > CHAT_MEDIA_MAX:
+                raise ChatError("file larger than %d MB" % (CHAT_MEDIA_MAX // (1024 * 1024)))
+            if len(head) < 16:
+                head += block[:16 - len(head)]
+            _chat_write_all(fd, block)
+        if total == 0:
+            raise ChatError("the file is empty")
+        chat_os.fsync(fd)
+    except BaseException:
+        chat_os.close(fd)
+        chat_os.unlink(partial)
+        raise
+    chat_os.close(fd)
+    kind = chat_sniff(head)
+    clean = chat_clean_name(name)
+    final = "%s.%s" % (ident, CHAT_RASTER_EXT.get(kind) or CHAT_AUDIO_EXT.get(kind) or chat_extension(clean))
+    chat_os.rename(partial, chat_os.path.join(directory, final))
+    _chat_fsync_dir(directory)
+    return {"id": final, "name": clean, "type": kind, "size": total}
+
+
+def chat_media_describe(entry):
+    """The record for an attachment a client names ({"id", "name"}), rebuilt
+    from the file on disk so nothing but the display name comes from the
+    client; None when there is no such file."""
+    ident = entry.get("id") if isinstance(entry, dict) else None
+    if not chat_valid_media(ident):
+        return None
+    try:
+        fd = chat_os.open(chat_os.path.join(chat_media_dir_checked(), ident),
+                          chat_os.O_RDONLY | chat_os.O_NOFOLLOW | chat_os.O_NONBLOCK
+                          | getattr(chat_os, "O_CLOEXEC", 0))
+    except (OSError, ChatError):
+        return None
+    try:
+        info = chat_os.fstat(fd)
+        if not chat_stat.S_ISREG(info.st_mode):
+            return None
+        head = chat_os.read(fd, 16)
+    finally:
+        chat_os.close(fd)
+    return {"id": ident, "name": chat_clean_name(entry.get("name")),
+            "type": chat_sniff(head), "size": info.st_size}
+
+
+def chat_media_files(entries):
+    """Validate the attachments of one message: a list of at most
+    CHAT_MEDIA_COUNT {"id", "name"} the box holds. Raises ChatError."""
+    if not entries:
+        return []
+    if not isinstance(entries, list) or len(entries) > CHAT_MEDIA_COUNT:
+        raise ChatError("at most %d files per message" % CHAT_MEDIA_COUNT)
+    files, seen = [], set()
+    for entry in entries:
+        described = chat_media_describe(entry)
+        if described is None:
+            raise ChatError("an attached file is no longer on the box: attach it again")
+        if described["id"] not in seen:
+            seen.add(described["id"])
+            files.append(described)
+    return files
+
+
+def chat_media_open(ident):
+    """(fd, record) for a stored attachment, or None. The record's name is the
+    one the log holds for it (display only); the type is sniffed again."""
+    described = chat_media_describe({"id": ident})
+    if described is None:
+        return None
+    for _, record in reversed(chat_read(0)[2]):
+        for entry in record.get("files") or []:
+            if isinstance(entry, dict) and entry.get("id") == ident:
+                described["name"] = chat_clean_name(entry.get("name"))
+                break
+        else:
+            continue
+        break
+    try:
+        fd = chat_os.open(chat_os.path.join(chat_media_dir_checked(), ident),
+                          chat_os.O_RDONLY | chat_os.O_NOFOLLOW | chat_os.O_NONBLOCK
+                          | getattr(chat_os, "O_CLOEXEC", 0))
+    except (OSError, ChatError):
+        return None
+    return fd, described
+
+
+def chat_media_sweep(keep):
+    """Remove media files no kept record names, once past the grace period (a
+    freshly uploaded file has no record until its message is sent). Called
+    with the writer lock held."""
+    try:
+        directory = chat_media_dir_checked()
+        names = chat_os.listdir(directory)
+    except (OSError, ChatError):
+        return
+    now = chat_time.time()
+    for name in names:
+        if name in keep:
+            continue
+        path = chat_os.path.join(directory, name)
+        try:
+            if now - chat_os.lstat(path).st_mtime > CHAT_MEDIA_GRACE:
+                chat_os.unlink(path)
+        except OSError:
+            pass
+
+
+def chat_sweep_media():
+    """Expire abandoned uploads on their own clock: compaction only runs when
+    the log grows, and an upload that is never sent adds no record. Keeps every
+    file a record of the log still names. Takes the writer lock."""
+    def run():
+        keep = {entry.get("id") for _, record in chat_read(0)[2]
+                for entry in record.get("files") or [] if isinstance(entry, dict)}
+        chat_media_sweep(keep)
+    chat_locked(run)
 
 
 def chat_valid_id(value):
@@ -7745,6 +8046,19 @@ def _chat_compact(log):
     chat_os.close(fd)
     chat_os.replace(pending, log)
     _chat_fsync_dir(chat_os.path.dirname(log))
+    # The dropped messages' attachments go with them, at once; anything else
+    # nobody names (an upload never sent) goes once it is past the grace period.
+
+    def named(items):
+        return {entry.get("id") for _, record in items
+                for entry in record.get("files") or [] if isinstance(entry, dict)}
+    kept_files = named((o, r) for o, r in records
+                       if (r.get("re") if r.get("t") == "out" else r.get("id")) in keep)
+    for ident in named(records) - kept_files:
+        if chat_valid_media(ident):
+            with chat_contextlib.suppress(OSError):
+                chat_os.unlink(chat_os.path.join(chat_media_dir(), ident))
+    chat_media_sweep(kept_files)
 
 
 def chat_read(after=0):
@@ -7809,7 +8123,7 @@ def chat_fold(records):
         if kind == "in" and mid not in messages:
             messages[mid] = {"id": mid, "text": record.get("text") or "", "re": record.get("re"),
                              "at": record.get("at"), "cid": record.get("cid"), "rp": record.get("rp"),
-                             "state": "pending",
+                             "state": "pending", "files": record.get("files") or [],
                              "session": None, "error": None, "acked": False, "cancelled": False,
                              "claimed": False}
             order.append(mid)
@@ -7817,7 +8131,8 @@ def chat_fold(records):
             parent = messages.get(record.get("re"))
             if parent is not None:
                 parent.setdefault("answers", []).append(
-                    {"id": mid, "text": record.get("text") or "", "at": record.get("at")})
+                    {"id": mid, "text": record.get("text") or "", "at": record.get("at"),
+                     "files": record.get("files") or []})
         elif mid in messages:
             message = messages[mid]
             if kind == "claim" and message["state"] == "pending":
@@ -7831,6 +8146,8 @@ def chat_fold(records):
                 message.update(state="cancelled", cancelled=True)
             elif kind == "ack":
                 message["acked"] = True
+            elif kind == "transcript":
+                message["transcript"] = record.get("text") or ""
     return [messages[mid] for mid in order]
   '';
 
@@ -12567,9 +12884,16 @@ case "$cmd" in
            exit 2 ;;
       esac
     fi
-    if [ "$remote_control_daemon" = true ] && [ "$harness" = claude ] \
-         && { [ "$has_prompt" = 1 ] || [ "$has_rprompt" = 1 ]; }; then
-      echo "Claude daemon mode cannot target one initial or resume prompt" >&2
+    # A daemon hosts app-created conversations and a shell has no agent to
+    # prompt, so a stored prompt would never be used (issue #1201): refuse it
+    # instead of accepting it silently.
+    if { [ "$has_prompt" = 1 ] || [ "$has_rprompt" = 1 ]; } \
+         && { [ "$remote_control_daemon" = true ] || [ "$harness" = shell ]; }; then
+      if [ "$harness" = shell ]; then
+        echo "A shell session cannot take an initial or resume prompt" >&2
+      else
+        echo "''${harness^} daemon mode cannot target one initial or resume prompt" >&2
+      fi
       exit 2
     fi
     if [ "$remote_control_daemon" = true ] && [ "$harness" = claude ] && [ "$whatsapp" = true ]; then
@@ -13254,12 +13578,11 @@ if __name__ == "__main__":
   # it so profile HARNESS parsing matches agent-box-profile and env-exec.py.
   whatsappCli = pkgs.writers.writePython3Bin "agent-box-whatsapp" {
     flakeIgnore = [ "E402" "F811" "E501" "E302" "E305" "W503" "W504" ];
-  } (envStoreLib + "\n\n" + routedWorkerLib + "\n\n" + ''
+  } (envStoreLib + "\n\n" + routerLib + "\n\n" + routedWorkerLib + "\n\n" + ''
 """Optional per-user WhatsApp linked-device runtime for agent-box."""
 
 import fcntl
 import hashlib
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -13722,17 +14045,13 @@ def router_file():
 
 
 def load_router():
-    spec = importlib.util.spec_from_file_location("local_router", str(router_file()))
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    return rc_import_router(router_file())
 
 
 def router_backend(router):
     """The configured backend, or a lazy factory for auto (only called when a
     model decision is needed)."""
-    name = os.environ.get("AGENT_BOX_ROUTER_BACKEND", "auto").strip().lower() or "auto"
-    model = os.environ.get("AGENT_BOX_ROUTER_MODEL", "").strip()
+    name, model = rc_backend_setting()
     if name == "none":
         return None
     if name != "auto":
@@ -13989,28 +14308,18 @@ def start_session(name, prompt, before_attempt=None, route_start=None, agy_messa
 
 def ensure_inbox_source():
     sources = HOME / ".local/state/local-webhook/sources.json"
-    try:
-        entry = json.loads(sources.read_text())["sources"]["inbox"]
-        if entry.get("trust") == "owner" and entry.get("keyPath") == "session":
-            return
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        pass
+    entry = rc_source_entry(sources, "inbox")
+    if entry and entry.get("trust") == "owner" and entry.get("keyPath") == "session":
+        return
     subprocess.run([WEBHOOK_BIN, "setup", "inbox"], capture_output=True, timeout=30, check=True)
     # setup keeps fields an existing entry already has, so check the result.
-    try:
-        entry = json.loads(sources.read_text())["sources"]["inbox"]
-    except (OSError, ValueError, KeyError, TypeError):
-        entry = None
+    entry = rc_source_entry(sources, "inbox")
     if not isinstance(entry, dict) or entry.get("trust") != "owner" or entry.get("keyPath") != "session":
         raise RuntimeError("the inbox source in %s must have keyPath \"session\" and trust \"owner\"" % sources)
 
 
 def codex_thread(name):
-    try:
-        thread = json.loads((STATE / "codex-threads.json").read_text())[name]["thread"]
-    except (OSError, ValueError, KeyError, TypeError):
-        return None
-    return thread if isinstance(thread, str) and re.fullmatch(r"[0-9a-fA-F-]{36}", thread) else None
+    return rc_codex_thread(STATE / "codex-threads.json", name)
 
 
 def require_webhook_bus():
@@ -14043,16 +14352,13 @@ def deliver(name, session, request, ack, reply):
     require_webhook_bus()
     run_json([SESSION_BIN, "whatsapp", "wake", name], timeout=180)
     ensure_inbox_source()
-    env = dict(os.environ, LOCAL_WEBHOOK_SESSION="%s-%s" % (os.environ.get("USER") or "", name))
-    env.pop("LOCAL_WEBHOOK_CODEX_THREAD", None)
+    thread = None
     if harness == "codex":
         thread = codex_thread(name)
         if thread is None:
             raise RuntimeError("no registered Codex thread for session %s yet" % name)
-        env["LOCAL_WEBHOOK_CODEX_THREAD"] = thread
-    subprocess.run([WEBHOOK_BIN, "subscribe", "inbox:" + name, "--ttl", INBOX_TTL_HOURS,
-                    "--note", "owner messages the router sends to this session"],
-                   capture_output=True, timeout=60, check=True, env=env)
+    rc_subscribe(WEBHOOK_BIN, "inbox", name, INBOX_TTL_HOURS,
+                 "owner messages the router sends to this session", rc_delivery_env(name, thread))
     message = request["message"]
     payload = {"session": name, "text": message.get("text") or "", "channel": request.get("channel") or "",
                "id": message["id"], "attachments": message.get("attachments") or "",
@@ -14164,6 +14470,16 @@ def route_request(request, router=None):
             # router a bare entry for the call only, never saved as history.
             if name not in known:
                 sessions.append({"id": name, "messages": []})
+    # The router state can be lost (a deleted or unreadable state.json), and
+    # then the quote above finds no decision. A channel that keeps its own log
+    # (the chat app) names the quoted message's session. It is only a hint:
+    # the session must still be a live router candidate. A decision that exists
+    # but names a replaced session is not overridden.
+    named = message.get("reply_to_session")
+    if not isinstance(previous, dict) and isinstance(named, str) and named in live:
+        route_message["reply_to"] = named
+        if named not in known:
+            sessions.append({"id": named, "messages": []})
     decision = router.route(route_message, sessions, current, backend=router_backend(router))
     if decision.get("reason") == "fallback" and decision.get("error"):
         try:
@@ -14317,7 +14633,9 @@ Everything after that happens here, outside the web request:
              route is in flight (the worker claims the message first).
   reply ID   what the chosen session runs to answer message ID: the text (the
              remaining arguments, or stdin with "-" or none) is appended as an
-             answer that quotes ID, and the open app shows it at once.
+             answer that quotes ID, and the open app shows it at once. Each
+             `--file PATH` (up to 5, 10 MB each) attaches a file; with files
+             and no text the answer is the files alone.
   ack ID     what the session runs when it starts on message ID.
   status     the log's counts, as JSON.
 
@@ -14330,6 +14648,7 @@ import fcntl
 import json
 import os
 import shutil
+import stat
 import signal
 import subprocess
 import sys
@@ -14342,6 +14661,15 @@ ROUTER_INPUT = 300_000     # the router reads at most 400,000 characters of JSON
 IDLE_TICK = 1.0
 RECENT = 50                # answers handed to the router as history
 CHAT_BIN = "agent-box-chat"
+# Voice messages are turned into text on this box, with the same transcriber and
+# the same defaults as the WhatsApp bridge (a multilingual model, language found
+# by the model), because the router decides from words.
+TRANSCRIBE_TIMEOUT = 600
+TRANSCRIBE_MODEL = os.environ.get("AGENT_BOX_CHAT_TRANSCRIBE_MODEL", "").strip() or "base"
+NO_SPEECH = "(no speech was recognised in this voice message)"
+TRANSCRIPT_MAX = 20_000    # characters kept per message: the router request must stay under its limit
+CUT_SHORT = "(the recording is longer than 15 minutes: only the start was transcribed)"
+NOT_AUDIO = "(this file could not be read as audio, so it was not transcribed)"
 
 
 def route_bin():
@@ -14370,12 +14698,91 @@ def answer_parent(messages, mid):
     return None
 
 
+def describe_files(files):
+    """The attachments of a message as the one string the router request (and
+    the session's prompt) carries, as the WhatsApp bridge does: each stored
+    path with its display name, type and size."""
+    parts = []
+    for entry in files or []:
+        if isinstance(entry, dict) and chat_valid_media(entry.get("id")):
+            parts.append("%s (%s, %s, %d bytes)" % (
+                os.path.join(chat_media_dir(), entry["id"]),
+                chat_clean_name(entry.get("name")), entry.get("type") or "file", int(entry.get("size") or 0)))
+    return "; ".join(parts)
+
+
+def audio_files(message):
+    return [e for e in message.get("files") or []
+            if isinstance(e, dict) and chat_valid_media(e.get("id")) and e.get("type") in CHAT_AUDIO]
+
+
+def transcribe(path):
+    """The words in one audio file, from agent-box-transcribe in its own process
+    group; raises ChatError when it fails for a reason that may pass (a busy
+    box, a missing model). A recording it had to cut short keeps what was
+    transcribed, marked so; a file that is not audio at all gives a marker, since
+    waiting would never change that and later messages must not wait for it."""
+    binary = os.environ.get("AGENT_BOX_TRANSCRIBE_BIN", "").strip() or shutil.which("agent-box-transcribe")
+    if not binary:
+        raise ChatError("agent-box-transcribe is not on PATH")
+    proc = subprocess.Popen([binary, "--model", TRANSCRIBE_MODEL, "--lang", "auto", path],
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True, start_new_session=True)
+    try:
+        out, err = proc.communicate(timeout=TRANSCRIBE_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        proc.communicate()
+        raise ChatError("transcription took longer than %d s" % TRANSCRIBE_TIMEOUT)
+    if proc.returncode != 0:
+        detail = (err or out or "").strip().splitlines()
+        if "could not decode" in (err or ""):
+            return NOT_AUDIO
+        raise ChatError((detail[-1] if detail else "transcriber exit %d" % proc.returncode)[-300:])
+    text = " ".join((out or "").split())
+    if "WARNING: the audio is longer than" in (err or ""):
+        text = (text + " " + CUT_SHORT).strip()
+    return text
+
+
+def transcribe_message(message):
+    """Record what the voice message says, once, before routing. The text is
+    written to the log, so a retry of a failed route never transcribes again.
+    Several clips join in order. Returns the message with its transcript."""
+    if "transcript" in message or not audio_files(message):
+        return message
+    texts = [transcribe(os.path.join(chat_media_dir(), entry["id"])) for entry in audio_files(message)]
+    text = "\n".join(t for t in texts if t)
+    if len(text) > TRANSCRIPT_MAX:
+        text = text[:TRANSCRIPT_MAX] + " (transcript cut here: too long)"
+    chat_append({"t": "transcript", "id": message["id"], "text": text})
+    return dict(message, transcript=text)
+
+
+def spoken_text(message):
+    """The message text the router and the session get: what was typed, and the
+    transcript marked as speech. What a clip says is the owner's own words, but
+    it is data from a recogniser, so it is labelled and never trusted blindly."""
+    if "transcript" not in message:
+        return message["text"]
+    spoken = "[voice message, transcribed on this box] " + (message["transcript"] or NO_SPEECH)
+    return (message["text"] + "\n" + spoken) if message["text"] else spoken
+
+
 def route_request(messages, message):
     quoted = message.get("re")
     if isinstance(quoted, str) and quoted.startswith("o"):
         # The parent was pinned when the message was accepted; the lookup is
         # only for messages accepted before that was recorded.
         quoted = message.get("rp") or answer_parent(messages, quoted)
+    # The chat log records which session each routed message went to, and it
+    # outlives the router's own state. Pass that session along, so a quote
+    # still reaches its session when the router has forgotten the decision.
+    parent = find(messages, quoted) if isinstance(quoted, str) else None
+    quoted_session = parent.get("session") if parent and parent.get("state") == "routed" else None
     recent = []
     for earlier in messages:
         if earlier["id"] == message["id"]:
@@ -14385,9 +14792,10 @@ def route_request(messages, message):
                            "reply": earlier["answers"][-1]["text"][:2000]})
     request = {
         "channel": "web",
-        "message": {"id": message["id"], "text": message["text"], "ts": message.get("at"),
-                    "attachments": "",
-                    "reply_to_message": quoted if isinstance(quoted, str) and quoted.startswith("w") else None},
+        "message": {"id": message["id"], "text": spoken_text(message), "ts": message.get("at"),
+                    "attachments": describe_files(message.get("files")),
+                    "reply_to_message": quoted if isinstance(quoted, str) and quoted.startswith("w") else None,
+                    "reply_to_session": quoted_session if isinstance(quoted_session, str) else None},
         "reply": "%s reply %s" % (CHAT_BIN, message["id"]),
         "ack": "%s ack %s" % (CHAT_BIN, message["id"]),
         "recent": recent[-RECENT:],
@@ -14468,6 +14876,7 @@ def serve_once(state):
     if not claimed:
         return 0
     try:
+        pending = transcribe_message(pending)
         session, action = run_route(route_request(messages, pending))
     except (ChatError, OSError, subprocess.SubprocessError) as error:
         detail = str(error) or error.__class__.__name__
@@ -14504,11 +14913,18 @@ def worker_lock():
     return fd
 
 
+SWEEP_EVERY = 3600
+
+
 def serve():
     lock = worker_lock()   # noqa: F841 - kept open on purpose
     state = {}
+    next_sweep = 0
     while True:
         try:
+            if time.monotonic() >= next_sweep:
+                next_sweep = time.monotonic() + SWEEP_EVERY
+                chat_sweep_media()
             delay = serve_once(state)
         except (ChatError, OSError) as error:
             print("agent-box-chat: %s" % error, file=sys.stderr, flush=True)
@@ -14526,16 +14942,47 @@ def owner_message(mid):
     return message
 
 
-def reply(mid, words):
+def store_file(path):
+    """Copy one file of the agent's into the chat's media folder. Opened once
+    and checked as a regular file, so a path swapped for a symlink or a fifo
+    between check and read cannot redirect or hang the copy."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0))
+    except OSError as error:
+        raise ChatError("cannot read %s: %s" % (path, error.strerror or error))
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ChatError("%s is not a regular file" % path)
+    except BaseException:
+        os.close(fd)
+        raise
+    with os.fdopen(fd, "rb") as handle:
+        return chat_media_store(handle, os.path.basename(path), info.st_size)
+
+
+def reply(mid, words, paths=()):
     owner_message(mid)
-    text = " ".join(words) if words and words != ["-"] else sys.stdin.read(CHAT_REPLY_MAX + 1)
+    text = " ".join(words) if words and words != ["-"] else (
+        "" if paths and not words else sys.stdin.read(CHAT_REPLY_MAX + 1))
     text = text.strip()
-    if not text:
+    if not text and not paths:
         raise ChatError("nothing to reply: give the text as arguments or on stdin")
+    if len(paths) > CHAT_MEDIA_COUNT:
+        raise ChatError("at most %d files per answer" % CHAT_MEDIA_COUNT)
     chat_check_text(text)
     if len(text) > CHAT_REPLY_MAX:
         raise ChatError("reply longer than %d characters" % CHAT_REPLY_MAX)
-    chat_append({"t": "out", "id": chat_new_id("o"), "re": mid, "text": text})
+    record = {"t": "out", "id": chat_new_id("o"), "re": mid, "text": text}
+    stored = [store_file(path) for path in paths]
+
+    def append():
+        # The copies were made outside the lock; a file swept meanwhile (a pause
+        # of more than the grace period) must not be named by an answer.
+        if stored:
+            record["files"] = chat_media_files([{"id": f["id"], "name": f["name"]} for f in stored])
+        _chat_append_locked(record)
+    chat_locked(append)
     print("replied to %s" % mid)
 
 
@@ -14555,12 +15002,45 @@ def status():
     print(json.dumps({"epoch": epoch, "bytes": size, "messages": len(messages), "states": counts}))
 
 
-USAGE = "usage: agent-box-chat reply ID [TEXT...|-] | ack ID | serve | status"
+USAGE = "usage: agent-box-chat reply ID [--file PATH]... [TEXT...|-] | ack ID | serve | status"
+
+
+def split_files(args):
+    """(words, paths) from the arguments after a reply's id: each --file PATH
+    (repeatable) is an attachment; everything else is the text. A lone "--"
+    ends the options, so text that starts with "--file" can still be sent."""
+    words, paths = [], []
+    args = list(args)
+    while args:
+        word = args.pop(0)
+        if word == "--":
+            words.extend(args)
+            break
+        if word == "--file":
+            if not args:
+                raise ChatError("--file needs a path")
+            paths.append(args.pop(0))
+        elif word.startswith("--file="):
+            paths.append(word[len("--file="):])
+        else:
+            words.append(word)
+    return words, paths
+
+
+HELP_FLAGS = ("-h", "--help")
 
 
 def main(argv):
+    # `reply ID --help` must not send "--help" as the message: a lone help
+    # flag where the text would start prints usage instead. A longer text that
+    # merely starts with a flag is still a message.
+    if argv[:1] in (["-h"], ["--help"]) or (
+            len(argv) == 3 and argv[0] == "reply" and argv[2] in HELP_FLAGS):
+        print(USAGE)
+        return 0
     if len(argv) >= 2 and argv[0] == "reply":
-        reply(argv[1], argv[2:])
+        words, paths = split_files(argv[2:])
+        reply(argv[1], words, paths)
     elif len(argv) == 2 and argv[0] == "ack":
         ack(argv[1])
     elif argv == ["serve"]:
@@ -14585,8 +15065,8 @@ if __name__ == "__main__":
   # object (issue #1056). Called by agent-box-webhook-spawn before it starts
   # anything; Python stdlib only, and it fails open to "start a session".
   watchRouteCli = pkgs.writers.writePython3Bin "agent-box-watch-route" {
-    flakeIgnore = [ "E501" "E302" "E305" ];
-  } ''
+    flakeIgnore = [ "E402" "F811" "E501" "E302" "E305" ];
+  } (routerLib + "\n\n" + ''
 """Route a standing-watch batch to a session that already holds it (issue #1056).
 
 A standing watch starts a fresh hook session for an event NO session has
@@ -14622,7 +15102,6 @@ uses. The receiving session sees it labelled untrusted, like any GitHub event.
 
 import fcntl
 import hashlib
-import importlib.util
 import json
 import os
 import stat
@@ -14633,6 +15112,7 @@ import socket
 import string
 import subprocess
 import sys
+import tempfile
 import time
 from urllib.request import urlopen
 
@@ -15077,11 +15557,7 @@ def deliverable(candidate):
     """Can a message reach this session by name? Claude sessions with the webhook
     channel can; a Codex session needs its thread registered."""
     if candidate["harness"] == "codex":
-        try:
-            thread = json.loads(CODEX_THREADS.read_text())[candidate["id"]]["thread"]
-        except (OSError, ValueError, KeyError, TypeError):
-            return False
-        return isinstance(thread, str) and bool(re.fullmatch(r"[0-9a-fA-F-]{36}", thread))
+        return rc_codex_thread(CODEX_THREADS, candidate["id"]) is not None
     return True
 
 
@@ -15128,16 +15604,15 @@ def load_router():
         pending = target.with_name("router.py.%d.tmp" % os.getpid())
         pending.write_bytes(content)
         pending.replace(target)
-    spec = importlib.util.spec_from_file_location("local_router", str(target))
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    return rc_import_router(target)
 
 
 def backends_for(router):
-    """Use the WhatsApp probe if warm, then the remaining installed harnesses."""
-    name = os.environ.get("AGENT_BOX_ROUTER_BACKEND", "auto").strip().lower() or "auto"
-    model = os.environ.get("AGENT_BOX_ROUTER_MODEL", "").strip()
+    """Use the WhatsApp probe if warm, then the remaining installed harnesses.
+    The setting is the one the WhatsApp router reads (rc_backend_setting)."""
+    name, model = rc_backend_setting()
+    if name == "none":
+        return
     names = (name,)
     if name == "auto":
         names = tuple(n for n in router.DEFAULT_ORDER if shutil.which(n))
@@ -15181,11 +15656,8 @@ def ensure_routed_source():
     sources = WEBHOOK_STATE / "sources.json"
 
     def good():
-        try:
-            entry = json.loads(sources.read_text())["sources"]["routed"]
-        except (OSError, ValueError, KeyError, TypeError):
-            return False
-        if not isinstance(entry, dict) or entry.get("trust") == "owner":
+        entry = rc_source_entry(sources, "routed")
+        if entry is None or entry.get("trust") == "owner":
             return False
         return (entry.get("keyPath"), entry.get("format"), entry.get("retainPayload")) == ("session", "generic", True)
     if good():
@@ -15356,10 +15828,34 @@ def links_text(result):
     return "\n".join(lines)
 
 
+def use_private_tmp():
+    """The receiver unit runs with ProtectSystem=strict, no TMPDIR and no
+    writable /tmp, so the router's tempfile.TemporaryDirectory() (its model call
+    runs in an empty temp cwd) raised, ask() swallowed it, and every batch came
+    back "no-answer" and started a worker: the router never once chose a session.
+    Keep temp files under our own state directory, which the unit can write."""
+    directory = STATE / "tmp"
+    try:
+        # STATE first and private, so umask 022 cannot leave it 0755.
+        STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+        directory.mkdir(mode=0o700, exist_ok=True)
+        # Really create and remove an entry: os.access passes on a full
+        # filesystem. Unusable: keep the default temp-dir fallback.
+        with tempfile.TemporaryDirectory(dir=str(directory)):
+            pass
+    except OSError:
+        return
+    tempfile.tempdir = str(directory)
+
+
 def main():
     if len(sys.argv) < 2 or sys.argv[1] not in ("route", "links"):
         raise RuntimeError("usage: agent-box-watch-route route < batch.json | links < decision.json")
     data = json.loads(sys.stdin.read(2_000_000) or "{}")
+    try:
+        use_private_tmp()
+    except OSError as error:
+        log("no private temp directory: %s" % str(error)[:200])
     if sys.argv[1] == "links":
         print(links_text(data))
         return
@@ -15382,7 +15878,7 @@ if __name__ == "__main__":
     except Exception as error:      # the caller treats no answer as NEW
         log(str(error)[:300])
         sys.exit(1)
-  '';
+  '');
 
   # local-slack (issue #864): the supervisor runs its daemon while both Slack
   # tokens are in the env store. The CLI fetches the one pinned slack.py and
@@ -16184,6 +16680,57 @@ _rp_detached() {
   return 0
 }
 
+# nix-store (and nix-env) live next to the nix agent_nix_bin found; the
+# tests shim all three in one directory, so no new environment knob is needed.
+_rp_nixtool() {
+  _rp_nb="$(agent_nix_bin)" || return 1
+  _rp_nt="''${_rp_nb%/*}/$1"
+  [ -x "$_rp_nt" ] || return 1
+  printf '%s' "$_rp_nt"
+}
+
+# _rp_addroot STOREPATH LINK: make LINK a symlink to STOREPATH AND register
+# it as an indirect GC root with the daemon. Fails (changing nothing the
+# caller relies on) when there is no nix-store to ask.
+_rp_addroot() {
+  _rp_ns="$(_rp_nixtool nix-store)" || return 1
+  "$_rp_ns" --add-root "$2" --indirect --realise "$1" >/dev/null
+}
+
+# _rp_rooted STOREPATH DIR: true when some GC root under DIR/profile-*
+# keeps STOREPATH alive. `nix-store --query --roots` prints "ROOT -> PATH".
+_rp_rooted() {
+  _rp_ns="$(_rp_nixtool nix-store)" || return 1
+  "$_rp_ns" --query --roots "$1" 2>/dev/null \
+    | while IFS= read -r _rp_l; do
+        case "''${_rp_l%% -> *}" in ("$2"/profile-*) echo y; break ;; esac
+      done | grep -q y
+}
+
+# Make sure the ACTIVE generation of the state-dir profile is a GC root.
+# Boxes repaired before this check existed hold a profile-N-link made with
+# a bare `ln`; until `nix profile` writes another generation it is rooted
+# only through the old detached chain. Stamped, so the common case costs
+# one file read per session start.
+_rp_ensure_root() {
+  _re_dir="''${XDG_STATE_HOME:-$HOME/.local/state}/nix/profiles"
+  [ "$(readlink "$HOME/.nix-profile" 2>/dev/null)" = "$_re_dir/profile" ] || return 0
+  _re_gen="$(readlink "$_re_dir/profile" 2>/dev/null)" || return 0
+  case "$_re_gen" in (profile-[0-9]*-link) ;; (*) return 0 ;; esac
+  _re_cur="$(readlink -f "$_re_dir/profile" 2>/dev/null)" || return 0
+  [ -d "$_re_cur" ] || return 0
+  _re_stamp="$_jit_dir/profile-rooted"
+  _re_seen=""
+  [ -r "$_re_stamp" ] && read -r _re_seen < "$_re_stamp"
+  [ "$_re_seen" = "$_re_cur" ] && return 0
+  if ! _rp_rooted "$_re_cur" "$_re_dir"; then
+    _rp_addroot "$_re_cur" "$_re_dir/$_re_gen" || return 1
+    echo "session: registered $_re_dir/$_re_gen as a GC root (issue #1182)" >&2
+  fi
+  mkdir -p "$_jit_dir" && printf '%s\n' "$_re_cur" > "$_re_stamp"
+  return 0
+}
+
 repair_nix_profile() {
   # Re-attach a detached ~/.nix-profile to the user's state-dir profile
   # (issue #1182).
@@ -16205,7 +16752,7 @@ repair_nix_profile() {
   _rp_link="$HOME/.nix-profile"
   [ -L "$_rp_link" ] || return 0
   _rp_t="$(readlink "$_rp_link")" || return 0
-  _rp_detached "$_rp_t" || return 0
+  _rp_detached "$_rp_t" || { _rp_ensure_root || true; return 0; }
   _rp_dir="''${XDG_STATE_HOME:-$HOME/.local/state}/nix/profiles"
   mkdir -p "$_rp_dir" "$(dirname "$_jit_lock")" || return 1
   # Same lock as harness installs: a concurrent `nix profile` write must
@@ -16238,7 +16785,13 @@ repair_nix_profile() {
         || [ -L "$_rp_dir/profile-$_rp_n-link" ]; do
     _rp_n=$((_rp_n + 1))
   done
-  if ln -sT "$_rp_cur" "$_rp_dir/profile-$_rp_n-link" \
+  # `nix-store --add-root --indirect`, not `ln`: a link made by hand is not
+  # a GC root, and the detached .nix-profile-*-link chain this repair leaves
+  # behind is the ONLY thing that pins the profile until something else
+  # writes a generation. Removing that chain (agent_prune) would then let GC
+  # collect the user's whole profile. Nix registers the root itself when it
+  # writes a generation; this does the same for the one made here.
+  if _rp_addroot "$_rp_cur" "$_rp_dir/profile-$_rp_n-link" \
      && ln -s "profile-$_rp_n-link" "$_rp_dir/profile.new.$$" \
      && mv -Tf "$_rp_dir/profile.new.$$" "$_rp_dir/profile" \
      && ln -s "$_rp_dir/profile" "$_rp_link.new.$$" \
@@ -16251,6 +16804,73 @@ repair_nix_profile() {
   rm -f "$_rp_dir/profile.new.$$" "$_rp_link.new.$$"
   exec 8>&-
   return 1
+}
+
+agent_prune() {
+  # agent_prune - drop what a profile no longer needs, so the daily GC can
+  # free it (issue #1182). Two things, in this order:
+  #
+  #   1. The detached ~/.nix-profile-*-link chain a pre-#1185 box left
+  #      behind. Each link is a GC root and each pinned an old codex,
+  #      claude-code or chromium (~600 MB apiece). Removed only once the
+  #      state-dir profile is rooted by Nix itself, because until then this
+  #      chain is the only thing keeping the user's current tools alive.
+  #   2. Old generations of the state-dir profile, keeping the newest
+  #      AGENT_BOX_PROFILE_KEEP (default 3), the current one included.
+  #
+  # This user's profile only. The box's own runtime profile (the update
+  # rollback target) is root's and is not touched here. Nothing is
+  # collected here either: the root-owned daily nix-collect-garbage does
+  # that once the roots are gone.
+  _ap_dir="''${XDG_STATE_HOME:-$HOME/.local/state}/nix/profiles"
+  if [ "$(readlink "$HOME/.nix-profile" 2>/dev/null)" != "$_ap_dir/profile" ]; then
+    echo "prune: ~/.nix-profile is not the state-dir profile; nothing to do" \
+         "(a detached one is re-attached at the next session start)" >&2
+    return 0
+  fi
+  _ap_keep="''${AGENT_BOX_PROFILE_KEEP:-3}"
+  case "$_ap_keep" in (""|*[!0-9]*|0) _ap_keep=3 ;; esac
+  mkdir -p "$_jit_dir" "$(dirname "$_jit_lock")"
+  exec 8>>"$_jit_lock"
+  if ! "''${AGENT_BOX_FLOCK_BIN:?}" -w "''${AGENT_BOX_JIT_LOCK_WAIT_S:-900}" 8; then
+    exec 8>&-
+    echo "prune: another session holds the harness lock; try again later" >&2
+    return 1
+  fi
+  _rp_ensure_root || true
+  _ap_cur="$(readlink -f "$_ap_dir/profile" 2>/dev/null)" || _ap_cur=""
+  if [ -z "$_ap_cur" ] || ! _rp_rooted "$_ap_cur" "$_ap_dir"; then
+    exec 8>&-
+    echo "prune: the active profile is not a GC root under $_ap_dir," \
+         "so the old links are NOT removed" >&2
+    return 1
+  fi
+  _ap_n=0
+  for _ap_l in "$HOME"/.nix-profile-*; do
+    [ -L "$_ap_l" ] || continue
+    # Only the exact shape: .nix-profile(-<digits>-link)+
+    _ap_x="''${_ap_l##*/}"; _ap_x="''${_ap_x#.nix-profile}"
+    while :; do
+      case "$_ap_x" in
+        ("") break ;;
+        (-[0-9]*-link*)
+          _ap_d="''${_ap_x#-}"; _ap_d="''${_ap_d%%-*}"
+          case "$_ap_d" in (""|*[!0-9]*) _ap_x=bad; break ;; esac
+          _ap_x="''${_ap_x#-"$_ap_d"-link}" ;;
+        (*) _ap_x=bad; break ;;
+      esac
+    done
+    [ -z "$_ap_x" ] || continue
+    rm -f "$_ap_l" && _ap_n=$((_ap_n + 1))
+  done
+  [ "$_ap_n" -eq 0 ] || echo "prune: removed $_ap_n old ~/.nix-profile-*-link" \
+    "generation link(s)" >&2
+  if _ap_env="$(_rp_nixtool nix-env)"; then
+    "$_ap_env" --profile "$_ap_dir/profile" --delete-generations "+$_ap_keep" >&2 \
+      || echo "prune: could not delete old generations (profile kept)" >&2
+  fi
+  exec 8>&-
+  return 0
 }
 
 agent_install() {
@@ -16359,6 +16979,54 @@ agent_install() {
   return 1
 }
 
+_au_elements() {
+  # _au_elements NIX ATTR - the profile elements installed from nixpkgs
+  # attribute ATTR, one name per line (empty when none or when `nix profile
+  # list --json` or jq is unavailable, so the caller falls back to ATTR).
+  command -v jq >/dev/null 2>&1 || return 1
+  "$1" profile list --json 2>/dev/null \
+    | jq -r --arg a "$2" '.elements // {} | to_entries[]
+        | select((.value.attrPath // "") | endswith("." + $a))
+        | .key' 2>/dev/null
+}
+
+_au_check_selected() {
+  # _au_check_selected NIX AGENT [OUTPATHS] - say so when the binary a
+  # session will run is not from the pinned build. Reports; never fails the
+  # upgrade, because a deliberate override (a user's own wrapper with a
+  # lower priority number) is theirs to keep, and failing here would make
+  # every update re-run the whole remove/add cycle. OUTPATHS is what this
+  # run just built; without it (the already-at-the-pin path) the harness's
+  # own elements stand in for it.
+  _cs_real="$(readlink -f "$HOME/.nix-profile/bin/$2" 2>/dev/null)" || return 0
+  [ -n "$_cs_real" ] || return 0
+  command -v jq >/dev/null 2>&1 || return 0
+  _cs_json="$("$1" profile list --json 2>/dev/null)" || return 0
+  _cs_want="''${3:-}"
+  if [ -z "$_cs_want" ]; then
+    _cs_attr="$(agent_attr "$2")" || return 0
+    _cs_want="$(printf '%s' "$_cs_json" | jq -r --arg a "$_cs_attr" \
+      '.elements // {} | to_entries[]
+       | select((.value.attrPath // "") | endswith("." + $a))
+       | .value.storePaths[]?' 2>/dev/null)"
+    [ -n "$_cs_want" ] || return 0
+  fi
+  for _cs_o in $_cs_want; do
+    case "$_cs_real" in ("$_cs_o"/*) return 0 ;; esac
+  done
+  # Name the element that actually provides it: the one with a store path
+  # the resolved binary sits under.
+  _cs_who="$(printf '%s' "$_cs_json" | jq -r --arg r "$_cs_real" \
+    '.elements // {} | to_entries[]
+     | select(any(.value.storePaths[]?; . as $s | $r | startswith($s + "/")))
+     | "\(.key) (priority \(.value.priority // "?"))"' 2>/dev/null | head -n 1)"
+  echo "upgrade: WARNING: '$2' resolves to $_cs_real, not the pinned build." \
+       "Provided by profile element ''${_cs_who:-(unknown)}; the element with" \
+       "the lowest priority number wins the name. Remove it with" \
+       "\`nix profile remove NAME\` if it is not meant to stay." >&2
+  return 0
+}
+
 agent_upgrade() {
   # agent_upgrade NAME - move an installed harness onto the pin this box
   # carries NOW, and write down that it did.
@@ -16444,6 +17112,9 @@ agent_upgrade() {
   _au_was=""
   [ -r "$_au_pin" ] && read -r _au_was < "$_au_pin"
   if [ "$_au_was" = "$AGENT_BOX_NIXPKGS" ]; then
+    # A matching pin says what was INSTALLED, not what runs: report a
+    # different element that wins the binary name (issue #1183).
+    _au_check_selected "$_au_nix" "$_au_agent" ""
     exec 8>&-
     echo "upgrade: '$_au_agent' is already at this box's pin" >&2
     return 0
@@ -16459,10 +17130,10 @@ agent_upgrade() {
   # must be a symlink flip and not a multi-minute download that can fail
   # halfway - the same ordering `agentbox update` uses for its own profile
   # swap, for the same reason.
-  if ! NIXPKGS_ALLOW_UNFREE=1 \
+  if ! _au_out="$(NIXPKGS_ALLOW_UNFREE=1 \
        timeout "''${AGENT_BOX_JIT_INSTALL_TIMEOUT_S:-1800}" \
-       "$_au_nix" build --no-link --impure \
-       "$AGENT_BOX_NIXPKGS#$_au_attr" >&2; then
+       "$_au_nix" build --no-link --print-out-paths --impure \
+       "$AGENT_BOX_NIXPKGS#$_au_attr")"; then
     exec 8>&-
     echo "upgrade: could not build '$_au_agent' at the new pin - is the" \
          "box offline? Nothing was changed." >&2
@@ -16474,18 +17145,30 @@ agent_upgrade() {
   # attrPath (measured: two elements, `hello` and `hello-1`, one binary
   # name and no way to say which one wins). A failure here stops the run
   # rather than adding on top of it.
-  if ! "$_au_nix" profile remove "$_au_attr" >&2; then
-    exec 8>&-
-    echo "upgrade: could not remove the old '$_au_agent' element -" \
-         "check \`nix profile list\`. Nothing was changed." >&2
-    return 1
-  fi
+  #
+  # ALL of them, not just the one named after the attribute (issue #1183):
+  # a profile that already holds `codex` AND `codex-1` (the same attribute
+  # from two pins) kept the second one, which could still win the binary
+  # name, while the pin file said the upgrade worked. Elements are matched
+  # on their attrPath, so an unrelated package whose name merely starts
+  # with the harness name (codex-profile, a user's own wrapper) is left alone.
+  _au_names="$(_au_elements "$_au_nix" "$_au_attr")" || _au_names="$_au_attr"
+  [ -n "$_au_names" ] || _au_names="$_au_attr"
+  for _au_el in $_au_names; do
+    if ! "$_au_nix" profile remove "$_au_el" >&2; then
+      exec 8>&-
+      echo "upgrade: could not remove the old '$_au_agent' element" \
+           "'$_au_el' - check \`nix profile list\`. Nothing was changed." >&2
+      return 1
+    fi
+  done
 
   if NIXPKGS_ALLOW_UNFREE=1 \
        timeout "''${AGENT_BOX_JIT_INSTALL_TIMEOUT_S:-1800}" \
        "$_au_nix" profile add --impure \
        "$AGENT_BOX_NIXPKGS#$_au_attr" >&2; then
     printf '%s\n' "$AGENT_BOX_NIXPKGS" > "$_au_pin" || true
+    _au_check_selected "$_au_nix" "$_au_agent" "$_au_out"
     exec 8>&-
     # A session that is ALREADY running keeps the binary it started, since
     # its process holds the old store path open. New sessions get this one.
@@ -16715,10 +17398,14 @@ _hc_usage() {
   cat >&2 <<'USAGE'
 usage: agent-box-harness ls
        agent-box-harness upgrade [NAME...]
+       agent-box-harness prune
 
   ls        what this box installed for you, and the pin it came from
   upgrade   move those onto the pin this box carries now; no NAME means
             every harness this box installed for you
+  prune     remove the old ~/.nix-profile-*-link generations and all but the
+            newest 3 generations of your profile, so the daily garbage
+            collection can free them (the box does this after an upgrade)
 
 A harness is the CLI PROGRAM a session runs (claude, codex, agy) — not an agent
 profile, which is a harness plus a model and an effort level. `agent-box-
@@ -16773,8 +17460,11 @@ _hc_main() {
       echo "" >&2
       echo "This moved only what agent-box installed. For the rest of" \
            "your own profile: nix profile upgrade --all" >&2
+      # Old generations pin the builds this just replaced (issue #1182).
+      agent_prune || true
       return $_hc_rc
       ;;
+    (prune) shift; [ $# -eq 0 ] || { _hc_usage; return 2; }; agent_prune ;;
     (""|-h|--help|help) _hc_usage; return 0 ;;
     (*) echo "agent-box-harness: unknown command '$1'" >&2; _hc_usage; return 2 ;;
   esac
@@ -23383,6 +24073,7 @@ esac
     { "name": "AGENT_BOX_ROUTED_WORKER_BIN", "kind": "bin", "program": "agent-box-routed-worker" },
     { "name": "AGENT_BOX_CHAT_BIN", "kind": "bin", "program": "agent-box-chat" },
     { "name": "AGENT_BOX_SLACK_BIN", "kind": "bin", "program": "agent-box-slack" },
+    { "name": "AGENT_BOX_SESSION_HOOK_BIN", "kind": "bin", "program": "agent-box-claude-session-start-hook" },
     { "name": "LOCAL_WEBHOOK_ACK_CMD", "kind": "bin", "program": "agent-box-webhook-ack", "condition": "webhook" }
   ],
   "execStart": [
@@ -23752,6 +24443,7 @@ esac
     "agent-box-secret-broker" = "${secretBrokerBin}/bin/agent-box-secret-broker";
     "agent-box-sk-agent" = "${skAgentBin}/bin/agent-box-sk-agent";
     "agent-box-secret-worker" = "${secretWorkerBin}/bin/agent-box-secret-worker";
+    "agent-box-claude-session-start-hook" = "${claudeSessionStartHook}";
   };
   # Resolve one manifest entry to the value this backend binds it to. An
   # unknown kind or program is a hard error at eval time (the whole point of
@@ -25564,6 +26256,23 @@ esac
         "session: could not seed Codex config for $wd (project trust, secrets MCP); Codex may ask interactively" >&2
     }
 
+    # Seed the global Antigravity hooks file (~/.gemini/config/hooks.json) with
+    # our conversation-id recorder so SessionStart and PreInvocation keep
+    # live-session-id/$AGENT_BOX_SESSION_ID pointed at this pane's conversation.
+    # Preserves all existing user hooks and updates the hook binary path across
+    # box upgrades. Best effort, like seed_claude_state/seed_codex_state.
+    seed_agy_state() {
+      local hook_bin="''${AGENT_BOX_SESSION_HOOK_BIN:-}" agy_hook_cmd
+      [ -n "$hook_bin" ] || return 0
+      mkdir -p "$HOME/.gemini/config"
+      agy_hook_cmd="$(printf '%q agy' "$hook_bin")"
+      seed_json "$HOME/.gemini/config/hooks.json" --arg cmd "$agy_hook_cmd" \
+        '."agent-box-session-id" = {
+           SessionStart: [{type: "command", command: $cmd}],
+           PreInvocation: [{type: "command", command: $cmd}]
+         }'
+    }
+
     # Keep the local-webhook a SESSION loads in step with the one the box PINS
     # (issue #193). Two copies run here: the receiver daemon and the
     # agent-box-webhook CLI run webhook.rev's store path, while a claude session
@@ -25816,6 +26525,57 @@ esac
       return 0
     }
 
+    # nix-store (and nix-env) live next to the nix agent_nix_bin found; the
+    # tests shim all three in one directory, so no new environment knob is needed.
+    _rp_nixtool() {
+      _rp_nb="$(agent_nix_bin)" || return 1
+      _rp_nt="''${_rp_nb%/*}/$1"
+      [ -x "$_rp_nt" ] || return 1
+      printf '%s' "$_rp_nt"
+    }
+
+    # _rp_addroot STOREPATH LINK: make LINK a symlink to STOREPATH AND register
+    # it as an indirect GC root with the daemon. Fails (changing nothing the
+    # caller relies on) when there is no nix-store to ask.
+    _rp_addroot() {
+      _rp_ns="$(_rp_nixtool nix-store)" || return 1
+      "$_rp_ns" --add-root "$2" --indirect --realise "$1" >/dev/null
+    }
+
+    # _rp_rooted STOREPATH DIR: true when some GC root under DIR/profile-*
+    # keeps STOREPATH alive. `nix-store --query --roots` prints "ROOT -> PATH".
+    _rp_rooted() {
+      _rp_ns="$(_rp_nixtool nix-store)" || return 1
+      "$_rp_ns" --query --roots "$1" 2>/dev/null \
+        | while IFS= read -r _rp_l; do
+            case "''${_rp_l%% -> *}" in ("$2"/profile-*) echo y; break ;; esac
+          done | grep -q y
+    }
+
+    # Make sure the ACTIVE generation of the state-dir profile is a GC root.
+    # Boxes repaired before this check existed hold a profile-N-link made with
+    # a bare `ln`; until `nix profile` writes another generation it is rooted
+    # only through the old detached chain. Stamped, so the common case costs
+    # one file read per session start.
+    _rp_ensure_root() {
+      _re_dir="''${XDG_STATE_HOME:-$HOME/.local/state}/nix/profiles"
+      [ "$(readlink "$HOME/.nix-profile" 2>/dev/null)" = "$_re_dir/profile" ] || return 0
+      _re_gen="$(readlink "$_re_dir/profile" 2>/dev/null)" || return 0
+      case "$_re_gen" in (profile-[0-9]*-link) ;; (*) return 0 ;; esac
+      _re_cur="$(readlink -f "$_re_dir/profile" 2>/dev/null)" || return 0
+      [ -d "$_re_cur" ] || return 0
+      _re_stamp="$_jit_dir/profile-rooted"
+      _re_seen=""
+      [ -r "$_re_stamp" ] && read -r _re_seen < "$_re_stamp"
+      [ "$_re_seen" = "$_re_cur" ] && return 0
+      if ! _rp_rooted "$_re_cur" "$_re_dir"; then
+        _rp_addroot "$_re_cur" "$_re_dir/$_re_gen" || return 1
+        echo "session: registered $_re_dir/$_re_gen as a GC root (issue #1182)" >&2
+      fi
+      mkdir -p "$_jit_dir" && printf '%s\n' "$_re_cur" > "$_re_stamp"
+      return 0
+    }
+
     repair_nix_profile() {
       # Re-attach a detached ~/.nix-profile to the user's state-dir profile
       # (issue #1182).
@@ -25837,7 +26597,7 @@ esac
       _rp_link="$HOME/.nix-profile"
       [ -L "$_rp_link" ] || return 0
       _rp_t="$(readlink "$_rp_link")" || return 0
-      _rp_detached "$_rp_t" || return 0
+      _rp_detached "$_rp_t" || { _rp_ensure_root || true; return 0; }
       _rp_dir="''${XDG_STATE_HOME:-$HOME/.local/state}/nix/profiles"
       mkdir -p "$_rp_dir" "$(dirname "$_jit_lock")" || return 1
       # Same lock as harness installs: a concurrent `nix profile` write must
@@ -25870,7 +26630,13 @@ esac
             || [ -L "$_rp_dir/profile-$_rp_n-link" ]; do
         _rp_n=$((_rp_n + 1))
       done
-      if ln -sT "$_rp_cur" "$_rp_dir/profile-$_rp_n-link" \
+      # `nix-store --add-root --indirect`, not `ln`: a link made by hand is not
+      # a GC root, and the detached .nix-profile-*-link chain this repair leaves
+      # behind is the ONLY thing that pins the profile until something else
+      # writes a generation. Removing that chain (agent_prune) would then let GC
+      # collect the user's whole profile. Nix registers the root itself when it
+      # writes a generation; this does the same for the one made here.
+      if _rp_addroot "$_rp_cur" "$_rp_dir/profile-$_rp_n-link" \
          && ln -s "profile-$_rp_n-link" "$_rp_dir/profile.new.$$" \
          && mv -Tf "$_rp_dir/profile.new.$$" "$_rp_dir/profile" \
          && ln -s "$_rp_dir/profile" "$_rp_link.new.$$" \
@@ -25883,6 +26649,73 @@ esac
       rm -f "$_rp_dir/profile.new.$$" "$_rp_link.new.$$"
       exec 8>&-
       return 1
+    }
+
+    agent_prune() {
+      # agent_prune - drop what a profile no longer needs, so the daily GC can
+      # free it (issue #1182). Two things, in this order:
+      #
+      #   1. The detached ~/.nix-profile-*-link chain a pre-#1185 box left
+      #      behind. Each link is a GC root and each pinned an old codex,
+      #      claude-code or chromium (~600 MB apiece). Removed only once the
+      #      state-dir profile is rooted by Nix itself, because until then this
+      #      chain is the only thing keeping the user's current tools alive.
+      #   2. Old generations of the state-dir profile, keeping the newest
+      #      AGENT_BOX_PROFILE_KEEP (default 3), the current one included.
+      #
+      # This user's profile only. The box's own runtime profile (the update
+      # rollback target) is root's and is not touched here. Nothing is
+      # collected here either: the root-owned daily nix-collect-garbage does
+      # that once the roots are gone.
+      _ap_dir="''${XDG_STATE_HOME:-$HOME/.local/state}/nix/profiles"
+      if [ "$(readlink "$HOME/.nix-profile" 2>/dev/null)" != "$_ap_dir/profile" ]; then
+        echo "prune: ~/.nix-profile is not the state-dir profile; nothing to do" \
+             "(a detached one is re-attached at the next session start)" >&2
+        return 0
+      fi
+      _ap_keep="''${AGENT_BOX_PROFILE_KEEP:-3}"
+      case "$_ap_keep" in (""|*[!0-9]*|0) _ap_keep=3 ;; esac
+      mkdir -p "$_jit_dir" "$(dirname "$_jit_lock")"
+      exec 8>>"$_jit_lock"
+      if ! "''${AGENT_BOX_FLOCK_BIN:?}" -w "''${AGENT_BOX_JIT_LOCK_WAIT_S:-900}" 8; then
+        exec 8>&-
+        echo "prune: another session holds the harness lock; try again later" >&2
+        return 1
+      fi
+      _rp_ensure_root || true
+      _ap_cur="$(readlink -f "$_ap_dir/profile" 2>/dev/null)" || _ap_cur=""
+      if [ -z "$_ap_cur" ] || ! _rp_rooted "$_ap_cur" "$_ap_dir"; then
+        exec 8>&-
+        echo "prune: the active profile is not a GC root under $_ap_dir," \
+             "so the old links are NOT removed" >&2
+        return 1
+      fi
+      _ap_n=0
+      for _ap_l in "$HOME"/.nix-profile-*; do
+        [ -L "$_ap_l" ] || continue
+        # Only the exact shape: .nix-profile(-<digits>-link)+
+        _ap_x="''${_ap_l##*/}"; _ap_x="''${_ap_x#.nix-profile}"
+        while :; do
+          case "$_ap_x" in
+            ("") break ;;
+            (-[0-9]*-link*)
+              _ap_d="''${_ap_x#-}"; _ap_d="''${_ap_d%%-*}"
+              case "$_ap_d" in (""|*[!0-9]*) _ap_x=bad; break ;; esac
+              _ap_x="''${_ap_x#-"$_ap_d"-link}" ;;
+            (*) _ap_x=bad; break ;;
+          esac
+        done
+        [ -z "$_ap_x" ] || continue
+        rm -f "$_ap_l" && _ap_n=$((_ap_n + 1))
+      done
+      [ "$_ap_n" -eq 0 ] || echo "prune: removed $_ap_n old ~/.nix-profile-*-link" \
+        "generation link(s)" >&2
+      if _ap_env="$(_rp_nixtool nix-env)"; then
+        "$_ap_env" --profile "$_ap_dir/profile" --delete-generations "+$_ap_keep" >&2 \
+          || echo "prune: could not delete old generations (profile kept)" >&2
+      fi
+      exec 8>&-
+      return 0
     }
 
     agent_install() {
@@ -25991,6 +26824,54 @@ esac
       return 1
     }
 
+    _au_elements() {
+      # _au_elements NIX ATTR - the profile elements installed from nixpkgs
+      # attribute ATTR, one name per line (empty when none or when `nix profile
+      # list --json` or jq is unavailable, so the caller falls back to ATTR).
+      command -v jq >/dev/null 2>&1 || return 1
+      "$1" profile list --json 2>/dev/null \
+        | jq -r --arg a "$2" '.elements // {} | to_entries[]
+            | select((.value.attrPath // "") | endswith("." + $a))
+            | .key' 2>/dev/null
+    }
+
+    _au_check_selected() {
+      # _au_check_selected NIX AGENT [OUTPATHS] - say so when the binary a
+      # session will run is not from the pinned build. Reports; never fails the
+      # upgrade, because a deliberate override (a user's own wrapper with a
+      # lower priority number) is theirs to keep, and failing here would make
+      # every update re-run the whole remove/add cycle. OUTPATHS is what this
+      # run just built; without it (the already-at-the-pin path) the harness's
+      # own elements stand in for it.
+      _cs_real="$(readlink -f "$HOME/.nix-profile/bin/$2" 2>/dev/null)" || return 0
+      [ -n "$_cs_real" ] || return 0
+      command -v jq >/dev/null 2>&1 || return 0
+      _cs_json="$("$1" profile list --json 2>/dev/null)" || return 0
+      _cs_want="''${3:-}"
+      if [ -z "$_cs_want" ]; then
+        _cs_attr="$(agent_attr "$2")" || return 0
+        _cs_want="$(printf '%s' "$_cs_json" | jq -r --arg a "$_cs_attr" \
+          '.elements // {} | to_entries[]
+           | select((.value.attrPath // "") | endswith("." + $a))
+           | .value.storePaths[]?' 2>/dev/null)"
+        [ -n "$_cs_want" ] || return 0
+      fi
+      for _cs_o in $_cs_want; do
+        case "$_cs_real" in ("$_cs_o"/*) return 0 ;; esac
+      done
+      # Name the element that actually provides it: the one with a store path
+      # the resolved binary sits under.
+      _cs_who="$(printf '%s' "$_cs_json" | jq -r --arg r "$_cs_real" \
+        '.elements // {} | to_entries[]
+         | select(any(.value.storePaths[]?; . as $s | $r | startswith($s + "/")))
+         | "\(.key) (priority \(.value.priority // "?"))"' 2>/dev/null | head -n 1)"
+      echo "upgrade: WARNING: '$2' resolves to $_cs_real, not the pinned build." \
+           "Provided by profile element ''${_cs_who:-(unknown)}; the element with" \
+           "the lowest priority number wins the name. Remove it with" \
+           "\`nix profile remove NAME\` if it is not meant to stay." >&2
+      return 0
+    }
+
     agent_upgrade() {
       # agent_upgrade NAME - move an installed harness onto the pin this box
       # carries NOW, and write down that it did.
@@ -26076,6 +26957,9 @@ esac
       _au_was=""
       [ -r "$_au_pin" ] && read -r _au_was < "$_au_pin"
       if [ "$_au_was" = "$AGENT_BOX_NIXPKGS" ]; then
+        # A matching pin says what was INSTALLED, not what runs: report a
+        # different element that wins the binary name (issue #1183).
+        _au_check_selected "$_au_nix" "$_au_agent" ""
         exec 8>&-
         echo "upgrade: '$_au_agent' is already at this box's pin" >&2
         return 0
@@ -26091,10 +26975,10 @@ esac
       # must be a symlink flip and not a multi-minute download that can fail
       # halfway - the same ordering `agentbox update` uses for its own profile
       # swap, for the same reason.
-      if ! NIXPKGS_ALLOW_UNFREE=1 \
+      if ! _au_out="$(NIXPKGS_ALLOW_UNFREE=1 \
            timeout "''${AGENT_BOX_JIT_INSTALL_TIMEOUT_S:-1800}" \
-           "$_au_nix" build --no-link --impure \
-           "$AGENT_BOX_NIXPKGS#$_au_attr" >&2; then
+           "$_au_nix" build --no-link --print-out-paths --impure \
+           "$AGENT_BOX_NIXPKGS#$_au_attr")"; then
         exec 8>&-
         echo "upgrade: could not build '$_au_agent' at the new pin - is the" \
              "box offline? Nothing was changed." >&2
@@ -26106,18 +26990,30 @@ esac
       # attrPath (measured: two elements, `hello` and `hello-1`, one binary
       # name and no way to say which one wins). A failure here stops the run
       # rather than adding on top of it.
-      if ! "$_au_nix" profile remove "$_au_attr" >&2; then
-        exec 8>&-
-        echo "upgrade: could not remove the old '$_au_agent' element -" \
-             "check \`nix profile list\`. Nothing was changed." >&2
-        return 1
-      fi
+      #
+      # ALL of them, not just the one named after the attribute (issue #1183):
+      # a profile that already holds `codex` AND `codex-1` (the same attribute
+      # from two pins) kept the second one, which could still win the binary
+      # name, while the pin file said the upgrade worked. Elements are matched
+      # on their attrPath, so an unrelated package whose name merely starts
+      # with the harness name (codex-profile, a user's own wrapper) is left alone.
+      _au_names="$(_au_elements "$_au_nix" "$_au_attr")" || _au_names="$_au_attr"
+      [ -n "$_au_names" ] || _au_names="$_au_attr"
+      for _au_el in $_au_names; do
+        if ! "$_au_nix" profile remove "$_au_el" >&2; then
+          exec 8>&-
+          echo "upgrade: could not remove the old '$_au_agent' element" \
+               "'$_au_el' - check \`nix profile list\`. Nothing was changed." >&2
+          return 1
+        fi
+      done
 
       if NIXPKGS_ALLOW_UNFREE=1 \
            timeout "''${AGENT_BOX_JIT_INSTALL_TIMEOUT_S:-1800}" \
            "$_au_nix" profile add --impure \
            "$AGENT_BOX_NIXPKGS#$_au_attr" >&2; then
         printf '%s\n' "$AGENT_BOX_NIXPKGS" > "$_au_pin" || true
+        _au_check_selected "$_au_nix" "$_au_agent" "$_au_out"
         exec 8>&-
         # A session that is ALREADY running keeps the binary it started, since
         # its process holds the old store path open. New sessions get this one.
@@ -26696,6 +27592,66 @@ esac
       printf '%s' "$_thread"
     }
 
+    agy_has_conversation() {
+      # True when agy has a saved conversation database for this UUID so
+      # `agy --conversation` can resume it safely rather than failing on a
+      # missing thread.
+      case "''${1:-}" in
+        (*[!0-9a-fA-F-]*|"") return 1 ;;
+        (????????-????-????-????-????????????) ;;
+        (*) return 1 ;;
+      esac
+      [ -f "$HOME/.gemini/antigravity-cli/conversations/$1.db" ]
+    }
+
+    agy_live_conversation() {
+      # SessionStart / PreInvocation hooks record the live agy conversation id
+      # keyed by the launch id. Follow /resume and /clear switches while
+      # verifying the conversation database is still on disk.
+      local conv=""
+      case "''${1:-}" in
+        (*[!0-9a-fA-F-]*|"") return 0 ;;
+        (????????-????-????-????-????????????) ;;
+        (*) return 0 ;;
+      esac
+      read -r conv 2>/dev/null < "$HOME/.local/state/agent-box/live-session-id/$1" \
+        || conv=""
+      agy_has_conversation "$conv" || return 0
+      printf '%s' "$conv"
+    }
+
+    agy_native_conversation() {
+      # Durable fallback from the session sidecar when the live hook record
+      # has not been refreshed yet; trusted only while the .db exists on disk.
+      local conv=""
+      conv="$(session_native_id "$1")"
+      agy_has_conversation "$conv" || return 0
+      printf '%s' "$conv"
+    }
+
+    agy_resume_target() {
+      # Select the agy conversation to resume on respawn. Distinguish an absent
+      # live hook record from a recorded conversation whose .db is missing: once
+      # a live observation names a valid UUID (e.g. after /clear or /resume),
+      # never fall back to an older sidecar id if that conversation's .db is gone.
+      local bid="''${1:-}" sname="''${2:-}" live=""
+      case "$bid" in
+        (*[!0-9a-fA-F-]*|"") ;;
+        (????????-????-????-????-????????????)
+          read -r live 2>/dev/null < "$HOME/.local/state/agent-box/live-session-id/$bid" \
+            || live=""
+          case "$live" in
+            (*[!0-9a-fA-F-]*|"") ;;
+            (????????-????-????-????-????????????)
+              agy_has_conversation "$live" && printf '%s' "$live"
+              return 0
+              ;;
+          esac
+          ;;
+      esac
+      agy_native_conversation "$sname"
+    }
+
     codex_registered_thread() {
       # The Codex thread a WhatsApp registration binds to session $1
       # (local-whatsapp's codex-threads.json, keyed by session name), if its
@@ -27011,6 +27967,10 @@ esac
             || codex_target="$(codex_registered_thread "$sname" "$cxhome")"
         fi
       fi
+      agy_target=""
+      if [ "$agent" = agy ] && [ "$hasrun" = true ]; then
+        agy_target="$(agy_resume_target "$bid" "$sname")"
+      fi
 
       # Resume on every respawn (hasRun already set); the kickoff prompt fires
       # only on the very first spawn. The default resume steer both continues
@@ -27027,8 +27987,9 @@ esac
           # claude_transcript_has_work. Run the normal kickoff instead of
           # claiming an interruption nothing backs up.
           prompt="$ip"
-        elif { [ "$agent" = claude ] || { [ "$agent" = codex ] \
-               && [ -n "$codex_target" ]; }; } \
+        elif { [ "$agent" = claude ] \
+               || { [ "$agent" = codex ] && [ -n "$codex_target" ]; } \
+               || { [ "$agent" = agy ] && [ -n "$agy_target" ]; }; } \
              && restart_notice_wanted "$sname" "$bid" "$agent"; then
           # An interrupted session is caught up by --resume but starts no turn of
           # its own, so a session with outstanding work waits forever unless this
@@ -27072,6 +28033,33 @@ esac
                             elif ((.[0] // "-") | startswith("-")) then .
                             else .[1:] end)
              else $a end) | .[]' <<<"$sjson")
+      }
+      # Strip any user-supplied resume flags before `--` when the supervisor is
+      # injecting `--conversation <target>` so duplicate/stale flags don't override
+      # or conflict with the tracked conversation.
+      append_extra_sans_agy_resume() {
+        while IFS= read -r -d ''' xarg; do
+          cmd="$cmd $(printf '%q' "$xarg")"
+        done < <($JQ --raw-output0 '(.extraArgs // []) as $a
+          | (reduce $a[] as $x (
+              {skip: false, end: false, out: []};
+              if .end then
+                .out += [$x]
+              elif .skip then
+                .skip = false
+              elif $x == "--" then
+                .end = true | .out += [$x]
+              elif ($x == "-r" or $x == "--resume" or $x == "--conversation") then
+                .skip = true
+              elif (($x | startswith("-r="))
+                    or ($x | startswith("--resume="))
+                    or ($x | startswith("--conversation="))
+                    or $x == "-c" or $x == "--continue") then
+                .
+              else
+                .out += [$x]
+              end
+            ) | .out) | .[]' <<<"$sjson")
       }
       # Both Claude Remote Control forms use the same human-facing name. Derive
       # it once before the interactive/server split so the two surfaces cannot
@@ -27299,12 +28287,23 @@ esac
             cmd="$cmd ROUTED_AGY_SKIP=$(printf '%q' "$skip")"
             cmd="$cmd $(printf '%q' "''${AGENT_BOX_ROUTED_WORKER_BIN:?}") run $route_start"
           else
-            # -i runs the initial prompt and stays interactive. --continue can
-            # pick a sibling's conversation in a shared cwd, so ordinary agy
-            # sessions start a new conversation on respawn.
+            # Ordinary agy session. Its --dangerously-skip-permissions is claude's
+            # flag by another CLI; -i runs the kickoff prompt and stays
+            # interactive (unlike headless -p). Resume targets this session's
+            # own recorded conversation via --conversation (never --continue,
+            # which picks the most recent conversation globally and can grab
+            # a sibling session's thread).
             [ "$skip" = true ] && cmd="$cmd --dangerously-skip-permissions"
-            append_extra
+            if [ "$resuming" = true ] && [ -n "$agy_target" ]; then
+              cmd="$cmd --conversation $(printf '%q' "$agy_target")"
+              append_extra_sans_agy_resume
+            else
+              append_extra
+            fi
             [ -n "$prompt" ] && cmd="$cmd -i $(quote_prompt "$prompt")"
+            # env-exec loads the profile before this wrapper sets the actual
+            # agy owner pid. Nested CLIs inherit it and the hook rejects them.
+            cmd="$(printf '%q' "$BASH") -c $(printf '%q' 'export AGENT_BOX_AGY_PID=$$; exec "$@"') agent-box-agy $cmd"
           fi
           ;;
         shell)
@@ -27328,6 +28327,8 @@ esac
         seed_claude_state "$wd" "$skip" "$whatsapp_enabled" "$rcdaemon"
       elif [ "$agent" = codex ]; then
         seed_codex_state "$wd" "$sprofile" "$bin"
+      elif [ "$agent" = agy ]; then
+        seed_agy_state
       fi
       # Seed the minimal editable AGENTS.md (points at the read-only canonical
       # guide) IFF absent, so the agent's own edits or a repo checkout there
@@ -27555,6 +28556,8 @@ esac
         elif [ "$agent" = codex ] && [ "$rcdaemon" != true ] \
              && [ -n "$codex_target" ]; then
           record_native_session "$sname" "$codex_target"
+        elif [ "$agent" = agy ] && [ -n "$agy_target" ]; then
+          record_native_session "$sname" "$agy_target"
         fi
         if [ "$launched" != true ] || [ "$rotated" = true ]; then
           mark_started "$sname" "$bid"
@@ -28003,26 +29006,33 @@ esac
   # atomically with the supervisor that consumes the records.
   claudeSessionStartHook = pkgs.writeShellScript "agent-box-claude-session-start-hook" ''
     set -u
-    # SessionStart hook for supervisor-spawned Claude and Codex sessions
-    # (issues #223, #825). Codex's system config also uses this recorder: its
-    # native id cannot be chosen up front, and a prompt-less session has no
-    # launch marker in its conversation. Both hook payloads carry session_id.
-    # A clear, a compact or a resume rotates claude's live session id
-    # mid-process: the running process keeps its Remote Control registration but
-    # opens a NEW transcript under a new uuid, while the supervisor still holds
-    # the id the spawn was launched with. The next respawn would then `--resume`
-    # the segment the user rotated away from — resurrecting a conversation that
-    # was deliberately left behind and orphaning the one that replaced it. So on
-    # every SessionStart (startup, resume, clear, compact — stdin carries the
-    # hook's JSON payload) record the live session id, keyed by the LAUNCH id the
+    # Conversation-id recorder hook for supervisor-spawned Claude, Codex, and
+    # Antigravity (agy) sessions (issues #223, #825).
+    #
+    # - Claude & Codex: fired on SessionStart (`session_id` in stdin JSON). A
+    #   clear, compact, or resume rotates Claude's live session id mid-process;
+    #   Codex's native id cannot be chosen up front and a prompt-less session has
+    #   no launch marker.
+    # - agy: fired on SessionStart and PreInvocation (`conversationId` and, on
+    #   v1.5.22+, `rootConversationId` in stdin JSON), recording conversation
+    #   starts and `/resume` / `/clear` switches while ignoring subagents and
+    #   nested `agy -p` calls.
+    #
+    # Records the live conversation/session id keyed by the LAUNCH id the
     # supervisor put in the pane environment; the supervisor follows that record
     # on the next respawn.
     #
-    # A hook must never break a session, and SessionStart stdout is shown to the
-    # user: any missing/invalid input is a SILENT no-op (also the case outside a
-    # supervised session, where AGENT_BOX_SESSION_ID is absent). Validation is
-    # glob-only — grep is deliberately not on the pane PATH (agentBaseTools) —
-    # and doubles as filename-safety for the launch id, which names the record.
+    # A hook must never break a session, and Claude's SessionStart stdout is shown
+    # to the user (while agy expects `{}` on stdout): any missing/invalid input is
+    # a no-op (also the case outside a supervised session, where
+    # AGENT_BOX_SESSION_ID is absent). Validation is glob-only — grep is
+    # deliberately not on the pane PATH (agentBaseTools) — and doubles as
+    # filename-safety for the launch id, which names the record.
+    mode="''${1:-}"
+    finish() {
+      [ "$mode" != agy ] || printf '{}\n'
+      exit 0
+    }
     valid_uuid() {
       case "$1" in
         (*[!0-9a-fA-F-]*) return 1 ;;
@@ -28059,25 +29069,76 @@ esac
       done
       return 1
     }
+    agy_process_matches() {
+      # Tool shells inherit the launch id. Only the nearest agy owner may
+      # update it; a nested `agy -p` has its own pid and must not replace
+      # the terminal's conversation. The launch wrapper sets the pid just
+      # before exec.
+      local expected="''${AGENT_BOX_AGY_PID:-}" parent=$PPID next key value rest n binary
+      local -a args
+      case "$expected" in (""|*[!0-9]*) return 1 ;; esac
+      for ((n = 0; n < 64; n++)); do
+        [ "$parent" -gt 1 ] || return 1
+        mapfile -d ''' -t args 2>/dev/null < "/proc/$parent/cmdline" || return 1
+        binary="''${args[0]:-}"
+        case "''${binary##*/}" in
+          agy|.agy-wrapped)
+            [ "$parent" = "$expected" ]
+            return
+            ;;
+        esac
+        next=""
+        while read -r key value rest; do
+          if [ "$key" = PPid: ]; then next=$value; break; fi
+        done 2>/dev/null < "/proc/$parent/status"
+        case "$next" in (""|*[!0-9]*) return 1 ;; esac
+        parent=$next
+      done
+      return 1
+    }
     # Drain stdin BEFORE any gate can exit (the #220/#222 lesson): claude is
     # still writing the payload, and an early exit would slam the pipe shut
     # under it. Unreachable-in-practice gates are exactly the ones that bite.
     payload="$(cat 2>/dev/null)" || payload=""
-    if [ "''${1:-}" = codex ]; then
-      codex_process_matches || exit 0
+    if [ "$mode" = codex ]; then
+      codex_process_matches || finish
+    elif [ "$mode" = agy ]; then
+      agy_process_matches || finish
     fi
     box="''${AGENT_BOX_SESSION_ID:-}"
-    valid_uuid "$box" || exit 0
-    sid="$(printf '%s' "$payload" | jq -r '.session_id // empty' 2>/dev/null)" || exit 0
-    valid_uuid "$sid" || exit 0
+    valid_uuid "$box" || finish
+    if [ "$mode" = agy ]; then
+      root_id="$(printf '%s' "$payload" | jq -r '.rootConversationId // empty' 2>/dev/null)" || root_id=""
+      if valid_uuid "$root_id"; then
+        sid="$root_id"
+      else
+        sid="$(printf '%s' "$payload" | jq -r '.conversationId // empty' 2>/dev/null)" || finish
+        # On agy <= 1.5.21 (before rootConversationId was added), subagents
+        # fire SessionStart before their transcript file exists and start their
+        # transcript with a SYSTEM/SYSTEM_MESSAGE step rather than USER_INPUT.
+        # Fail closed until a non-empty transcript exists and its first step is
+        # not SYSTEM; root PreInvocation runs once the user step is logged.
+        tp="$(printf '%s' "$payload" | jq -r '.transcriptPath // empty' 2>/dev/null)" || tp=""
+        case "$tp" in
+          ('~/'*) tp="$HOME/''${tp#\~/}" ;;
+        esac
+        [ -n "$tp" ] && [ -s "$tp" ] || finish
+        IFS= read -r first_line < "$tp" 2>/dev/null || first_line=""
+        first_src="$(printf '%s' "$first_line" | jq -r '.source // empty' 2>/dev/null)" || first_src=""
+        [ -n "$first_src" ] && [ "$first_src" != SYSTEM ] || finish
+      fi
+    else
+      sid="$(printf '%s' "$payload" | jq -r '.session_id // empty' 2>/dev/null)" || finish
+    fi
+    valid_uuid "$sid" || finish
     d="$HOME/.local/state/agent-box/live-session-id"
-    mkdir -p "$d" 2>/dev/null || exit 0
+    mkdir -p "$d" 2>/dev/null || finish
     if printf '%s\n' "$sid" > "$d/$box.tmp" 2>/dev/null; then
       mv -f "$d/$box.tmp" "$d/$box" 2>/dev/null || rm -f "$d/$box.tmp"
     else
       rm -f "$d/$box.tmp"
     fi
-    exit 0
+    finish
   '';
   claudeHookSettings = pkgs.writeText "agent-box-claude-hook-settings.json" (builtins.toJSON {
     hooks.SessionStart = [
@@ -32557,6 +33618,9 @@ def kill_session(name):
 # have no download button — see transcript_of.
 CLAUDE_PROJECTS_DIR = os.path.join(HOME_DIR, ".claude", "projects")
 CODEX_SESSIONS_DIR = os.path.join(HOME_DIR, ".codex", "sessions")
+AGY_BRAIN_DIR = os.path.join(
+    HOME_DIR, ".gemini", "antigravity-cli", "brain"
+)
 LIVE_ID_DIR = os.path.join(
     HOME_DIR, ".local", "state", "agent-box", "live-session-id"
 )
@@ -32646,6 +33710,17 @@ def codex_index():
             index.setdefault(match.group(1).decode("ascii").lower(), path)
     _codex_index = (now, index)
     return index
+
+
+def agy_transcript(box_id):
+    """Path of the transcript agy would resume for this launch id, or None."""
+    live = read_live_id(box_id)
+    if not live:
+        return None
+    path = os.path.join(
+        AGY_BRAIN_DIR, live, ".system_generated", "logs", "transcript.jsonl"
+    )
+    return path if os.path.isfile(path) else None
 
 
 def session_state_path(name):
@@ -32769,6 +33844,8 @@ def transcript_of(name, entry):
             path = claude_transcript(box_id)
         elif agent == "codex":
             path = codex_index().get(box_id.lower())
+        elif agent == "agy":
+            path = agy_transcript(box_id)
         else:
             # shell sessions have no conversation, and an agent whose
             # on-disk layout the box does not know is not worth a guess
@@ -36710,6 +37787,18 @@ STYLE = """<style>
   a.back:hover { color: #e6edf3; }
   .note { color: #8b949e; font-size: 13px; margin: 6px 0 0; }
   .sub-head { font-size: 13px; font-weight: 600; margin: 14px 0 0; }
+  .kv-head { display: flex; align-items: center; justify-content: space-between;
+             gap: 8px; margin-top: 14px; }
+  .kv-head .sub-head { margin: 0; }
+  .kv-dialog { background: #161b22; color: #e6edf3; border: 1px solid #30363d;
+               border-radius: 8px; padding: 16px; width: min(420px, calc(100vw - 32px)); }
+  .kv-dialog::backdrop { background: rgba(1, 4, 9, .7); }
+  .kv-dialog [hidden] { display: none; }
+  .kv-dialog h3 { margin: 0 0 12px; font-size: 15px; }
+  .kv-dialog label { display: block; margin-bottom: 12px; font-size: 13px; }
+  .kv-dialog label > input, .kv-dialog label > textarea { display: block; width: 100%;
+               box-sizing: border-box; margin-top: 4px; }
+  .kv-actions { justify-content: flex-end; margin: 0; }
   .note a { color: #58a6ff; text-decoration: none; }
   .note a:hover { text-decoration: underline; }
   code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -37293,6 +38382,51 @@ SESSIONS_SECTION_TPL = """<section>
 # own, it is a thing you pick in the row above, and the two panels read in
 # the order the work happens. The note says which way the override runs,
 # because the session row now has two controls that both name a harness.
+# The secrets half of the Add profile form, drawn only when the box has a
+# secret broker. Same split as the edit pane: harness environment above, secrets
+# for tools here. Values reach the broker after the profile file is written.
+NEW_PROFILE_SECRETS = """<div class="kv-head">
+          <p class="sub-head">Secrets for tools</p>
+          <button type="button" class="btn" data-kv-add="secret" data-kv-stage>Add</button>
+        </div>
+        <p class="note">Optional. Values the assistant never sees. It can only
+        ask a tool (<code>exec_with_secrets</code>) to run one command with
+        chosen secrets. A name can be a secret or a harness setting, not both.</p>
+        <ul class="tbl subs" data-kv-list="secret" hidden></ul>"""
+
+# One dialog for every add/edit of a harness setting or secret, the way
+# GitHub's "environment secrets" pane does it: a single Add button in the
+# section header, edit and delete beside each name, and a name/value popup.
+# settings.js points the form at the right endpoint, or stages the row in the
+# Add profile form. The row template there is what a staged row looks like.
+def kv_dialog_html(base):
+    return (
+        f'<dialog id="kv-dialog" class="kv-dialog" data-base="{base}">'
+        f'<form method="post" id="kv-form">'
+        f'<h3 data-kv-title></h3>'
+        f'<input type="hidden" name="name">'
+        f'<label>Name<input type="text" name="key" required '
+        f'pattern="[A-Za-z_][A-Za-z0-9_]*" autocomplete="off" '
+        f'spellcheck="false" placeholder="NAME"></label>'
+        f'<label>Value<input type="password" name="value" data-kv-env '
+        f'autocomplete="off" placeholder="value">'
+        f'<textarea name="value" class="secret-value" rows="3" data-kv-secret '
+        f'spellcheck="false" autocomplete="off" placeholder="value" hidden '
+        f'disabled></textarea></label>'
+        f'<div class="row kv-actions">'
+        f'<button type="button" class="btn" data-kv-cancel>Cancel</button>'
+        f'<button type="submit" class="btn">Save</button></div>'
+        f'</form>'
+        f'<template id="kv-row-tpl"><li data-kv-staged>'
+        f'<span class="nm">{ICON_LOCK}<code></code></span>'
+        f'<span class="acts">'
+        f'<button type="button" class="icon" data-kv-edit aria-label="Edit" '
+        f'title="Edit">{ICON_PENCIL}</button>'
+        f'<button type="button" class="icon idanger" data-kv-del '
+        f'aria-label="Remove" title="Remove">{ICON_TRASH}</button></span>'
+        f'</li></template></dialog>')
+
+
 PROFILES_SECTION_TPL = """<section>
     <div class="sec-head">
       <h2 id="profiles">Profiles<a class="heading-anchor" href="#profiles" aria-label="Copy link to Profiles" title="Copy link to Profiles"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M7.775 3.275a3.25 3.25 0 0 1 4.596 0l.354.354a3.25 3.25 0 0 1 0 4.596l-2.25 2.25a3.25 3.25 0 0 1-4.596 0 .75.75 0 0 1 1.06-1.06 1.75 1.75 0 0 0 2.475 0l2.25-2.25a1.75 1.75 0 0 0 0-2.475l-.354-.354a1.75 1.75 0 0 0-2.475 0L7.7 5.47a.75.75 0 1 1-1.06-1.06Zm.45 9.45a3.25 3.25 0 0 1-4.596 0l-.354-.354a3.25 3.25 0 0 1 0-4.596l2.25-2.25a3.25 3.25 0 0 1 4.596 0 .75.75 0 0 1-1.06 1.06 1.75 1.75 0 0 0-2.475 0l-2.25 2.25a1.75 1.75 0 0 0 0 2.475l.354.354a1.75 1.75 0 0 0 2.475 0L8.3 10.53a.75.75 0 1 1 1.06 1.06Z"/></svg></a></h2>
@@ -37322,17 +38456,15 @@ PROFILES_SECTION_TPL = """<section>
           <textarea name="SYSTEM_PROMPT" rows="2" spellcheck="false"
                     placeholder="instructions (optional) &mdash; used for every session with this profile"></textarea>
         </div>
-        <div data-profile-env-rows>
-          <div class="row env-row" data-profile-env-row>
-            <input type="text" name="env_key_0" placeholder="KEY_NAME (optional)"
-                   pattern="[A-Za-z_][A-Za-z0-9_]*" autocomplete="off"
-                   aria-label="Environment setting name">
-            <input type="password" name="env_value_0" placeholder="value"
-                   autocomplete="off" aria-label="Value for that setting">
-            <button type="button" class="btn" data-remove-profile-env>Remove</button>
-          </div>
+        <div class="kv-head">
+          <p class="sub-head">Harness environment</p>
+          <button type="button" class="btn" data-kv-add="env" data-kv-stage>Add</button>
         </div>
-        <button type="button" class="btn" data-add-profile-env>Add setting</button>
+        <p class="note">Optional variables the assistant itself starts with:
+        API keys, endpoint URLs and other settings that control how it runs.
+        The assistant and every tool it runs can read them.</p>
+        <ul class="tbl subs" data-kv-list="env" hidden></ul>
+        {new_secrets}
         <p class="note">Saving a profile with the same name updates it.
         Leave an optional launch field blank to remove its current value.
         Sessions under the same account can access one another&rsquo;s values;
@@ -37343,6 +38475,7 @@ PROFILES_SECTION_TPL = """<section>
       </form>
     </div>
     <div id="profiles-list">{profiles}{modelhints}</div>
+    {kv_dialog}
   </section>"""
 
 # The webhook panel (issue #227), settings page only: the workspace root
@@ -37817,6 +38950,20 @@ ICON_SEND = (
     '<path d="M.989 8 .064 2.68a1.342 1.342 0 0 1 1.85-1.462l13.402 5.744a1.13 1.13 0 0 1 0 '
     '2.076L1.913 14.782a1.343 1.343 0 0 1-1.85-1.463L.99 8Zm.603-5.288L2.38 7.25h4.87a.75.75 '
     '0 0 1 0 1.5H2.38l-.788 4.538L13.929 8Z"/></svg>'
+)
+ICON_CLIP = (
+    '<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">'
+    '<path d="M12.212 3.02a1.753 1.753 0 0 0-2.478.003l-5.83 5.83a3.007 3.007 0 0 0-.88 2.127c0 '
+    '.8.317 1.57.88 2.131.56.563 1.322.88 2.126.88.796 0 1.564-.317 2.127-.88l5.83-5.83a.75.75 0 0 1 '
+    '1.061 1.06l-5.83 5.83a4.5 4.5 0 0 1-6.364-6.364l5.83-5.83a3.25 3.25 0 0 1 4.6 4.6L7.67 11.35a2 '
+    '2 0 1 1-2.828-2.83l5.83-5.829a.75.75 0 0 1 1.06 1.061L5.9 9.58a.5.5 0 1 0 .707.707l5.605-5.606'
+    'a1.751 1.751 0 0 0 0-2.478Z" transform="translate(0 1)"/></svg>'
+)
+ICON_MIC = (
+    '<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">'
+    '<path d="M8 1a2.5 2.5 0 0 0-2.5 2.5v4a2.5 2.5 0 0 0 5 0v-4A2.5 2.5 0 0 0 8 1Zm-4 6.5a.75.75 0 '
+    '0 0-1.5 0 5.5 5.5 0 0 0 4.75 5.45V14.5h-1.5a.75.75 0 0 0 0 1.5h4.5a.75.75 0 0 0 0-1.5h-1.5v-1.55'
+    'A5.5 5.5 0 0 0 13.5 7.5a.75.75 0 0 0-1.5 0 4 4 0 0 1-8 0Z" transform="translate(0 -.5)"/></svg>'
 )
 ICON_X = (
     '<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">'
@@ -41606,29 +42753,122 @@ var qrcode = function() {
     }
   });
 
-  // New profiles collect all settings in one save. Keep row indices unique
-  // after removals so the server can pair blank values with the right keys.
-  var profileEnvIndex = 0;
-  document.addEventListener("click", function (e) {
-    var add = e.target.closest("[data-add-profile-env]");
-    if (add) {
-      var rows = add.parentElement.querySelector("[data-profile-env-rows]");
-      var row = rows.querySelector("[data-profile-env-row]").cloneNode(true);
-      profileEnvIndex += 1;
-      row.querySelectorAll("input").forEach(function (input) {
-        input.name = input.name.replace(/_[0-9]+$/, "_" + profileEnvIndex);
-        input.value = "";
+  // Harness settings and secrets are added and edited in one dialog, as in
+  // GitHub's environment-secrets pane. On a saved profile the dialog posts to
+  // the profile's own endpoint. On the Add profile form it stages the row
+  // instead: the row keeps its name and value in hidden fields, so the one
+  // Save of that form still sends everything, paired by index.
+  var kvIndex = 0;
+  function kvOpen(kind, profile, stageList, li) {
+    var d = document.getElementById("kv-dialog");
+    if (!d || !d.showModal) { return; }
+    var f = d.querySelector("form");
+    var secret = kind === "secret";
+    f.reset();
+    d.dataset.kind = kind;
+    d._kvList = stageList || null;
+    d._kvLi = li || null;
+    f.action = d.dataset.base + (secret ? "/profiles/setsecret" : "/profiles/setkey");
+    f.querySelector("[name=name]").value = profile || "";
+    var envIn = f.querySelector("[data-kv-env]");
+    var secIn = f.querySelector("[data-kv-secret]");
+    envIn.hidden = envIn.disabled = secret;
+    secIn.hidden = secIn.disabled = !secret;
+    envIn.required = !secret;
+    secIn.required = secret;
+    var keyIn = f.querySelector("[name=key]");
+    keyIn.readOnly = false;
+    if (li) {
+      keyIn.value = li.dataset.kvKey;
+      keyIn.readOnly = true;
+      (secret ? secIn : envIn).value = li.querySelector("[data-kv-v]").value;
+    }
+    d.querySelector("[data-kv-title]").textContent =
+      (li ? "Edit " : "Add ") + (secret ? "secret" : "harness setting");
+    d.showModal();
+    (keyIn.readOnly ? (secret ? secIn : envIn) : keyIn).focus();
+  }
+  function kvEditSaved(btn) {
+    var d = document.getElementById("kv-dialog");
+    if (!d || !d.showModal) { return; }
+    kvOpen(btn.getAttribute("data-kv-edit"), btn.getAttribute("data-kv-profile"));
+    var f = d.querySelector("form");
+    var keyIn = f.querySelector("[name=key]");
+    keyIn.value = btn.getAttribute("data-kv-key");
+    keyIn.readOnly = true;
+    d.querySelector("[data-kv-title]").textContent =
+      "Replace " + keyIn.value;
+    f.querySelector(d.dataset.kind === "secret" ? "[data-kv-secret]" : "[data-kv-env]").focus();
+  }
+  function kvStageRow(d, kind, key, value) {
+    var list = d._kvList;
+    var li = d._kvLi;
+    if (!li) {
+      li = Array.prototype.find.call(list.children, function (c) { return c.dataset.kvKey === key; });
+    }
+    if (!li) {
+      li = document.getElementById("kv-row-tpl").content.firstElementChild.cloneNode(true);
+      kvIndex += 1;
+      [["key", "k"], ["value", "v"]].forEach(function (p) {
+        var t = document.createElement("textarea");
+        t.hidden = true;
+        t.name = kind + "_" + p[0] + "_" + kvIndex;
+        t.setAttribute("data-kv-" + p[1], "");
+        li.appendChild(t);
       });
-      rows.appendChild(row);
-      row.querySelector("input").focus();
+      li.dataset.kvKind = kind;
+      list.appendChild(li);
+    }
+    li.dataset.kvKey = key;
+    li.querySelector("code").textContent = key;
+    li.querySelector("[data-kv-k]").value = key;
+    li.querySelector("[data-kv-v]").value = value;
+    list.hidden = false;
+  }
+  document.addEventListener("click", function (e) {
+    var add = e.target.closest("[data-kv-add]");
+    if (add) {
+      var kind = add.getAttribute("data-kv-add");
+      if (add.hasAttribute("data-kv-stage")) {
+        kvOpen(kind, "", add.closest("form").querySelector('[data-kv-list="' + kind + '"]'));
+      } else {
+        kvOpen(kind, add.getAttribute("data-kv-profile"));
+      }
       return;
     }
-    var remove = e.target.closest("[data-remove-profile-env]");
-    if (!remove) { return; }
-    var row = remove.closest("[data-profile-env-row]");
-    if (row.parentElement.children.length > 1) { row.remove(); }
-    else { row.querySelectorAll("input").forEach(function (input) { input.value = ""; }); }
+    var edit = e.target.closest("[data-kv-edit]");
+    if (edit) {
+      var staged = edit.closest("[data-kv-staged]");
+      if (staged) { kvOpen(staged.dataset.kvKind, "", staged.parentElement, staged); }
+      else { kvEditSaved(edit); }
+      return;
+    }
+    var del = e.target.closest("[data-kv-del]");
+    if (del) {
+      var li = del.closest("[data-kv-staged]");
+      var ul = li.parentElement;
+      li.remove();
+      ul.hidden = !ul.children.length;
+      return;
+    }
+    if (e.target.closest("[data-kv-cancel]")) {
+      document.getElementById("kv-dialog").close();
+    }
   });
+  // Capture phase, so a staged save never reaches the page's own fetch
+  // handler below, and a posted one closes the dialog as it goes.
+  document.addEventListener("submit", function (e) {
+    if (!e.target || e.target.id !== "kv-form") { return; }
+    var d = document.getElementById("kv-dialog");
+    if (d._kvList) {
+      e.preventDefault();
+      var f = e.target;
+      var kind = d.dataset.kind;
+      var val = f.querySelector(kind === "secret" ? "[data-kv-secret]" : "[data-kv-env]").value;
+      kvStageRow(d, kind, f.querySelector("[name=key]").value.trim(), val);
+    }
+    setTimeout(function () { d.close(); }, 0);
+  }, true);
 
   // Which page regions a form's answer can change, when that is known to be
   // fewer than all of them: the daemon then renders only those. A secret
@@ -41652,7 +42892,8 @@ var qrcode = function() {
   // it. The form is often replaced by the answer; undoing a detached form
   // is harmless.
   function markBusy(f, submitter) {
-    var buttons = Array.prototype.slice.call(f.querySelectorAll('[type="submit"]'));
+    var buttons = Array.prototype.slice.call(f.querySelectorAll(
+      '[type="submit"], [data-kv-add]'));
     var label = submitter && submitter.getAttribute("data-busy-label");
     var text = submitter ? submitter.textContent : "";
     f.setAttribute("aria-busy", "true");
@@ -41724,8 +42965,8 @@ var qrcode = function() {
            msg.textContent.indexOf("Profile saved, with a warning:") !== -1));
         if ((!creatingAutomation && !creatingProfile) || saved) {
           f.reset();
-          var rows = f.querySelectorAll("[data-profile-env-row]");
-          for (var i = 1; i < rows.length; i++) { rows[i].remove(); }
+          f.querySelectorAll("[data-kv-staged]").forEach(function (li) { li.remove(); });
+          f.querySelectorAll("[data-kv-list]").forEach(function (ul) { ul.hidden = true; });
           ed.hidden = true;
         }
       }
@@ -42880,7 +44121,11 @@ def render_profiles(profiles, usage=None, secrets=None, usage_unknown=False):
             k = html.escape(key)
             chips.append(
                 f'<li><span class="nm">{ICON_LOCK}<code>{k}</code></span>'
-                f'<span class="acts"><form class="inline" method="post" '
+                f'<span class="acts">'
+                f'<button type="button" class="icon" data-kv-edit="env" '
+                f'data-kv-profile="{safe}" data-kv-key="{k}" aria-label="Edit" '
+                f'title="Replace the value of {k}">{ICON_PENCIL}</button>'
+                f'<form class="inline" method="post" '
                 f'action="{base}/profiles/delkey" '
                 f'onsubmit="return confirm(\'Remove {k} from profile {safe}?\');">'
                 f'<input type="hidden" name="name" value="{safe}">'
@@ -42899,7 +44144,11 @@ def render_profiles(profiles, usage=None, secrets=None, usage_unknown=False):
                 if item["configured"]:
                     rows_s.append(
                         f'<li><span class="nm">{ICON_LOCK}<code>{n}</code></span>'
-                        f'<span class="acts"><form class="inline" method="post" '
+                        f'<span class="acts">'
+                        f'<button type="button" class="icon" data-kv-edit="secret" '
+                        f'data-kv-profile="{safe}" data-kv-key="{n}" aria-label="Edit" '
+                        f'title="Replace the value of {n}">{ICON_PENCIL}</button>'
+                        f'<form class="inline" method="post" '
                         f'action="{base}/profiles/delsecret" '
                         f'onsubmit="return confirm(\'Remove secret {n} from profile {safe}?\');">'
                         f'<input type="hidden" name="name" value="{safe}">'
@@ -42914,21 +44163,14 @@ def render_profiles(profiles, usage=None, secrets=None, usage_unknown=False):
             secret_list = ('<ul class="tbl subs">' + "".join(rows_s) + "</ul>") if rows_s else (
                 '<p class="note">No secrets.</p>')
             secret_half = (
-                f'<p class="sub-head">Secrets for tools</p>'
+                f'<div class="kv-head"><p class="sub-head">Secrets for tools</p>'
+                f'<button type="button" class="btn" data-kv-add="secret" '
+                f'data-kv-profile="{safe}">Add</button></div>'
                 f'<p class="note">Values the assistant never sees. It can only '
                 f'ask a tool (<code>exec_with_secrets</code>) to run one command '
                 f'with chosen secrets. Values are hidden after you save them. '
                 f'A name can be a secret or a harness setting, not both.</p>'
-                f'{secret_list}'
-                f'<form class="row" method="post" action="{base}/profiles/setsecret">'
-                f'<input type="hidden" name="name" value="{safe}">'
-                f'<input type="text" name="key" placeholder="SECRET_NAME" required '
-                f'pattern="[A-Za-z_][A-Za-z0-9_]*" autocomplete="off" '
-                f'aria-label="Secret name for {safe}">'
-                f'<textarea name="value" class="secret-value" rows="1" '
-                f'spellcheck="false" placeholder="value" required '
-                f'autocomplete="off" aria-label="Secret value for {safe}"></textarea>'
-                f'<button type="submit" class="btn">Add secret</button></form>')
+                f'{secret_list}')
         # Pre-filled edit form: the launch fields come back as they are
         # stored, so an edit is an edit and not a retype. SYSTEM_PROMPT is a
         # textarea for the same reason it is one above — it can span lines.
@@ -42996,21 +44238,15 @@ def render_profiles(profiles, usage=None, secrets=None, usage_unknown=False):
             f'spellcheck="false" placeholder="instructions" '
             f'aria-label="Instructions for {safe}">{prompt_val}</textarea></div>'
             f'</form>'
-            f'<p class="sub-head">Harness environment</p>'
+            f'<div class="kv-head"><p class="sub-head">Harness environment</p>'
+            f'<button type="button" class="btn" data-kv-add="env" '
+            f'data-kv-profile="{safe}">Add</button></div>'
             f'<p class="note">Variables the assistant itself starts with: API '
             f'keys, endpoint URLs and other settings that control how it runs. '
             f'The assistant and every tool it runs can read them, and so can '
             f'other sessions under the same account. Do not use profiles to '
             f'separate trusted and untrusted work. Values are hidden here.</p>'
             f'{env_list}'
-            f'<form class="row" method="post" action="{base}/profiles/setkey">'
-            f'<input type="hidden" name="name" value="{safe}">'
-            f'<input type="text" name="key" placeholder="KEY_NAME" required '
-            f'pattern="[A-Za-z_][A-Za-z0-9_]*" autocomplete="off" '
-            f'aria-label="Setting name for {safe}">'
-            f'<input type="password" name="value" placeholder="value" required '
-            f'autocomplete="off" aria-label="Value for that key">'
-            f'<button type="submit" class="btn">Add setting</button></form>'
             f'{secret_half}'
             f'</div></details></li>'
         )
@@ -44508,6 +45744,8 @@ def render_page(message="", kind="ok", prefer_connect_feedback=False,
                                          read_profile_secrets(profiles),
                                          usage_unknown),
                 modelhints=render_model_hints(profiles),
+                new_secrets=NEW_PROFILE_SECRETS if secrets_enabled() else "",
+                kv_dialog=kv_dialog_html(html.escape(BASE)),
             ) if want("profiles-list") else "",
             webhooks_section=webhooks_section,
             connect_section=connect_section,
@@ -46116,8 +47354,7 @@ body {
   -webkit-text-size-adjust: 100%;
 }
 #chat {
-  display: flex;
-  flex-direction: column;
+  position: relative;
   height: 100%;
   height: 100dvh;
   max-width: 900px;
@@ -46129,8 +47366,25 @@ header {
   gap: 10px;
   padding: 10px 14px;
   padding-top: calc(10px + env(safe-area-inset-top));
-  background: var(--panel);
   border-bottom: 1px solid rgba(127, 127, 127, 0.2);
+}
+/* The header and the composer float over the message list, which scrolls
+   underneath them: translucent panels with a blur. chat.js sets
+   --top-h/--bottom-h to their heights so the first and last message can
+   still scroll clear of them. */
+#top, #bottom {
+  position: absolute;
+  left: 0;
+  right: 0;
+  z-index: 2;
+  background: rgba(247, 247, 247, 0.72);
+  -webkit-backdrop-filter: blur(14px) saturate(1.4);
+  backdrop-filter: blur(14px) saturate(1.4);
+}
+#top { top: 0; }
+#bottom { bottom: 0; }
+@supports (background: color-mix(in srgb, red 50%, transparent)) {
+  #top, #bottom { background: color-mix(in srgb, var(--panel) 72%, transparent); }
 }
 header h1 {
   flex: 1;
@@ -46163,9 +47417,9 @@ header button, header a {
 }
 #signin a { color: #fff; font-weight: 600; }
 #messages {
-  flex: 1;
+  height: 100%;
   overflow-y: auto;
-  padding: 12px 10px;
+  padding: calc(12px + var(--top-h, 60px)) 10px calc(12px + var(--bottom-h, 60px));
   -webkit-overflow-scrolling: touch;
 }
 .row { display: flex; margin: 3px 0; }
@@ -46194,6 +47448,13 @@ header button, header a {
 }
 .body code { font: 13px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; }
 .body a { color: var(--accent); }
+.body p { margin: 0 0 6px; }
+.body p:last-child { margin-bottom: 0; }
+.body .h { margin: 6px 0 3px; font-weight: 700; }
+.body .h1 { font-size: 1.2em; }
+.body .h2 { font-size: 1.1em; }
+.body ul, .body ol { margin: 4px 0; padding-left: 22px; }
+.body blockquote { margin: 4px 0; padding: 2px 8px; border-left: 3px solid var(--accent); color: inherit; opacity: 0.85; }
 .q {
   display: block;
   width: 100%;
@@ -46247,7 +47508,6 @@ header button, header a {
   align-items: center;
   gap: 8px;
   padding: 6px 10px 0;
-  background: var(--panel);
 }
 #quote[hidden] { display: none; }
 #quote-text {
@@ -46262,7 +47522,7 @@ header button, header a {
   overflow: hidden;
   text-overflow: ellipsis;
 }
-#quote-clear, #send {
+#quote-clear, #send, #attach, #mic {
   flex: none;
   display: grid;
   place-items: center;
@@ -46277,7 +47537,6 @@ header button, header a {
   gap: 8px;
   padding: 8px 10px;
   padding-bottom: calc(8px + env(safe-area-inset-bottom));
-  background: var(--panel);
 }
 #text {
   flex: 1;
@@ -46292,8 +47551,59 @@ header button, header a {
   resize: none;
   outline: none;
 }
+#mic[hidden] { display: none; }
+#attach, #mic { width: 42px; height: 42px; background: none; color: var(--muted); }
+#mic.on { color: #c0392b; animation: rec 1s ease-in-out infinite; }
+@keyframes rec { 50% { opacity: .35; } }
+@media (prefers-reduced-motion: reduce) { #mic.on { animation: none; } }
+.voice button.play { border: 0; border-radius: 8px; padding: 8px 10px; background: var(--quote); color: inherit; cursor: pointer; font: inherit; text-align: left; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.transcript { margin-top: 4px; font-style: italic; opacity: .85; white-space: pre-wrap; overflow-wrap: anywhere; }
 #send { width: 42px; height: 42px; background: var(--accent); color: #fff; }
 svg { width: 18px; height: 18px; fill: currentColor; }
+
+#chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 10px 0;
+  background: var(--panel);
+}
+#chips[hidden] { display: none; }
+.chip {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 4px 6px;
+  border-radius: 8px;
+  background: var(--quote);
+  color: var(--ink);
+  font-size: 13px;
+}
+.chip img { width: 40px; height: 40px; object-fit: cover; border-radius: 6px; }
+.chip .nm { max-width: 160px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chip .sz { color: var(--muted); }
+.chip.bad { outline: 2px solid #c0392b; }
+.chip .why { color: #c0392b; }
+.chip button { border: 0; background: none; color: var(--muted); cursor: pointer; padding: 2px; display: grid; place-items: center; }
+.files { display: flex; flex-direction: column; gap: 6px; margin-top: 4px; }
+.files a.thumb { display: block; line-height: 0; }
+.files img { max-width: 100%; max-height: 260px; border-radius: 8px; background: var(--quote); }
+.files a.file {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: var(--quote);
+  color: var(--ink);
+  font-size: 13px;
+  text-decoration: none;
+}
+.files a.file .nm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.files a.file .sz { color: var(--muted); flex: none; }
+#dropzone { outline: 3px dashed var(--accent); outline-offset: -6px; }
 """
 
 CHAT_SCRIPT = """
@@ -46329,11 +47639,23 @@ CHAT_SCRIPT = """
   // outbox, so a queue typed in one can never be sent to another.
   var storeKey = "agent-box-chat:" + new URL(api, location.href).href;
   var TEXT_MAX = 16000;   // the server's CHAT_TEXT_MAX
+  var FILE_MAX = 10 * 1024 * 1024;   // the server's CHAT_MEDIA_MAX
+  var FILE_COUNT = 5;                // the server's CHAT_MEDIA_COUNT
+  var RASTER = {"image/png": 1, "image/jpeg": 1, "image/gif": 1, "image/webp": 1};
+  var chips = document.getElementById("chips");
+  var attachButton = document.getElementById("attach");
+  var micButton = document.getElementById("mic");
+  var AUDIO = {"audio/webm": 1, "audio/ogg": 1, "audio/mp4": 1, "audio/mpeg": 1, "audio/wav": 1};
+  var recording = null;     // the live recording: {recorder, stream, chunks, timer, started, cancelled}
+  var fileInput = document.getElementById("file");
+  var staged = [];          // files picked for the next message: {file, error, url}
+  var sending = false;      // uploading the staged files
 
   var epoch = "";
   var next = 0;
   var records = [];
   var quoting = null;
+  var quoteVersion = 0;     // bumped when the owner picks or clears a quote, not when an id is remapped
   var outbox = loadOutbox();
   var unsaved = false;      // the last outbox write was refused: memory is the only copy
   var localOnly = {};       // cids only this tab holds (added while writes fail)
@@ -46431,9 +47753,12 @@ CHAT_SCRIPT = """
     return node;
   }
 
-  // A small, safe Markdown subset for answers: fenced and inline code, bold,
-  // italics, bare links and line breaks. Everything is built as DOM nodes from
-  // text, never as HTML, so an answer cannot inject markup.
+  // A small, safe Markdown subset for answers. Blocks: fenced code, headings
+  // (# to ###), bullet and numbered lists, block quotes and paragraphs. Inline:
+  // code, bold, italics, [text](http-link), bare links and line breaks.
+  // Everything is built as DOM nodes from text, never as HTML, so an answer
+  // cannot inject markup. Anything else (tables, images, nesting) shows as the
+  // plain text it is.
   function renderText(container, text) {
     var parts = String(text).split(/```/);
     parts.forEach(function (part, i) {
@@ -46442,13 +47767,90 @@ CHAT_SCRIPT = """
         pre.appendChild(el("code", null, part.replace(/^[A-Za-z0-9_+-]*\\n/, "").replace(/\\n$/, "")));
         container.appendChild(pre);
       } else {
-        renderInline(container, part);
+        renderBlocks(container, part);
       }
     });
   }
 
+  var BLOCK = {
+    heading: /^(#{1,3})[ \\t]+(.+?)[ \\t#]*$/,
+    bullet: /^[ \\t]{0,3}[-*+][ \\t]+(.*)$/,
+    number: /^[ \\t]{0,3}\\d{1,9}[.)][ \\t]+(.*)$/,
+    quote: /^[ \\t]{0,3}>[ \\t]?(.*)$/,
+  };
+
+  function renderBlocks(container, text) {
+    var lines = text.replace(/^\\n+|\\n+$/g, "").split("\\n");
+    var i = 0;
+    while (i < lines.length) {
+      var line = lines[i];
+      var m;
+      if (line.trim() === "") {
+        i++;
+      } else if ((m = BLOCK.heading.exec(line))) {
+        renderInline(container.appendChild(el("div", "h h" + m[1].length)), m[2]);
+        i++;
+      } else if (BLOCK.bullet.test(line) || BLOCK.number.test(line)) {
+        var kind = BLOCK.bullet.test(line) ? "bullet" : "number";
+        var list = el(kind === "bullet" ? "ul" : "ol");
+        while (i < lines.length && (m = BLOCK[kind].exec(lines[i]))) {
+          renderInline(list.appendChild(el("li")), m[1]);
+          i++;
+        }
+        container.appendChild(list);
+      } else if (BLOCK.quote.test(line)) {
+        var quote = el("blockquote");
+        var inner = [];
+        while (i < lines.length && (m = BLOCK.quote.exec(lines[i]))) {
+          inner.push(m[1]);
+          i++;
+        }
+        renderInline(quote, inner.join("\\n"));
+        container.appendChild(quote);
+      } else {
+        var para = [];
+        while (i < lines.length && lines[i].trim() !== "" && !BLOCK.heading.test(lines[i]) &&
+               !BLOCK.bullet.test(lines[i]) && !BLOCK.number.test(lines[i]) && !BLOCK.quote.test(lines[i])) {
+          para.push(lines[i]);
+          i++;
+        }
+        renderInline(container.appendChild(el("p")), para.join("\\n"));
+      }
+    }
+  }
+
+  function link(container, href, label) {
+    var a = el("a", null, label);
+    a.href = href;
+    a.target = "_blank";
+    a.rel = "noopener noreferrer";
+    container.appendChild(a);
+  }
+
+  // Your own messages stay literal text (no Markdown), but bare URLs are links.
+  function linkify(container, text) {
+    text = String(text);
+    var pattern = /https?:\\/\\/(?:[^\\s<>()"]|\\([^\\s<>()"]{0,500}\\)){0,2000}(?:[^\\s<>()"'.,;:!?]|\\([^\\s<>()"]{0,500}\\))/gi;
+    var last = 0;
+    var match;
+    while ((match = pattern.exec(text))) {
+      if (match.index > last) container.appendChild(document.createTextNode(text.slice(last, match.index)));
+      link(container, match[0], match[0]);
+      last = pattern.lastIndex;
+    }
+    if (last < text.length) container.appendChild(document.createTextNode(text.slice(last)));
+  }
+
   function renderInline(container, text) {
-    var pattern = /(`[^`\\n]+`)|(\\*\\*[^*\\n]+\\*\\*)|(https?:\\/\\/[^\\s<>()]+[^\\s<>().,;:!?'"])|(\\n)/g;
+    var pattern = new RegExp([
+      "(`[^`\\\\n]+`)",                                  // 1 code
+      "(\\\\*\\\\*[^*\\\\n]+\\\\*\\\\*)",                        // 2 bold
+      "(\\\\[[^\\\\]\\\\n]+\\\\]\\\\(https?:\\\\/\\\\/[^\\\\s()<>]+\\\\))", // 3 [text](url)
+      "(https?:\\\\/\\\\/[^\\\\s<>()]+[^\\\\s<>().,;:!?'\\"])",   // 4 bare link
+      "((?:^|[\\\\s(])\\\\*[^*\\\\s][^*\\\\n]*?\\\\*(?![\\\\w*]))",  // 5 *italic*
+      "((?:^|[\\\\s(])_[^_\\\\s][^_\\\\n]*?_(?![\\\\w]))",     // 6 _italic_
+      "(\\\\n)",                                        // 7 line break
+    ].join("|"), "g");
     var last = 0;
     var match;
     while ((match = pattern.exec(text))) {
@@ -46458,11 +47860,18 @@ CHAT_SCRIPT = """
       } else if (match[2]) {
         container.appendChild(el("strong", null, match[2].slice(2, -2)));
       } else if (match[3]) {
-        var a = el("a", null, match[3]);
-        a.href = match[3];
-        a.target = "_blank";
-        a.rel = "noopener noreferrer";
-        container.appendChild(a);
+        var split = match[3].lastIndexOf("](");
+        link(container, match[3].slice(split + 2, -1), match[3].slice(1, split));
+      } else if (match[4]) {
+        link(container, match[4], match[4]);
+      } else if (match[5]) {
+        var star = match[5].indexOf("*");
+        if (star > 0) container.appendChild(document.createTextNode(match[5].slice(0, star)));
+        container.appendChild(el("em", null, match[5].slice(star + 1, -1)));
+      } else if (match[6]) {
+        var lead = match[6].indexOf("_");
+        if (lead > 0) container.appendChild(document.createTextNode(match[6].slice(0, lead)));
+        container.appendChild(el("em", null, match[6].slice(lead + 1, -1)));
       } else {
         container.appendChild(el("br"));
       }
@@ -46477,13 +47886,13 @@ CHAT_SCRIPT = """
     var answers = {};
     records.forEach(function (r) {
       if (r.t === "in" && !byId[r.id]) {
-        byId[r.id] = {id: r.id, text: r.text || "", re: r.re, at: r.at, cid: r.cid, claimed: false,
+        byId[r.id] = {id: r.id, text: r.text || "", files: r.files || [], re: r.re, at: r.at, cid: r.cid, claimed: false,
                       state: "pending", session: null, error: null, acked: false, answers: []};
         order.push(r.id);
       } else if (r.t === "out") {
         var parent = byId[r.re];
         if (parent) {
-          var answer = {id: r.id, text: r.text || "", at: r.at, re: r.re};
+          var answer = {id: r.id, text: r.text || "", files: r.files || [], at: r.at, re: r.re};
           parent.answers.push(answer);
           answers[r.id] = answer;
         }
@@ -46494,6 +47903,7 @@ CHAT_SCRIPT = """
         else if (r.t === "routed") { m.state = "routed"; m.session = r.session; m.error = null; m.claimed = false; }
         else if (r.t === "cancel" && m.state === "pending" && !m.claimed) m.state = "cancelled";
         else if (r.t === "ack") m.acked = true;
+        else if (r.t === "transcript") m.transcript = r.text || "";
       }
     });
     return {byId: byId, order: order, answers: answers};
@@ -46503,9 +47913,94 @@ CHAT_SCRIPT = """
     return view.byId[id] || view.answers[id] || null;
   }
 
+  function ofItem(item) {
+    // What stands for a message in a quote or a notification: its text, or
+    // the names of its files when it has none.
+    if (item.text) return item.text;
+    if (item.transcript) return item.transcript;
+    return (item.files || []).map(function (f) { return f.name; }).join(", ");
+  }
+
+  function sizeText(n) {
+    if (n < 1024) return n + " B";
+    if (n < 1024 * 1024) return Math.round(n / 1024) + " KB";
+    return (n / (1024 * 1024)).toFixed(1) + " MB";
+  }
+
+  // Attachments of a message. The box decides what shows inline: only a
+  // common raster image (its own check of the file's bytes) is an <img>;
+  // everything else is a download chip. The names are text, never markup.
+  function filesBlock(files) {
+    var box = el("div", "files");
+    files.forEach(function (f) {
+      if (!f || typeof f.id !== "string") return;
+      var url = api + "media/" + encodeURIComponent(f.id);
+      if (AUDIO[f.type]) {
+        box.appendChild(audioPlayer(f, url));
+      } else if (RASTER[f.type]) {
+        var a = el("a", "thumb");
+        a.href = url;
+        a.target = "_blank";
+        a.rel = "noopener noreferrer";
+        var img = el("img");
+        img.src = url;
+        img.alt = f.name || "image";
+        img.loading = "lazy";
+        a.appendChild(img);
+        box.appendChild(a);
+      } else {
+        var d = el("a", "file");
+        d.href = url + "?download=1";
+        d.setAttribute("download", f.name || "file");
+        d.appendChild(el("span", "nm", f.name || "file"));
+        d.appendChild(el("span", "sz", sizeText(f.size || 0)));
+        box.appendChild(d);
+      }
+    });
+    return box;
+  }
+
+  // A voice message plays from a blob: the page fetches the bytes with its own
+  // sign-in and gives the player a blob URL, so the box serves audio as a plain
+  // download like every other file and no range requests are needed.
+  var audioCache = {};   // attachment url -> {audio, objectUrl}: one blob per clip, however often the rows are rebuilt
+  function audioPlayer(f, url) {
+    var row = el("div", "voice");
+    var play = el("button", "play", "\\u25b6 " + (f.name || "voice message"));
+    play.type = "button";
+    var audio = null;
+    function bind(a) {
+      audio = a;
+      a.addEventListener("play", function () { play.textContent = "\\u275a\\u275a " + (f.name || "voice message"); });
+      a.addEventListener("pause", function () { play.textContent = "\\u25b6 " + (f.name || "voice message"); });
+      a.addEventListener("ended", function () { play.textContent = "\\u25b6 " + (f.name || "voice message"); });
+      if (!a.paused) play.textContent = "\\u275a\\u275a " + (f.name || "voice message");
+    }
+    if (audioCache[url]) bind(audioCache[url]);
+    play.addEventListener("click", function (event) {
+      event.stopPropagation();
+      if (audio) { if (audio.paused) audio.play(); else audio.pause(); return; }
+      play.disabled = true;
+      fetch(url, {credentials: "same-origin"}).then(function (r) {
+        if (!r.ok) throw new Error("http " + r.status);
+        return r.arrayBuffer();
+      }).then(function (bytes) {
+        audioCache[url] = new Audio(URL.createObjectURL(new Blob([bytes], {type: f.type})));
+        bind(audioCache[url]);
+        play.disabled = false;
+        return audio.play();
+      }).catch(function () {
+        play.disabled = false;
+        play.textContent = "Could not play";
+      });
+    });
+    row.appendChild(play);
+    return row;
+  }
+
   function clip(text, n) {
     // Quotes and notifications show plain text: drop the Markdown markers.
-    text = String(text).replace(/```[A-Za-z0-9_+-]*/g, " ").replace(/\\*\\*|`/g, "").replace(/\\s+/g, " ").trim();
+    text = String(text).replace(/```[A-Za-z0-9_+-]*/g, " ").replace(/\\[([^\\]\\n]+)\\]\\(https?:\\/\\/[^\\s()]+\\)/g, "$1").replace(/^[ \\t]*(#{1,3}[ \\t]+|>[ \\t]?)/gm, "").replace(/\\*\\*|`/g, "").replace(/\\s+/g, " ").trim();
     return text.length > n ? text.slice(0, n - 3) + "..." : text;
   }
 
@@ -46514,7 +48009,7 @@ CHAT_SCRIPT = """
     var block = el("button", "q");
     block.type = "button";
     block.appendChild(el("span", "qwho", target && view.answers[id] ? "Box" : "You"));
-    block.appendChild(el("span", "qtext", target ? clip(target.text, 140) : "(an older message)"));
+    block.appendChild(el("span", "qtext", target ? clip(ofItem(target), 140) : "(an older message)"));
     block.addEventListener("click", function (event) {
       event.stopPropagation();
       var node = document.getElementById("m-" + id);
@@ -46543,15 +48038,38 @@ CHAT_SCRIPT = """
     return m.acked ? s + " - working" : s;
   }
 
+  // tap-to-reply begin
+  // A tap on a bubble quotes it. The decision waits a moment: a double-click
+  // (its second click cancels the first) selects a word, and a tap inside
+  // selected text clears the selection only after the click event, so the
+  // selection is read when the timer fires, not at click time. Text that is
+  // still selected then is a selection, not a tap.
+  var TAP_DELAY = 250;
+  function tapToReply(item) {
+    var timer = null;
+    return function (event) {
+      if (event.target.closest("a, button")) return;
+      if (timer !== null) { clearTimeout(timer); timer = null; return; }
+      timer = setTimeout(function () {
+        timer = null;
+        var sel = window.getSelection && window.getSelection();
+        if (sel && !sel.isCollapsed && sel.toString().length > 0) return;
+        startQuote(item.id, ofItem(item));
+      }, TAP_DELAY);
+    };
+  }
+  // tap-to-reply end
+
   function bubble(view, item, mine) {
     var row = el("div", "row " + (mine ? "mine" : "theirs"));
     row.id = "m-" + item.id;
     var b = el("div", "bubble");
     if (item.re) b.appendChild(quoteBlock(view, item.re));
     var body = el("div", "body");
-    if (mine) body.textContent = item.text;
+    if (mine) linkify(body, item.text);
     else renderText(body, item.text);
-    b.appendChild(body);
+    if (body.childNodes.length || !(item.files || []).length) b.appendChild(body);
+    if ((item.files || []).length) b.appendChild(filesBlock(item.files));
     var meta = el("div", "meta");
     if (mine && item.state !== undefined) {
       var st = el("span", "st " + item.state + (item.error ? " err" : ""), ownerStatus(item));
@@ -46570,12 +48088,12 @@ CHAT_SCRIPT = """
         meta.appendChild(cancel);
       }
     }
+    if (mine && item.transcript !== undefined && (item.files || []).some(function (f) { return AUDIO[f.type]; })) {
+      b.insertBefore(el("div", "transcript", item.transcript || "(no speech recognised)"), b.querySelector(".meta") || null);
+    }
     meta.appendChild(el("span", "tm", time(item.at)));
     b.appendChild(meta);
-    b.addEventListener("click", function (event) {
-      if (event.target.closest("a, button")) return;
-      startQuote(item.id, item.text);
-    });
+    b.addEventListener("click", tapToReply(item));
     row.appendChild(b);
     return row;
   }
@@ -46594,7 +48112,7 @@ CHAT_SCRIPT = """
     // Messages still on their way to the box.
     outbox.forEach(function (o) {
       if (accepted[o.cid]) return;
-      var row = bubble(view, {id: "local-" + o.cid, text: o.text, re: o.re, at: o.at}, true);
+      var row = bubble(view, {id: "local-" + o.cid, text: o.text, files: o.files, re: o.re, at: o.at}, true);
       var meta = row.querySelector(".meta");
       var tm = row.querySelector(".tm");
       if (o.failed) {
@@ -46602,7 +48120,20 @@ CHAT_SCRIPT = """
         // queue, and the owner decides what to do with it.
         meta.insertBefore(el("span", "st pending err", "not sent: " + o.failed), tm);
         meta.insertBefore(outboxButton("Edit", function () {
+          var back = o.files || [];
+          if (staged.length + back.length > FILE_COUNT) {
+            note("Cannot edit: the message has " + back.length + " files and the composer already holds " +
+                 staged.length + " (at most " + FILE_COUNT + "). Send or remove some first.");
+            return;
+          }
           input.value = o.text;
+          // Files the box already holds go back as chips that need no upload.
+          var gone = /no longer on the box/.test(o.failed || "");
+          back.forEach(function (f) {
+            staged.push({file: {name: f.name, size: f.size, type: f.type}, url: null,
+                         error: gone ? "expired: remove it and attach it again" : null, uploaded: gone ? null : f});
+          });
+          renderChips();
           grow();
           dropLocal(o.cid);
           input.focus();
@@ -46664,6 +48195,7 @@ CHAT_SCRIPT = """
 
   function startQuote(id, text) {
     quoting = id;
+    quoteVersion++;
     quoteText.textContent = clip(text, 160);
     quoteBar.hidden = false;
     input.focus();
@@ -46671,6 +48203,7 @@ CHAT_SCRIPT = """
 
   document.getElementById("quote-clear").addEventListener("click", function () {
     quoting = null;
+    quoteVersion++;
     quoteBar.hidden = true;
   });
 
@@ -46735,7 +48268,7 @@ CHAT_SCRIPT = """
     var item = outbox.filter(function (o) { return !o.failed && !quoteProblem(o); })[0];
     if (flushing || !item) return;
     flushing = true;
-    post("send", {text: item.text, re: resolveQuote(item.re), cid: item.cid}).then(function (answer) {
+    post("send", {text: item.text, files: item.files, re: resolveQuote(item.re), cid: item.cid}).then(function (answer) {
       var accepted = answer && answer.id ? answer.id : null;
       // The message being composed may quote this one too.
       if (quoting === "local-" + item.cid && accepted) quoting = accepted;
@@ -46782,7 +48315,15 @@ CHAT_SCRIPT = """
       if (data.full) records = [];
       epoch = data.epoch;
       next = data.next;
-      records = records.concat(data.records);
+      // Questions of answers that arrived in this update, which the first
+      // load left out as too old: they go in front, and only the ones the
+      // app does not hold already.
+      var held = {};
+      records.forEach(function (r) { if (r.t === "in") held[r.id] = true; });
+      var older = (data.older || []).filter(function (r) {
+        return !held[r.t === "out" ? r.re : r.id];
+      });
+      records = older.concat(records, data.records);
       setStatus(true);
       render();
     }, function (error) {
@@ -46824,6 +48365,25 @@ CHAT_SCRIPT = """
   });
   window.addEventListener("online", function () { sync(); flush(); });
 
+  // ------------------------------------------------------------ floating bars
+
+  // The header and composer float over the list (see chat.css); tell the list
+  // how tall they are, and keep the view pinned to the end if it was there.
+  var topBar = document.getElementById("top");
+  var bottomBar = document.getElementById("bottom");
+  function measureBars() {
+    var atEnd = list.scrollHeight - list.scrollTop - list.clientHeight < 80;
+    root.style.setProperty("--top-h", topBar.offsetHeight + "px");
+    root.style.setProperty("--bottom-h", bottomBar.offsetHeight + "px");
+    if (atEnd) list.scrollTop = list.scrollHeight;
+  }
+  if (window.ResizeObserver) {
+    var barObserver = new ResizeObserver(measureBars);
+    barObserver.observe(topBar);
+    barObserver.observe(bottomBar);
+  }
+  measureBars();
+
   // ------------------------------------------------------------ composing
 
   function grow() {
@@ -46837,22 +48397,264 @@ CHAT_SCRIPT = """
 
   function send() {
     var text = input.value.trim();
-    if (!text) return;
+    if (sending || (!text && !staged.length)) return;
     if (text.length > TEXT_MAX) {
       input.setCustomValidity("Too long: " + text.length + " characters, the limit is " + TEXT_MAX + ".");
       input.reportValidity();
       return;
     }
+    if (staged.some(function (s) { return s.error; })) return;
+    var quoteAtSend = quoteVersion;
     var item = {cid: newCid(), text: text, re: quoting, at: Math.floor(Date.now() / 1000)};
-    input.value = "";
-    grow();
-    quoting = null;
-    quoteBar.hidden = true;
-    changeOutbox(function (items) { items.push(item); }).then(function () {
-      list.scrollTop = list.scrollHeight;
-      outboxChanged();
-    }, outboxChanged);
+    function clearDraft() {
+      // Text or a quote changed while the files were uploading is the next
+      // draft: only what was submitted is cleared.
+      if (input.value.trim() === text) {
+        input.value = "";
+        // iOS keeps a dictation session open across a programmatic clear and
+        // types the rest of the phrase into the emptied field. Blurring ends it;
+        // the submit handler focuses the field again.
+        input.blur();
+        grow();
+      }
+      if (quoteVersion === quoteAtSend) {
+        quoting = null;
+        quoteBar.hidden = true;
+      }
+    }
+    function queue() {
+      clearDraft();
+      changeOutbox(function (items) { items.push(item); }).then(function () {
+        list.scrollTop = list.scrollHeight;
+        outboxChanged();
+      }, outboxChanged);
+    }
+    if (!staged.length) { queue(); return; }
+    // A message with files is never queued offline (the files live only in
+    // this page until the box holds them): it is sent now, in order, and if
+    // the box cannot be reached the draft and its chips stay, with the reason.
+    if (outbox.some(function (o) { return !o.failed; })) {
+      note("Earlier messages are still sending. Send this one when they are through.");
+      return;
+    }
+    sending = true;
+    renderChips();
+    var batch = staged.slice();   // a file picked during the upload is the next draft
+    batch.reduce(function (chain, s) {
+      return chain.then(function () {
+        if (s.uploaded) return null;
+        return upload(s.file).then(function (file) { s.uploaded = file; });
+      });
+    }, Promise.resolve()).then(function () {
+      item.files = batch.map(function (s) { return s.uploaded; });
+      // The same attempt keeps its id, so a send whose answer was lost is not
+      // sent twice; an edited draft is a new message.
+      var key = JSON.stringify([text, item.re, item.files.map(function (f) { return f.id; })]);
+      if (!attempt || attempt.key !== key) attempt = {key: key, cid: item.cid};
+      return post("send", {text: text, files: item.files, re: resolveQuote(item.re), cid: attempt.cid});
+    }).then(function () {
+      attempt = null;
+      batch.forEach(function (s) { if (s.url) URL.revokeObjectURL(s.url); });
+      staged = staged.filter(function (s) { return batch.indexOf(s) < 0; });
+      sending = false;
+      chipNote = "";
+      clearDraft();
+      renderChips();
+      sync();
+    }, function (error) {
+      sending = false;
+      if (error && error.message === "auth") { authLost(); }
+      if (error && /no longer on the box/.test(error.reason || "")) {
+        // The box swept an upload before the send: a chip with its file goes up
+        // again next time; one restored from the box has nothing to send.
+        batch.forEach(function (s) {
+          if (s.file instanceof Blob) delete s.uploaded;
+          else { s.error = "expired: remove it and attach it again"; delete s.uploaded; }
+        });
+      }
+      note("Not sent: " + ((error && error.reason) || "is the box reachable? Your message and files are still here. Send again."));
+      renderChips();
+    });
   }
+  var attempt = null;
+
+  function upload(file) {
+    return fetch(api + "upload", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: {"Content-Type": "application/octet-stream", "X-Chat-Name": encodeURIComponent(file.name || "file")},
+      body: file,
+    }).then(function (r) {
+      if (r.status === 401 || r.status === 403) throw new Error("auth");
+      return r.json().catch(function () { return {}; }).then(function (body) {
+        if (r.ok && body.file) return body.file;
+        var error = new Error("http " + r.status);
+        error.reason = body.reason || "upload refused (" + r.status + ")";
+        throw error;
+      });
+    });
+  }
+
+  function note(text) {
+    chipNote = text;
+    renderChips();
+  }
+  var chipNote = "";
+
+  function stage(files) {
+    chipNote = "";
+    Array.prototype.forEach.call(files, function (file) {
+      // A live or starting recording holds the last slot for its clip.
+      if (staged.length >= FILE_COUNT - (recording || starting ? 1 : 0)) { chipNote = "At most " + FILE_COUNT + " files per message."; return; }
+      var entry = {file: file, error: null, url: null};
+      if (file.size > FILE_MAX) entry.error = "larger than " + (FILE_MAX / (1024 * 1024)) + " MB";
+      else if (!file.size) entry.error = "empty";
+      if (RASTER[file.type] && !entry.error) entry.url = URL.createObjectURL(file);
+      staged.push(entry);
+    });
+    renderChips();
+  }
+
+  function renderChips() {
+    chips.replaceChildren();
+    staged.forEach(function (s, i) {
+      var chip = el("div", "chip" + (s.error ? " bad" : ""));
+      if (s.url) {
+        var img = el("img");
+        img.src = s.url;
+        img.alt = "";
+        chip.appendChild(img);
+      }
+      chip.appendChild(el("span", "nm", s.file.name || "file"));
+      chip.appendChild(el("span", s.error ? "why" : "sz", s.error || sizeText(s.file.size)));
+      var remove = el("button");
+      remove.type = "button";
+      remove.title = "Remove";
+      remove.setAttribute("aria-label", "Remove " + (s.file.name || "file"));
+      remove.disabled = sending;
+      remove.textContent = "\\u00d7";
+      remove.addEventListener("click", function () {
+        if (s.url) URL.revokeObjectURL(s.url);
+        staged.splice(staged.indexOf(s), 1);
+        renderChips();
+      });
+      chip.appendChild(remove);
+      chips.appendChild(chip);
+    });
+    if (chipNote) chips.appendChild(el("div", "chip bad", chipNote));
+    chips.hidden = !staged.length && !chipNote;
+  }
+
+  // ---------------------------------------------------------- voice messages
+
+  var RECORD_MAX = 5 * 60 * 1000;   // five minutes: the box transcribes at most 15, and a note stays short
+  function recorderType() {
+    var wanted = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4", "audio/ogg;codecs=opus"];
+    for (var i = 0; i < wanted.length; i++) {
+      if (window.MediaRecorder && MediaRecorder.isTypeSupported && MediaRecorder.isTypeSupported(wanted[i])) return wanted[i];
+    }
+    return "";
+  }
+
+  function micState(text) {
+    micButton.classList.toggle("on", !!recording);
+    micButton.title = recording ? "Stop and attach the recording" : "Record a voice message";
+    micButton.setAttribute("aria-label", micButton.title);
+    if (text !== undefined) note(text);
+  }
+
+  function stopRecording(cancel) {
+    if (!recording) return;
+    recording.cancelled = !!cancel;
+    clearInterval(recording.timer);
+    if (recording.recorder.state !== "inactive") recording.recorder.stop();
+  }
+
+  var starting = false;   // getUserMedia is pending: a second tap must not start a second recorder
+  function startRecording() {
+    chipNote = "";
+    if (starting) return;
+    if (staged.length >= FILE_COUNT) { note("At most " + FILE_COUNT + " files per message. Remove one first."); return; }
+    starting = true;
+    navigator.mediaDevices.getUserMedia({audio: true}).then(function (stream) {
+      var recorder, type = recorderType();
+      try {
+        recorder = type ? new MediaRecorder(stream, {mimeType: type}) : new MediaRecorder(stream);
+        recorder.start();
+      } catch (e) {
+        stream.getTracks().forEach(function (t) { t.stop(); });
+        throw e;
+      }
+      starting = false;
+      var state = {recorder: recorder, stream: stream, chunks: [], started: Date.now(), cancelled: false, timer: 0};
+      recording = state;
+      recorder.addEventListener("dataavailable", function (event) { if (event.data && event.data.size) state.chunks.push(event.data); });
+      recorder.addEventListener("stop", function () {
+        clearInterval(state.timer);
+        state.stream.getTracks().forEach(function (t) { t.stop(); });
+        recording = null;
+        var blob = new Blob(state.chunks, {type: recorder.mimeType || type || "audio/webm"});
+        if (state.cancelled || !blob.size) { micState(""); return; }
+        var ext = /mp4/.test(blob.type) ? "m4a" : /ogg/.test(blob.type) ? "ogg" : "webm";
+        var stamp = new Date().toISOString().slice(0, 16).replace(/[-:T]/g, "");
+        micState("");
+        stage([new File([blob], "voice-" + stamp + "." + ext, {type: blob.type})]);
+      });
+      state.timer = setInterval(function () {
+        var seconds = Math.floor((Date.now() - state.started) / 1000);
+        note("Recording " + Math.floor(seconds / 60) + ":" + ("0" + (seconds % 60)).slice(-2) + " - tap the mic to stop");
+        if (Date.now() - state.started >= RECORD_MAX) stopRecording(false);
+      }, 500);
+      micState("Recording 0:00 - tap the mic to stop");
+    }).catch(function (error) {
+      starting = false;
+      recording = null;
+      micState(error && error.name === "NotAllowedError"
+        ? "The microphone is blocked. Allow it for this site in the browser settings."
+        : "Could not start the microphone.");
+    });
+  }
+
+  if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia && window.MediaRecorder) {
+    micButton.addEventListener("click", function () {
+      if (recording) stopRecording(false);
+      else if (!sending) startRecording();
+    });
+  } else {
+    micButton.hidden = true;
+  }
+
+  attachButton.addEventListener("click", function () { fileInput.click(); });
+  fileInput.addEventListener("change", function () {
+    stage(fileInput.files);
+    fileInput.value = "";
+  });
+  // Paste of an image (or file) from the clipboard. Pasted text still pastes.
+  input.addEventListener("paste", function (event) {
+    var files = event.clipboardData && event.clipboardData.files;
+    if (files && files.length) {
+      event.preventDefault();
+      stage(files);
+    }
+  });
+  // Drag and drop anywhere on the page.
+  function hasFiles(event) {
+    return event.dataTransfer && Array.prototype.indexOf.call(event.dataTransfer.types || [], "Files") >= 0;
+  }
+  document.addEventListener("dragover", function (event) {
+    if (!hasFiles(event)) return;
+    event.preventDefault();
+    document.body.id = "dropzone";
+  });
+  document.addEventListener("dragleave", function (event) {
+    if (event.target === document.documentElement || !event.relatedTarget) document.body.removeAttribute("id");
+  });
+  document.addEventListener("drop", function (event) {
+    document.body.removeAttribute("id");
+    if (!hasFiles(event)) return;
+    event.preventDefault();
+    stage(event.dataTransfer.files);
+  });
 
   form.addEventListener("submit", function (event) {
     event.preventDefault();
@@ -46865,6 +48667,7 @@ CHAT_SCRIPT = """
     if (event.key === "Enter" && !event.shiftKey && !event.isComposing && matchMedia("(pointer: fine)").matches) {
       event.preventDefault();
       send();
+      input.focus();
     }
   });
 
@@ -46899,7 +48702,7 @@ CHAT_SCRIPT = """
       if (!document.hidden || !("Notification" in window) || Notification.permission !== "granted") return;
       var answer = view.answers[id];
       var title = root.getAttribute("data-title");
-      var options = {body: clip(answer.text, 200), tag: id, data: {url: location.href}};
+      var options = {body: clip(ofItem(answer) || "Sent a file", 200), tag: id, data: {url: location.href}};
       if (registration && registration.showNotification) registration.showNotification(title, options);
       else new Notification(title, options);
     });
@@ -46942,7 +48745,11 @@ self.addEventListener("activate", function (event) {
 
 self.addEventListener("fetch", function (event) {
   var request = event.request;
+  // Only the app shell is ever cached. An attachment opened from a thumbnail
+  // (api/media/...) is also a navigation, so the URL is checked, not just the
+  // mode; every other API call bypasses the worker too.
   if (request.method !== "GET" || request.mode !== "navigate") return;
+  if (request.url.split("#")[0] !== self.registration.scope) return;
   event.respondWith(fetch(request).then(function (response) {
     if (response.ok) {
       var copy = response.clone();
@@ -46998,6 +48805,7 @@ CHAT_PAGE = """<!doctype html>
 </head>
 <body>
 <div id="chat" data-api="api/" data-sw="sw.js" data-title="@TITLE@">
+<div id="top">
 <header>
   <span id="status" title="Connecting"></span>
   <h1>@USER@<small>@HOST@</small></h1>
@@ -47005,13 +48813,20 @@ CHAT_PAGE = """<!doctype html>
   <a href="@WORKSPACE@" title="Open the terminal workspace">Terminal</a>
 </header>
 <div id="signin" hidden>Your sign-in to this box expired. <a href="./">Sign in again</a></div>
+</div>
 <main id="messages" aria-live="polite"></main>
+<div id="bottom">
 <div id="quote" hidden><span id="quote-text"></span>
   <button type="button" id="quote-clear" title="Do not quote" aria-label="Do not quote">@ICON_X@</button></div>
+<div id="chips" hidden></div>
 <form id="composer" autocomplete="off">
-  <textarea id="text" rows="1" placeholder="Message" aria-label="Message" enterkeyhint="send"></textarea>
+  <button type="button" id="attach" title="Attach files" aria-label="Attach files">@ICON_CLIP@</button>
+  <button type="button" id="mic" title="Record a voice message" aria-label="Record a voice message">@ICON_MIC@</button>
+  <input type="file" id="file" multiple hidden>
+  <textarea id="text" rows="1" placeholder="Message" aria-label="Message" enterkeyhint="enter"></textarea>
   <button type="submit" id="send" title="Send" aria-label="Send">@ICON_SEND@</button>
 </form>
+</div>
 </div>
 <script nonce="@NONCE@">@SCRIPT@</script>
 </body>
@@ -47052,45 +48867,369 @@ def chat_manifest(host):
     }
 
 
+CHAT_ICON_GLYPH = """\
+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
+RU5ErkJggg==
+"""
+CHAT_GLYPH_CACHE = []
+
+
+def chat_glyph():
+    """The Agent box potato (docs/potato.svg) as 512x512 8-bit RGBA rows on a
+    transparent ground, shipped as base64 PNG (unfiltered, so decoding needs
+    only zlib). It is drawn inside the maskable safe zone. Decoded once."""
+    if not CHAT_GLYPH_CACHE:
+        raw = base64.b64decode("".join(CHAT_ICON_GLYPH.split()))
+        pos, idat, width = 8, b"", 0
+        while pos < len(raw):
+            length, tag = struct.unpack(">I4s", raw[pos:pos + 8])
+            body = raw[pos + 8:pos + 8 + length]
+            if tag == b"IHDR":
+                width = struct.unpack(">I", body[:4])[0]
+            elif tag == b"IDAT":
+                idat += body
+            pos += 12 + length
+        data = zlib.decompress(idat)
+        stride = width * 4 + 1
+        CHAT_GLYPH_CACHE.append((width, [data[i * stride + 1:(i + 1) * stride] for i in range(width)]))
+    return CHAT_GLYPH_CACHE[0]
+
+
 def chat_icon_png(size, color):
-    """A full-bleed square in the workspace colour with a white speech bubble,
-    drawn here (standard library only) so the page needs no binary asset. The
-    bubble stays inside the maskable safe zone. Cached per size and colour."""
+    """The potato on a full-bleed square in the workspace colour, so two
+    installed apps differ on a home screen. Square and unrounded: iOS and
+    Android mask it themselves. Cached per size and colour."""
     key = (size, color)
     if key in CHAT_ICONS:
         return CHAT_ICONS[key]
     bg = tuple(int(color[i:i + 2], 16) for i in (1, 3, 5))
-    ss = 2 if size <= 256 else 1
-    step = 1.0 / (size * ss)
-
-    def inside(x, y):
-        # Rounded rectangle body.
-        left, right, top, bottom, radius = 0.25, 0.75, 0.29, 0.64, 0.08
-        if left <= x <= right and top <= y <= bottom:
-            cx = min(max(x, left + radius), right - radius)
-            cy = min(max(y, top + radius), bottom - radius)
-            if (x - cx) ** 2 + (y - cy) ** 2 <= radius * radius:
-                for dot in (0.38, 0.5, 0.62):
-                    if (x - dot) ** 2 + (y - 0.465) ** 2 <= 0.035 ** 2:
-                        return False
-                return True
-            return False
-        # Tail: a triangle under the lower-left of the bubble.
-        if 0.64 <= y <= 0.75:
-            t = (y - 0.64) / 0.11
-            return 0.33 <= x <= 0.45 - 0.12 * t
-        return False
+    width, glyph = chat_glyph()
+    ratio = width / size
     rows = bytearray()
     for py in range(size):
         rows.append(0)
+        y0 = int(py * ratio)
+        y1 = max(y0 + 1, int((py + 1) * ratio))
         for px in range(size):
-            hits = 0
-            for sy in range(ss):
-                for sx in range(ss):
-                    if inside((px * ss + sx + 0.5) * step, (py * ss + sy + 0.5) * step):
-                        hits += 1
-            a = hits / (ss * ss)
-            rows.extend(int(c + (255 - c) * a) for c in bg)
+            x0 = int(px * ratio)
+            x1 = max(x0 + 1, int((px + 1) * ratio))
+            acc = [0, 0, 0]
+            count = 0
+            for gy in range(y0, y1):
+                row = glyph[gy]
+                for gx in range(x0, x1):
+                    r, g, b, a = row[gx * 4:gx * 4 + 4]
+                    acc[0] += bg[0] + (r - bg[0]) * a // 255
+                    acc[1] += bg[1] + (g - bg[1]) * a // 255
+                    acc[2] += bg[2] + (b - bg[2]) * a // 255
+                    count += 1
+            rows.extend(v // count for v in acc)
 
     def chunk(tag, data):
         return (struct.pack(">I", len(data)) + tag + data
@@ -47106,7 +49245,7 @@ def chat_icon_png(size, color):
 def chat_public(record):
     """The fields a record may carry to the browser: an allow-list, so a field
     added to the log later does not leak by being there."""
-    return {k: record[k] for k in ("t", "id", "text", "re", "at", "session", "action", "error", "cid")
+    return {k: record[k] for k in ("t", "id", "text", "re", "at", "session", "action", "error", "cid", "files")
             if k in record}
 
 
@@ -47117,8 +49256,28 @@ def chat_history(after, epoch):
     if epoch and after > 0:
         current, end, records = chat_read(after)
         if current == epoch:
-            return {"epoch": current, "next": end, "full": False,
-                    "records": [chat_public(r) for _, r in records]}
+            fresh = {r.get("id") for _, r in records if r.get("t") == "in"}
+            # The message each record belongs to: an answer's question, or
+            # the message a claim, route, cancel or ack is about.
+            missing = {(r.get("re") if r.get("t") == "out" else r.get("id"))
+                       for _, r in records}
+            missing -= fresh
+            older = []
+            if missing:
+                # An answer whose question the client may not hold (it was
+                # older than the first load's window): send the question and
+                # its records too. The client keeps only the ones it lacks.
+                whole, _, everything = chat_read(0)
+                if whole != epoch:
+                    missing = None   # compacted meanwhile: reload in full
+                else:
+                    older = [r for off, r in everything
+                             if off < after
+                             and (r.get("re") if r.get("t") == "out" else r.get("id")) in missing]
+            if missing is not None:
+                return {"epoch": current, "next": end, "full": False,
+                        "older": [chat_public(r) for r in older],
+                        "records": [chat_public(r) for _, r in records]}
     current, end, records = chat_read(0)
     ins = [i for i, (_, r) in enumerate(records) if r.get("t") == "in"]
     start = ins[-CHAT_HISTORY_MESSAGES] if len(ins) > CHAT_HISTORY_MESSAGES else 0
@@ -47137,7 +49296,7 @@ def chat_history(after, epoch):
             "records": [chat_public(r) for r in older + [r for _, r in records[start:]]]}
 
 
-def chat_accept(text, quoted, cid):
+def chat_accept(text, quoted, cid, files=()):
     """Append an owner message; the existing id when this client id was
     already accepted (a retry after a lost response), or None when it was
     accepted so long ago that a compaction dropped the message itself."""
@@ -47152,6 +49311,12 @@ def chat_accept(text, quoted, cid):
                     return record["id"]
             if cid in chat_receipts():
                 return None
+        if files:
+            # Checked under the writer lock: a compaction sweep cannot delete
+            # an unreferenced upload between this and the append.
+            checked = chat_media_files(files)
+        else:
+            checked = []
         messages = chat_fold(records)
         if sum(1 for m in messages if m["state"] == "pending") >= CHAT_MAX_PENDING:
             raise ChatFull("%d messages are already waiting to route" % CHAT_MAX_PENDING)
@@ -47166,7 +49331,10 @@ def chat_accept(text, quoted, cid):
             if parent is None:
                 raise ChatBadQuote("the answer you quoted is no longer available")
         mid = chat_new_id("w")
-        _chat_append_locked({"t": "in", "id": mid, "text": text, "re": quoted, "cid": cid, "rp": parent})
+        record = {"t": "in", "id": mid, "text": text, "re": quoted, "cid": cid, "rp": parent}
+        if checked:
+            record["files"] = checked
+        _chat_append_locked(record)
         return mid
     return chat_locked(accept)
 
@@ -47956,12 +50124,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     .replace("@USER@", html.escape(USER)).replace("@HOST@", html.escape(host))
                     .replace("@SHORT@", html.escape(USER[:12])).replace("@COLOR@", chat_color(host))
                     .replace("@WORKSPACE@", html.escape(TERM_HOME))
-                    .replace("@ICON_X@", ICON_X).replace("@ICON_SEND@", ICON_SEND))
+                    .replace("@ICON_X@", ICON_X).replace("@ICON_SEND@", ICON_SEND)
+                    .replace("@ICON_CLIP@", ICON_CLIP).replace("@ICON_MIC@", ICON_MIC))
             self._chat_send(page.encode("utf-8"), "text/html; charset=utf-8", "no-store", {
                 "Referrer-Policy": "no-referrer",
                 "Content-Security-Policy":
                     "default-src 'none'; script-src 'nonce-%s'; style-src 'nonce-%s'; "
-                    "connect-src 'self'; img-src 'self'; manifest-src 'self'; worker-src 'self'; "
+                    "connect-src 'self'; img-src 'self' blob:; media-src blob:; manifest-src 'self'; worker-src 'self'; "
                     "base-uri 'none'; form-action 'none'; frame-ancestors 'none'" % (nonce, nonce),
             })
         elif rest == "/manifest.webmanifest":
@@ -47982,8 +50151,93 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self._send_json({"ok": False, "reason": str(exc)}, status=503)
         elif rest == "/api/events":
             self._send_events(("chat",))
+        elif rest.startswith("/api/media/"):
+            self._chat_media(rest[len("/api/media/"):], params)
         else:
             self._send_html("<h1>404</h1>", status=404)
+
+    def _chat_media(self, ident, params):
+        """One attachment. Only a raster image type found in the file's own
+        bytes is ever shown inline; everything else is a download. The type
+        and the file name come from the box (sniffed bytes, the log), never
+        from the client that uploaded it."""
+        opened = chat_media_open(ident) if chat_valid_media(ident) else None
+        if opened is None:
+            self._send_json({"ok": False, "reason": "not found"}, status=404)
+            return
+        fd, info = opened
+        with os.fdopen(fd, "rb") as handle:
+            inline = info["type"] in CHAT_RASTER and params.get("download", [""])[0] != "1"
+            name = info["name"]
+            ascii_name = re.sub(r'[^\x20-\x7e]|["\\]', "_", name)
+            self.send_response(200)
+            self.send_header("Content-Type", info["type"] if info["type"] in CHAT_RASTER
+                             else "application/octet-stream")
+            self.send_header("Content-Length", str(info["size"]))
+            self.send_header("Content-Disposition", "%s; filename=\"%s\"; filename*=UTF-8'''%s" % (
+                "inline" if inline else "attachment", ascii_name, urllib.parse.quote(name, safe="")))
+            self.send_header("Cache-Control", "private, no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Content-Security-Policy", "sandbox; default-src 'none'; frame-ancestors 'none'")
+            self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.end_headers()
+            if self.command == "HEAD":
+                return
+            remaining = info["size"]
+            while remaining > 0:
+                block = handle.read(min(1 << 16, remaining))
+                if not block:
+                    break
+                remaining -= len(block)
+                self.wfile.write(block)
+
+    def _chat_upload(self):
+        """Store one attachment sent as the raw request body (the name rides in
+        X-Chat-Name, percent-encoded). The size is checked against
+        Content-Length BEFORE any of the body is read, and again while it is
+        read; the custom header also makes a cross-site request preflight."""
+        try:
+            length = int(self.headers.get("Content-Length", ""))
+        except ValueError:
+            length = -1
+        if length < 0:
+            self.close_connection = True
+            self._send_json({"ok": False, "reason": "Content-Length required"}, status=411)
+            return
+        if length > CHAT_MEDIA_MAX:
+            self.close_connection = True
+            self._send_json({"ok": False, "reason": "file larger than %d MB" % (CHAT_MEDIA_MAX // (1024 * 1024))},
+                            status=413)
+            return
+        raw_name = self.headers.get("X-Chat-Name")
+        if raw_name is None:
+            self.close_connection = True
+            self._send_json({"ok": False, "reason": "X-Chat-Name required"}, status=400)
+            return
+        name = urllib.parse.unquote(raw_name[:2048], errors="replace")
+
+        class Body:
+            left = length
+
+            def read(_, count):
+                data = self.rfile.read(min(count, Body.left))
+                Body.left -= len(data)
+                return data
+
+        try:
+            entry = chat_media_store(Body(), name, length)
+        except ChatError as exc:
+            self.close_connection = True
+            self._send_json({"ok": False, "reason": str(exc)}, status=400)
+            return
+        if Body.left:
+            # The client hung up mid-body: nothing usable was stored.
+            with contextlib.suppress(OSError):
+                os.unlink(os.path.join(chat_media_dir(), entry["id"]))
+            self.close_connection = True
+            return
+        self._send_json({"ok": True, "file": entry}, status=201)
 
     def _chat_body(self):
         """The JSON body of a chat API call, or None after answering the
@@ -48008,6 +50262,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
         return body
 
     def _chat_post(self, action):
+        if action == "upload":
+            try:
+                self._chat_upload()
+            except (OSError, ChatError) as exc:
+                self.close_connection = True
+                self._send_json({"ok": False, "reason": str(exc)}, status=503)
+            return
         body = self._chat_body()
         if body is None:
             return
@@ -48016,7 +50277,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 text = body.get("text")
                 quoted = body.get("re")
                 cid = body.get("cid")
-                if not isinstance(text, str) or not text.strip():
+                # Shape only here; the box's copy of each file is checked under
+                # the writer lock in chat_accept, after the client-id receipt,
+                # so a retry of an accepted send still answers 202.
+                files = body.get("files")
+                if files and (not isinstance(files, list) or len(files) > CHAT_MEDIA_COUNT):
+                    self._send_json({"ok": False, "reason": "at most %d files per message" % CHAT_MEDIA_COUNT},
+                                    status=400)
+                    return
+                if not isinstance(text, str) or (not text.strip() and not files):
                     self._send_json({"ok": False, "reason": "empty message"}, status=400)
                 elif len(text) > CHAT_TEXT_MAX:
                     self._send_json({"ok": False, "reason": "message too long"}, status=413)
@@ -48031,11 +50300,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         self._send_json({"ok": False, "reason": str(exc)}, status=400)
                         return
                     try:
-                        mid = chat_accept(text.strip(), quoted, cid)
+                        mid = chat_accept(text.strip(), quoted, cid, files)
                     except ChatFull as exc:
                         self._send_json({"ok": False, "reason": str(exc)}, status=429)
                         return
-                    except ChatBadQuote as exc:
+                    except (ChatBadQuote, ChatError) as exc:
                         self._send_json({"ok": False, "reason": str(exc)}, status=400)
                         return
                     # id None: accepted long ago, already compacted away.
@@ -48765,7 +51034,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             # and close, so the response still goes out.
             self.close_connection = True
             return urllib.parse.parse_qs("")
-        raw = self.rfile.read(length).decode("utf-8") if length else ""
+        # errors="replace": the refusal of a cross-site POST drains its body
+        # through here, and a chat upload's body is binary, not UTF-8.
+        raw = self.rfile.read(length).decode("utf-8", errors="replace") if length else ""
         return urllib.parse.parse_qs(raw)
 
     def _same_origin(self):
@@ -49333,6 +51604,57 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     return
                 seen.add(env_key)
                 assignments.append((env_key, env_value.replace("\r\n", "\n").replace("\r", "\n")))
+            # Secrets for tools, from the Add profile form: validated with the
+            # rest so a bad row saves nothing, written to the broker once the
+            # profile file exists.
+            new_secrets = []
+            secret_indices = set()
+            for field in form:
+                match = re.fullmatch(r"secret_(?:key|value)_([0-9]+)", field)
+                if match:
+                    secret_indices.add(match.group(1))
+            existing_env = (read_profiles().get(name) or {}).get("env", {})
+            secret_seen = set()
+            for index in sorted(secret_indices, key=int):
+                secret_key = form.get("secret_key_" + index, [""])[0].strip()
+                secret_value = form.get("secret_value_" + index, [""])[0]
+                if not secret_key:
+                    if secret_value:
+                        self._send_html(render_page(
+                            "Enter a name for each secret value.",
+                            kind="error"), status=400)
+                        return
+                    continue
+                message = None
+                if not secrets_enabled():
+                    message = ("This box has no secret broker, so there is "
+                               "nowhere to keep a secret.")
+                elif not KEY_RE.match(secret_key):
+                    message = ("Invalid secret name. Use letters, digits and "
+                               "underscores; do not start with a digit.")
+                elif secret_key in secret_seen:
+                    message = "Each secret must have a different name."
+                elif secret_key in seen or secret_key in existing_env:
+                    message = ("%s is also a harness setting of profile %s. A "
+                               "name can be a secret or a harness setting, "
+                               "not both." % (secret_key, name))
+                if message:
+                    self._send_html(render_page(message, kind="error"), status=400)
+                    return
+                secret_value = secret_value.replace("\r\n", "\n").replace("\r", "\n")
+                # The broker's own limits (secret-protocol.py), checked here so
+                # a bad row cannot leave the profile half saved.
+                if len(secret_key) > 64:
+                    message = "A secret name is at most 64 characters."
+                elif (not secret_value or "\0" in secret_value
+                        or len(secret_value.encode("utf-8")) > 32 * 1024):
+                    message = ("The value of secret %s must be text, not "
+                               "empty, at most 32 KiB." % secret_key)
+                if message:
+                    self._send_html(render_page(message, kind="error"), status=400)
+                    return
+                secret_seen.add(secret_key)
+                new_secrets.append((secret_key, secret_value))
             try:
                 profile_write(name, assignments, drop=drop)
             except EnvStoreError as exc:
@@ -49341,6 +51663,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                 kind="error"),
                     status=400)
                 return
+            for secret_key, secret_value in new_secrets:
+                ok, answer = secret_call(name, "set", secret_key, secret_value)
+                if not ok:
+                    self._send_html(render_page(
+                        "Profile saved, but secret %s was not: %s"
+                        % (secret_key, answer), kind="error"), status=400)
+                    return
             # The resolver has the last word on what this profile actually
             # starts, so a key its harness cannot use is reported HERE and not
             # at the next session start (codex has no --append-system-prompt).
@@ -50362,6 +52691,17 @@ if __name__ == "__main__":
         }
         handle /@USER@/receive/* {
           respond 404
+        }
+        # The chat app's manifest and home-screen icons carry no secret, and a
+        # phone fetches them WITHOUT the login cookie (iOS apple-touch-icon, the
+        # Android install prompt): behind the login they were 401, and the phone
+        # fell back to a bare letter tile. Public, read-only, exact names.
+        @chat_assets_@USER@ {
+          method GET HEAD
+          path_regexp chat_assets_@USER@ ^/@USER@/settings/chat/(manifest\.webmanifest|icon-(180|192|512)\.png)$
+        }
+        handle @chat_assets_@USER@ {
+          reverse_proxy unix/@SETTINGS_SOCKET@
         }
         # @USER@'s settings page (issue #36). Same auth surface as the
         # terminal (cookie-or-basic-auth, same user name), just a different

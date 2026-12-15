@@ -585,6 +585,23 @@ seed_codex_state() {
     "session: could not seed Codex config for $wd (project trust, secrets MCP); Codex may ask interactively" >&2
 }
 
+# Seed the global Antigravity hooks file (~/.gemini/config/hooks.json) with
+# our conversation-id recorder so SessionStart and PreInvocation keep
+# live-session-id/$AGENT_BOX_SESSION_ID pointed at this pane's conversation.
+# Preserves all existing user hooks and updates the hook binary path across
+# box upgrades. Best effort, like seed_claude_state/seed_codex_state.
+seed_agy_state() {
+  local hook_bin="${AGENT_BOX_SESSION_HOOK_BIN:-}" agy_hook_cmd
+  [ -n "$hook_bin" ] || return 0
+  mkdir -p "$HOME/.gemini/config"
+  agy_hook_cmd="$(printf '%q agy' "$hook_bin")"
+  seed_json "$HOME/.gemini/config/hooks.json" --arg cmd "$agy_hook_cmd" \
+    '."agent-box-session-id" = {
+       SessionStart: [{type: "command", command: $cmd}],
+       PreInvocation: [{type: "command", command: $cmd}]
+     }'
+}
+
 # Keep the local-webhook a SESSION loads in step with the one the box PINS
 # (issue #193). Two copies run here: the receiver daemon and the
 # agent-box-webhook CLI run webhook.rev's store path, while a claude session
@@ -1025,6 +1042,66 @@ codex_native_thread() {
   printf '%s' "$_thread"
 }
 
+agy_has_conversation() {
+  # True when agy has a saved conversation database for this UUID so
+  # `agy --conversation` can resume it safely rather than failing on a
+  # missing thread.
+  case "${1:-}" in
+    (*[!0-9a-fA-F-]*|"") return 1 ;;
+    (????????-????-????-????-????????????) ;;
+    (*) return 1 ;;
+  esac
+  [ -f "$HOME/.gemini/antigravity-cli/conversations/$1.db" ]
+}
+
+agy_live_conversation() {
+  # SessionStart / PreInvocation hooks record the live agy conversation id
+  # keyed by the launch id. Follow /resume and /clear switches while
+  # verifying the conversation database is still on disk.
+  local conv=""
+  case "${1:-}" in
+    (*[!0-9a-fA-F-]*|"") return 0 ;;
+    (????????-????-????-????-????????????) ;;
+    (*) return 0 ;;
+  esac
+  read -r conv 2>/dev/null < "$HOME/.local/state/agent-box/live-session-id/$1" \
+    || conv=""
+  agy_has_conversation "$conv" || return 0
+  printf '%s' "$conv"
+}
+
+agy_native_conversation() {
+  # Durable fallback from the session sidecar when the live hook record
+  # has not been refreshed yet; trusted only while the .db exists on disk.
+  local conv=""
+  conv="$(session_native_id "$1")"
+  agy_has_conversation "$conv" || return 0
+  printf '%s' "$conv"
+}
+
+agy_resume_target() {
+  # Select the agy conversation to resume on respawn. Distinguish an absent
+  # live hook record from a recorded conversation whose .db is missing: once
+  # a live observation names a valid UUID (e.g. after /clear or /resume),
+  # never fall back to an older sidecar id if that conversation's .db is gone.
+  local bid="${1:-}" sname="${2:-}" live=""
+  case "$bid" in
+    (*[!0-9a-fA-F-]*|"") ;;
+    (????????-????-????-????-????????????)
+      read -r live 2>/dev/null < "$HOME/.local/state/agent-box/live-session-id/$bid" \
+        || live=""
+      case "$live" in
+        (*[!0-9a-fA-F-]*|"") ;;
+        (????????-????-????-????-????????????)
+          agy_has_conversation "$live" && printf '%s' "$live"
+          return 0
+          ;;
+      esac
+      ;;
+  esac
+  agy_native_conversation "$sname"
+}
+
 codex_registered_thread() {
   # The Codex thread a WhatsApp registration binds to session $1
   # (local-whatsapp's codex-threads.json, keyed by session name), if its
@@ -1340,6 +1417,10 @@ start_session() {
         || codex_target="$(codex_registered_thread "$sname" "$cxhome")"
     fi
   fi
+  agy_target=""
+  if [ "$agent" = agy ] && [ "$hasrun" = true ]; then
+    agy_target="$(agy_resume_target "$bid" "$sname")"
+  fi
 
   # Resume on every respawn (hasRun already set); the kickoff prompt fires
   # only on the very first spawn. The default resume steer both continues
@@ -1356,8 +1437,9 @@ start_session() {
       # claude_transcript_has_work. Run the normal kickoff instead of
       # claiming an interruption nothing backs up.
       prompt="$ip"
-    elif { [ "$agent" = claude ] || { [ "$agent" = codex ] \
-           && [ -n "$codex_target" ]; }; } \
+    elif { [ "$agent" = claude ] \
+           || { [ "$agent" = codex ] && [ -n "$codex_target" ]; } \
+           || { [ "$agent" = agy ] && [ -n "$agy_target" ]; }; } \
          && restart_notice_wanted "$sname" "$bid" "$agent"; then
       # An interrupted session is caught up by --resume but starts no turn of
       # its own, so a session with outstanding work waits forever unless this
@@ -1401,6 +1483,33 @@ start_session() {
                         elif ((.[0] // "-") | startswith("-")) then .
                         else .[1:] end)
          else $a end) | .[]' <<<"$sjson")
+  }
+  # Strip any user-supplied resume flags before `--` when the supervisor is
+  # injecting `--conversation <target>` so duplicate/stale flags don't override
+  # or conflict with the tracked conversation.
+  append_extra_sans_agy_resume() {
+    while IFS= read -r -d '' xarg; do
+      cmd="$cmd $(printf '%q' "$xarg")"
+    done < <($JQ --raw-output0 '(.extraArgs // []) as $a
+      | (reduce $a[] as $x (
+          {skip: false, end: false, out: []};
+          if .end then
+            .out += [$x]
+          elif .skip then
+            .skip = false
+          elif $x == "--" then
+            .end = true | .out += [$x]
+          elif ($x == "-r" or $x == "--resume" or $x == "--conversation") then
+            .skip = true
+          elif (($x | startswith("-r="))
+                or ($x | startswith("--resume="))
+                or ($x | startswith("--conversation="))
+                or $x == "-c" or $x == "--continue") then
+            .
+          else
+            .out += [$x]
+          end
+        ) | .out) | .[]' <<<"$sjson")
   }
   # Both Claude Remote Control forms use the same human-facing name. Derive
   # it once before the interactive/server split so the two surfaces cannot
@@ -1628,12 +1737,23 @@ start_session() {
         cmd="$cmd ROUTED_AGY_SKIP=$(printf '%q' "$skip")"
         cmd="$cmd $(printf '%q' "${AGENT_BOX_ROUTED_WORKER_BIN:?}") run $route_start"
       else
-        # -i runs the initial prompt and stays interactive. --continue can
-        # pick a sibling's conversation in a shared cwd, so ordinary agy
-        # sessions start a new conversation on respawn.
+        # Ordinary agy session. Its --dangerously-skip-permissions is claude's
+        # flag by another CLI; -i runs the kickoff prompt and stays
+        # interactive (unlike headless -p). Resume targets this session's
+        # own recorded conversation via --conversation (never --continue,
+        # which picks the most recent conversation globally and can grab
+        # a sibling session's thread).
         [ "$skip" = true ] && cmd="$cmd --dangerously-skip-permissions"
-        append_extra
+        if [ "$resuming" = true ] && [ -n "$agy_target" ]; then
+          cmd="$cmd --conversation $(printf '%q' "$agy_target")"
+          append_extra_sans_agy_resume
+        else
+          append_extra
+        fi
         [ -n "$prompt" ] && cmd="$cmd -i $(quote_prompt "$prompt")"
+        # env-exec loads the profile before this wrapper sets the actual
+        # agy owner pid. Nested CLIs inherit it and the hook rejects them.
+        cmd="$(printf '%q' "$BASH") -c $(printf '%q' 'export AGENT_BOX_AGY_PID=$$; exec "$@"') agent-box-agy $cmd"
       fi
       ;;
     shell)
@@ -1657,6 +1777,8 @@ start_session() {
     seed_claude_state "$wd" "$skip" "$whatsapp_enabled" "$rcdaemon"
   elif [ "$agent" = codex ]; then
     seed_codex_state "$wd" "$sprofile" "$bin"
+  elif [ "$agent" = agy ]; then
+    seed_agy_state
   fi
   # Seed the minimal editable AGENTS.md (points at the read-only canonical
   # guide) IFF absent, so the agent's own edits or a repo checkout there
@@ -1884,6 +2006,8 @@ start_session() {
     elif [ "$agent" = codex ] && [ "$rcdaemon" != true ] \
          && [ -n "$codex_target" ]; then
       record_native_session "$sname" "$codex_target"
+    elif [ "$agent" = agy ] && [ -n "$agy_target" ]; then
+      record_native_session "$sname" "$agy_target"
     fi
     if [ "$launched" != true ] || [ "$rotated" = true ]; then
       mark_started "$sname" "$bid"

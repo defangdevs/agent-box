@@ -1243,6 +1243,23 @@ seed_codex_state() {
     "session: could not seed Codex config for $wd (project trust, secrets MCP); Codex may ask interactively" >&2
 }
 
+# Seed the global Antigravity hooks file (~/.gemini/config/hooks.json) with
+# our conversation-id recorder so SessionStart and PreInvocation keep
+# live-session-id/$AGENT_BOX_SESSION_ID pointed at this pane's conversation.
+# Preserves all existing user hooks and updates the hook binary path across
+# box upgrades. Best effort, like seed_claude_state/seed_codex_state.
+seed_agy_state() {
+  local hook_bin="${AGENT_BOX_SESSION_HOOK_BIN:-}" agy_hook_cmd
+  [ -n "$hook_bin" ] || return 0
+  mkdir -p "$HOME/.gemini/config"
+  agy_hook_cmd="$(printf '%q agy' "$hook_bin")"
+  seed_json "$HOME/.gemini/config/hooks.json" --arg cmd "$agy_hook_cmd" \
+    '."agent-box-session-id" = {
+       SessionStart: [{type: "command", command: $cmd}],
+       PreInvocation: [{type: "command", command: $cmd}]
+     }'
+}
+
 # Keep the local-webhook a SESSION loads in step with the one the box PINS
 # (issue #193). Two copies run here: the receiver daemon and the
 # agent-box-webhook CLI run webhook.rev's store path, while a claude session
@@ -1495,6 +1512,57 @@ _rp_detached() {
   return 0
 }
 
+# nix-store (and nix-env) live next to the nix agent_nix_bin found; the
+# tests shim all three in one directory, so no new environment knob is needed.
+_rp_nixtool() {
+  _rp_nb="$(agent_nix_bin)" || return 1
+  _rp_nt="${_rp_nb%/*}/$1"
+  [ -x "$_rp_nt" ] || return 1
+  printf '%s' "$_rp_nt"
+}
+
+# _rp_addroot STOREPATH LINK: make LINK a symlink to STOREPATH AND register
+# it as an indirect GC root with the daemon. Fails (changing nothing the
+# caller relies on) when there is no nix-store to ask.
+_rp_addroot() {
+  _rp_ns="$(_rp_nixtool nix-store)" || return 1
+  "$_rp_ns" --add-root "$2" --indirect --realise "$1" >/dev/null
+}
+
+# _rp_rooted STOREPATH DIR: true when some GC root under DIR/profile-*
+# keeps STOREPATH alive. `nix-store --query --roots` prints "ROOT -> PATH".
+_rp_rooted() {
+  _rp_ns="$(_rp_nixtool nix-store)" || return 1
+  "$_rp_ns" --query --roots "$1" 2>/dev/null \
+    | while IFS= read -r _rp_l; do
+        case "${_rp_l%% -> *}" in ("$2"/profile-*) echo y; break ;; esac
+      done | grep -q y
+}
+
+# Make sure the ACTIVE generation of the state-dir profile is a GC root.
+# Boxes repaired before this check existed hold a profile-N-link made with
+# a bare `ln`; until `nix profile` writes another generation it is rooted
+# only through the old detached chain. Stamped, so the common case costs
+# one file read per session start.
+_rp_ensure_root() {
+  _re_dir="${XDG_STATE_HOME:-$HOME/.local/state}/nix/profiles"
+  [ "$(readlink "$HOME/.nix-profile" 2>/dev/null)" = "$_re_dir/profile" ] || return 0
+  _re_gen="$(readlink "$_re_dir/profile" 2>/dev/null)" || return 0
+  case "$_re_gen" in (profile-[0-9]*-link) ;; (*) return 0 ;; esac
+  _re_cur="$(readlink -f "$_re_dir/profile" 2>/dev/null)" || return 0
+  [ -d "$_re_cur" ] || return 0
+  _re_stamp="$_jit_dir/profile-rooted"
+  _re_seen=""
+  [ -r "$_re_stamp" ] && read -r _re_seen < "$_re_stamp"
+  [ "$_re_seen" = "$_re_cur" ] && return 0
+  if ! _rp_rooted "$_re_cur" "$_re_dir"; then
+    _rp_addroot "$_re_cur" "$_re_dir/$_re_gen" || return 1
+    echo "session: registered $_re_dir/$_re_gen as a GC root (issue #1182)" >&2
+  fi
+  mkdir -p "$_jit_dir" && printf '%s\n' "$_re_cur" > "$_re_stamp"
+  return 0
+}
+
 repair_nix_profile() {
   # Re-attach a detached ~/.nix-profile to the user's state-dir profile
   # (issue #1182).
@@ -1516,7 +1584,7 @@ repair_nix_profile() {
   _rp_link="$HOME/.nix-profile"
   [ -L "$_rp_link" ] || return 0
   _rp_t="$(readlink "$_rp_link")" || return 0
-  _rp_detached "$_rp_t" || return 0
+  _rp_detached "$_rp_t" || { _rp_ensure_root || true; return 0; }
   _rp_dir="${XDG_STATE_HOME:-$HOME/.local/state}/nix/profiles"
   mkdir -p "$_rp_dir" "$(dirname "$_jit_lock")" || return 1
   # Same lock as harness installs: a concurrent `nix profile` write must
@@ -1549,7 +1617,13 @@ repair_nix_profile() {
         || [ -L "$_rp_dir/profile-$_rp_n-link" ]; do
     _rp_n=$((_rp_n + 1))
   done
-  if ln -sT "$_rp_cur" "$_rp_dir/profile-$_rp_n-link" \
+  # `nix-store --add-root --indirect`, not `ln`: a link made by hand is not
+  # a GC root, and the detached .nix-profile-*-link chain this repair leaves
+  # behind is the ONLY thing that pins the profile until something else
+  # writes a generation. Removing that chain (agent_prune) would then let GC
+  # collect the user's whole profile. Nix registers the root itself when it
+  # writes a generation; this does the same for the one made here.
+  if _rp_addroot "$_rp_cur" "$_rp_dir/profile-$_rp_n-link" \
      && ln -s "profile-$_rp_n-link" "$_rp_dir/profile.new.$$" \
      && mv -Tf "$_rp_dir/profile.new.$$" "$_rp_dir/profile" \
      && ln -s "$_rp_dir/profile" "$_rp_link.new.$$" \
@@ -1562,6 +1636,73 @@ repair_nix_profile() {
   rm -f "$_rp_dir/profile.new.$$" "$_rp_link.new.$$"
   exec 8>&-
   return 1
+}
+
+agent_prune() {
+  # agent_prune - drop what a profile no longer needs, so the daily GC can
+  # free it (issue #1182). Two things, in this order:
+  #
+  #   1. The detached ~/.nix-profile-*-link chain a pre-#1185 box left
+  #      behind. Each link is a GC root and each pinned an old codex,
+  #      claude-code or chromium (~600 MB apiece). Removed only once the
+  #      state-dir profile is rooted by Nix itself, because until then this
+  #      chain is the only thing keeping the user's current tools alive.
+  #   2. Old generations of the state-dir profile, keeping the newest
+  #      AGENT_BOX_PROFILE_KEEP (default 3), the current one included.
+  #
+  # This user's profile only. The box's own runtime profile (the update
+  # rollback target) is root's and is not touched here. Nothing is
+  # collected here either: the root-owned daily nix-collect-garbage does
+  # that once the roots are gone.
+  _ap_dir="${XDG_STATE_HOME:-$HOME/.local/state}/nix/profiles"
+  if [ "$(readlink "$HOME/.nix-profile" 2>/dev/null)" != "$_ap_dir/profile" ]; then
+    echo "prune: ~/.nix-profile is not the state-dir profile; nothing to do" \
+         "(a detached one is re-attached at the next session start)" >&2
+    return 0
+  fi
+  _ap_keep="${AGENT_BOX_PROFILE_KEEP:-3}"
+  case "$_ap_keep" in (""|*[!0-9]*|0) _ap_keep=3 ;; esac
+  mkdir -p "$_jit_dir" "$(dirname "$_jit_lock")"
+  exec 8>>"$_jit_lock"
+  if ! "${AGENT_BOX_FLOCK_BIN:?}" -w "${AGENT_BOX_JIT_LOCK_WAIT_S:-900}" 8; then
+    exec 8>&-
+    echo "prune: another session holds the harness lock; try again later" >&2
+    return 1
+  fi
+  _rp_ensure_root || true
+  _ap_cur="$(readlink -f "$_ap_dir/profile" 2>/dev/null)" || _ap_cur=""
+  if [ -z "$_ap_cur" ] || ! _rp_rooted "$_ap_cur" "$_ap_dir"; then
+    exec 8>&-
+    echo "prune: the active profile is not a GC root under $_ap_dir," \
+         "so the old links are NOT removed" >&2
+    return 1
+  fi
+  _ap_n=0
+  for _ap_l in "$HOME"/.nix-profile-*; do
+    [ -L "$_ap_l" ] || continue
+    # Only the exact shape: .nix-profile(-<digits>-link)+
+    _ap_x="${_ap_l##*/}"; _ap_x="${_ap_x#.nix-profile}"
+    while :; do
+      case "$_ap_x" in
+        ("") break ;;
+        (-[0-9]*-link*)
+          _ap_d="${_ap_x#-}"; _ap_d="${_ap_d%%-*}"
+          case "$_ap_d" in (""|*[!0-9]*) _ap_x=bad; break ;; esac
+          _ap_x="${_ap_x#-"$_ap_d"-link}" ;;
+        (*) _ap_x=bad; break ;;
+      esac
+    done
+    [ -z "$_ap_x" ] || continue
+    rm -f "$_ap_l" && _ap_n=$((_ap_n + 1))
+  done
+  [ "$_ap_n" -eq 0 ] || echo "prune: removed $_ap_n old ~/.nix-profile-*-link" \
+    "generation link(s)" >&2
+  if _ap_env="$(_rp_nixtool nix-env)"; then
+    "$_ap_env" --profile "$_ap_dir/profile" --delete-generations "+$_ap_keep" >&2 \
+      || echo "prune: could not delete old generations (profile kept)" >&2
+  fi
+  exec 8>&-
+  return 0
 }
 
 agent_install() {
@@ -1670,6 +1811,54 @@ agent_install() {
   return 1
 }
 
+_au_elements() {
+  # _au_elements NIX ATTR - the profile elements installed from nixpkgs
+  # attribute ATTR, one name per line (empty when none or when `nix profile
+  # list --json` or jq is unavailable, so the caller falls back to ATTR).
+  command -v jq >/dev/null 2>&1 || return 1
+  "$1" profile list --json 2>/dev/null \
+    | jq -r --arg a "$2" '.elements // {} | to_entries[]
+        | select((.value.attrPath // "") | endswith("." + $a))
+        | .key' 2>/dev/null
+}
+
+_au_check_selected() {
+  # _au_check_selected NIX AGENT [OUTPATHS] - say so when the binary a
+  # session will run is not from the pinned build. Reports; never fails the
+  # upgrade, because a deliberate override (a user's own wrapper with a
+  # lower priority number) is theirs to keep, and failing here would make
+  # every update re-run the whole remove/add cycle. OUTPATHS is what this
+  # run just built; without it (the already-at-the-pin path) the harness's
+  # own elements stand in for it.
+  _cs_real="$(readlink -f "$HOME/.nix-profile/bin/$2" 2>/dev/null)" || return 0
+  [ -n "$_cs_real" ] || return 0
+  command -v jq >/dev/null 2>&1 || return 0
+  _cs_json="$("$1" profile list --json 2>/dev/null)" || return 0
+  _cs_want="${3:-}"
+  if [ -z "$_cs_want" ]; then
+    _cs_attr="$(agent_attr "$2")" || return 0
+    _cs_want="$(printf '%s' "$_cs_json" | jq -r --arg a "$_cs_attr" \
+      '.elements // {} | to_entries[]
+       | select((.value.attrPath // "") | endswith("." + $a))
+       | .value.storePaths[]?' 2>/dev/null)"
+    [ -n "$_cs_want" ] || return 0
+  fi
+  for _cs_o in $_cs_want; do
+    case "$_cs_real" in ("$_cs_o"/*) return 0 ;; esac
+  done
+  # Name the element that actually provides it: the one with a store path
+  # the resolved binary sits under.
+  _cs_who="$(printf '%s' "$_cs_json" | jq -r --arg r "$_cs_real" \
+    '.elements // {} | to_entries[]
+     | select(any(.value.storePaths[]?; . as $s | $r | startswith($s + "/")))
+     | "\(.key) (priority \(.value.priority // "?"))"' 2>/dev/null | head -n 1)"
+  echo "upgrade: WARNING: '$2' resolves to $_cs_real, not the pinned build." \
+       "Provided by profile element ${_cs_who:-(unknown)}; the element with" \
+       "the lowest priority number wins the name. Remove it with" \
+       "\`nix profile remove NAME\` if it is not meant to stay." >&2
+  return 0
+}
+
 agent_upgrade() {
   # agent_upgrade NAME - move an installed harness onto the pin this box
   # carries NOW, and write down that it did.
@@ -1755,6 +1944,9 @@ agent_upgrade() {
   _au_was=""
   [ -r "$_au_pin" ] && read -r _au_was < "$_au_pin"
   if [ "$_au_was" = "$AGENT_BOX_NIXPKGS" ]; then
+    # A matching pin says what was INSTALLED, not what runs: report a
+    # different element that wins the binary name (issue #1183).
+    _au_check_selected "$_au_nix" "$_au_agent" ""
     exec 8>&-
     echo "upgrade: '$_au_agent' is already at this box's pin" >&2
     return 0
@@ -1770,10 +1962,10 @@ agent_upgrade() {
   # must be a symlink flip and not a multi-minute download that can fail
   # halfway - the same ordering `agentbox update` uses for its own profile
   # swap, for the same reason.
-  if ! NIXPKGS_ALLOW_UNFREE=1 \
+  if ! _au_out="$(NIXPKGS_ALLOW_UNFREE=1 \
        timeout "${AGENT_BOX_JIT_INSTALL_TIMEOUT_S:-1800}" \
-       "$_au_nix" build --no-link --impure \
-       "$AGENT_BOX_NIXPKGS#$_au_attr" >&2; then
+       "$_au_nix" build --no-link --print-out-paths --impure \
+       "$AGENT_BOX_NIXPKGS#$_au_attr")"; then
     exec 8>&-
     echo "upgrade: could not build '$_au_agent' at the new pin - is the" \
          "box offline? Nothing was changed." >&2
@@ -1785,18 +1977,30 @@ agent_upgrade() {
   # attrPath (measured: two elements, `hello` and `hello-1`, one binary
   # name and no way to say which one wins). A failure here stops the run
   # rather than adding on top of it.
-  if ! "$_au_nix" profile remove "$_au_attr" >&2; then
-    exec 8>&-
-    echo "upgrade: could not remove the old '$_au_agent' element -" \
-         "check \`nix profile list\`. Nothing was changed." >&2
-    return 1
-  fi
+  #
+  # ALL of them, not just the one named after the attribute (issue #1183):
+  # a profile that already holds `codex` AND `codex-1` (the same attribute
+  # from two pins) kept the second one, which could still win the binary
+  # name, while the pin file said the upgrade worked. Elements are matched
+  # on their attrPath, so an unrelated package whose name merely starts
+  # with the harness name (codex-profile, a user's own wrapper) is left alone.
+  _au_names="$(_au_elements "$_au_nix" "$_au_attr")" || _au_names="$_au_attr"
+  [ -n "$_au_names" ] || _au_names="$_au_attr"
+  for _au_el in $_au_names; do
+    if ! "$_au_nix" profile remove "$_au_el" >&2; then
+      exec 8>&-
+      echo "upgrade: could not remove the old '$_au_agent' element" \
+           "'$_au_el' - check \`nix profile list\`. Nothing was changed." >&2
+      return 1
+    fi
+  done
 
   if NIXPKGS_ALLOW_UNFREE=1 \
        timeout "${AGENT_BOX_JIT_INSTALL_TIMEOUT_S:-1800}" \
        "$_au_nix" profile add --impure \
        "$AGENT_BOX_NIXPKGS#$_au_attr" >&2; then
     printf '%s\n' "$AGENT_BOX_NIXPKGS" > "$_au_pin" || true
+    _au_check_selected "$_au_nix" "$_au_agent" "$_au_out"
     exec 8>&-
     # A session that is ALREADY running keeps the binary it started, since
     # its process holds the old store path open. New sessions get this one.
@@ -2375,6 +2579,66 @@ codex_native_thread() {
   printf '%s' "$_thread"
 }
 
+agy_has_conversation() {
+  # True when agy has a saved conversation database for this UUID so
+  # `agy --conversation` can resume it safely rather than failing on a
+  # missing thread.
+  case "${1:-}" in
+    (*[!0-9a-fA-F-]*|"") return 1 ;;
+    (????????-????-????-????-????????????) ;;
+    (*) return 1 ;;
+  esac
+  [ -f "$HOME/.gemini/antigravity-cli/conversations/$1.db" ]
+}
+
+agy_live_conversation() {
+  # SessionStart / PreInvocation hooks record the live agy conversation id
+  # keyed by the launch id. Follow /resume and /clear switches while
+  # verifying the conversation database is still on disk.
+  local conv=""
+  case "${1:-}" in
+    (*[!0-9a-fA-F-]*|"") return 0 ;;
+    (????????-????-????-????-????????????) ;;
+    (*) return 0 ;;
+  esac
+  read -r conv 2>/dev/null < "$HOME/.local/state/agent-box/live-session-id/$1" \
+    || conv=""
+  agy_has_conversation "$conv" || return 0
+  printf '%s' "$conv"
+}
+
+agy_native_conversation() {
+  # Durable fallback from the session sidecar when the live hook record
+  # has not been refreshed yet; trusted only while the .db exists on disk.
+  local conv=""
+  conv="$(session_native_id "$1")"
+  agy_has_conversation "$conv" || return 0
+  printf '%s' "$conv"
+}
+
+agy_resume_target() {
+  # Select the agy conversation to resume on respawn. Distinguish an absent
+  # live hook record from a recorded conversation whose .db is missing: once
+  # a live observation names a valid UUID (e.g. after /clear or /resume),
+  # never fall back to an older sidecar id if that conversation's .db is gone.
+  local bid="${1:-}" sname="${2:-}" live=""
+  case "$bid" in
+    (*[!0-9a-fA-F-]*|"") ;;
+    (????????-????-????-????-????????????)
+      read -r live 2>/dev/null < "$HOME/.local/state/agent-box/live-session-id/$bid" \
+        || live=""
+      case "$live" in
+        (*[!0-9a-fA-F-]*|"") ;;
+        (????????-????-????-????-????????????)
+          agy_has_conversation "$live" && printf '%s' "$live"
+          return 0
+          ;;
+      esac
+      ;;
+  esac
+  agy_native_conversation "$sname"
+}
+
 codex_registered_thread() {
   # The Codex thread a WhatsApp registration binds to session $1
   # (local-whatsapp's codex-threads.json, keyed by session name), if its
@@ -2690,6 +2954,10 @@ start_session() {
         || codex_target="$(codex_registered_thread "$sname" "$cxhome")"
     fi
   fi
+  agy_target=""
+  if [ "$agent" = agy ] && [ "$hasrun" = true ]; then
+    agy_target="$(agy_resume_target "$bid" "$sname")"
+  fi
 
   # Resume on every respawn (hasRun already set); the kickoff prompt fires
   # only on the very first spawn. The default resume steer both continues
@@ -2706,8 +2974,9 @@ start_session() {
       # claude_transcript_has_work. Run the normal kickoff instead of
       # claiming an interruption nothing backs up.
       prompt="$ip"
-    elif { [ "$agent" = claude ] || { [ "$agent" = codex ] \
-           && [ -n "$codex_target" ]; }; } \
+    elif { [ "$agent" = claude ] \
+           || { [ "$agent" = codex ] && [ -n "$codex_target" ]; } \
+           || { [ "$agent" = agy ] && [ -n "$agy_target" ]; }; } \
          && restart_notice_wanted "$sname" "$bid" "$agent"; then
       # An interrupted session is caught up by --resume but starts no turn of
       # its own, so a session with outstanding work waits forever unless this
@@ -2751,6 +3020,33 @@ start_session() {
                         elif ((.[0] // "-") | startswith("-")) then .
                         else .[1:] end)
          else $a end) | .[]' <<<"$sjson")
+  }
+  # Strip any user-supplied resume flags before `--` when the supervisor is
+  # injecting `--conversation <target>` so duplicate/stale flags don't override
+  # or conflict with the tracked conversation.
+  append_extra_sans_agy_resume() {
+    while IFS= read -r -d '' xarg; do
+      cmd="$cmd $(printf '%q' "$xarg")"
+    done < <($JQ --raw-output0 '(.extraArgs // []) as $a
+      | (reduce $a[] as $x (
+          {skip: false, end: false, out: []};
+          if .end then
+            .out += [$x]
+          elif .skip then
+            .skip = false
+          elif $x == "--" then
+            .end = true | .out += [$x]
+          elif ($x == "-r" or $x == "--resume" or $x == "--conversation") then
+            .skip = true
+          elif (($x | startswith("-r="))
+                or ($x | startswith("--resume="))
+                or ($x | startswith("--conversation="))
+                or $x == "-c" or $x == "--continue") then
+            .
+          else
+            .out += [$x]
+          end
+        ) | .out) | .[]' <<<"$sjson")
   }
   # Both Claude Remote Control forms use the same human-facing name. Derive
   # it once before the interactive/server split so the two surfaces cannot
@@ -2978,12 +3274,23 @@ start_session() {
         cmd="$cmd ROUTED_AGY_SKIP=$(printf '%q' "$skip")"
         cmd="$cmd $(printf '%q' "${AGENT_BOX_ROUTED_WORKER_BIN:?}") run $route_start"
       else
-        # -i runs the initial prompt and stays interactive. --continue can
-        # pick a sibling's conversation in a shared cwd, so ordinary agy
-        # sessions start a new conversation on respawn.
+        # Ordinary agy session. Its --dangerously-skip-permissions is claude's
+        # flag by another CLI; -i runs the kickoff prompt and stays
+        # interactive (unlike headless -p). Resume targets this session's
+        # own recorded conversation via --conversation (never --continue,
+        # which picks the most recent conversation globally and can grab
+        # a sibling session's thread).
         [ "$skip" = true ] && cmd="$cmd --dangerously-skip-permissions"
-        append_extra
+        if [ "$resuming" = true ] && [ -n "$agy_target" ]; then
+          cmd="$cmd --conversation $(printf '%q' "$agy_target")"
+          append_extra_sans_agy_resume
+        else
+          append_extra
+        fi
         [ -n "$prompt" ] && cmd="$cmd -i $(quote_prompt "$prompt")"
+        # env-exec loads the profile before this wrapper sets the actual
+        # agy owner pid. Nested CLIs inherit it and the hook rejects them.
+        cmd="$(printf '%q' "$BASH") -c $(printf '%q' 'export AGENT_BOX_AGY_PID=$$; exec "$@"') agent-box-agy $cmd"
       fi
       ;;
     shell)
@@ -3007,6 +3314,8 @@ start_session() {
     seed_claude_state "$wd" "$skip" "$whatsapp_enabled" "$rcdaemon"
   elif [ "$agent" = codex ]; then
     seed_codex_state "$wd" "$sprofile" "$bin"
+  elif [ "$agent" = agy ]; then
+    seed_agy_state
   fi
   # Seed the minimal editable AGENTS.md (points at the read-only canonical
   # guide) IFF absent, so the agent's own edits or a repo checkout there
@@ -3234,6 +3543,8 @@ start_session() {
     elif [ "$agent" = codex ] && [ "$rcdaemon" != true ] \
          && [ -n "$codex_target" ]; then
       record_native_session "$sname" "$codex_target"
+    elif [ "$agent" = agy ] && [ -n "$agy_target" ]; then
+      record_native_session "$sname" "$agy_target"
     fi
     if [ "$launched" != true ] || [ "$rotated" = true ]; then
       mark_started "$sname" "$bid"

@@ -203,6 +203,7 @@ class WhatsAppSessionTest(unittest.TestCase):
         wa = types.ModuleType("wa_cli")
         wa.__file__ = str(REPO / "modules/src/whatsapp-cli.py")
         code = ((REPO / "modules/src/lib/envstore.py").read_text() + "\n\n"
+                + (REPO / "modules/src/lib/router-common.py").read_text() + "\n\n"
                 + (REPO / "modules/src/lib/routed-worker.py").read_text() + "\n\n"
                 + (REPO / "modules/src/whatsapp-cli.py").read_text())
         exec(compile(code, wa.__file__, "exec"), wa.__dict__)
