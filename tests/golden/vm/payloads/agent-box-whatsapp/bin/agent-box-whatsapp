@@ -1152,6 +1152,16 @@ def route_request(request, router=None):
             # router a bare entry for the call only, never saved as history.
             if name not in known:
                 sessions.append({"id": name, "messages": []})
+    # The router state can be lost (a deleted or unreadable state.json), and
+    # then the quote above finds no decision. A channel that keeps its own log
+    # (the chat app) names the quoted message's session. It is only a hint:
+    # the session must still be a live router candidate. A decision that exists
+    # but names a replaced session is not overridden.
+    named = message.get("reply_to_session")
+    if not isinstance(previous, dict) and isinstance(named, str) and named in live:
+        route_message["reply_to"] = named
+        if named not in known:
+            sessions.append({"id": named, "messages": []})
     decision = router.route(route_message, sessions, current, backend=router_backend(router))
     if decision.get("reason") == "fallback" and decision.get("error"):
         try:
