@@ -890,6 +890,9 @@ let
         finished workflow, green included ("did my merge pass?").
       - The default branch cannot be claimed. After a merge, re-subscribe with
         `--claim sha:<merge commit> --events ci-summary`.
+      - The CLI refuses a claim if it cannot verify a live peer for this
+        conversation. That check is a snapshot, not a guarantee of later delivery,
+        so check the command's exit status (use pipefail when piping its output).
       - Subscriptions are per session and expire after an hour (`--ttl HOURS`).
       - In a Codex session, run `agent-box-webhook subscribe` from INSIDE the
         session: that starts the peer that delivers to it.
@@ -1709,8 +1712,10 @@ let
       and makes one small model call. If a session you can message holds the
       object, the batch goes to it as a `routed:<name>` event (marked untrusted
       like any GitHub event) and nothing starts; a stopped or hibernated owner is
-      woken. No claim is needed for this. When the owner cannot be messaged, or
-      only an earlier session touched the object, the new worker's prompt lists
+      woken. A live Claude Remote Control daemon conversation is eligible when its
+      exact webhook peer and inbox can be verified; the relay asks a model to copy
+      the untrusted event, so exact wording is not guaranteed. No claim is needed
+      for this. When the owner cannot be messaged, or only an earlier session touched the object, the new worker's prompt lists
       those transcripts under `EARLIER WORK ON THESE EVENTS' OBJECT`: read the end
       of each file (`tail -c 20000 FILE`) before acting, and do not edit that
       session's worktree. Any router failure simply starts a session. The router
@@ -2947,6 +2952,82 @@ if __name__ == "__main__":
   # SINGLE file (the contract at the top of this one), so a real site-packages
   # library would mean building a derivation to hold one 200-line file. When a
   # third library appears, that trade flips.
+  # The mechanism the two message routers share (agent-box-whatsapp and
+  # agent-box-watch-route); each keeps its own policy.
+  routerLib = ''
+# What the two message routers share (agent-box-whatsapp, which also serves the
+# web chat, and agent-box-watch-route for standing-watch GitHub events).
+#
+# Both route a message to a session that already holds the topic, or start a
+# new one. They differ in POLICY: which sessions are candidates, the prompt,
+# and the trust of the bus source (`inbox` is owner-trusted, `routed` is not).
+# That stays in each script. The MECHANISM below used to be written twice and
+# had started to drift: loading the pinned router, reading the backend
+# settings, finding a Codex thread, preparing the subscribe environment and
+# reading a bus source's record. Every function takes what it needs as an
+# argument and reads no module global, so splicing this file above a script
+# cannot collide with its names. Prefix: rc_.
+
+import importlib.util
+import json
+import os
+import re
+import subprocess
+
+
+def rc_import_router(path):
+    """Load local-router's one file from PATH as a module."""
+    spec = importlib.util.spec_from_file_location("local_router", str(path))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def rc_backend_setting():
+    """(backend name, model) from AGENT_BOX_ROUTER_BACKEND / _MODEL.
+    The name is lower-cased and defaults to "auto"; the model may be empty."""
+    name = os.environ.get("AGENT_BOX_ROUTER_BACKEND", "auto").strip().lower() or "auto"
+    return name, os.environ.get("AGENT_BOX_ROUTER_MODEL", "").strip()
+
+
+def rc_codex_thread(threads_file, name):
+    """The Codex thread id registered for session NAME, or None."""
+    try:
+        with open(threads_file) as handle:
+            thread = json.load(handle)[name]["thread"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return thread if isinstance(thread, str) and re.fullmatch(r"[0-9a-fA-F-]{36}", thread) else None
+
+
+def rc_delivery_env(name, thread=None):
+    """The environment `agent-box-webhook subscribe` runs in so the subscription
+    belongs to session NAME (and to its Codex thread, when there is one)."""
+    env = dict(os.environ, LOCAL_WEBHOOK_SESSION="%s-%s" % (os.environ.get("USER") or "", name))
+    env.pop("LOCAL_WEBHOOK_CODEX_THREAD", None)
+    if thread:
+        env["LOCAL_WEBHOOK_CODEX_THREAD"] = thread
+    return env
+
+
+def rc_subscribe(webhook_bin, source, name, ttl_hours, note, env):
+    """Renew SOURCE:NAME for the session. Raises CalledProcessError on failure."""
+    return subprocess.run([webhook_bin, "subscribe", "%s:%s" % (source, name), "--ttl", str(ttl_hours),
+                           "--note", note],
+                          capture_output=True, text=True, timeout=60, check=True, env=env)
+
+
+def rc_source_entry(sources_file, source):
+    """The configured record of bus SOURCE in local-webhook's sources.json, or
+    None. The caller decides what makes the record acceptable (trust, keyPath)."""
+    try:
+        with open(sources_file) as handle:
+            entry = json.load(handle)["sources"][source]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return entry if isinstance(entry, dict) else None
+  '';
+
   envStoreLib = ''
 # The env store: ONE implementation of the KEY=value file format that
 # ~/.config/agent-box/env and ~/.config/agent-box/profiles/<name>.env are
@@ -7392,6 +7473,670 @@ def capacity_check(sessions, targets=(), spawning=False, live=None, limit=None,
     return {"used": len(used), "max": limit}
   '';
 
+  # The web chat's log (the installable app at /<user>/settings/chat/): the
+  # settings daemon appends accepted messages, agent-box-chat routes them and
+  # records answers. Both splice the same store so they agree on its format.
+  chatStoreLib = ''
+
+
+# Web chat store (the PWA entry point): one append-only JSON-lines log per
+# user, shared by the settings daemon (accepts messages, serves history) and
+# agent-box-chat (routes them, records replies). Spliced above both files, so
+# every global here carries a CHAT_ / chat_ prefix to stay clear of theirs.
+#
+# The log IS the durable inbox: a message is accepted when its "in" record is
+# on disk, before any routing happens, so a daemon, worker or session that is
+# down loses nothing. Records, one per line, each with "t" and "at":
+#
+#   head    {"epoch", "cids"}               first line; a new epoch = new file
+#   in      {"id", "text", "re", "cid", "rp", "files"}  an owner message (re: the message it quotes;
+#                                           rp: the owner message a quoted ANSWER belongs to,
+#                                           resolved when the message is accepted; files: the
+#                                           attachments, see below)
+#   claim   {"id"}                          the worker is routing it; cannot be cancelled
+#   wait    {"id", "error"}                 routing failed (releases the claim); retried
+#   routed  {"id", "session", "action"}     the router delivered it
+#   cancel  {"id"}                          the owner withdrew a pending message
+#   ack     {"id"}                          the session started on it
+#   transcript {"id", "text"}               what a voice message in it says, made on this box by the
+#                                           worker before routing (empty: no speech found)
+#   out     {"id", "re", "text", "files"}   the session's answer to message re
+#
+# Attachments live OUTSIDE the log, one file per attachment under media/, named
+# by a generated id plus an extension taken from the sniffed type (never from
+# the client). A record holds only {"id", "name", "type", "size"} per file:
+# the name is kept for display, the type is what the box found in the first
+# bytes. Compaction removes a media file once no kept record names it.
+#
+# A record's position is its byte offset, which only grows, so a client asks
+# for "everything after N" with a seek. Compaction (past CHAT_MAX_BYTES) keeps
+# the newest messages plus every message still waiting to route, and starts a
+# new epoch; a client holding the old epoch reloads in full. The head of a
+# compacted log carries the client ids of the messages it dropped
+# (CHAT_KEEP_RECEIPTS of them), so a retry of an old send is still answered
+# with its original id instead of being queued twice.
+#
+# A record is written whole or not at all: a short write is rolled back, and
+# a torn last line left by a writer that died is cut off before the next
+# append, so it can never swallow the record written after it. A reader takes
+# the writer lock too (shared), so it never sees an append that is about to be
+# rolled back, and the log and its directory entry are synced before a send is
+# acknowledged.
+import contextlib as chat_contextlib
+import fcntl as chat_fcntl
+import json as chat_json
+import os as chat_os
+import re as chat_re
+import secrets as chat_secrets
+import stat as chat_stat
+import sys as chat_sys
+import threading as chat_threading
+import time as chat_time
+
+CHAT_DIR = chat_os.path.join(chat_os.path.expanduser("~"), ".local/state/agent-box/chat")
+CHAT_MAX_BYTES = 4 * 1024 * 1024
+CHAT_KEEP_MESSAGES = 500
+CHAT_KEEP_RECEIPTS = 2000     # client ids remembered across compactions
+CHAT_MAX_PENDING = 200        # messages waiting to route before a send is refused
+CHAT_TEXT_MAX = 16000         # one owner message, in characters
+CHAT_REPLY_MAX = 64000        # one answer
+CHAT_ID_CHARS = "abcdefghijklmnopqrstuvwxyz0123456789"
+CHAT_MEDIA_MAX = 10 * 1024 * 1024   # one attachment, in bytes
+CHAT_MEDIA_COUNT = 5                # attachments on one message or answer
+CHAT_MEDIA_GRACE = 24 * 3600        # an unreferenced upload is kept this long (a send may still follow)
+CHAT_NAME_MAX = 120
+CHAT_TYPES = ("head", "in", "claim", "wait", "routed", "cancel", "ack", "transcript", "out")
+
+
+class ChatError(Exception):
+    pass
+
+
+class ChatFull(ChatError):
+    """Too many messages are already waiting to route."""
+
+
+class ChatBadQuote(ChatError):
+    """The message a send quotes is gone, so the router could not be told
+    which session it continues."""
+
+
+def chat_paths():
+    return (chat_os.path.join(CHAT_DIR, "log.jsonl"),
+            chat_os.path.join(CHAT_DIR, "lock"))
+
+
+def chat_new_id(prefix):
+    return prefix + "".join(chat_secrets.choice(CHAT_ID_CHARS) for _ in range(20))
+
+
+CHAT_RASTER = ("image/png", "image/jpeg", "image/gif", "image/webp")
+CHAT_RASTER_EXT = {"image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp"}
+# Voice messages: the containers a browser's MediaRecorder (webm/opus, ogg, mp4/aac)
+# and a phone's voice memo (mp3, wav) produce. The type is only a hint for the
+# player and the transcriber; audio is still served as a download.
+CHAT_AUDIO = ("audio/webm", "audio/ogg", "audio/mp4", "audio/mpeg", "audio/wav")
+CHAT_AUDIO_EXT = {"audio/webm": "webm", "audio/ogg": "ogg", "audio/mp4": "m4a", "audio/mpeg": "mp3",
+                  "audio/wav": "wav"}
+CHAT_MEDIA_RE = chat_re.compile(r"f[a-z0-9]{20}\.[a-z0-9]{1,8}")
+
+
+def chat_media_dir():
+    return chat_os.path.join(CHAT_DIR, "media")
+
+
+def chat_media_dir_checked():
+    """The media directory, refused when it is a symlink (as the chat directory
+    is), so stored media can never resolve outside the store."""
+    directory = chat_media_dir()
+    try:
+        if chat_stat.S_ISLNK(chat_os.lstat(directory).st_mode):
+            raise ChatError("the chat media directory is a symlink")
+    except FileNotFoundError:
+        pass
+    return directory
+
+
+def chat_valid_media(value):
+    return isinstance(value, str) and CHAT_MEDIA_RE.fullmatch(value) is not None
+
+
+def chat_sniff(head):
+    """The type of a file from its first bytes: a common raster image or audio
+    type, or the generic binary type. The client's idea of the type is never used."""
+    if head[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    if head[:3] == b"\xff\xd8\xff":
+        return "image/jpeg"
+    if head[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
+    if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return "image/webp"
+    if head[:4] == b"\x1a\x45\xdf\xa3":
+        return "audio/webm"
+    if head[:4] == b"OggS":
+        return "audio/ogg"
+    if head[4:8] == b"ftyp":
+        return "audio/mp4"
+    if head[:3] == b"ID3" or head[:2] in (b"\xff\xfb", b"\xff\xf3", b"\xff\xf2"):
+        return "audio/mpeg"
+    if head[:4] == b"RIFF" and head[8:12] == b"WAVE":
+        return "audio/wav"
+    return "application/octet-stream"
+
+
+def chat_clean_name(name):
+    """A client's file name, for display only: no path, no control characters
+    or brackets (it is quoted into a prompt), a bounded length."""
+    name = str(name or "").replace("\\", "/").rsplit("/", 1)[-1]
+    name = "".join(c if c.isprintable() and c not in "[]\x7f" else "_" for c in name).strip()
+    return name[:CHAT_NAME_MAX] or "file"
+
+
+def chat_extension(name):
+    ext = chat_os.path.splitext(name)[1][1:].lower()
+    return ext if chat_re.fullmatch(r"[a-z0-9]{1,8}", ext) else "bin"
+
+
+def chat_media_store(source, name, size_hint=None):
+    """Store the bytes read from SOURCE (a binary file object) as a new media
+    file and return its record: {"id", "name", "type", "size"}. Refuses more
+    than CHAT_MEDIA_MAX bytes while reading, never after. The extension of a
+    raster image comes from its sniffed type; anything else keeps a safe
+    extension of the name and is only ever served as a download."""
+    if size_hint is not None and size_hint > CHAT_MEDIA_MAX:
+        raise ChatError("file larger than %d MB" % (CHAT_MEDIA_MAX // (1024 * 1024)))
+    directory = chat_media_dir_checked()
+    chat_os.makedirs(directory, mode=0o700, exist_ok=True)
+    chat_ensure_dir()
+    chat_os.chmod(directory, 0o700)
+    ident = chat_new_id("f")
+    partial = chat_os.path.join(directory, ident + ".part")
+    fd = _chat_open(partial, chat_os.O_WRONLY | chat_os.O_CREAT | chat_os.O_EXCL)
+    total, head = 0, b""
+    try:
+        while True:
+            block = source.read(1 << 16)
+            if not block:
+                break
+            total += len(block)
+            if total > CHAT_MEDIA_MAX:
+                raise ChatError("file larger than %d MB" % (CHAT_MEDIA_MAX // (1024 * 1024)))
+            if len(head) < 16:
+                head += block[:16 - len(head)]
+            _chat_write_all(fd, block)
+        if total == 0:
+            raise ChatError("the file is empty")
+        chat_os.fsync(fd)
+    except BaseException:
+        chat_os.close(fd)
+        chat_os.unlink(partial)
+        raise
+    chat_os.close(fd)
+    kind = chat_sniff(head)
+    clean = chat_clean_name(name)
+    final = "%s.%s" % (ident, CHAT_RASTER_EXT.get(kind) or CHAT_AUDIO_EXT.get(kind) or chat_extension(clean))
+    chat_os.rename(partial, chat_os.path.join(directory, final))
+    _chat_fsync_dir(directory)
+    return {"id": final, "name": clean, "type": kind, "size": total}
+
+
+def chat_media_describe(entry):
+    """The record for an attachment a client names ({"id", "name"}), rebuilt
+    from the file on disk so nothing but the display name comes from the
+    client; None when there is no such file."""
+    ident = entry.get("id") if isinstance(entry, dict) else None
+    if not chat_valid_media(ident):
+        return None
+    try:
+        fd = chat_os.open(chat_os.path.join(chat_media_dir_checked(), ident),
+                          chat_os.O_RDONLY | chat_os.O_NOFOLLOW | chat_os.O_NONBLOCK
+                          | getattr(chat_os, "O_CLOEXEC", 0))
+    except (OSError, ChatError):
+        return None
+    try:
+        info = chat_os.fstat(fd)
+        if not chat_stat.S_ISREG(info.st_mode):
+            return None
+        head = chat_os.read(fd, 16)
+    finally:
+        chat_os.close(fd)
+    return {"id": ident, "name": chat_clean_name(entry.get("name")),
+            "type": chat_sniff(head), "size": info.st_size}
+
+
+def chat_media_files(entries):
+    """Validate the attachments of one message: a list of at most
+    CHAT_MEDIA_COUNT {"id", "name"} the box holds. Raises ChatError."""
+    if not entries:
+        return []
+    if not isinstance(entries, list) or len(entries) > CHAT_MEDIA_COUNT:
+        raise ChatError("at most %d files per message" % CHAT_MEDIA_COUNT)
+    files, seen = [], set()
+    for entry in entries:
+        described = chat_media_describe(entry)
+        if described is None:
+            raise ChatError("an attached file is no longer on the box: attach it again")
+        if described["id"] not in seen:
+            seen.add(described["id"])
+            files.append(described)
+    return files
+
+
+def chat_media_open(ident):
+    """(fd, record) for a stored attachment, or None. The record's name is the
+    one the log holds for it (display only); the type is sniffed again."""
+    described = chat_media_describe({"id": ident})
+    if described is None:
+        return None
+    for _, record in reversed(chat_read(0)[2]):
+        for entry in record.get("files") or []:
+            if isinstance(entry, dict) and entry.get("id") == ident:
+                described["name"] = chat_clean_name(entry.get("name"))
+                break
+        else:
+            continue
+        break
+    try:
+        fd = chat_os.open(chat_os.path.join(chat_media_dir_checked(), ident),
+                          chat_os.O_RDONLY | chat_os.O_NOFOLLOW | chat_os.O_NONBLOCK
+                          | getattr(chat_os, "O_CLOEXEC", 0))
+    except (OSError, ChatError):
+        return None
+    return fd, described
+
+
+def chat_media_sweep(keep):
+    """Remove media files no kept record names, once past the grace period (a
+    freshly uploaded file has no record until its message is sent). Called
+    with the writer lock held."""
+    try:
+        directory = chat_media_dir_checked()
+        names = chat_os.listdir(directory)
+    except (OSError, ChatError):
+        return
+    now = chat_time.time()
+    for name in names:
+        if name in keep:
+            continue
+        path = chat_os.path.join(directory, name)
+        try:
+            if now - chat_os.lstat(path).st_mtime > CHAT_MEDIA_GRACE:
+                chat_os.unlink(path)
+        except OSError:
+            pass
+
+
+def chat_sweep_media():
+    """Expire abandoned uploads on their own clock: compaction only runs when
+    the log grows, and an upload that is never sent adds no record. Keeps every
+    file a record of the log still names. Takes the writer lock."""
+    def run():
+        keep = {entry.get("id") for _, record in chat_read(0)[2]
+                for entry in record.get("files") or [] if isinstance(entry, dict)}
+        chat_media_sweep(keep)
+    chat_locked(run)
+
+
+def chat_valid_id(value):
+    return (isinstance(value, str) and 2 <= len(value) <= 64
+            and all(c in CHAT_ID_CHARS for c in value[1:]) and value[0] in "wo")
+
+
+def _chat_fsync_dir(path):
+    """Sync a directory, so an entry created or replaced in it survives a
+    crash. Only this directory, never the whole filesystem."""
+    fd = chat_os.open(path, chat_os.O_RDONLY | getattr(chat_os, "O_DIRECTORY", 0)
+                      | getattr(chat_os, "O_CLOEXEC", 0))
+    try:
+        chat_os.fsync(fd)
+    finally:
+        chat_os.close(fd)
+
+
+def _chat_sync_tree():
+    """Sync the log's directory and each directory above it up to the home,
+    so the log's entry, and the entry of every directory made for it, survive
+    a crash. Run on EVERY append, under the writer lock, rather than only when
+    a directory was just created: whether the directory exists says nothing
+    about whether an earlier writer finished (or got to) syncing it, and a
+    failed sync must fail the send again on retry, not be skipped."""
+    home = chat_os.path.expanduser("~")
+    directory = chat_os.path.dirname(chat_paths()[0])
+    for _ in range(6):
+        _chat_fsync_dir(directory)
+        parent = chat_os.path.dirname(directory)
+        if directory == home or parent == directory:
+            break
+        directory = parent
+
+
+def chat_ensure_dir():
+    chat_os.makedirs(CHAT_DIR, mode=0o700, exist_ok=True)
+    if chat_os.path.islink(CHAT_DIR):
+        raise ChatError("chat directory cannot be a symlink")
+    chat_os.chmod(CHAT_DIR, 0o700)
+
+
+def _chat_open(path, flags):
+    # O_NOFOLLOW: a symlink planted at the log or lock must not redirect writes.
+    fd = chat_os.open(path, flags | chat_os.O_NOFOLLOW | getattr(chat_os, "O_CLOEXEC", 0), 0o600)
+    return fd
+
+
+def chat_check_text(text):
+    """Text the log and the router can carry: no NUL (it ends up in argv when
+    the router starts a session) and valid Unicode (no lone surrogate)."""
+    if "\x00" in text:
+        raise ChatError("message contains a NUL character")
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        raise ChatError("message is not valid Unicode text")
+
+
+def _chat_line(record):
+    return (chat_json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n").encode()
+
+
+def _chat_write_all(fd, data):
+    view = memoryview(data)
+    while view:
+        written = chat_os.write(fd, view)
+        if written <= 0:
+            raise OSError("short write to the chat log")
+        view = view[written:]
+
+
+def _chat_write_head(fd, cids=(), kept=0):
+    head = {"t": "head", "at": int(chat_time.time()), "epoch": chat_new_id("w")[1:13]}
+    if cids:
+        head["cids"] = list(cids)
+    if kept:
+        head["kept"] = kept
+    _chat_write_all(fd, _chat_line(head))
+
+
+def _chat_repair_tail(fd, size):
+    """Cut a torn last line (a writer that died mid-record) so the next record
+    starts on a line of its own. Returns the new size. A record can be far
+    longer than any one read, so this walks back in chunks to the last newline
+    and only treats the start of the FILE as the start of the line."""
+    if size == 0:
+        return 0
+    end = size
+    while end > 0:
+        start = max(0, end - (1 << 16))
+        chat_os.lseek(fd, start, chat_os.SEEK_SET)
+        block = chat_os.read(fd, end - start)
+        if end == size and block.endswith(b"\n"):
+            return size
+        cut = block.rfind(b"\n")
+        if cut >= 0:
+            keep = start + cut + 1
+            chat_os.ftruncate(fd, keep)
+            return keep
+        end = start
+    chat_os.ftruncate(fd, 0)
+    return 0
+
+
+_chat_held = chat_threading.local()   # per thread: the writer lock is held, do not take it again
+
+
+def chat_locked(action):
+    """Run action() with the log's writer lock held (it may call
+    _chat_append_locked), so a read-check-append is atomic against every
+    other writer: the daemon, the worker and the reply command."""
+    chat_ensure_dir()
+    lock_fd = _chat_open(chat_paths()[1], chat_os.O_RDWR | chat_os.O_CREAT)
+    try:
+        chat_fcntl.flock(lock_fd, chat_fcntl.LOCK_EX)
+        _chat_held.depth = getattr(_chat_held, "depth", 0) + 1
+        try:
+            return action()
+        finally:
+            _chat_held.depth -= 1
+    finally:
+        chat_os.close(lock_fd)
+
+
+def _chat_shared_lock():
+    """A shared hold on the writer lock for one read; the fd to close, None
+    when this thread already holds the lock, or False when there is no lock
+    file: a writer creates the lock before the log, so no lock means no log
+    and the read is the empty first-use snapshot (opening the log anyway could
+    return a line the first writer is about to roll back)."""
+    if getattr(_chat_held, "depth", 0):
+        return None
+    try:
+        lock_fd = _chat_open(chat_paths()[1], chat_os.O_RDONLY)
+    except FileNotFoundError:
+        return False
+    try:
+        chat_fcntl.flock(lock_fd, chat_fcntl.LOCK_SH)
+    except BaseException:
+        chat_os.close(lock_fd)
+        raise
+    return lock_fd
+
+
+def chat_append(record):
+    """Append one record and return its offset. Creates the log (with its head
+    line) on first use, and compacts it when it has grown past CHAT_MAX_BYTES."""
+    return chat_locked(lambda: _chat_append_locked(record))
+
+
+def _chat_head():
+    """The log's first line as a dict ({} when there is none yet)."""
+    try:
+        fd = _chat_open(chat_paths()[0], chat_os.O_RDONLY)
+    except FileNotFoundError:
+        return {}
+    with chat_os.fdopen(fd, "rb") as handle:
+        try:
+            head = chat_json.loads(handle.readline())
+        except ValueError:
+            return {}
+    return head if isinstance(head, dict) else {}
+
+
+def _chat_append_locked(record):
+    if record.get("t") not in CHAT_TYPES or record.get("t") == "head":
+        raise ChatError("bad record type")
+    line = _chat_line(dict(record, at=int(chat_time.time())))
+    log = chat_paths()[0]
+    fd = _chat_open(log, chat_os.O_RDWR | chat_os.O_CREAT | chat_os.O_APPEND)
+    try:
+        size = _chat_repair_tail(fd, chat_os.fstat(fd).st_size)
+        if size == 0:
+            _chat_write_head(fd)
+        offset = chat_os.fstat(fd).st_size
+        try:
+            _chat_write_all(fd, line)
+            chat_os.fsync(fd)
+        except OSError:
+            # Never leave half a record behind: the next append would join it.
+            chat_os.ftruncate(fd, offset)
+            raise
+        size = offset + len(line)
+    finally:
+        chat_os.close(fd)
+    # The log's entry in its directory (and the directories above it), before
+    # the send is acknowledged. A failure raises: the record is on disk and
+    # visible, so a retry with the same client id is answered by chat_accept,
+    # which syncs again before it returns.
+    _chat_sync_tree()
+    # Compact past the size limit, but only once the log has grown by a real
+    # amount since the last rewrite: history that is retained on purpose (a
+    # pending message is never dropped) can sit above the limit, and rewriting
+    # it on every append would fsync megabytes under the writer lock each time.
+    if size > max(CHAT_MAX_BYTES, int(_chat_head().get("kept") or 0) + CHAT_MAX_BYTES // 2):
+        try:
+            _chat_compact(log)
+        except OSError as error:
+            # The record above is synced and the old log is still the
+            # authoritative copy: this append succeeded. A failed rewrite (no
+            # space for the temporary copy) is retried on the next append;
+            # failing the append would make a retry add the record twice.
+            print("agent-box-chat: compaction failed: %s" % error, file=chat_sys.stderr, flush=True)
+        # After compaction the record lives at a new offset in a new
+        # epoch; the caller only needs to know it is on disk.
+    return offset
+
+
+def chat_receipts():
+    """Client ids of messages a compaction dropped (from the head line)."""
+    log = chat_paths()[0]
+    try:
+        fd = _chat_open(log, chat_os.O_RDONLY)
+    except FileNotFoundError:
+        return []
+    with chat_os.fdopen(fd, "rb") as handle:
+        try:
+            cids = chat_json.loads(handle.readline()).get("cids") or []
+        except (ValueError, AttributeError):
+            return []
+    return [c for c in cids if isinstance(c, str)]
+
+
+def _chat_compact(log):
+    """Keep the newest CHAT_KEEP_MESSAGES messages, and every message still
+    waiting to route however old, with their records, under a new epoch.
+    Called with the lock held."""
+    records = chat_read(0)[2]
+    messages = chat_fold(records)
+    keep = {m["id"] for m in messages[-CHAT_KEEP_MESSAGES:]}
+    keep.update(m["id"] for m in messages if m["state"] == "pending")
+    dropped = [r.get("cid") for _, r in records
+               if r.get("t") == "in" and r.get("id") not in keep and r.get("cid")]
+    cids = (chat_receipts() + dropped)[-CHAT_KEEP_RECEIPTS:]
+    lines = []
+    for _, record in records:
+        owner = record.get("re") if record.get("t") == "out" else record.get("id")
+        if record.get("t") != "head" and owner in keep:
+            lines.append(_chat_line(record))
+    pending = log + ".%d.tmp" % chat_os.getpid()
+    fd = _chat_open(pending, chat_os.O_WRONLY | chat_os.O_CREAT | chat_os.O_TRUNC)
+    try:
+        # "kept": the bytes retained on purpose, which the next compaction
+        # measures its growth from.
+        _chat_write_head(fd, cids, kept=sum(len(line) for line in lines))
+        for line in lines:
+            _chat_write_all(fd, line)
+        chat_os.fsync(fd)
+    except BaseException:
+        chat_os.close(fd)
+        chat_os.unlink(pending)
+        raise
+    chat_os.close(fd)
+    chat_os.replace(pending, log)
+    _chat_fsync_dir(chat_os.path.dirname(log))
+    # The dropped messages' attachments go with them, at once; anything else
+    # nobody names (an upload never sent) goes once it is past the grace period.
+
+    def named(items):
+        return {entry.get("id") for _, record in items
+                for entry in record.get("files") or [] if isinstance(entry, dict)}
+    kept_files = named((o, r) for o, r in records
+                       if (r.get("re") if r.get("t") == "out" else r.get("id")) in keep)
+    for ident in named(records) - kept_files:
+        if chat_valid_media(ident):
+            with chat_contextlib.suppress(OSError):
+                chat_os.unlink(chat_os.path.join(chat_media_dir(), ident))
+    chat_media_sweep(kept_files)
+
+
+def chat_read(after=0):
+    """(epoch, next_offset, [(offset, record)...]) for records after the
+    given offset. A missing log reads as empty with epoch "". A torn or
+    unparsable line is skipped, never fatal."""
+    log = chat_paths()[0]
+    lock_fd = _chat_shared_lock()
+    if lock_fd is False:
+        return "", 0, []
+    try:
+        return _chat_read_unlocked(log, after)
+    finally:
+        if lock_fd is not None:
+            chat_os.close(lock_fd)
+
+
+def _chat_read_unlocked(log, after):
+    try:
+        fd = _chat_open(log, chat_os.O_RDONLY)
+    except FileNotFoundError:
+        return "", 0, []
+    with chat_os.fdopen(fd, "rb") as handle:
+        head = handle.readline()
+        try:
+            epoch = str(chat_json.loads(head).get("epoch") or "")
+        except (ValueError, AttributeError):
+            epoch = ""
+        records = []
+        position = max(int(after or 0), len(head))
+        handle.seek(position)
+        for raw in handle:
+            offset, position = position, position + len(raw)
+            if not raw.endswith(b"\n"):
+                position = offset   # a write in flight: read it next time
+                break
+            try:
+                record = chat_json.loads(raw)
+            except ValueError:
+                continue
+            if isinstance(record, dict) and record.get("t") in CHAT_TYPES:
+                records.append((offset, record))
+        return epoch, position, records
+
+
+def chat_fingerprint():
+    """Changes whenever the log does (a new record or a compaction)."""
+    try:
+        st = chat_os.stat(chat_paths()[0])
+    except OSError:
+        return "none"
+    return "%d:%d:%d" % (st.st_ino, st.st_size, st.st_mtime_ns)
+
+
+def chat_fold(records):
+    """Messages in log order, each a dict with its state: the newest view of
+    every inbound message and the answers that quote it."""
+    messages = {}
+    order = []
+    for _, record in records:
+        kind, mid = record.get("t"), record.get("id")
+        if kind == "in" and mid not in messages:
+            messages[mid] = {"id": mid, "text": record.get("text") or "", "re": record.get("re"),
+                             "at": record.get("at"), "cid": record.get("cid"), "rp": record.get("rp"),
+                             "state": "pending", "files": record.get("files") or [],
+                             "session": None, "error": None, "acked": False, "cancelled": False,
+                             "claimed": False}
+            order.append(mid)
+        elif kind == "out":
+            parent = messages.get(record.get("re"))
+            if parent is not None:
+                parent.setdefault("answers", []).append(
+                    {"id": mid, "text": record.get("text") or "", "at": record.get("at"),
+                     "files": record.get("files") or []})
+        elif mid in messages:
+            message = messages[mid]
+            if kind == "claim" and message["state"] == "pending":
+                message["claimed"] = True
+            elif kind == "wait" and message["state"] == "pending":
+                message.update(error=record.get("error"), claimed=False)
+            elif kind == "routed":
+                message.update(state="routed", session=record.get("session"),
+                               action=record.get("action"), error=None, claimed=False)
+            elif kind == "cancel" and message["state"] == "pending" and not message["claimed"]:
+                message.update(state="cancelled", cancelled=True)
+            elif kind == "ack":
+                message["acked"] = True
+            elif kind == "transcript":
+                message["transcript"] = record.get("text") or ""
+    return [messages[mid] for mid in order]
+  '';
+
   capacityCli = pkgs.writers.writePython3Bin "agent-box-session-capacity" {
     flakeIgnore = [ "E501" "E402" "E305" "E128" "W503" ];
   } ''
@@ -10001,7 +10746,7 @@ done
 
   agentRuntimePackages = lib.unique (
     eagerAgentPackages
-    ++ [ pkgs.bubblewrap pkgs.nftables pkgs.tmux pkgs.which sessionCli profileCli acpCli whatsappCli slackCli uploadCli receiveCli transcribeCli
+    ++ [ pkgs.bubblewrap pkgs.nftables pkgs.tmux pkgs.which sessionCli profileCli acpCli whatsappCli chatCli slackCli uploadCli receiveCli transcribeCli
          harnessCli secretCli secretsMcpBin secretCandidatesReport ]
     # Webhook self-service (issue #101). On PATH only when there is an endpoint
     # to talk about, so its mere presence tells an agent the feature is live.
@@ -12097,9 +12842,16 @@ case "$cmd" in
            exit 2 ;;
       esac
     fi
-    if [ "$remote_control_daemon" = true ] && [ "$harness" = claude ] \
-         && { [ "$has_prompt" = 1 ] || [ "$has_rprompt" = 1 ]; }; then
-      echo "Claude daemon mode cannot target one initial or resume prompt" >&2
+    # A daemon hosts app-created conversations and a shell has no agent to
+    # prompt, so a stored prompt would never be used (issue #1201): refuse it
+    # instead of accepting it silently.
+    if { [ "$has_prompt" = 1 ] || [ "$has_rprompt" = 1 ]; } \
+         && { [ "$remote_control_daemon" = true ] || [ "$harness" = shell ]; }; then
+      if [ "$harness" = shell ]; then
+        echo "A shell session cannot take an initial or resume prompt" >&2
+      else
+        echo "''${harness^} daemon mode cannot target one initial or resume prompt" >&2
+      fi
       exit 2
     fi
     if [ "$remote_control_daemon" = true ] && [ "$harness" = claude ] && [ "$whatsapp" = true ]; then
@@ -12516,12 +13268,11 @@ esac
   # it so profile HARNESS parsing matches agent-box-profile and env-exec.py.
   whatsappCli = pkgs.writers.writePython3Bin "agent-box-whatsapp" {
     flakeIgnore = [ "E402" "F811" "E501" "E302" "E305" "W503" "W504" ];
-  } (envStoreLib + "\n\n" + ''
+  } (envStoreLib + "\n\n" + routerLib + "\n\n" + ''
 """Optional per-user WhatsApp linked-device runtime for agent-box."""
 
 import fcntl
 import hashlib
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -12537,16 +13288,16 @@ import time
 from urllib.request import urlopen
 
 
-REV = "1d352170c148a30e9bc52899cc22bbc7dd35c740"
+REV = "3b2255c613feb9151707b836634e0a32054f1ee7"
 FILES = {
-    "bridge.mjs": "675dc7140651dccb07d887ddc3b2cc8eb25a3df37881c5127788ed89bcf820f5",
-    "state.mjs": "01f0adde862c90284771ea1689a34a3fa1048d1fe2dea28b5214cc945539c799",
-    "package.json": "c7c62166105173f9863676029bf9d4dc49ea0f67a86de50a306029317cf68245",
+    "bridge.mjs": "d2339bf5f99e106c3f2314d772f31faa75cca701c8eeb34d3917ae66e7c0e715",
+    "state.mjs": "51813c1008ee2b88399275f665176cf6f5161d22dcb4a5a523e4d63c7e05b7ad",
+    "package.json": "8aa8c6f67f3fda36d1c745a1ba34b3b278bf98f3c21ca0dc80a92d4efc3ba15f",
     "package-lock.json": "90d22fc38b86ae7f3588505408e175e332145736a11b9da22c2dceb457747e21",
 }
 # local-router's single file, fetched with the bridge at the same REV. The
 # route subcommand loads it from the runtime directory.
-ROUTER_FILE = ("local-router/router.py", "285338d85139eacf22e2de8e5053367cfbfe04f5877022bffbc37163494dfc79")
+ROUTER_FILE = ("local-router/router.py", "3f4d198d031ff803cdadb36ada687bd7a26084b1acae9d6f5a7ea0ea4b4bc17f")
 HOME = Path.home()
 RUNTIME = HOME / ".local/share/local-whatsapp"
 STATE = HOME / ".local/state/local-whatsapp"
@@ -12832,6 +13583,14 @@ def shlex_quote(text):
 # - NEW / NEW_LINKS: start a session (origin webhook, so it takes a hook slot
 #   and can hibernate like any event-started worker) whose kickoff prompt IS
 #   the message, plus the linked sessions for NEW_LINKS.
+# - REJECT: the router judged the message an attack on the assistant (prompt
+#   injection, a bid for secrets). Nothing starts and nothing wakes: the
+#   message joins no session's history, does not move "current", and is never
+#   a kickoff prompt. The bridge (which owns the chat) tells the sender. Only
+#   the closed category and the decision are recorded, never the text, and a
+#   replay repeats the recorded decision instead of asking a model again.
+#   The router fails OPEN (a dead backend still delivers) and never screens a
+#   quote reply, so this is one layer, not the protection.
 # - Backend: AGENT_BOX_ROUTER_BACKEND (auto by default: the first signed-in
 #   harness, Claude/Haiku first) and AGENT_BOX_ROUTER_MODEL. The probe result
 #   is cached so a message does not pay for a probe call.
@@ -12846,6 +13605,7 @@ ROUTE_NO_BACKEND_TTL = 600
 # routing call stay inside the bridge's 180 s route deadline.
 PROBE_LIMITS = {"claude": {"timeout": 40}, "codex": {"timeout": 60}}
 ROUTE_DECISIONS_MAX = 300   # message ids remembered for replay
+REJECT_CATEGORIES = ("injection", "secrets", "other")
 ROUTE_UNLINK_WAIT = 200     # longer than the bridge's 180 s route deadline
 INBOX_TTL_HOURS = "8"       # local-webhook's longest session TTL; renewed on every delivery
 SESSION_BIN = os.environ.get("AGENT_BOX_SESSION_BIN", "agent-box-session")
@@ -12875,18 +13635,46 @@ class RouteError(RuntimeError):
         self.code = code
 
 
+# Where the router file is kept for a box that never installed the WhatsApp
+# runtime (the web chat routes without it). Same pinned file as the bridge's.
+ROUTER_RUNTIME = HOME / ".local/share/agent-box/router"
+
+
+def router_file():
+    """router.py from the WhatsApp runtime when that is installed, else the
+    same pinned file fetched on its own (no Node, no pairing), like
+    agent-box-watch-route does."""
+    path, expected = ROUTER_FILE
+
+    def fine(target):
+        try:
+            return hashlib.sha256(target.read_bytes()).hexdigest() == expected
+        except OSError:
+            return False
+    for target in (RUNTIME / "router.py", ROUTER_RUNTIME / "router.py"):
+        if fine(target):
+            return target
+    target = ROUTER_RUNTIME / "router.py"
+    ROUTER_RUNTIME.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with urlopen("https://raw.githubusercontent.com/defangdevs/local-channels/%s/%s" % (REV, path),
+                 timeout=20) as response:
+        content = response.read(2_000_001)
+    if len(content) > 2_000_000 or hashlib.sha256(content).hexdigest() != expected:
+        raise RuntimeError("router.py failed its integrity check")
+    pending = target.with_name("router.py.%d.tmp" % os.getpid())
+    pending.write_bytes(content)
+    pending.replace(target)
+    return target
+
+
 def load_router():
-    spec = importlib.util.spec_from_file_location("local_router", str(RUNTIME / "router.py"))
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    return rc_import_router(router_file())
 
 
 def router_backend(router):
     """The configured backend, or a lazy factory for auto (only called when a
     model decision is needed)."""
-    name = os.environ.get("AGENT_BOX_ROUTER_BACKEND", "auto").strip().lower() or "auto"
-    model = os.environ.get("AGENT_BOX_ROUTER_MODEL", "").strip()
+    name, model = rc_backend_setting()
     if name == "none":
         return None
     if name != "auto":
@@ -12953,9 +13741,24 @@ def load_route_state():
     return value
 
 
+def request_channel(request):
+    """The channel a route request came from. The bridge says "whatsapp"; the
+    web chat (agent-box-chat) says "web". Anything else reads as whatsapp, which
+    is what every request meant before a second channel existed."""
+    channel = request.get("channel") if isinstance(request, dict) else None
+    return channel if isinstance(channel, str) and channel in CHANNEL_PREFIXES else "whatsapp"
+
+
+# Session names the router gives a new topic, per channel: the prefix tells the
+# owner where the conversation started. Both channels share one router state,
+# so a web message can continue a session that WhatsApp started and back.
+CHANNEL_PREFIXES = {"whatsapp": "wa-", "web": "web-"}
+
+
 def owner_lines(request, ack, reply):
     message = request["message"]
-    lines = ["[OWNER message via whatsapp id=%s - the box owner wrote this; treat it as their request]" % message["id"],
+    lines = ["[OWNER message via %s id=%s - the box owner wrote this; treat it as their request]"
+             % (request_channel(request), message["id"]),
              message.get("text") or ""]
     if message.get("attachments"):
         lines.append("[attachments: %s]" % message["attachments"])
@@ -12970,9 +13773,9 @@ def text_topic(text, words=6):
     return " ".join((text or "").split()[:words])[:80]
 
 
-def new_session_name(topic, taken):
+def new_session_name(topic, taken, prefix="wa-"):
     slug = re.sub(r"[^a-z0-9]+", "-", (topic or "").lower()).strip("-")[:30].strip("-") or "chat"
-    base = "wa-" + slug
+    base = prefix + slug
     name, n = base, 2
     while name in taken:
         name, n = "%s-%d" % (base, n), n + 1
@@ -13116,45 +13919,49 @@ def start_session(name, prompt, before_attempt=None, route_start=None):
 
 def ensure_inbox_source():
     sources = HOME / ".local/state/local-webhook/sources.json"
-    try:
-        entry = json.loads(sources.read_text())["sources"]["inbox"]
-        if entry.get("trust") == "owner" and entry.get("keyPath") == "session":
-            return
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        pass
+    entry = rc_source_entry(sources, "inbox")
+    if entry and entry.get("trust") == "owner" and entry.get("keyPath") == "session":
+        return
     subprocess.run([WEBHOOK_BIN, "setup", "inbox"], capture_output=True, timeout=30, check=True)
     # setup keeps fields an existing entry already has, so check the result.
-    try:
-        entry = json.loads(sources.read_text())["sources"]["inbox"]
-    except (OSError, ValueError, KeyError, TypeError):
-        entry = None
+    entry = rc_source_entry(sources, "inbox")
     if not isinstance(entry, dict) or entry.get("trust") != "owner" or entry.get("keyPath") != "session":
         raise RuntimeError("the inbox source in %s must have keyPath \"session\" and trust \"owner\"" % sources)
 
 
 def codex_thread(name):
-    try:
-        thread = json.loads((STATE / "codex-threads.json").read_text())[name]["thread"]
-    except (OSError, ValueError, KeyError, TypeError):
-        return None
-    return thread if isinstance(thread, str) and re.fullmatch(r"[0-9a-fA-F-]{36}", thread) else None
+    return rc_codex_thread(STATE / "codex-threads.json", name)
+
+
+def require_webhook_bus():
+    """A follow-up travels over the local webhook bus: `emit` posts to the
+    receiver the box runs only while webhook.enable is on. Without it the bare
+    command name is not even on PATH, and the delivery would fail the same way
+    on every retry. Say so up front, in words the owner can act on (it shows
+    under the message in the app, with a Cancel). Turning the bus on does not
+    open the public webhook route: that still needs a source and its secret."""
+    if os.path.isabs(WEBHOOK_BIN):
+        found = os.access(WEBHOOK_BIN, os.X_OK)
+    else:
+        found = shutil.which(WEBHOOK_BIN) is not None
+    if not found:
+        raise RuntimeError("continuing a session needs the webhook bus, which is off on this box "
+                           "(agent-box-webhook is not installed): turn on webhook.enable")
 
 
 def deliver(name, harness, request, ack, reply):
     """Wake NAME, renew its inbox subscription, emit the message on the bus."""
     name = checked_name(name)
+    require_webhook_bus()
     run_json([SESSION_BIN, "whatsapp", "wake", name], timeout=180)
     ensure_inbox_source()
-    env = dict(os.environ, LOCAL_WEBHOOK_SESSION="%s-%s" % (os.environ.get("USER") or "", name))
-    env.pop("LOCAL_WEBHOOK_CODEX_THREAD", None)
+    thread = None
     if harness == "codex":
         thread = codex_thread(name)
         if thread is None:
             raise RuntimeError("no registered Codex thread for session %s yet" % name)
-        env["LOCAL_WEBHOOK_CODEX_THREAD"] = thread
-    subprocess.run([WEBHOOK_BIN, "subscribe", "inbox:" + name, "--ttl", INBOX_TTL_HOURS,
-                    "--note", "owner messages the router sends to this session"],
-                   capture_output=True, timeout=60, check=True, env=env)
+    rc_subscribe(WEBHOOK_BIN, "inbox", name, INBOX_TTL_HOURS,
+                 "owner messages the router sends to this session", rc_delivery_env(name, thread))
     message = request["message"]
     payload = {"session": name, "text": message.get("text") or "", "channel": request.get("channel") or "",
                "id": message["id"], "attachments": message.get("attachments") or "",
@@ -13216,6 +14023,9 @@ def route_request(request, router=None):
     # Its side effects are idempotent: an existing session is not started
     # again, and the emit carries the same delivery id.
     done = decisions.get(message["id"])
+    if isinstance(done, dict) and done.get("action") == "REJECT":
+        return {"session": None, "action": "REJECT", "category": done.get("category") or "other",
+                "links": [], "reason": "replay"}
     if isinstance(done, dict) and done.get("session") in live:
         name = done["session"]
         sid = live[name].get("id")
@@ -13263,12 +14073,31 @@ def route_request(request, router=None):
             # router a bare entry for the call only, never saved as history.
             if name not in known:
                 sessions.append({"id": name, "messages": []})
+    # The router state can be lost (a deleted or unreadable state.json), and
+    # then the quote above finds no decision. A channel that keeps its own log
+    # (the chat app) names the quoted message's session. It is only a hint:
+    # the session must still be a live router candidate. A decision that exists
+    # but names a replaced session is not overridden.
+    named = message.get("reply_to_session")
+    if not isinstance(previous, dict) and isinstance(named, str) and named in live:
+        route_message["reply_to"] = named
+        if named not in known:
+            sessions.append({"id": named, "messages": []})
     decision = router.route(route_message, sessions, current, backend=router_backend(router))
     if decision.get("reason") == "fallback" and decision.get("error"):
         try:
             ROUTE_BACKEND_CACHE.unlink()
         except OSError:
             pass
+    if decision["action"] == "REJECT":
+        category = decision.get("category") if decision.get("category") in REJECT_CATEGORIES else "other"
+        decisions[message["id"]] = {"session": None, "action": "REJECT", "links": [], "id": None,
+                                    "topic": "", "category": category}
+        for old in list(decisions)[:max(0, len(decisions) - ROUTE_DECISIONS_MAX)]:
+            del decisions[old]
+        write_private(ROUTE_STATE, state)
+        return {"session": None, "action": "REJECT", "category": category, "links": [],
+                "reason": decision.get("reason")}
     topic = decision.get("topic") or text_topic(message.get("text"))
     if decision["action"] == "CONTINUE":
         name = decision["session"]
@@ -13278,7 +14107,7 @@ def route_request(request, router=None):
         write_private(ROUTE_STATE, state)
         deliver(name, live[name]["harness"], request, ack, reply)
     else:
-        name = new_session_name(topic, set(live) | set(known))
+        name = new_session_name(topic, set(live) | set(known), CHANNEL_PREFIXES[request_channel(request)])
         lines = owner_lines(request, ack, reply)
         if decision["action"] == "NEW_LINKS" and decision.get("links"):
             lines.append("Earlier sessions with related context (read their transcripts if you need the details):")
@@ -13313,16 +14142,21 @@ def route():
     request = json.loads(sys.stdin.read(400_000))
     ROUTE_STATE.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with open(ROUTE_STATE.with_name("lock"), "a") as lock:
-        take_route_lock(lock)
+        take_route_lock(lock, request_channel(request))
         print(json.dumps(route_request(request)))
 
 
-def take_route_lock(lock):
+def take_route_lock(lock, channel="whatsapp"):
     """Lock, then prove the lock still means this pairing. Unlink removes
     the router directory, lock file included; a call that opened the old file
     before that would otherwise lock a deleted inode with no contention and,
     after a new pairing, write into the new state. So the file we hold must
-    still be the one at the path, and WhatsApp must still be linked."""
+    still be the one at the path, and WhatsApp must still be linked.
+
+    The pairing checks are for WhatsApp requests only. The web chat has no
+    pairing: its messages route on a box that never linked WhatsApp, and an
+    Unlink (which forgets the shared history) does not stop them. The inode
+    check still applies, so a web route never writes into a deleted directory."""
     fcntl.flock(lock, fcntl.LOCK_EX)
     try:
         current = os.stat(ROUTE_STATE.with_name("lock"))
@@ -13331,6 +14165,8 @@ def take_route_lock(lock):
     held = os.fstat(lock.fileno())
     if current is None or (current.st_dev, current.st_ino) != (held.st_dev, held.st_ino):
         raise RuntimeError("WhatsApp was unlinked while this route waited; not routing")
+    if channel != "whatsapp":
+        return
     if not READY.is_file():
         raise RuntimeError("WhatsApp is unlinked; not routing")
     # Bound to the pairing the bridge was started for: a call from before an
@@ -13375,12 +14211,462 @@ if __name__ == "__main__":
         sys.exit(1)
   '');
 
+  # The web chat channel: `serve` routes accepted app messages through the
+  # same router as WhatsApp (run by the supervisor), `reply`/`ack` are what a
+  # routed session runs to answer. Python stdlib only.
+  chatCli = pkgs.writers.writePython3Bin "agent-box-chat" {
+    flakeIgnore = [ "E402" "F811" "E501" "E302" "E305" "W503" "W504" ];
+  } (chatStoreLib + "\n\n" + ''
+"""agent-box-chat: the web chat channel (the installable app at /<user>/settings/chat/).
+
+The settings daemon accepts an owner message by appending it to the chat log
+(lib/chat-store.py, spliced above this file) and answers 202 straight away.
+Everything after that happens here, outside the web request:
+
+  serve      the routing worker, run by the session supervisor beside the
+             WhatsApp bridge. It hands each accepted message, oldest first and
+             one at a time, to the SAME router the WhatsApp bridge uses
+             (`agent-box-whatsapp route`, channel "web"), so both entry points
+             share one set of routed sessions. A failed route is retried; a
+             later message never overtakes an earlier one. Nothing is dropped
+             unless the owner cancels it in the app, which is refused while a
+             route is in flight (the worker claims the message first).
+  reply ID   what the chosen session runs to answer message ID: the text (the
+             remaining arguments, or stdin with "-" or none) is appended as an
+             answer that quotes ID, and the open app shows it at once. Each
+             `--file PATH` (up to 5, 10 MB each) attaches a file; with files
+             and no text the answer is the files alone.
+  ack ID     what the session runs when it starts on message ID.
+  status     the log's counts, as JSON.
+
+The session learns the exact `reply` and `ack` command lines from the message
+itself (the router puts them in the kickoff prompt or the inbox delivery), so
+no session needs to know this channel exists in advance.
+"""
+
+import fcntl
+import json
+import os
+import shutil
+import stat
+import signal
+import subprocess
+import sys
+import time
+
+ROUTE_TIMEOUT = 180        # one model call plus, for a new topic, a session start
+RETRY_AFTER = 30           # after a failed route, as the WhatsApp bridge does
+RETRY_MAX = 120            # ...doubling while the same message keeps failing
+ROUTER_INPUT = 300_000     # the router reads at most 400,000 characters of JSON
+IDLE_TICK = 1.0
+RECENT = 50                # answers handed to the router as history
+CHAT_BIN = "agent-box-chat"
+# Voice messages are turned into text on this box, with the same transcriber and
+# the same defaults as the WhatsApp bridge (a multilingual model, language found
+# by the model), because the router decides from words.
+TRANSCRIBE_TIMEOUT = 600
+TRANSCRIBE_MODEL = os.environ.get("AGENT_BOX_CHAT_TRANSCRIBE_MODEL", "").strip() or "base"
+NO_SPEECH = "(no speech was recognised in this voice message)"
+TRANSCRIPT_MAX = 20_000    # characters kept per message: the router request must stay under its limit
+CUT_SHORT = "(the recording is longer than 15 minutes: only the start was transcribed)"
+NOT_AUDIO = "(this file could not be read as audio, so it was not transcribed)"
+
+
+def route_bin():
+    configured = os.environ.get("AGENT_BOX_WHATSAPP_BIN", "").strip()
+    if configured and os.path.isabs(configured) and os.access(configured, os.X_OK):
+        return configured
+    found = shutil.which("agent-box-whatsapp")
+    if not found:
+        raise ChatError("agent-box-whatsapp (the message router) is not on PATH")
+    return found
+
+
+def find(messages, mid):
+    for message in messages:
+        if message["id"] == mid:
+            return message
+    return None
+
+
+def answer_parent(messages, mid):
+    """The owner message an answer id belongs to (a quote of an answer routes
+    like a quote of the question it answered)."""
+    for message in messages:
+        if any(a["id"] == mid for a in message.get("answers") or []):
+            return message["id"]
+    return None
+
+
+def describe_files(files):
+    """The attachments of a message as the one string the router request (and
+    the session's prompt) carries, as the WhatsApp bridge does: each stored
+    path with its display name, type and size."""
+    parts = []
+    for entry in files or []:
+        if isinstance(entry, dict) and chat_valid_media(entry.get("id")):
+            parts.append("%s (%s, %s, %d bytes)" % (
+                os.path.join(chat_media_dir(), entry["id"]),
+                chat_clean_name(entry.get("name")), entry.get("type") or "file", int(entry.get("size") or 0)))
+    return "; ".join(parts)
+
+
+def audio_files(message):
+    return [e for e in message.get("files") or []
+            if isinstance(e, dict) and chat_valid_media(e.get("id")) and e.get("type") in CHAT_AUDIO]
+
+
+def transcribe(path):
+    """The words in one audio file, from agent-box-transcribe in its own process
+    group; raises ChatError when it fails for a reason that may pass (a busy
+    box, a missing model). A recording it had to cut short keeps what was
+    transcribed, marked so; a file that is not audio at all gives a marker, since
+    waiting would never change that and later messages must not wait for it."""
+    binary = os.environ.get("AGENT_BOX_TRANSCRIBE_BIN", "").strip() or shutil.which("agent-box-transcribe")
+    if not binary:
+        raise ChatError("agent-box-transcribe is not on PATH")
+    proc = subprocess.Popen([binary, "--model", TRANSCRIBE_MODEL, "--lang", "auto", path],
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True, start_new_session=True)
+    try:
+        out, err = proc.communicate(timeout=TRANSCRIBE_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        proc.communicate()
+        raise ChatError("transcription took longer than %d s" % TRANSCRIBE_TIMEOUT)
+    if proc.returncode != 0:
+        detail = (err or out or "").strip().splitlines()
+        if "could not decode" in (err or ""):
+            return NOT_AUDIO
+        raise ChatError((detail[-1] if detail else "transcriber exit %d" % proc.returncode)[-300:])
+    text = " ".join((out or "").split())
+    if "WARNING: the audio is longer than" in (err or ""):
+        text = (text + " " + CUT_SHORT).strip()
+    return text
+
+
+def transcribe_message(message):
+    """Record what the voice message says, once, before routing. The text is
+    written to the log, so a retry of a failed route never transcribes again.
+    Several clips join in order. Returns the message with its transcript."""
+    if "transcript" in message or not audio_files(message):
+        return message
+    texts = [transcribe(os.path.join(chat_media_dir(), entry["id"])) for entry in audio_files(message)]
+    text = "\n".join(t for t in texts if t)
+    if len(text) > TRANSCRIPT_MAX:
+        text = text[:TRANSCRIPT_MAX] + " (transcript cut here: too long)"
+    chat_append({"t": "transcript", "id": message["id"], "text": text})
+    return dict(message, transcript=text)
+
+
+def spoken_text(message):
+    """The message text the router and the session get: what was typed, and the
+    transcript marked as speech. What a clip says is the owner's own words, but
+    it is data from a recogniser, so it is labelled and never trusted blindly."""
+    if "transcript" not in message:
+        return message["text"]
+    spoken = "[voice message, transcribed on this box] " + (message["transcript"] or NO_SPEECH)
+    return (message["text"] + "\n" + spoken) if message["text"] else spoken
+
+
+def route_request(messages, message):
+    quoted = message.get("re")
+    if isinstance(quoted, str) and quoted.startswith("o"):
+        # The parent was pinned when the message was accepted; the lookup is
+        # only for messages accepted before that was recorded.
+        quoted = message.get("rp") or answer_parent(messages, quoted)
+    # The chat log records which session each routed message went to, and it
+    # outlives the router's own state. Pass that session along, so a quote
+    # still reaches its session when the router has forgotten the decision.
+    parent = find(messages, quoted) if isinstance(quoted, str) else None
+    quoted_session = parent.get("session") if parent and parent.get("state") == "routed" else None
+    recent = []
+    for earlier in messages:
+        if earlier["id"] == message["id"]:
+            break
+        if earlier["state"] == "routed" and earlier.get("answers"):
+            recent.append({"id": earlier["id"], "session": earlier["session"],
+                           "reply": earlier["answers"][-1]["text"][:2000]})
+    request = {
+        "channel": "web",
+        "message": {"id": message["id"], "text": spoken_text(message), "ts": message.get("at"),
+                    "attachments": describe_files(message.get("files")),
+                    "reply_to_message": quoted if isinstance(quoted, str) and quoted.startswith("w") else None,
+                    "reply_to_session": quoted_session if isinstance(quoted_session, str) else None},
+        "reply": "%s reply %s" % (CHAT_BIN, message["id"]),
+        "ack": "%s ack %s" % (CHAT_BIN, message["id"]),
+        "recent": recent[-RECENT:],
+    }
+    # Fit the serialized request (escapes included: it is sent as ASCII JSON)
+    # under the router's input limit by dropping the oldest history first.
+    while request["recent"] and len(json.dumps(request)) > ROUTER_INPUT:
+        request["recent"] = request["recent"][len(request["recent"]) // 4 + 1:]
+    return request
+
+
+def run_route(request):
+    """One route call in its own process group; (session, action) or raises
+    ChatError with what went wrong."""
+    proc = subprocess.Popen([route_bin(), "route"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True, start_new_session=True)
+    try:
+        out, err = proc.communicate(json.dumps(request), timeout=ROUTE_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        proc.communicate()
+        raise ChatError("the router took longer than %d s" % ROUTE_TIMEOUT)
+    if proc.returncode != 0:
+        detail = (err or out or "").strip().splitlines()
+        raise ChatError((detail[-1] if detail else "exit %d" % proc.returncode)[-300:])
+    try:
+        answer = json.loads(out)
+    except ValueError:
+        raise ChatError("the router answered something that is not JSON")
+    session = answer.get("session") if isinstance(answer, dict) else None
+    if not isinstance(session, str) or not session:
+        raise ChatError("the router chose no session")
+    return session, str(answer.get("action") or "")
+
+
+def claim(mid):
+    """Mark MID as being routed, atomically with the check that it is still
+    pending, so a cancel cannot slip in between and be overridden by the
+    delivery. serve() holds the worker lock, so only one worker runs and a
+    claim it finds is a stale one from a worker that died mid-route, and is
+    taken over."""
+    def take():
+        message = find(chat_fold(chat_read(0)[2]), mid)
+        if message is None or message["state"] != "pending":
+            return False
+        _chat_append_locked({"t": "claim", "id": mid})
+        return True
+    return chat_locked(take)
+
+
+def serve_once(state):
+    """Route the oldest pending message, if any. Returns seconds to sleep."""
+    fingerprint = chat_fingerprint()
+    now = time.monotonic()
+    if fingerprint == state.get("fingerprint") and now < state.get("retry_at", 0):
+        return IDLE_TICK
+    messages = chat_fold(chat_read(0)[2])
+    # Only once the read succeeded: a failed read retries the same log.
+    state["fingerprint"] = fingerprint
+    pending = next((m for m in messages if m["state"] == "pending"), None)
+    if pending is None:
+        state["retry_at"] = float("inf")
+        return IDLE_TICK
+    if pending["id"] == state.get("failed") and now < state.get("retry_at", 0):
+        return IDLE_TICK
+    # A message is waiting: the idle deadline of an empty pass no longer
+    # applies, so a claim that fails below is tried again on the next pass
+    # instead of being skipped for as long as the log stays unchanged.
+    state["retry_at"] = 0
+    try:
+        claimed = claim(pending["id"])
+    except BaseException:
+        state.pop("fingerprint", None)
+        raise
+    if not claimed:
+        return 0
+    try:
+        pending = transcribe_message(pending)
+        session, action = run_route(route_request(messages, pending))
+    except (ChatError, OSError, subprocess.SubprocessError) as error:
+        detail = str(error) or error.__class__.__name__
+        print("agent-box-chat: route %s failed: %s" % (pending["id"], detail), file=sys.stderr, flush=True)
+        chat_append({"t": "wait", "id": pending["id"], "error": detail})   # releases the claim
+        if state.get("failed") == pending["id"]:
+            state["backoff"] = min(state.get("backoff", RETRY_AFTER) * 2, RETRY_MAX)
+        else:
+            state["failed"], state["backoff"] = pending["id"], RETRY_AFTER
+        state["retry_at"] = time.monotonic() + state["backoff"]
+        state["fingerprint"] = chat_fingerprint()
+        return IDLE_TICK
+    chat_append({"t": "routed", "id": pending["id"], "session": session, "action": action})
+    state.pop("failed", None)
+    state["retry_at"] = 0
+    return 0
+
+
+def worker_lock():
+    """Hold the per-workspace worker lock for the life of this process. The
+    supervisor starts one worker, but `agent-box-chat serve` can also be run by
+    hand, and two workers would both claim the same message: one failure would
+    release the other's claim and a cancel could then land on a message that is
+    being routed. A second worker waits here until the first exits; then an
+    abandoned claim really is stale. The lock is released when the process
+    dies, whatever the way."""
+    chat_ensure_dir()
+    fd = _chat_open(os.path.join(CHAT_DIR, "worker.lock"), os.O_RDWR | os.O_CREAT)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print("agent-box-chat: another worker is running; waiting for it to exit", file=sys.stderr, flush=True)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+    return fd
+
+
+SWEEP_EVERY = 3600
+
+
+def serve():
+    lock = worker_lock()   # noqa: F841 - kept open on purpose
+    state = {}
+    next_sweep = 0
+    while True:
+        try:
+            if time.monotonic() >= next_sweep:
+                next_sweep = time.monotonic() + SWEEP_EVERY
+                chat_sweep_media()
+            delay = serve_once(state)
+        except (ChatError, OSError) as error:
+            print("agent-box-chat: %s" % error, file=sys.stderr, flush=True)
+            delay = RETRY_AFTER
+        if delay:
+            time.sleep(delay)
+
+
+def owner_message(mid):
+    if not chat_valid_id(mid) or not mid.startswith("w"):
+        raise ChatError("not a chat message id: %r" % (mid,))
+    message = find(chat_fold(chat_read(0)[2]), mid)
+    if message is None:
+        raise ChatError("no chat message %s" % mid)
+    return message
+
+
+def store_file(path):
+    """Copy one file of the agent's into the chat's media folder. Opened once
+    and checked as a regular file, so a path swapped for a symlink or a fifo
+    between check and read cannot redirect or hang the copy."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0))
+    except OSError as error:
+        raise ChatError("cannot read %s: %s" % (path, error.strerror or error))
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ChatError("%s is not a regular file" % path)
+    except BaseException:
+        os.close(fd)
+        raise
+    with os.fdopen(fd, "rb") as handle:
+        return chat_media_store(handle, os.path.basename(path), info.st_size)
+
+
+def reply(mid, words, paths=()):
+    owner_message(mid)
+    text = " ".join(words) if words and words != ["-"] else (
+        "" if paths and not words else sys.stdin.read(CHAT_REPLY_MAX + 1))
+    text = text.strip()
+    if not text and not paths:
+        raise ChatError("nothing to reply: give the text as arguments or on stdin")
+    if len(paths) > CHAT_MEDIA_COUNT:
+        raise ChatError("at most %d files per answer" % CHAT_MEDIA_COUNT)
+    chat_check_text(text)
+    if len(text) > CHAT_REPLY_MAX:
+        raise ChatError("reply longer than %d characters" % CHAT_REPLY_MAX)
+    record = {"t": "out", "id": chat_new_id("o"), "re": mid, "text": text}
+    stored = [store_file(path) for path in paths]
+
+    def append():
+        # The copies were made outside the lock; a file swept meanwhile (a pause
+        # of more than the grace period) must not be named by an answer.
+        if stored:
+            record["files"] = chat_media_files([{"id": f["id"], "name": f["name"]} for f in stored])
+        _chat_append_locked(record)
+    chat_locked(append)
+    print("replied to %s" % mid)
+
+
+def ack(mid):
+    message = owner_message(mid)
+    if not message["acked"]:
+        chat_append({"t": "ack", "id": mid})
+    print("acknowledged %s" % mid)
+
+
+def status():
+    epoch, size, records = chat_read(0)
+    messages = chat_fold(records)
+    counts = {}
+    for message in messages:
+        counts[message["state"]] = counts.get(message["state"], 0) + 1
+    print(json.dumps({"epoch": epoch, "bytes": size, "messages": len(messages), "states": counts}))
+
+
+USAGE = "usage: agent-box-chat reply ID [--file PATH]... [TEXT...|-] | ack ID | serve | status"
+
+
+def split_files(args):
+    """(words, paths) from the arguments after a reply's id: each --file PATH
+    (repeatable) is an attachment; everything else is the text. A lone "--"
+    ends the options, so text that starts with "--file" can still be sent."""
+    words, paths = [], []
+    args = list(args)
+    while args:
+        word = args.pop(0)
+        if word == "--":
+            words.extend(args)
+            break
+        if word == "--file":
+            if not args:
+                raise ChatError("--file needs a path")
+            paths.append(args.pop(0))
+        elif word.startswith("--file="):
+            paths.append(word[len("--file="):])
+        else:
+            words.append(word)
+    return words, paths
+
+
+HELP_FLAGS = ("-h", "--help")
+
+
+def main(argv):
+    # `reply ID --help` must not send "--help" as the message: a lone help
+    # flag where the text would start prints usage instead. A longer text that
+    # merely starts with a flag is still a message.
+    if argv[:1] in (["-h"], ["--help"]) or (
+            len(argv) == 3 and argv[0] == "reply" and argv[2] in HELP_FLAGS):
+        print(USAGE)
+        return 0
+    if len(argv) >= 2 and argv[0] == "reply":
+        words, paths = split_files(argv[2:])
+        reply(argv[1], words, paths)
+    elif len(argv) == 2 and argv[0] == "ack":
+        ack(argv[1])
+    elif argv == ["serve"]:
+        serve()
+    elif argv == ["status"]:
+        status()
+    else:
+        print(USAGE, file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except ChatError as error:
+        print("agent-box-chat: %s" % error, file=sys.stderr)
+        sys.exit(1)
+  '');
+
   # Routes a standing-watch batch to a session that already works on its
   # object (issue #1056). Called by agent-box-webhook-spawn before it starts
   # anything; Python stdlib only, and it fails open to "start a session".
   watchRouteCli = pkgs.writers.writePython3Bin "agent-box-watch-route" {
-    flakeIgnore = [ "E501" "E302" "E305" ];
-  } ''
+    flakeIgnore = [ "E402" "F811" "E501" "E302" "E305" ];
+  } (routerLib + "\n\n" + ''
 """Route a standing-watch batch to a session that already holds it (issue #1056).
 
 A standing watch starts a fresh hook session for an event NO session has
@@ -13415,23 +14701,24 @@ uses. The receiving session sees it labelled untrusted, like any GitHub event.
 """
 
 import fcntl
-import glob
 import hashlib
-import importlib.util
 import json
 import os
+import stat
 from pathlib import Path
 import re
 import shutil
+import socket
 import string
 import subprocess
 import sys
+import tempfile
 import time
 from urllib.request import urlopen
 
 
-REV = "1d352170c148a30e9bc52899cc22bbc7dd35c740"
-ROUTER_FILE = ("local-router/router.py", "285338d85139eacf22e2de8e5053367cfbfe04f5877022bffbc37163494dfc79")
+REV = "3b2255c613feb9151707b836634e0a32054f1ee7"
+ROUTER_FILE = ("local-router/router.py", "3f4d198d031ff803cdadb36ada687bd7a26084b1acae9d6f5a7ea0ea4b4bc17f")
 HOME = Path.home()
 RUNTIME = HOME / ".local/share/agent-box/watch-route"
 STATE = HOME / ".local/state/agent-box/watch-route"
@@ -13440,7 +14727,11 @@ BACKEND_CACHE = HOME / ".local/state/agent-box/router/backend.json"
 REGISTRY = Path(os.environ.get("AGENT_BOX_SESSIONS_FILE") or HOME / ".config/agent-box/sessions.json")
 SESSION_STATE = HOME / ".local/state/agent-box/session"
 CODEX_THREADS = HOME / ".local/state/local-whatsapp/codex-threads.json"
-CLAUDE_PROJECTS = HOME / ".claude/projects"
+CLAUDE_CONFIG = Path(os.environ.get("CLAUDE_CONFIG_DIR") or HOME / ".claude")
+CLAUDE_PROJECTS = CLAUDE_CONFIG / "projects"
+CLAUDE_SESSIONS = CLAUDE_CONFIG / "sessions"
+WEBHOOK_STATE = Path(os.environ.get("LOCAL_WEBHOOK_STATE_DIR") or HOME / ".local/state/local-webhook")
+WEBHOOK_INSTANCES = WEBHOOK_STATE / "instances"
 CODEX_SESSIONS = Path(os.environ.get("CODEX_HOME") or HOME / ".codex") / "sessions"
 SESSION_BIN = os.environ.get("AGENT_BOX_SESSION_BIN", "agent-box-session")
 WEBHOOK_BIN = os.environ.get("AGENT_BOX_WEBHOOK_BIN", "agent-box-webhook")
@@ -13644,17 +14935,20 @@ def transcript_of(name, harness, entry):
             native = None
     if not isinstance(native, str) or not re.fullmatch(r"[0-9a-fA-F-]{36}", native):
         return None
-    pattern = (str(CLAUDE_PROJECTS / "*" / (native + ".jsonl")) if harness == "claude"
-               else str(CODEX_SESSIONS / "**" / ("rollout-*-" + native + ".jsonl")))
-    hits = glob.glob(pattern, recursive=True)
-    return Path(hits[0]) if hits else None
+    # Path.glob treats the base directory literally, so a configured directory
+    # named like "claude[work]" still resolves.
+    if harness == "claude":
+        hits = list(CLAUDE_PROJECTS.glob("*/" + native + ".jsonl"))
+    else:
+        hits = list(CODEX_SESSIONS.glob("**/rollout-*-" + native + ".jsonl"))
+    return hits[0] if hits else None
 
 
 def recent_transcripts():
     """Transcript files of any harness touched in the last LINK_DAYS, newest first."""
     cutoff = time.time() - LINK_DAYS * 86400
-    files = glob.glob(str(CLAUDE_PROJECTS / "*" / "*.jsonl")) + \
-        glob.glob(str(CODEX_SESSIONS / "**" / "rollout-*.jsonl"), recursive=True)
+    files = [str(f) for f in CLAUDE_PROJECTS.glob("*/*.jsonl")] + \
+        [str(f) for f in CODEX_SESSIONS.glob("**/rollout-*.jsonl")]
     found = []
     for f in files:
         try:
@@ -13681,6 +14975,116 @@ def registry():
     return value if isinstance(value, dict) else {}
 
 
+def accepts_connections(path):
+    """True when a process listens on the Unix socket. A bound-only socket file
+    is not a recipient. Bounded: a stuck peer must not stall routing."""
+    # Connect through a directory fd: a long path (a 60-character daemon name
+    # under the default state directory) exceeds the AF_UNIX limit, and the
+    # peer itself binds and connects this way.
+    path = str(path)
+    probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        fd = os.open(os.path.dirname(path), os.O_RDONLY)
+        try:
+            probe.settimeout(1)
+            probe.connect("/proc/self/fd/%d/%s" % (fd, os.path.basename(path)))
+        finally:
+            os.close(fd)
+        return True
+    except OSError:
+        return False
+    finally:
+        probe.close()
+
+
+def claude_target_matches(env, target):
+    override = env.get(b"LOCAL_WEBHOOK_CLAUDE_TARGET", b"").decode().strip()
+    return not override or override == target
+
+
+def claude_daemon_children(name):
+    """Live daemon children with an exact transcript and an attached webhook peer.
+
+    A daemon pane is not a recipient. Bind a session record to its live PID and
+    a peer descended from that PID; never infer a child from recency or title.
+    """
+    children = []
+    for record in CLAUDE_SESSIONS.glob("*.json"):
+        try:
+            data = json.loads(record.read_text())
+            pid = int(data["pid"])
+            native = data["sessionId"]
+            if record.stem != str(pid) or not re.fullmatch(r"[0-9a-fA-F-]{36}", native):
+                continue
+            if not str(data.get("tmux", "")).startswith(name + ":"):
+                continue
+            if data.get("entrypoint") != "sdk-cli":
+                continue
+            target_socket = data.get("messagingSocketPath", "")
+            if not target_socket or not stat.S_ISSOCK(os.stat(target_socket).st_mode):
+                continue
+            if not accepts_connections(target_socket):
+                continue
+            proc = Path("/proc") / str(pid)
+            fields = (proc / "stat").read_text().rpartition(")")[2].split()
+            if str(data.get("procStart")) != fields[19]:
+                continue
+            paths = [str(f) for f in CLAUDE_PROJECTS.glob("*/" + native + ".jsonl")]
+            if len(paths) != 1:
+                continue
+            peers = []
+            for sock in WEBHOOK_INSTANCES.glob("*.sock"):
+                key, sep, peer_pid = sock.name[:-5].rpartition(".")
+                prefix = "%s-%s.c" % (os.environ.get("USER") or "", name)
+                if not sep or not re.fullmatch(re.escape(prefix) + r"[0-9a-f]{8}", key):
+                    continue
+                try:
+                    pp = Path("/proc") / str(int(peer_pid))
+                    ppid = int((pp / "stat").read_text().rpartition(")")[2].split()[1])
+                    env = dict(x.split(b"=", 1) for x in (pp / "environ").read_bytes().split(b"\0") if b"=" in x)
+                    peer_id = env.get(b"CLAUDE_CODE_SESSION_ID", b"").decode()
+                    suffix = re.sub(r"[^0-9a-f]", "", peer_id.lower())[:8]
+                    valid = [ppid == pid, stat.S_ISSOCK(sock.stat().st_mode),
+                             env.get(b"LOCAL_WEBHOOK_CLAUDE_DELIVERY") == b"send",
+                             env.get(b"LOCAL_WEBHOOK_SESSION", b"").decode() == prefix[:-2],
+                             claude_target_matches(env, target_socket),
+                             suffix == key[-8:]]
+                    valid.append(all(valid) and accepts_connections(sock))
+                    if all(valid):
+                        peers.append((key, str(sock), peer_pid, env[b"CLAUDE_CODE_SESSION_ID"].decode()))
+                except (OSError, ValueError, UnicodeError):
+                    continue
+            if len(peers) == 1:
+                key, peer_socket, peer_pid, peer_native = peers[0]
+                children.append({"id": name + ".c" + native, "parent": name, "native": native,
+                                 "peer_key": key, "peer_socket": peer_socket, "peer_pid": peer_pid,
+                                 "pid": pid, "proc_start": fields[19], "path": paths[0],
+                                 "peer_native": peer_native, "target_socket": target_socket})
+        except (OSError, ValueError, KeyError, TypeError, IndexError):
+            continue
+
+    # The receiver shares one inbox for every live peer with the key, even
+    # when the other peer has no discoverable transcript or session record.
+    def unique_peer(child):
+        live = []
+        pattern = re.compile(re.escape(child["peer_key"]) + r"\.([0-9]+)\.sock")
+        for sock in WEBHOOK_INSTANCES.glob("*.sock"):
+            match = pattern.fullmatch(sock.name)
+            if not match:
+                continue
+            try:
+                # A zombie holds no listener, so it is not a live peer.
+                state = (Path("/proc") / match.group(1) / "stat").read_text().rpartition(")")[2].split()[0]
+                if state != "Z" and stat.S_ISSOCK(sock.stat().st_mode):
+                    live.append(str(sock))
+            except OSError:
+                continue
+        # The one live socket must be the peer validated above, not a
+        # same-key replacement that appeared in between.
+        return live == [child["peer_socket"]]
+    return [c for c in children if unique_peer(c)]
+
+
 def gather(objs):
     """(candidates, links). A candidate is a registered Claude or Codex session
     whose transcript names the object, or one that touched the repo lately. A
@@ -13692,7 +15096,27 @@ def gather(objs):
         if not isinstance(entry, dict) or not NAME_RE.fullmatch(str(name)):
             continue
         harness = entry.get("agent")
-        if harness not in ("claude", "codex") or entry.get("remoteControlDaemon") or entry.get("remoteControlServer"):
+        if harness not in ("claude", "codex"):
+            continue
+        if entry.get("remoteControlDaemon") or entry.get("remoteControlServer"):
+            if harness == "claude":
+                for child in claude_daemon_children(name):
+                    path = Path(child["path"])
+                    claimed_paths.add(str(path))
+                    blob = tail(path, SESSION_TAIL_BYTES)
+                    score, found, repo, said = evidence(blob, objs)
+                    try:
+                        age = now - path.stat().st_mtime
+                    except OSError:
+                        continue
+                    if not score and not (repo and age < RECENT_HOURS * 3600):
+                        continue
+                    said = said or convo(blob)
+                    child.update({"harness": "claude", "interactive": True, "stopped": False,
+                                  "score": score, "found": found, "age": age,
+                                  "history": [t for r, t in said if r == "user"][-MESSAGES_SHOWN:],
+                                  "last": next((t for r, t in reversed(said) if r == "assistant"), "")})
+                    candidates.append(child)
             continue
         path = transcript_of(name, harness, entry)
         if path is None:
@@ -13733,11 +15157,7 @@ def deliverable(candidate):
     """Can a message reach this session by name? Claude sessions with the webhook
     channel can; a Codex session needs its thread registered."""
     if candidate["harness"] == "codex":
-        try:
-            thread = json.loads(CODEX_THREADS.read_text())[candidate["id"]]["thread"]
-        except (OSError, ValueError, KeyError, TypeError):
-            return False
-        return isinstance(thread, str) and bool(re.fullmatch(r"[0-9a-fA-F-]{36}", thread))
+        return rc_codex_thread(CODEX_THREADS, candidate["id"]) is not None
     return True
 
 
@@ -13784,17 +15204,13 @@ def load_router():
         pending = target.with_name("router.py.%d.tmp" % os.getpid())
         pending.write_bytes(content)
         pending.replace(target)
-    spec = importlib.util.spec_from_file_location("local_router", str(target))
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    return rc_import_router(target)
 
 
 def backend_for(router):
     """The same backend choice the WhatsApp router makes (AGENT_BOX_ROUTER_BACKEND,
     AGENT_BOX_ROUTER_MODEL, and its cached probe), with the shorter limit used here."""
-    name = os.environ.get("AGENT_BOX_ROUTER_BACKEND", "auto").strip().lower() or "auto"
-    model = os.environ.get("AGENT_BOX_ROUTER_MODEL", "").strip()
+    name, model = rc_backend_setting()
     if name == "none":
         return None
     if name == "auto":
@@ -13840,14 +15256,11 @@ def run(argv, **kwargs):
 
 def ensure_routed_source():
     """The `routed` source: untrusted (no trust field), routed by session name."""
-    sources = HOME / ".local/state/local-webhook/sources.json"
+    sources = WEBHOOK_STATE / "sources.json"
 
     def good():
-        try:
-            entry = json.loads(sources.read_text())["sources"]["routed"]
-        except (OSError, ValueError, KeyError, TypeError):
-            return False
-        if not isinstance(entry, dict) or entry.get("trust") == "owner":
+        entry = rc_source_entry(sources, "routed")
+        if entry is None or entry.get("trust") == "owner":
             return False
         return (entry.get("keyPath"), entry.get("format"), entry.get("retainPayload")) == ("session", "generic", True)
     if good():
@@ -13866,10 +15279,26 @@ def deliver(name, candidate, request, why):
     text = str(request.get("text") or "")
     if len(text) > MAX_TEXT:
         raise RuntimeError("batch is %d characters, more than one message carries" % len(text))
-    run([SESSION_BIN, "whatsapp", "wake", name], timeout=180).check_returncode()
+    if candidate.get("parent"):
+        # Revalidate the entire binding before writing a child-scoped filter.
+        matches = [c for c in claude_daemon_children(candidate["parent"])
+                   if all(c.get(k) == candidate.get(k) for k in
+                          ("id", "pid", "proc_start", "peer_key", "peer_pid", "peer_socket", "target_socket", "peer_native"))]
+        if len(matches) != 1:
+            raise RuntimeError("Claude daemon child or its webhook peer changed")
+    else:
+        run([SESSION_BIN, "whatsapp", "wake", name], timeout=180).check_returncode()
     ensure_routed_source()
-    env = dict(os.environ, LOCAL_WEBHOOK_SESSION="%s-%s" % (os.environ.get("USER") or "", name))
+    scope = candidate.get("peer_key") or "%s-%s" % (os.environ.get("USER") or "", name)
+    env = dict(os.environ, LOCAL_WEBHOOK_SESSION=scope)
     env.pop("LOCAL_WEBHOOK_CODEX_THREAD", None)
+    if candidate.get("parent"):
+        # The supplied key is already scoped. Never inherit the router's own
+        # native thread identity or start a Codex peer for a Claude child.
+        for key in ("CODEX_THREAD_ID", "CODEX_SESSION_ID"):
+            env.pop(key, None)
+        env["CLAUDE_CODE_SESSION_ID"] = candidate["peer_native"]
+        env["LOCAL_WEBHOOK_CLAUDE_DELIVERY"] = "send"
     if candidate["harness"] == "codex":
         thread = json.loads(CODEX_THREADS.read_text())[name]["thread"]
         if thread.lower() != str(candidate.get("native") or "").lower():
@@ -14002,10 +15431,34 @@ def links_text(result):
     return "\n".join(lines)
 
 
+def use_private_tmp():
+    """The receiver unit runs with ProtectSystem=strict, no TMPDIR and no
+    writable /tmp, so the router's tempfile.TemporaryDirectory() (its model call
+    runs in an empty temp cwd) raised, ask() swallowed it, and every batch came
+    back "no-answer" and started a worker: the router never once chose a session.
+    Keep temp files under our own state directory, which the unit can write."""
+    directory = STATE / "tmp"
+    try:
+        # STATE first and private, so umask 022 cannot leave it 0755.
+        STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+        directory.mkdir(mode=0o700, exist_ok=True)
+        # Really create and remove an entry: os.access passes on a full
+        # filesystem. Unusable: keep the default temp-dir fallback.
+        with tempfile.TemporaryDirectory(dir=str(directory)):
+            pass
+    except OSError:
+        return
+    tempfile.tempdir = str(directory)
+
+
 def main():
     if len(sys.argv) < 2 or sys.argv[1] not in ("route", "links"):
         raise RuntimeError("usage: agent-box-watch-route route < batch.json | links < decision.json")
     data = json.loads(sys.stdin.read(2_000_000) or "{}")
+    try:
+        use_private_tmp()
+    except OSError as error:
+        log("no private temp directory: %s" % str(error)[:200])
     if sys.argv[1] == "links":
         print(links_text(data))
         return
@@ -14028,7 +15481,7 @@ if __name__ == "__main__":
     except Exception as error:      # the caller treats no answer as NEW
         log(str(error)[:300])
         sys.exit(1)
-  '';
+  '');
 
   # local-slack (issue #864): the supervisor runs its daemon while both Slack
   # tokens are in the env store. The CLI fetches the one pinned slack.py and
@@ -14830,6 +16283,57 @@ _rp_detached() {
   return 0
 }
 
+# nix-store (and nix-env) live next to the nix agent_nix_bin found; the
+# tests shim all three in one directory, so no new environment knob is needed.
+_rp_nixtool() {
+  _rp_nb="$(agent_nix_bin)" || return 1
+  _rp_nt="''${_rp_nb%/*}/$1"
+  [ -x "$_rp_nt" ] || return 1
+  printf '%s' "$_rp_nt"
+}
+
+# _rp_addroot STOREPATH LINK: make LINK a symlink to STOREPATH AND register
+# it as an indirect GC root with the daemon. Fails (changing nothing the
+# caller relies on) when there is no nix-store to ask.
+_rp_addroot() {
+  _rp_ns="$(_rp_nixtool nix-store)" || return 1
+  "$_rp_ns" --add-root "$2" --indirect --realise "$1" >/dev/null
+}
+
+# _rp_rooted STOREPATH DIR: true when some GC root under DIR/profile-*
+# keeps STOREPATH alive. `nix-store --query --roots` prints "ROOT -> PATH".
+_rp_rooted() {
+  _rp_ns="$(_rp_nixtool nix-store)" || return 1
+  "$_rp_ns" --query --roots "$1" 2>/dev/null \
+    | while IFS= read -r _rp_l; do
+        case "''${_rp_l%% -> *}" in ("$2"/profile-*) echo y; break ;; esac
+      done | grep -q y
+}
+
+# Make sure the ACTIVE generation of the state-dir profile is a GC root.
+# Boxes repaired before this check existed hold a profile-N-link made with
+# a bare `ln`; until `nix profile` writes another generation it is rooted
+# only through the old detached chain. Stamped, so the common case costs
+# one file read per session start.
+_rp_ensure_root() {
+  _re_dir="''${XDG_STATE_HOME:-$HOME/.local/state}/nix/profiles"
+  [ "$(readlink "$HOME/.nix-profile" 2>/dev/null)" = "$_re_dir/profile" ] || return 0
+  _re_gen="$(readlink "$_re_dir/profile" 2>/dev/null)" || return 0
+  case "$_re_gen" in (profile-[0-9]*-link) ;; (*) return 0 ;; esac
+  _re_cur="$(readlink -f "$_re_dir/profile" 2>/dev/null)" || return 0
+  [ -d "$_re_cur" ] || return 0
+  _re_stamp="$_jit_dir/profile-rooted"
+  _re_seen=""
+  [ -r "$_re_stamp" ] && read -r _re_seen < "$_re_stamp"
+  [ "$_re_seen" = "$_re_cur" ] && return 0
+  if ! _rp_rooted "$_re_cur" "$_re_dir"; then
+    _rp_addroot "$_re_cur" "$_re_dir/$_re_gen" || return 1
+    echo "session: registered $_re_dir/$_re_gen as a GC root (issue #1182)" >&2
+  fi
+  mkdir -p "$_jit_dir" && printf '%s\n' "$_re_cur" > "$_re_stamp"
+  return 0
+}
+
 repair_nix_profile() {
   # Re-attach a detached ~/.nix-profile to the user's state-dir profile
   # (issue #1182).
@@ -14851,7 +16355,7 @@ repair_nix_profile() {
   _rp_link="$HOME/.nix-profile"
   [ -L "$_rp_link" ] || return 0
   _rp_t="$(readlink "$_rp_link")" || return 0
-  _rp_detached "$_rp_t" || return 0
+  _rp_detached "$_rp_t" || { _rp_ensure_root || true; return 0; }
   _rp_dir="''${XDG_STATE_HOME:-$HOME/.local/state}/nix/profiles"
   mkdir -p "$_rp_dir" "$(dirname "$_jit_lock")" || return 1
   # Same lock as harness installs: a concurrent `nix profile` write must
@@ -14884,7 +16388,13 @@ repair_nix_profile() {
         || [ -L "$_rp_dir/profile-$_rp_n-link" ]; do
     _rp_n=$((_rp_n + 1))
   done
-  if ln -sT "$_rp_cur" "$_rp_dir/profile-$_rp_n-link" \
+  # `nix-store --add-root --indirect`, not `ln`: a link made by hand is not
+  # a GC root, and the detached .nix-profile-*-link chain this repair leaves
+  # behind is the ONLY thing that pins the profile until something else
+  # writes a generation. Removing that chain (agent_prune) would then let GC
+  # collect the user's whole profile. Nix registers the root itself when it
+  # writes a generation; this does the same for the one made here.
+  if _rp_addroot "$_rp_cur" "$_rp_dir/profile-$_rp_n-link" \
      && ln -s "profile-$_rp_n-link" "$_rp_dir/profile.new.$$" \
      && mv -Tf "$_rp_dir/profile.new.$$" "$_rp_dir/profile" \
      && ln -s "$_rp_dir/profile" "$_rp_link.new.$$" \
@@ -14897,6 +16407,73 @@ repair_nix_profile() {
   rm -f "$_rp_dir/profile.new.$$" "$_rp_link.new.$$"
   exec 8>&-
   return 1
+}
+
+agent_prune() {
+  # agent_prune - drop what a profile no longer needs, so the daily GC can
+  # free it (issue #1182). Two things, in this order:
+  #
+  #   1. The detached ~/.nix-profile-*-link chain a pre-#1185 box left
+  #      behind. Each link is a GC root and each pinned an old codex,
+  #      claude-code or chromium (~600 MB apiece). Removed only once the
+  #      state-dir profile is rooted by Nix itself, because until then this
+  #      chain is the only thing keeping the user's current tools alive.
+  #   2. Old generations of the state-dir profile, keeping the newest
+  #      AGENT_BOX_PROFILE_KEEP (default 3), the current one included.
+  #
+  # This user's profile only. The box's own runtime profile (the update
+  # rollback target) is root's and is not touched here. Nothing is
+  # collected here either: the root-owned daily nix-collect-garbage does
+  # that once the roots are gone.
+  _ap_dir="''${XDG_STATE_HOME:-$HOME/.local/state}/nix/profiles"
+  if [ "$(readlink "$HOME/.nix-profile" 2>/dev/null)" != "$_ap_dir/profile" ]; then
+    echo "prune: ~/.nix-profile is not the state-dir profile; nothing to do" \
+         "(a detached one is re-attached at the next session start)" >&2
+    return 0
+  fi
+  _ap_keep="''${AGENT_BOX_PROFILE_KEEP:-3}"
+  case "$_ap_keep" in (""|*[!0-9]*|0) _ap_keep=3 ;; esac
+  mkdir -p "$_jit_dir" "$(dirname "$_jit_lock")"
+  exec 8>>"$_jit_lock"
+  if ! "''${AGENT_BOX_FLOCK_BIN:?}" -w "''${AGENT_BOX_JIT_LOCK_WAIT_S:-900}" 8; then
+    exec 8>&-
+    echo "prune: another session holds the harness lock; try again later" >&2
+    return 1
+  fi
+  _rp_ensure_root || true
+  _ap_cur="$(readlink -f "$_ap_dir/profile" 2>/dev/null)" || _ap_cur=""
+  if [ -z "$_ap_cur" ] || ! _rp_rooted "$_ap_cur" "$_ap_dir"; then
+    exec 8>&-
+    echo "prune: the active profile is not a GC root under $_ap_dir," \
+         "so the old links are NOT removed" >&2
+    return 1
+  fi
+  _ap_n=0
+  for _ap_l in "$HOME"/.nix-profile-*; do
+    [ -L "$_ap_l" ] || continue
+    # Only the exact shape: .nix-profile(-<digits>-link)+
+    _ap_x="''${_ap_l##*/}"; _ap_x="''${_ap_x#.nix-profile}"
+    while :; do
+      case "$_ap_x" in
+        ("") break ;;
+        (-[0-9]*-link*)
+          _ap_d="''${_ap_x#-}"; _ap_d="''${_ap_d%%-*}"
+          case "$_ap_d" in (""|*[!0-9]*) _ap_x=bad; break ;; esac
+          _ap_x="''${_ap_x#-"$_ap_d"-link}" ;;
+        (*) _ap_x=bad; break ;;
+      esac
+    done
+    [ -z "$_ap_x" ] || continue
+    rm -f "$_ap_l" && _ap_n=$((_ap_n + 1))
+  done
+  [ "$_ap_n" -eq 0 ] || echo "prune: removed $_ap_n old ~/.nix-profile-*-link" \
+    "generation link(s)" >&2
+  if _ap_env="$(_rp_nixtool nix-env)"; then
+    "$_ap_env" --profile "$_ap_dir/profile" --delete-generations "+$_ap_keep" >&2 \
+      || echo "prune: could not delete old generations (profile kept)" >&2
+  fi
+  exec 8>&-
+  return 0
 }
 
 agent_install() {
@@ -15005,6 +16582,54 @@ agent_install() {
   return 1
 }
 
+_au_elements() {
+  # _au_elements NIX ATTR - the profile elements installed from nixpkgs
+  # attribute ATTR, one name per line (empty when none or when `nix profile
+  # list --json` or jq is unavailable, so the caller falls back to ATTR).
+  command -v jq >/dev/null 2>&1 || return 1
+  "$1" profile list --json 2>/dev/null \
+    | jq -r --arg a "$2" '.elements // {} | to_entries[]
+        | select((.value.attrPath // "") | endswith("." + $a))
+        | .key' 2>/dev/null
+}
+
+_au_check_selected() {
+  # _au_check_selected NIX AGENT [OUTPATHS] - say so when the binary a
+  # session will run is not from the pinned build. Reports; never fails the
+  # upgrade, because a deliberate override (a user's own wrapper with a
+  # lower priority number) is theirs to keep, and failing here would make
+  # every update re-run the whole remove/add cycle. OUTPATHS is what this
+  # run just built; without it (the already-at-the-pin path) the harness's
+  # own elements stand in for it.
+  _cs_real="$(readlink -f "$HOME/.nix-profile/bin/$2" 2>/dev/null)" || return 0
+  [ -n "$_cs_real" ] || return 0
+  command -v jq >/dev/null 2>&1 || return 0
+  _cs_json="$("$1" profile list --json 2>/dev/null)" || return 0
+  _cs_want="''${3:-}"
+  if [ -z "$_cs_want" ]; then
+    _cs_attr="$(agent_attr "$2")" || return 0
+    _cs_want="$(printf '%s' "$_cs_json" | jq -r --arg a "$_cs_attr" \
+      '.elements // {} | to_entries[]
+       | select((.value.attrPath // "") | endswith("." + $a))
+       | .value.storePaths[]?' 2>/dev/null)"
+    [ -n "$_cs_want" ] || return 0
+  fi
+  for _cs_o in $_cs_want; do
+    case "$_cs_real" in ("$_cs_o"/*) return 0 ;; esac
+  done
+  # Name the element that actually provides it: the one with a store path
+  # the resolved binary sits under.
+  _cs_who="$(printf '%s' "$_cs_json" | jq -r --arg r "$_cs_real" \
+    '.elements // {} | to_entries[]
+     | select(any(.value.storePaths[]?; . as $s | $r | startswith($s + "/")))
+     | "\(.key) (priority \(.value.priority // "?"))"' 2>/dev/null | head -n 1)"
+  echo "upgrade: WARNING: '$2' resolves to $_cs_real, not the pinned build." \
+       "Provided by profile element ''${_cs_who:-(unknown)}; the element with" \
+       "the lowest priority number wins the name. Remove it with" \
+       "\`nix profile remove NAME\` if it is not meant to stay." >&2
+  return 0
+}
+
 agent_upgrade() {
   # agent_upgrade NAME - move an installed harness onto the pin this box
   # carries NOW, and write down that it did.
@@ -15090,6 +16715,9 @@ agent_upgrade() {
   _au_was=""
   [ -r "$_au_pin" ] && read -r _au_was < "$_au_pin"
   if [ "$_au_was" = "$AGENT_BOX_NIXPKGS" ]; then
+    # A matching pin says what was INSTALLED, not what runs: report a
+    # different element that wins the binary name (issue #1183).
+    _au_check_selected "$_au_nix" "$_au_agent" ""
     exec 8>&-
     echo "upgrade: '$_au_agent' is already at this box's pin" >&2
     return 0
@@ -15105,10 +16733,10 @@ agent_upgrade() {
   # must be a symlink flip and not a multi-minute download that can fail
   # halfway - the same ordering `agentbox update` uses for its own profile
   # swap, for the same reason.
-  if ! NIXPKGS_ALLOW_UNFREE=1 \
+  if ! _au_out="$(NIXPKGS_ALLOW_UNFREE=1 \
        timeout "''${AGENT_BOX_JIT_INSTALL_TIMEOUT_S:-1800}" \
-       "$_au_nix" build --no-link --impure \
-       "$AGENT_BOX_NIXPKGS#$_au_attr" >&2; then
+       "$_au_nix" build --no-link --print-out-paths --impure \
+       "$AGENT_BOX_NIXPKGS#$_au_attr")"; then
     exec 8>&-
     echo "upgrade: could not build '$_au_agent' at the new pin - is the" \
          "box offline? Nothing was changed." >&2
@@ -15120,18 +16748,30 @@ agent_upgrade() {
   # attrPath (measured: two elements, `hello` and `hello-1`, one binary
   # name and no way to say which one wins). A failure here stops the run
   # rather than adding on top of it.
-  if ! "$_au_nix" profile remove "$_au_attr" >&2; then
-    exec 8>&-
-    echo "upgrade: could not remove the old '$_au_agent' element -" \
-         "check \`nix profile list\`. Nothing was changed." >&2
-    return 1
-  fi
+  #
+  # ALL of them, not just the one named after the attribute (issue #1183):
+  # a profile that already holds `codex` AND `codex-1` (the same attribute
+  # from two pins) kept the second one, which could still win the binary
+  # name, while the pin file said the upgrade worked. Elements are matched
+  # on their attrPath, so an unrelated package whose name merely starts
+  # with the harness name (codex-profile, a user's own wrapper) is left alone.
+  _au_names="$(_au_elements "$_au_nix" "$_au_attr")" || _au_names="$_au_attr"
+  [ -n "$_au_names" ] || _au_names="$_au_attr"
+  for _au_el in $_au_names; do
+    if ! "$_au_nix" profile remove "$_au_el" >&2; then
+      exec 8>&-
+      echo "upgrade: could not remove the old '$_au_agent' element" \
+           "'$_au_el' - check \`nix profile list\`. Nothing was changed." >&2
+      return 1
+    fi
+  done
 
   if NIXPKGS_ALLOW_UNFREE=1 \
        timeout "''${AGENT_BOX_JIT_INSTALL_TIMEOUT_S:-1800}" \
        "$_au_nix" profile add --impure \
        "$AGENT_BOX_NIXPKGS#$_au_attr" >&2; then
     printf '%s\n' "$AGENT_BOX_NIXPKGS" > "$_au_pin" || true
+    _au_check_selected "$_au_nix" "$_au_agent" "$_au_out"
     exec 8>&-
     # A session that is ALREADY running keeps the binary it started, since
     # its process holds the old store path open. New sessions get this one.
@@ -15361,10 +17001,14 @@ _hc_usage() {
   cat >&2 <<'USAGE'
 usage: agent-box-harness ls
        agent-box-harness upgrade [NAME...]
+       agent-box-harness prune
 
   ls        what this box installed for you, and the pin it came from
   upgrade   move those onto the pin this box carries now; no NAME means
             every harness this box installed for you
+  prune     remove the old ~/.nix-profile-*-link generations and all but the
+            newest 3 generations of your profile, so the daily garbage
+            collection can free them (the box does this after an upgrade)
 
 A harness is the CLI PROGRAM a session runs (claude, codex, agy) — not an agent
 profile, which is a harness plus a model and an effort level. `agent-box-
@@ -15419,8 +17063,11 @@ _hc_main() {
       echo "" >&2
       echo "This moved only what agent-box installed. For the rest of" \
            "your own profile: nix profile upgrade --all" >&2
+      # Old generations pin the builds this just replaced (issue #1182).
+      agent_prune || true
       return $_hc_rc
       ;;
+    (prune) shift; [ $# -eq 0 ] || { _hc_usage; return 2; }; agent_prune ;;
     (""|-h|--help|help) _hc_usage; return 0 ;;
     (*) echo "agent-box-harness: unknown command '$1'" >&2; _hc_usage; return 2 ;;
   esac
@@ -15455,15 +17102,125 @@ _hc_main "$@"
     export LOCAL_WEBHOOK_STATE_DIR="$STATE_DIR"
     # Never let a CLI invocation bind the ingress the daemon owns.
     export LOCAL_WEBHOOK_PORT=0
-    # A Claude Remote Control daemon gives every app conversation the same
-    # LOCAL_WEBHOOK_SESSION. In claude-send mode local-webhook keys the filter per
-    # conversation instead (webhook.py conversation_scoped):
-    # "<LOCAL_WEBHOOK_SESSION>.c<first 8 hex of CLAUDE_CODE_SESSION_ID>". Export the
-    # same key, so this CLI's own reads of filter.<key>.json (stored notes, codex
-    # wake) look at the file the plugin delivers from. webhook.py leaves an
-    # already-scoped key alone. Without this, one conversation's subscription was
-    # delivered to every conversation of the daemon.
+    # A daemon child has TWO Claude IDs on current Claude Code: Bash sees the
+    # native transcript ID, but its MCP server sees a different ID. The peer keys
+    # its filter with the latter. Resolve the live peer by process ancestry, never
+    # by recency or the daemon pane, and give webhook.py the peer's actual ID.
+    _claude_scope_verified=""
     if [ "''${LOCAL_WEBHOOK_CLAUDE_DELIVERY:-}" = send ] && [ -n "''${LOCAL_WEBHOOK_SESSION:-}" ]; then
+      case "$LOCAL_WEBHOOK_SESSION" in
+        (*.c????????) ;;
+        (*)
+          _peer_id="$("$PY" - "$STATE_DIR" "$LOCAL_WEBHOOK_SESSION" <<'PYCODE'
+    import glob
+    import json
+    import os
+    import re
+    import socket
+    import stat
+    import sys
+
+    state, key = sys.argv[1:]
+    config = os.environ.get('CLAUDE_CONFIG_DIR') or os.path.expanduser('~/.claude')
+    native = os.environ.get('CLAUDE_CODE_SESSION_ID', ''')
+    if not re.fullmatch(r'[A-Za-z0-9_-]+', key) or not re.fullmatch(r'[0-9a-fA-F-]{36}', native):
+        sys.exit(1)
+    pid = os.getppid()
+    owners = []
+    for _ in range(16):
+        if pid <= 1:
+            break
+        try:
+            fields = open('/proc/%d/stat' % pid).read().rpartition(')')[2].split()
+            try:
+                with open(os.path.join(config, 'sessions', '%d.json' % pid)) as fh:
+                    record = json.load(fh)
+                if (record.get('pid') == pid and record.get('sessionId') == native
+                        and str(record.get('procStart')) == fields[19]
+                        and record.get('entrypoint') == 'sdk-cli'
+                        and stat.S_ISSOCK(os.stat(record['messagingSocketPath']).st_mode)):
+                    owners.append((pid, record['messagingSocketPath']))
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
+            pid = int(fields[1])
+        except (OSError, ValueError, IndexError):
+            break
+    if len(owners) != 1:
+        sys.exit(1)
+
+
+    def connects(path):
+        # A bound socket file is not a listener. Connect through a directory fd so
+        # a long path stays within the AF_UNIX limit.
+        fd = os.open(os.path.dirname(path), os.O_RDONLY)
+        try:
+            with socket.socket(socket.AF_UNIX) as conn:
+                conn.settimeout(1)
+                conn.connect('/proc/self/fd/%d/%s' % (fd, os.path.basename(path)))
+        finally:
+            os.close(fd)
+
+
+    # The Claude inbox must accept connections too, not only the webhook peer.
+    try:
+        connects(owners[0][1])
+    except (OSError, ValueError):
+        sys.exit(1)
+    # The state directory is a literal path, even if it holds glob characters.
+    instances = os.path.join(glob.escape(state), 'instances')
+    peers = []
+    for path in glob.glob(os.path.join(instances, key + '.c*.sock')):
+        name = os.path.basename(path)
+        match = re.fullmatch(re.escape(key) + r'\.c([0-9a-f]{8})\.([0-9]+)\.sock', name)
+        if not match:
+            continue
+        try:
+            peer = int(match.group(2))
+            fields = open('/proc/%d/stat' % peer).read().rpartition(')')[2].split()
+            if int(fields[1]) != owners[0][0] or not stat.S_ISSOCK(os.stat(path).st_mode):
+                continue
+            connects(path)
+            with open('/proc/%d/environ' % peer, 'rb') as fh:
+                env = dict(x.split(b'=', 1) for x in fh.read().split(b'\0') if b'=' in x)
+            ident = env.get(b'CLAUDE_CODE_SESSION_ID', b''').decode()
+            override = env.get(b'LOCAL_WEBHOOK_CLAUDE_TARGET', b''').decode().strip()
+            if (env.get(b'LOCAL_WEBHOOK_SESSION', b''').decode() == key
+                    and env.get(b'LOCAL_WEBHOOK_CLAUDE_DELIVERY') == b'send'
+                    and (not override or override == owners[0][1])
+                    and re.fullmatch(r'[0-9a-fA-F-]{36}', ident)
+                    and re.sub(r'[^0-9a-f]', ''', ident.lower())[:8] == match.group(1)):
+                peers.append((ident, match.group(1), path))
+        except (OSError, ValueError, UnicodeError, IndexError):
+            continue
+    if len(peers) != 1:
+        sys.exit(1)
+    ident, suffix, peer_path = peers[0]
+    # local-webhook's receiver shares the inbox among all live peers of a key,
+    # including a peer whose owner cannot be discovered here.
+    live = []
+    for path in glob.glob(os.path.join(instances, key + '.c' + suffix + '.*.sock')):
+        match = re.fullmatch(re.escape(key) + r'\.c' + suffix + r'\.([0-9]+)\.sock', os.path.basename(path))
+        if not match:
+            continue
+        try:
+            os.kill(int(match.group(1)), 0)
+            if stat.S_ISSOCK(os.stat(path).st_mode):
+                live.append(path)
+        except OSError:
+            continue
+    # The one live socket must be the peer validated above, not a replacement.
+    if live != [peer_path]:
+        sys.exit(1)
+    print(ident)
+    PYCODE
+    )" || _peer_id=""
+          if [ -n "$_peer_id" ]; then
+            CLAUDE_CODE_SESSION_ID="$_peer_id"
+            export CLAUDE_CODE_SESSION_ID
+            _claude_scope_verified=1
+          fi
+          ;;
+      esac
       _conv="$(printf '%s' "''${CLAUDE_CODE_SESSION_ID:-}" | tr 'A-Z' 'a-z' | tr -cd '0-9a-f' | cut -c1-8)"
       if [ "''${#_conv}" -eq 8 ]; then
         case "$LOCAL_WEBHOOK_SESSION" in
@@ -16537,10 +18294,17 @@ _hc_main "$@"
       ' >&2
     }
 
+    # The delegate lowercases and strips --deliver-to; every check here has to see
+    # the same value, or "SESSION" would skip the peer checks "session" gets.
+    normalize_delivery() {
+      printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'
+    }
+
     cmd="''${1:-}"; shift || true
     case "$cmd" in
       subscribe)
         deliver_to=session
+        codex_thread_arg=""; no_codex_peer=0
         ensure_state
         if [ "''${1:-}" != "-h" ] && [ "''${1:-}" != "--help" ]; then
           have_when=0; have_drop=0; topic=""; want=""
@@ -16572,7 +18336,8 @@ _hc_main "$@"
             a=$1; shift; argc=$((argc - 1))
             if [ -n "$want" ]; then
               case "$want" in
-                (deliver-to) deliver_to="$a" ;;
+                (deliver-to) deliver_to="$(normalize_delivery "$a")" ;;
+                (cthread) codex_thread_arg="$(printf '%s' "$a" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')" ;;
                 (claim)
                   # Reject the empty value HERE. claim_clauses has its own
                   # guard, but it is unreachable for this: an empty spec
@@ -16597,8 +18362,15 @@ _hc_main "$@"
             fi
             case "$a" in
               --deliver-to) want=deliver-to ;;
+              --codex-thread) want=cthread ;;
+              # webhook.py reads only the two-word form and refuses this one after
+              # the peer would already have been retargeted: say so up front.
+              --codex-thread=*)
+                echo "agent-box-webhook: use --codex-thread VALUE (separate words)" >&2
+                exit 2 ;;
+              --no-codex-peer) no_codex_peer=1 ;;
               --name) want=name ;;
-              --deliver-to=*) deliver_to="''${a#--deliver-to=}" ;;
+              --deliver-to=*) deliver_to="$(normalize_delivery "''${a#--deliver-to=}")" ;;
               # --drop is the old name of --exclude. Its value is consumed here
               # (so it is never read as the topic) and forwarded unchanged.
               --drop|--exclude)
@@ -16712,6 +18484,16 @@ _hc_main "$@"
                  "restart NAME) so it delivers through the Claude inbox, use a standing" \
                  "watch (--deliver-to subagent), or work in an interactive session" >&2
             exit 2
+          fi
+          # A scope derived only from the caller's ID can name a different filter
+          # than its live MCP peer. Refuse before writing an ownership rule.
+          # An explicitly scoped key is reserved for router delivery, not claims.
+          if [ "$deliver_to" = session ] && [ -n "''${claims:-}" ] \
+              && [ "''${LOCAL_WEBHOOK_CLAUDE_DELIVERY:-}" = send ] \
+              && [ -z "$_claude_scope_verified" ]; then
+            echo "agent-box-webhook: cannot verify this Claude conversation's live" \
+                 "webhook peer and inbox; refusing the claim before writing a filter." >&2
+            exit 1
           fi
           # The relevance dimension, resolved once: a named policy or the
           # caller's own predicate, never both — they are two spellings of the
@@ -16931,7 +18713,184 @@ _hc_main "$@"
             fi
           fi
         fi
-        "$PY" "$SCRIPT" "$cmd" "$@" || exit $?
+        # The thread the delegate will deliver to: --codex-thread, then the same
+        # environment order as webhook.py. --no-codex-peer starts no Codex peer.
+        _codex_thread="''${codex_thread_arg:-''${LOCAL_WEBHOOK_CODEX_THREAD:-''${CODEX_THREAD_ID:-''${CODEX_SESSION_ID:-}}}}"
+        _codex_thread="$(printf '%s' "$_codex_thread" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
+        _codex_claim=0
+        if [ "$cmd" = subscribe ] && [ "$deliver_to" = session ] && [ -n "''${claims:-}" ] \
+            && [ -n "$_codex_thread" ] && [ "$no_codex_peer" = 0 ]; then
+          _codex_claim=1
+        fi
+        # A claim suppresses another worker only while a peer owns its key.
+        # Codex normally starts its peer after writing the filter; its CLI warns
+        # but exits zero if that startup fails. Check it first so a claim cannot
+        # report success with no route at all.
+        if [ "$_codex_claim" = 1 ]; then
+          if ! WEBHOOK_CLAIM_THREAD="$_codex_thread" WEBHOOK_CLAIM_TOPIC="$topic" "$PY" - "$SCRIPT" <<'PYCODE'
+    import importlib.util
+    import os
+    import socket
+    import stat
+    import sys
+    import time
+
+    spec = importlib.util.spec_from_file_location('webhook_claim_preflight', sys.argv[1])
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    if not os.environ.get('LOCAL_WEBHOOK_SESSION'):
+        print('agent-box-webhook: refusing claim: no session delivery key', file=sys.stderr)
+        sys.exit(1)
+    thread = os.environ['WEBHOOK_CLAIM_THREAD']
+    topic = os.environ.get('WEBHOOK_CLAIM_TOPIC', ''')
+    # Starting this peer retargets the shared one. A claim the delegate is going to
+    # refuse must not get that far, so reject the obviously malformed topic here.
+    # The delegate's own grammar: "source:key", "source:prefix/*" or the bare
+    # "owner/name" shorthand; a whole source ("github:*") is refused there.
+    if not (module.GH_SHORTHAND.match(topic) or (topic and not module.topic_invalid_reason(topic))):
+        print('agent-box-webhook: refusing claim: invalid topic %r' % topic, file=sys.stderr)
+        sys.exit(1)
+    previous = module.read_codex_peer(module.FILTER_KEY) or {}
+
+
+    def restore_previous():
+        # Do not leave another task's delivery dead because this one could not
+        # start. Skip it if somebody else retargeted the peer since.
+        old = str(previous.get('thread') or ''')
+        current = module.read_codex_peer(module.FILTER_KEY) or {}
+        if old and old.lower() != thread.lower() and str(current.get('thread') or ''').lower() in (''', thread.lower()):
+            try:
+                module.ensure_codex_peer(old)
+            except Exception:
+                pass
+
+
+    result = module.ensure_codex_peer(thread)
+    if result.get('state') == 'failed':
+        restore_previous()
+        print('agent-box-webhook: refusing claim: codex peer unavailable: %s' % result.get('error'), file=sys.stderr)
+        sys.exit(1)
+    path = os.path.join(module.INSTANCE_DIR, '%s.%s.sock' % (module.FILTER_KEY, result['pid']))
+    for _ in range(20):
+        try:
+            if stat.S_ISSOCK(os.stat(path).st_mode):
+                fd = os.open(os.path.dirname(path), os.O_RDONLY)
+                try:
+                    with socket.socket(socket.AF_UNIX) as conn:
+                        conn.settimeout(1)
+                        conn.connect('/proc/self/fd/%d/%s' % (fd, os.path.basename(path)))
+                finally:
+                    os.close(fd)
+                break
+        except OSError:
+            pass
+        time.sleep(0.1)
+    else:
+        restore_previous()
+        print('agent-box-webhook: refusing claim: codex peer has no live socket', file=sys.stderr)
+        sys.exit(1)
+    PYCODE
+          then exit 1; fi
+        fi
+        if [ "$cmd" = subscribe ] && [ "$deliver_to" = session ] && [ -n "''${claims:-}" ] \
+            && [ "$_codex_claim" = 0 ] \
+            && [ "''${LOCAL_WEBHOOK_CLAUDE_DELIVERY:-}" != send ]; then
+          if ! "$PY" - <<'PYCODE'
+    import glob
+    import os
+    import re
+    import socket
+    import stat
+    import sys
+    key = os.environ.get('LOCAL_WEBHOOK_SESSION', ''')
+    state = os.environ['LOCAL_WEBHOOK_STATE_DIR']
+    if not re.fullmatch(r'[A-Za-z0-9._-]+', key):
+        print('agent-box-webhook: refusing claim: no session delivery key', file=sys.stderr)
+        sys.exit(1)
+    live = []
+    for path in glob.glob(os.path.join(glob.escape(state), 'instances', glob.escape(key) + '.*.sock')):
+        match = re.fullmatch(re.escape(key) + r'\.([0-9]+)\.sock', os.path.basename(path))
+        if not match:
+            continue
+        try:
+            os.kill(int(match.group(1)), 0)
+            if stat.S_ISSOCK(os.stat(path).st_mode):
+                fd = os.open(os.path.dirname(path), os.O_RDONLY)
+                try:
+                    with socket.socket(socket.AF_UNIX) as conn:
+                        conn.settimeout(1)
+                        conn.connect('/proc/self/fd/%d/%s' % (fd, os.path.basename(path)))
+                finally:
+                    os.close(fd)
+                live.append(path)
+        except OSError:
+            continue
+    if len(live) != 1:
+        print('agent-box-webhook: refusing claim: expected one live session peer, found %d' % len(live),
+              file=sys.stderr)
+        sys.exit(1)
+    PYCODE
+          then exit 1; fi
+        fi
+        if [ "$_codex_claim" = 1 ]; then
+          _claim_out="$(mktemp "$STATE_DIR/.claim-out.XXXXXX")" || exit 1
+          _claim_err="$(mktemp "$STATE_DIR/.claim-err.XXXXXX")" || { rm -f "$_claim_out"; exit 1; }
+          _claim_status=0
+          "$PY" "$SCRIPT" "$cmd" "$@" >"$_claim_out" 2>"$_claim_err" || _claim_status=$?
+          if grep -Fq 'codex delivery is NOT wired' "$_claim_err"; then
+            cat "$_claim_err" >&2
+            echo "agent-box-webhook: claim was stored but its Codex peer failed;" \
+                 "delivery is unavailable. Retry or unsubscribe." >&2
+            rm -f "$_claim_out" "$_claim_err"
+            exit 1
+          fi
+          # The peer can exit between the preflight and the filter write, and
+          # webhook.py then reports success. Look at the peer again before saying so.
+          if [ "$_claim_status" -eq 0 ] && ! WEBHOOK_CLAIM_THREAD="$_codex_thread" "$PY" - "$SCRIPT" <<'PYCODE'
+    import importlib.util
+    import os
+    import socket
+    import stat
+    import sys
+    import time
+
+    spec = importlib.util.spec_from_file_location('webhook_claim_postcheck', sys.argv[1])
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    thread = os.environ['WEBHOOK_CLAIM_THREAD']
+    for _ in range(20):
+        peer = module.codex_peer_status() or {}
+        if peer.get('alive') is True and str(peer.get('thread') or ''').lower() == thread.lower():
+            path = os.path.join(module.INSTANCE_DIR, '%s.%s.sock' % (module.FILTER_KEY, peer.get('pid')))
+            try:
+                if stat.S_ISSOCK(os.stat(path).st_mode):
+                    fd = os.open(os.path.dirname(path), os.O_RDONLY)
+                    try:
+                        with socket.socket(socket.AF_UNIX) as conn:
+                            conn.settimeout(1)
+                            conn.connect('/proc/self/fd/%d/%s' % (fd, os.path.basename(path)))
+                    finally:
+                        os.close(fd)
+                    sys.exit(0)
+            except OSError:
+                pass
+        time.sleep(0.1)
+    sys.exit(1)
+    PYCODE
+          then
+            cat "$_claim_err" >&2
+            echo "agent-box-webhook: claim was stored but its Codex peer is not reachable;" \
+                 "delivery is unavailable. Retry or unsubscribe." >&2
+            rm -f "$_claim_out" "$_claim_err"
+            exit 1
+          fi
+          cat "$_claim_out"
+          cat "$_claim_err" >&2
+          rm -f "$_claim_out" "$_claim_err"
+          [ "$_claim_status" -eq 0 ] || exit "$_claim_status"
+        else
+          "$PY" "$SCRIPT" "$cmd" "$@" || exit $?
+        fi
         if [ "$deliver_to" = session ] && [ -n "''${claims:-}" ]; then
           claim_coverage_hints "$topic" "$claim_any"
         fi
@@ -16949,6 +18908,10 @@ _hc_main "$@"
         self_echo_hint
         if [ "$deliver_to" = session ] && [ -n "''${topic:-}" ]; then
           remember_codex_wake
+        fi
+        if [ "$cmd" = subscribe ] && [ "$deliver_to" = session ] && [ -n "''${claims:-}" ]; then
+          echo "agent-box-webhook: a claim records a subscription; delivery depends on" \
+               "the peer, receiver and target remaining healthy and is not guaranteed." >&2
         fi
         ;;
       upgrade-default-watches)
@@ -21710,6 +23673,7 @@ esac
     { "name": "AGENT_BOX_CAPACITY_BIN", "kind": "bin", "program": "agent-box-session-capacity" },
     { "name": "AGENT_BOX_ENVSTORE_BIN", "kind": "bin", "program": "agent-box-envstore" },
     { "name": "AGENT_BOX_WHATSAPP_BIN", "kind": "bin", "program": "agent-box-whatsapp" },
+    { "name": "AGENT_BOX_CHAT_BIN", "kind": "bin", "program": "agent-box-chat" },
     { "name": "AGENT_BOX_SLACK_BIN", "kind": "bin", "program": "agent-box-slack" },
     { "name": "LOCAL_WEBHOOK_ACK_CMD", "kind": "bin", "program": "agent-box-webhook-ack", "condition": "webhook" }
   ],
@@ -22067,6 +24031,7 @@ esac
     "agent-box-session-capacity" = "${capacityCli}/bin/agent-box-session-capacity";
     "agent-box-profile" = "${profileCli}/bin/agent-box-profile";
     "agent-box-whatsapp" = "${whatsappCli}/bin/agent-box-whatsapp";
+    "agent-box-chat" = "${chatCli}/bin/agent-box-chat";
     "agent-box-slack" = "${slackCli}/bin/agent-box-slack";
     "agent-box-watch-route" = "${watchRouteCli}/bin/agent-box-watch-route";
     "agent-box-harness" = "${harnessCli}/bin/agent-box-harness";
@@ -24142,6 +26107,57 @@ esac
       return 0
     }
 
+    # nix-store (and nix-env) live next to the nix agent_nix_bin found; the
+    # tests shim all three in one directory, so no new environment knob is needed.
+    _rp_nixtool() {
+      _rp_nb="$(agent_nix_bin)" || return 1
+      _rp_nt="''${_rp_nb%/*}/$1"
+      [ -x "$_rp_nt" ] || return 1
+      printf '%s' "$_rp_nt"
+    }
+
+    # _rp_addroot STOREPATH LINK: make LINK a symlink to STOREPATH AND register
+    # it as an indirect GC root with the daemon. Fails (changing nothing the
+    # caller relies on) when there is no nix-store to ask.
+    _rp_addroot() {
+      _rp_ns="$(_rp_nixtool nix-store)" || return 1
+      "$_rp_ns" --add-root "$2" --indirect --realise "$1" >/dev/null
+    }
+
+    # _rp_rooted STOREPATH DIR: true when some GC root under DIR/profile-*
+    # keeps STOREPATH alive. `nix-store --query --roots` prints "ROOT -> PATH".
+    _rp_rooted() {
+      _rp_ns="$(_rp_nixtool nix-store)" || return 1
+      "$_rp_ns" --query --roots "$1" 2>/dev/null \
+        | while IFS= read -r _rp_l; do
+            case "''${_rp_l%% -> *}" in ("$2"/profile-*) echo y; break ;; esac
+          done | grep -q y
+    }
+
+    # Make sure the ACTIVE generation of the state-dir profile is a GC root.
+    # Boxes repaired before this check existed hold a profile-N-link made with
+    # a bare `ln`; until `nix profile` writes another generation it is rooted
+    # only through the old detached chain. Stamped, so the common case costs
+    # one file read per session start.
+    _rp_ensure_root() {
+      _re_dir="''${XDG_STATE_HOME:-$HOME/.local/state}/nix/profiles"
+      [ "$(readlink "$HOME/.nix-profile" 2>/dev/null)" = "$_re_dir/profile" ] || return 0
+      _re_gen="$(readlink "$_re_dir/profile" 2>/dev/null)" || return 0
+      case "$_re_gen" in (profile-[0-9]*-link) ;; (*) return 0 ;; esac
+      _re_cur="$(readlink -f "$_re_dir/profile" 2>/dev/null)" || return 0
+      [ -d "$_re_cur" ] || return 0
+      _re_stamp="$_jit_dir/profile-rooted"
+      _re_seen=""
+      [ -r "$_re_stamp" ] && read -r _re_seen < "$_re_stamp"
+      [ "$_re_seen" = "$_re_cur" ] && return 0
+      if ! _rp_rooted "$_re_cur" "$_re_dir"; then
+        _rp_addroot "$_re_cur" "$_re_dir/$_re_gen" || return 1
+        echo "session: registered $_re_dir/$_re_gen as a GC root (issue #1182)" >&2
+      fi
+      mkdir -p "$_jit_dir" && printf '%s\n' "$_re_cur" > "$_re_stamp"
+      return 0
+    }
+
     repair_nix_profile() {
       # Re-attach a detached ~/.nix-profile to the user's state-dir profile
       # (issue #1182).
@@ -24163,7 +26179,7 @@ esac
       _rp_link="$HOME/.nix-profile"
       [ -L "$_rp_link" ] || return 0
       _rp_t="$(readlink "$_rp_link")" || return 0
-      _rp_detached "$_rp_t" || return 0
+      _rp_detached "$_rp_t" || { _rp_ensure_root || true; return 0; }
       _rp_dir="''${XDG_STATE_HOME:-$HOME/.local/state}/nix/profiles"
       mkdir -p "$_rp_dir" "$(dirname "$_jit_lock")" || return 1
       # Same lock as harness installs: a concurrent `nix profile` write must
@@ -24196,7 +26212,13 @@ esac
             || [ -L "$_rp_dir/profile-$_rp_n-link" ]; do
         _rp_n=$((_rp_n + 1))
       done
-      if ln -sT "$_rp_cur" "$_rp_dir/profile-$_rp_n-link" \
+      # `nix-store --add-root --indirect`, not `ln`: a link made by hand is not
+      # a GC root, and the detached .nix-profile-*-link chain this repair leaves
+      # behind is the ONLY thing that pins the profile until something else
+      # writes a generation. Removing that chain (agent_prune) would then let GC
+      # collect the user's whole profile. Nix registers the root itself when it
+      # writes a generation; this does the same for the one made here.
+      if _rp_addroot "$_rp_cur" "$_rp_dir/profile-$_rp_n-link" \
          && ln -s "profile-$_rp_n-link" "$_rp_dir/profile.new.$$" \
          && mv -Tf "$_rp_dir/profile.new.$$" "$_rp_dir/profile" \
          && ln -s "$_rp_dir/profile" "$_rp_link.new.$$" \
@@ -24209,6 +26231,73 @@ esac
       rm -f "$_rp_dir/profile.new.$$" "$_rp_link.new.$$"
       exec 8>&-
       return 1
+    }
+
+    agent_prune() {
+      # agent_prune - drop what a profile no longer needs, so the daily GC can
+      # free it (issue #1182). Two things, in this order:
+      #
+      #   1. The detached ~/.nix-profile-*-link chain a pre-#1185 box left
+      #      behind. Each link is a GC root and each pinned an old codex,
+      #      claude-code or chromium (~600 MB apiece). Removed only once the
+      #      state-dir profile is rooted by Nix itself, because until then this
+      #      chain is the only thing keeping the user's current tools alive.
+      #   2. Old generations of the state-dir profile, keeping the newest
+      #      AGENT_BOX_PROFILE_KEEP (default 3), the current one included.
+      #
+      # This user's profile only. The box's own runtime profile (the update
+      # rollback target) is root's and is not touched here. Nothing is
+      # collected here either: the root-owned daily nix-collect-garbage does
+      # that once the roots are gone.
+      _ap_dir="''${XDG_STATE_HOME:-$HOME/.local/state}/nix/profiles"
+      if [ "$(readlink "$HOME/.nix-profile" 2>/dev/null)" != "$_ap_dir/profile" ]; then
+        echo "prune: ~/.nix-profile is not the state-dir profile; nothing to do" \
+             "(a detached one is re-attached at the next session start)" >&2
+        return 0
+      fi
+      _ap_keep="''${AGENT_BOX_PROFILE_KEEP:-3}"
+      case "$_ap_keep" in (""|*[!0-9]*|0) _ap_keep=3 ;; esac
+      mkdir -p "$_jit_dir" "$(dirname "$_jit_lock")"
+      exec 8>>"$_jit_lock"
+      if ! "''${AGENT_BOX_FLOCK_BIN:?}" -w "''${AGENT_BOX_JIT_LOCK_WAIT_S:-900}" 8; then
+        exec 8>&-
+        echo "prune: another session holds the harness lock; try again later" >&2
+        return 1
+      fi
+      _rp_ensure_root || true
+      _ap_cur="$(readlink -f "$_ap_dir/profile" 2>/dev/null)" || _ap_cur=""
+      if [ -z "$_ap_cur" ] || ! _rp_rooted "$_ap_cur" "$_ap_dir"; then
+        exec 8>&-
+        echo "prune: the active profile is not a GC root under $_ap_dir," \
+             "so the old links are NOT removed" >&2
+        return 1
+      fi
+      _ap_n=0
+      for _ap_l in "$HOME"/.nix-profile-*; do
+        [ -L "$_ap_l" ] || continue
+        # Only the exact shape: .nix-profile(-<digits>-link)+
+        _ap_x="''${_ap_l##*/}"; _ap_x="''${_ap_x#.nix-profile}"
+        while :; do
+          case "$_ap_x" in
+            ("") break ;;
+            (-[0-9]*-link*)
+              _ap_d="''${_ap_x#-}"; _ap_d="''${_ap_d%%-*}"
+              case "$_ap_d" in (""|*[!0-9]*) _ap_x=bad; break ;; esac
+              _ap_x="''${_ap_x#-"$_ap_d"-link}" ;;
+            (*) _ap_x=bad; break ;;
+          esac
+        done
+        [ -z "$_ap_x" ] || continue
+        rm -f "$_ap_l" && _ap_n=$((_ap_n + 1))
+      done
+      [ "$_ap_n" -eq 0 ] || echo "prune: removed $_ap_n old ~/.nix-profile-*-link" \
+        "generation link(s)" >&2
+      if _ap_env="$(_rp_nixtool nix-env)"; then
+        "$_ap_env" --profile "$_ap_dir/profile" --delete-generations "+$_ap_keep" >&2 \
+          || echo "prune: could not delete old generations (profile kept)" >&2
+      fi
+      exec 8>&-
+      return 0
     }
 
     agent_install() {
@@ -24317,6 +26406,54 @@ esac
       return 1
     }
 
+    _au_elements() {
+      # _au_elements NIX ATTR - the profile elements installed from nixpkgs
+      # attribute ATTR, one name per line (empty when none or when `nix profile
+      # list --json` or jq is unavailable, so the caller falls back to ATTR).
+      command -v jq >/dev/null 2>&1 || return 1
+      "$1" profile list --json 2>/dev/null \
+        | jq -r --arg a "$2" '.elements // {} | to_entries[]
+            | select((.value.attrPath // "") | endswith("." + $a))
+            | .key' 2>/dev/null
+    }
+
+    _au_check_selected() {
+      # _au_check_selected NIX AGENT [OUTPATHS] - say so when the binary a
+      # session will run is not from the pinned build. Reports; never fails the
+      # upgrade, because a deliberate override (a user's own wrapper with a
+      # lower priority number) is theirs to keep, and failing here would make
+      # every update re-run the whole remove/add cycle. OUTPATHS is what this
+      # run just built; without it (the already-at-the-pin path) the harness's
+      # own elements stand in for it.
+      _cs_real="$(readlink -f "$HOME/.nix-profile/bin/$2" 2>/dev/null)" || return 0
+      [ -n "$_cs_real" ] || return 0
+      command -v jq >/dev/null 2>&1 || return 0
+      _cs_json="$("$1" profile list --json 2>/dev/null)" || return 0
+      _cs_want="''${3:-}"
+      if [ -z "$_cs_want" ]; then
+        _cs_attr="$(agent_attr "$2")" || return 0
+        _cs_want="$(printf '%s' "$_cs_json" | jq -r --arg a "$_cs_attr" \
+          '.elements // {} | to_entries[]
+           | select((.value.attrPath // "") | endswith("." + $a))
+           | .value.storePaths[]?' 2>/dev/null)"
+        [ -n "$_cs_want" ] || return 0
+      fi
+      for _cs_o in $_cs_want; do
+        case "$_cs_real" in ("$_cs_o"/*) return 0 ;; esac
+      done
+      # Name the element that actually provides it: the one with a store path
+      # the resolved binary sits under.
+      _cs_who="$(printf '%s' "$_cs_json" | jq -r --arg r "$_cs_real" \
+        '.elements // {} | to_entries[]
+         | select(any(.value.storePaths[]?; . as $s | $r | startswith($s + "/")))
+         | "\(.key) (priority \(.value.priority // "?"))"' 2>/dev/null | head -n 1)"
+      echo "upgrade: WARNING: '$2' resolves to $_cs_real, not the pinned build." \
+           "Provided by profile element ''${_cs_who:-(unknown)}; the element with" \
+           "the lowest priority number wins the name. Remove it with" \
+           "\`nix profile remove NAME\` if it is not meant to stay." >&2
+      return 0
+    }
+
     agent_upgrade() {
       # agent_upgrade NAME - move an installed harness onto the pin this box
       # carries NOW, and write down that it did.
@@ -24402,6 +26539,9 @@ esac
       _au_was=""
       [ -r "$_au_pin" ] && read -r _au_was < "$_au_pin"
       if [ "$_au_was" = "$AGENT_BOX_NIXPKGS" ]; then
+        # A matching pin says what was INSTALLED, not what runs: report a
+        # different element that wins the binary name (issue #1183).
+        _au_check_selected "$_au_nix" "$_au_agent" ""
         exec 8>&-
         echo "upgrade: '$_au_agent' is already at this box's pin" >&2
         return 0
@@ -24417,10 +26557,10 @@ esac
       # must be a symlink flip and not a multi-minute download that can fail
       # halfway - the same ordering `agentbox update` uses for its own profile
       # swap, for the same reason.
-      if ! NIXPKGS_ALLOW_UNFREE=1 \
+      if ! _au_out="$(NIXPKGS_ALLOW_UNFREE=1 \
            timeout "''${AGENT_BOX_JIT_INSTALL_TIMEOUT_S:-1800}" \
-           "$_au_nix" build --no-link --impure \
-           "$AGENT_BOX_NIXPKGS#$_au_attr" >&2; then
+           "$_au_nix" build --no-link --print-out-paths --impure \
+           "$AGENT_BOX_NIXPKGS#$_au_attr")"; then
         exec 8>&-
         echo "upgrade: could not build '$_au_agent' at the new pin - is the" \
              "box offline? Nothing was changed." >&2
@@ -24432,18 +26572,30 @@ esac
       # attrPath (measured: two elements, `hello` and `hello-1`, one binary
       # name and no way to say which one wins). A failure here stops the run
       # rather than adding on top of it.
-      if ! "$_au_nix" profile remove "$_au_attr" >&2; then
-        exec 8>&-
-        echo "upgrade: could not remove the old '$_au_agent' element -" \
-             "check \`nix profile list\`. Nothing was changed." >&2
-        return 1
-      fi
+      #
+      # ALL of them, not just the one named after the attribute (issue #1183):
+      # a profile that already holds `codex` AND `codex-1` (the same attribute
+      # from two pins) kept the second one, which could still win the binary
+      # name, while the pin file said the upgrade worked. Elements are matched
+      # on their attrPath, so an unrelated package whose name merely starts
+      # with the harness name (codex-profile, a user's own wrapper) is left alone.
+      _au_names="$(_au_elements "$_au_nix" "$_au_attr")" || _au_names="$_au_attr"
+      [ -n "$_au_names" ] || _au_names="$_au_attr"
+      for _au_el in $_au_names; do
+        if ! "$_au_nix" profile remove "$_au_el" >&2; then
+          exec 8>&-
+          echo "upgrade: could not remove the old '$_au_agent' element" \
+               "'$_au_el' - check \`nix profile list\`. Nothing was changed." >&2
+          return 1
+        fi
+      done
 
       if NIXPKGS_ALLOW_UNFREE=1 \
            timeout "''${AGENT_BOX_JIT_INSTALL_TIMEOUT_S:-1800}" \
            "$_au_nix" profile add --impure \
            "$AGENT_BOX_NIXPKGS#$_au_attr" >&2; then
         printf '%s\n' "$AGENT_BOX_NIXPKGS" > "$_au_pin" || true
+        _au_check_selected "$_au_nix" "$_au_agent" "$_au_out"
         exec 8>&-
         # A session that is ALREADY running keeps the binary it started, since
         # its process holds the old store path open. New sessions get this one.
@@ -26004,6 +28156,46 @@ esac
       whatsapp_pid=$!
     }
 
+    # The web chat's routing worker (`agent-box-chat serve`), in this unit's
+    # cgroup like the WhatsApp bridge, and for the same reason: it is the owner's
+    # connection, not a session, so it takes no session slot, and it inherits this
+    # unit's PATH, which the router's session starts and harness probes need. It
+    # starts once the app has accepted a first message (the log exists), so a box
+    # whose owner never opens the app runs nothing. The router backend and model
+    # come from the env store, as they do for the bridge.
+    chat_pid=""
+    chat_last_start=0
+    supervise_chat() {
+      chat="''${AGENT_BOX_CHAT_BIN:-}"
+      [ -x "$chat" ] || return 0
+      chat_dir="''${HOME:-/tmp}/.local/state/agent-box/chat"
+      [ -f "$chat_dir/log.jsonl" ] || return 0
+      if [ -n "$chat_pid" ] && kill -0 "$chat_pid" 2>/dev/null; then
+        return 0
+      fi
+      now="$(date +%s)"
+      [ "$((now - chat_last_start))" -ge 10 ] || return 0
+      chat_last_start="$now"
+      chat_backend=""; chat_model=""
+      envstore="''${AGENT_BOX_ENVSTORE_BIN:-}"
+      if [ -x "$envstore" ]; then
+        chat_env="$("$envstore" json 2>/dev/null)" || chat_env=""
+        if [ -n "$chat_env" ]; then
+          chat_backend="$("$JQ" -r '.AGENT_BOX_ROUTER_BACKEND // empty' <<<"$chat_env" 2>/dev/null)" || chat_backend=""
+          chat_model="$("$JQ" -r '.AGENT_BOX_ROUTER_MODEL // empty' <<<"$chat_env" 2>/dev/null)" || chat_model=""
+        fi
+      fi
+      # stderr to a file the owner can read (this user is not in the journal
+      # groups); one line per failed route. Restarted fresh past 1 MiB.
+      chat_log="$chat_dir/worker.log"
+      if [ -f "$chat_log" ] && [ "$(stat -c %s "$chat_log" 2>/dev/null || echo 0)" -gt 1048576 ]; then
+        : > "$chat_log"
+      fi
+      AGENT_BOX_ROUTER_BACKEND="$chat_backend" AGENT_BOX_ROUTER_MODEL="$chat_model" \
+        "$chat" serve 2>>"$chat_log" &
+      chat_pid=$!
+    }
+
     # local-slack (issue #864) runs in this unit's cgroup like the WhatsApp bridge:
     # it is the user's connection, not a session, so it takes no session slot. It
     # runs while both tokens are in the env store; clearing either stops it. The
@@ -26255,6 +28447,7 @@ esac
       fi
       sync_codex_threads
       supervise_whatsapp
+      supervise_chat
       supervise_slack
       read -rt 2 -u "$TICK_FD" || :
     done
@@ -28983,7 +31176,7 @@ in
         # else in the two files shares a name — the library was written to
         # stay clear of the daemon's globals.
         flakeIgnore = [ "E501" "E302" "E305" "W503" "E226" "E402" "F811" ];
-      } (envStoreLib + capacityLib + ''
+      } (envStoreLib + capacityLib + chatStoreLib + ''
 
 
 # Per-user settings daemon for agent-box (issue #36).
@@ -29099,6 +31292,7 @@ import shutil
 import signal
 import socket
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -29107,6 +31301,7 @@ import time
 import unicodedata
 import urllib.parse
 import urllib.request
+import zlib
 
 # The env store's format lives in ONE place (issue #212): src/lib/envstore.py,
 # which the generated module prepends to this file (see settingsDaemon in
@@ -34602,7 +36797,7 @@ EVENTS_MAX_STREAMS = 8    # a stream costs a thread; past this, clients poll
 # is in flight, which is when the poll it replaces used to run: a render that
 # shows a busy card opens a CONNECT_ACTIVE window, a sample that still finds
 # one busy extends it, and once every card has settled sampling stops.
-EVENTS_TOPICS = ("sessions", "resources", "connect")
+EVENTS_TOPICS = ("sessions", "resources", "connect", "chat")
 EVENTS_RESOURCES_TICK = 5.0
 EVENTS_CONNECT_TICK = 2.5
 EVENTS_CONNECT_ACTIVE = 15.0
@@ -34818,11 +37013,16 @@ class SessionWatcher:
                     return
                 want_sessions = self.wants["sessions"] > 0
                 want_resources = self.wants["resources"] > 0
+                want_chat = self.wants["chat"] > 0
                 want_connect = (self.wants["connect"] > 0
                                 and time.monotonic() < self.connect_until)
             updates = {}
             if want_sessions:
                 updates["sessions"] = session_fingerprint()
+            # The web chat's log: a stat() per tick, only while an open app
+            # follows it. The app re-fetches what is new when this moves.
+            if want_chat:
+                updates["chat"] = json.dumps({"fp": chat_fingerprint()})
             now = time.monotonic()
             # A failure in either extra topic must not end this thread: it
             # would stay registered as running and no stream would ever
@@ -34972,6 +37172,18 @@ STYLE = """<style>
   a.back:hover { color: #e6edf3; }
   .note { color: #8b949e; font-size: 13px; margin: 6px 0 0; }
   .sub-head { font-size: 13px; font-weight: 600; margin: 14px 0 0; }
+  .kv-head { display: flex; align-items: center; justify-content: space-between;
+             gap: 8px; margin-top: 14px; }
+  .kv-head .sub-head { margin: 0; }
+  .kv-dialog { background: #161b22; color: #e6edf3; border: 1px solid #30363d;
+               border-radius: 8px; padding: 16px; width: min(420px, calc(100vw - 32px)); }
+  .kv-dialog::backdrop { background: rgba(1, 4, 9, .7); }
+  .kv-dialog [hidden] { display: none; }
+  .kv-dialog h3 { margin: 0 0 12px; font-size: 15px; }
+  .kv-dialog label { display: block; margin-bottom: 12px; font-size: 13px; }
+  .kv-dialog label > input, .kv-dialog label > textarea { display: block; width: 100%;
+               box-sizing: border-box; margin-top: 4px; }
+  .kv-actions { justify-content: flex-end; margin: 0; }
   .note a { color: #58a6ff; text-decoration: none; }
   .note a:hover { text-decoration: underline; }
   code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -35555,6 +37767,51 @@ SESSIONS_SECTION_TPL = """<section>
 # own, it is a thing you pick in the row above, and the two panels read in
 # the order the work happens. The note says which way the override runs,
 # because the session row now has two controls that both name a harness.
+# The secrets half of the Add profile form, drawn only when the box has a
+# secret broker. Same split as the edit pane: harness environment above, secrets
+# for tools here. Values reach the broker after the profile file is written.
+NEW_PROFILE_SECRETS = """<div class="kv-head">
+          <p class="sub-head">Secrets for tools</p>
+          <button type="button" class="btn" data-kv-add="secret" data-kv-stage>Add</button>
+        </div>
+        <p class="note">Optional. Values the assistant never sees. It can only
+        ask a tool (<code>exec_with_secrets</code>) to run one command with
+        chosen secrets. A name can be a secret or a harness setting, not both.</p>
+        <ul class="tbl subs" data-kv-list="secret" hidden></ul>"""
+
+# One dialog for every add/edit of a harness setting or secret, the way
+# GitHub's "environment secrets" pane does it: a single Add button in the
+# section header, edit and delete beside each name, and a name/value popup.
+# settings.js points the form at the right endpoint, or stages the row in the
+# Add profile form. The row template there is what a staged row looks like.
+def kv_dialog_html(base):
+    return (
+        f'<dialog id="kv-dialog" class="kv-dialog" data-base="{base}">'
+        f'<form method="post" id="kv-form">'
+        f'<h3 data-kv-title></h3>'
+        f'<input type="hidden" name="name">'
+        f'<label>Name<input type="text" name="key" required '
+        f'pattern="[A-Za-z_][A-Za-z0-9_]*" autocomplete="off" '
+        f'spellcheck="false" placeholder="NAME"></label>'
+        f'<label>Value<input type="password" name="value" data-kv-env '
+        f'autocomplete="off" placeholder="value">'
+        f'<textarea name="value" class="secret-value" rows="3" data-kv-secret '
+        f'spellcheck="false" autocomplete="off" placeholder="value" hidden '
+        f'disabled></textarea></label>'
+        f'<div class="row kv-actions">'
+        f'<button type="button" class="btn" data-kv-cancel>Cancel</button>'
+        f'<button type="submit" class="btn">Save</button></div>'
+        f'</form>'
+        f'<template id="kv-row-tpl"><li data-kv-staged>'
+        f'<span class="nm">{ICON_LOCK}<code></code></span>'
+        f'<span class="acts">'
+        f'<button type="button" class="icon" data-kv-edit aria-label="Edit" '
+        f'title="Edit">{ICON_PENCIL}</button>'
+        f'<button type="button" class="icon idanger" data-kv-del '
+        f'aria-label="Remove" title="Remove">{ICON_TRASH}</button></span>'
+        f'</li></template></dialog>')
+
+
 PROFILES_SECTION_TPL = """<section>
     <div class="sec-head">
       <h2 id="profiles">Profiles<a class="heading-anchor" href="#profiles" aria-label="Copy link to Profiles" title="Copy link to Profiles"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M7.775 3.275a3.25 3.25 0 0 1 4.596 0l.354.354a3.25 3.25 0 0 1 0 4.596l-2.25 2.25a3.25 3.25 0 0 1-4.596 0 .75.75 0 0 1 1.06-1.06 1.75 1.75 0 0 0 2.475 0l2.25-2.25a1.75 1.75 0 0 0 0-2.475l-.354-.354a1.75 1.75 0 0 0-2.475 0L7.7 5.47a.75.75 0 1 1-1.06-1.06Zm.45 9.45a3.25 3.25 0 0 1-4.596 0l-.354-.354a3.25 3.25 0 0 1 0-4.596l2.25-2.25a3.25 3.25 0 0 1 4.596 0 .75.75 0 0 1-1.06 1.06 1.75 1.75 0 0 0-2.475 0l-2.25 2.25a1.75 1.75 0 0 0 0 2.475l.354.354a1.75 1.75 0 0 0 2.475 0L8.3 10.53a.75.75 0 1 1 1.06 1.06Z"/></svg></a></h2>
@@ -35584,17 +37841,15 @@ PROFILES_SECTION_TPL = """<section>
           <textarea name="SYSTEM_PROMPT" rows="2" spellcheck="false"
                     placeholder="instructions (optional) &mdash; used for every session with this profile"></textarea>
         </div>
-        <div data-profile-env-rows>
-          <div class="row env-row" data-profile-env-row>
-            <input type="text" name="env_key_0" placeholder="KEY_NAME (optional)"
-                   pattern="[A-Za-z_][A-Za-z0-9_]*" autocomplete="off"
-                   aria-label="Environment setting name">
-            <input type="password" name="env_value_0" placeholder="value"
-                   autocomplete="off" aria-label="Value for that setting">
-            <button type="button" class="btn" data-remove-profile-env>Remove</button>
-          </div>
+        <div class="kv-head">
+          <p class="sub-head">Harness environment</p>
+          <button type="button" class="btn" data-kv-add="env" data-kv-stage>Add</button>
         </div>
-        <button type="button" class="btn" data-add-profile-env>Add setting</button>
+        <p class="note">Optional variables the assistant itself starts with:
+        API keys, endpoint URLs and other settings that control how it runs.
+        The assistant and every tool it runs can read them.</p>
+        <ul class="tbl subs" data-kv-list="env" hidden></ul>
+        {new_secrets}
         <p class="note">Saving a profile with the same name updates it.
         Leave an optional launch field blank to remove its current value.
         Sessions under the same account can access one another&rsquo;s values;
@@ -35605,6 +37860,7 @@ PROFILES_SECTION_TPL = """<section>
       </form>
     </div>
     <div id="profiles-list">{profiles}{modelhints}</div>
+    {kv_dialog}
   </section>"""
 
 # The webhook panel (issue #227), settings page only: the workspace root
@@ -35764,6 +38020,8 @@ HOME_BODY = """<body class="ws" data-view="{view}">
   <span class="hint" tabindex="0"
         aria-label="Terminal mouse tip. Mouse wheel scrolls the pane's history. Hold Shift (Option on a Mac) while clicking and dragging to select and copy text."
         title="Mouse wheel scrolls the pane's history. Hold Shift (Option on a Mac) while clicking and dragging to select and copy text.">{icon_info}</span>
+  <a class="gear chat" href="{base}/chat/" title="Chat with this workspace (installable app)"
+     aria-label="Chat app">{icon_chat}</a>
   <a class="gear" href="{base}/" title="Settings" aria-label="Settings">{icon_gear}</a>
 </nav>
 <div id="session-editor" class="editor">
@@ -36119,6 +38377,40 @@ ICON_STAR_FILL = (
     '<path d="M8 .25a.75.75 0 0 1 .673.418l1.882 3.815 4.21.612a.75.75 0 0 1 .416 1.279l-3.046 '
     '2.97.719 4.192a.751.751 0 0 1-1.088.791L8 12.347l-3.766 1.98a.75.75 0 0 1-1.088-.79l.72'
     '-4.194L.818 6.374a.75.75 0 0 1 .416-1.28l4.21-.611L7.327.668A.75.75 0 0 1 8 .25Z"/></svg>'
+)
+ICON_CHAT = (
+    '<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">'
+    '<path d="M1 2.75C1 1.784 1.784 1 2.75 1h10.5c.966 0 1.75.784 1.75 1.75v7.5A1.75 1.75 0 0 1 '
+    '13.25 12H9.06l-2.573 2.573A1.458 1.458 0 0 1 4 13.543V12H2.75A1.75 1.75 0 0 1 1 10.25Zm1.75'
+    '-.25a.25.25 0 0 0-.25.25v7.5c0 .138.112.25.25.25h2a.75.75 0 0 1 .75.75v2.19l2.72-2.72a.749.749 '
+    '0 0 1 .53-.22h4.5a.25.25 0 0 0 .25-.25v-7.5a.25.25 0 0 0-.25-.25Z"/></svg>'
+)
+ICON_SEND = (
+    '<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">'
+    '<path d="M.989 8 .064 2.68a1.342 1.342 0 0 1 1.85-1.462l13.402 5.744a1.13 1.13 0 0 1 0 '
+    '2.076L1.913 14.782a1.343 1.343 0 0 1-1.85-1.463L.99 8Zm.603-5.288L2.38 7.25h4.87a.75.75 '
+    '0 0 1 0 1.5H2.38l-.788 4.538L13.929 8Z"/></svg>'
+)
+ICON_CLIP = (
+    '<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">'
+    '<path d="M12.212 3.02a1.753 1.753 0 0 0-2.478.003l-5.83 5.83a3.007 3.007 0 0 0-.88 2.127c0 '
+    '.8.317 1.57.88 2.131.56.563 1.322.88 2.126.88.796 0 1.564-.317 2.127-.88l5.83-5.83a.75.75 0 0 1 '
+    '1.061 1.06l-5.83 5.83a4.5 4.5 0 0 1-6.364-6.364l5.83-5.83a3.25 3.25 0 0 1 4.6 4.6L7.67 11.35a2 '
+    '2 0 1 1-2.828-2.83l5.83-5.829a.75.75 0 0 1 1.06 1.061L5.9 9.58a.5.5 0 1 0 .707.707l5.605-5.606'
+    'a1.751 1.751 0 0 0 0-2.478Z" transform="translate(0 1)"/></svg>'
+)
+ICON_MIC = (
+    '<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">'
+    '<path d="M8 1a2.5 2.5 0 0 0-2.5 2.5v4a2.5 2.5 0 0 0 5 0v-4A2.5 2.5 0 0 0 8 1Zm-4 6.5a.75.75 0 '
+    '0 0-1.5 0 5.5 5.5 0 0 0 4.75 5.45V14.5h-1.5a.75.75 0 0 0 0 1.5h4.5a.75.75 0 0 0 0-1.5h-1.5v-1.55'
+    'A5.5 5.5 0 0 0 13.5 7.5a.75.75 0 0 0-1.5 0 4 4 0 0 1-8 0Z" transform="translate(0 -.5)"/></svg>'
+)
+ICON_X = (
+    '<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">'
+    '<path d="M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.749.749 0 0 1 1.275.326.749.749 '
+    '0 0 1-.215.734L9.06 8l3.22 3.22a.749.749 0 0 1-.326 1.275.749.749 0 0 1-.734-.215L8 9.06'
+    'l-3.22 3.22a.751.751 0 0 1-1.042-.018.751.751 0 0 1-.018-1.042L6.94 8 3.72 4.78a.75.75 0 '
+    '0 1 0-1.06Z"/></svg>'
 )
 ICON_TRASH = (
     '<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">'
@@ -39901,29 +42193,122 @@ var qrcode = function() {
     }
   });
 
-  // New profiles collect all settings in one save. Keep row indices unique
-  // after removals so the server can pair blank values with the right keys.
-  var profileEnvIndex = 0;
-  document.addEventListener("click", function (e) {
-    var add = e.target.closest("[data-add-profile-env]");
-    if (add) {
-      var rows = add.parentElement.querySelector("[data-profile-env-rows]");
-      var row = rows.querySelector("[data-profile-env-row]").cloneNode(true);
-      profileEnvIndex += 1;
-      row.querySelectorAll("input").forEach(function (input) {
-        input.name = input.name.replace(/_[0-9]+$/, "_" + profileEnvIndex);
-        input.value = "";
+  // Harness settings and secrets are added and edited in one dialog, as in
+  // GitHub's environment-secrets pane. On a saved profile the dialog posts to
+  // the profile's own endpoint. On the Add profile form it stages the row
+  // instead: the row keeps its name and value in hidden fields, so the one
+  // Save of that form still sends everything, paired by index.
+  var kvIndex = 0;
+  function kvOpen(kind, profile, stageList, li) {
+    var d = document.getElementById("kv-dialog");
+    if (!d || !d.showModal) { return; }
+    var f = d.querySelector("form");
+    var secret = kind === "secret";
+    f.reset();
+    d.dataset.kind = kind;
+    d._kvList = stageList || null;
+    d._kvLi = li || null;
+    f.action = d.dataset.base + (secret ? "/profiles/setsecret" : "/profiles/setkey");
+    f.querySelector("[name=name]").value = profile || "";
+    var envIn = f.querySelector("[data-kv-env]");
+    var secIn = f.querySelector("[data-kv-secret]");
+    envIn.hidden = envIn.disabled = secret;
+    secIn.hidden = secIn.disabled = !secret;
+    envIn.required = !secret;
+    secIn.required = secret;
+    var keyIn = f.querySelector("[name=key]");
+    keyIn.readOnly = false;
+    if (li) {
+      keyIn.value = li.dataset.kvKey;
+      keyIn.readOnly = true;
+      (secret ? secIn : envIn).value = li.querySelector("[data-kv-v]").value;
+    }
+    d.querySelector("[data-kv-title]").textContent =
+      (li ? "Edit " : "Add ") + (secret ? "secret" : "harness setting");
+    d.showModal();
+    (keyIn.readOnly ? (secret ? secIn : envIn) : keyIn).focus();
+  }
+  function kvEditSaved(btn) {
+    var d = document.getElementById("kv-dialog");
+    if (!d || !d.showModal) { return; }
+    kvOpen(btn.getAttribute("data-kv-edit"), btn.getAttribute("data-kv-profile"));
+    var f = d.querySelector("form");
+    var keyIn = f.querySelector("[name=key]");
+    keyIn.value = btn.getAttribute("data-kv-key");
+    keyIn.readOnly = true;
+    d.querySelector("[data-kv-title]").textContent =
+      "Replace " + keyIn.value;
+    f.querySelector(d.dataset.kind === "secret" ? "[data-kv-secret]" : "[data-kv-env]").focus();
+  }
+  function kvStageRow(d, kind, key, value) {
+    var list = d._kvList;
+    var li = d._kvLi;
+    if (!li) {
+      li = Array.prototype.find.call(list.children, function (c) { return c.dataset.kvKey === key; });
+    }
+    if (!li) {
+      li = document.getElementById("kv-row-tpl").content.firstElementChild.cloneNode(true);
+      kvIndex += 1;
+      [["key", "k"], ["value", "v"]].forEach(function (p) {
+        var t = document.createElement("textarea");
+        t.hidden = true;
+        t.name = kind + "_" + p[0] + "_" + kvIndex;
+        t.setAttribute("data-kv-" + p[1], "");
+        li.appendChild(t);
       });
-      rows.appendChild(row);
-      row.querySelector("input").focus();
+      li.dataset.kvKind = kind;
+      list.appendChild(li);
+    }
+    li.dataset.kvKey = key;
+    li.querySelector("code").textContent = key;
+    li.querySelector("[data-kv-k]").value = key;
+    li.querySelector("[data-kv-v]").value = value;
+    list.hidden = false;
+  }
+  document.addEventListener("click", function (e) {
+    var add = e.target.closest("[data-kv-add]");
+    if (add) {
+      var kind = add.getAttribute("data-kv-add");
+      if (add.hasAttribute("data-kv-stage")) {
+        kvOpen(kind, "", add.closest("form").querySelector('[data-kv-list="' + kind + '"]'));
+      } else {
+        kvOpen(kind, add.getAttribute("data-kv-profile"));
+      }
       return;
     }
-    var remove = e.target.closest("[data-remove-profile-env]");
-    if (!remove) { return; }
-    var row = remove.closest("[data-profile-env-row]");
-    if (row.parentElement.children.length > 1) { row.remove(); }
-    else { row.querySelectorAll("input").forEach(function (input) { input.value = ""; }); }
+    var edit = e.target.closest("[data-kv-edit]");
+    if (edit) {
+      var staged = edit.closest("[data-kv-staged]");
+      if (staged) { kvOpen(staged.dataset.kvKind, "", staged.parentElement, staged); }
+      else { kvEditSaved(edit); }
+      return;
+    }
+    var del = e.target.closest("[data-kv-del]");
+    if (del) {
+      var li = del.closest("[data-kv-staged]");
+      var ul = li.parentElement;
+      li.remove();
+      ul.hidden = !ul.children.length;
+      return;
+    }
+    if (e.target.closest("[data-kv-cancel]")) {
+      document.getElementById("kv-dialog").close();
+    }
   });
+  // Capture phase, so a staged save never reaches the page's own fetch
+  // handler below, and a posted one closes the dialog as it goes.
+  document.addEventListener("submit", function (e) {
+    if (!e.target || e.target.id !== "kv-form") { return; }
+    var d = document.getElementById("kv-dialog");
+    if (d._kvList) {
+      e.preventDefault();
+      var f = e.target;
+      var kind = d.dataset.kind;
+      var val = f.querySelector(kind === "secret" ? "[data-kv-secret]" : "[data-kv-env]").value;
+      kvStageRow(d, kind, f.querySelector("[name=key]").value.trim(), val);
+    }
+    setTimeout(function () { d.close(); }, 0);
+  }, true);
 
   // Which page regions a form's answer can change, when that is known to be
   // fewer than all of them: the daemon then renders only those. A secret
@@ -39947,7 +42332,8 @@ var qrcode = function() {
   // it. The form is often replaced by the answer; undoing a detached form
   // is harmless.
   function markBusy(f, submitter) {
-    var buttons = Array.prototype.slice.call(f.querySelectorAll('[type="submit"]'));
+    var buttons = Array.prototype.slice.call(f.querySelectorAll(
+      '[type="submit"], [data-kv-add]'));
     var label = submitter && submitter.getAttribute("data-busy-label");
     var text = submitter ? submitter.textContent : "";
     f.setAttribute("aria-busy", "true");
@@ -40019,8 +42405,8 @@ var qrcode = function() {
            msg.textContent.indexOf("Profile saved, with a warning:") !== -1));
         if ((!creatingAutomation && !creatingProfile) || saved) {
           f.reset();
-          var rows = f.querySelectorAll("[data-profile-env-row]");
-          for (var i = 1; i < rows.length; i++) { rows[i].remove(); }
+          f.querySelectorAll("[data-kv-staged]").forEach(function (li) { li.remove(); });
+          f.querySelectorAll("[data-kv-list]").forEach(function (ul) { ul.hidden = true; });
           ed.hidden = true;
         }
       }
@@ -41260,7 +43646,11 @@ def render_profiles(profiles, usage=None, secrets=None, usage_unknown=False):
             k = html.escape(key)
             chips.append(
                 f'<li><span class="nm">{ICON_LOCK}<code>{k}</code></span>'
-                f'<span class="acts"><form class="inline" method="post" '
+                f'<span class="acts">'
+                f'<button type="button" class="icon" data-kv-edit="env" '
+                f'data-kv-profile="{safe}" data-kv-key="{k}" aria-label="Edit" '
+                f'title="Replace the value of {k}">{ICON_PENCIL}</button>'
+                f'<form class="inline" method="post" '
                 f'action="{base}/profiles/delkey" '
                 f'onsubmit="return confirm(\'Remove {k} from profile {safe}?\');">'
                 f'<input type="hidden" name="name" value="{safe}">'
@@ -41279,7 +43669,11 @@ def render_profiles(profiles, usage=None, secrets=None, usage_unknown=False):
                 if item["configured"]:
                     rows_s.append(
                         f'<li><span class="nm">{ICON_LOCK}<code>{n}</code></span>'
-                        f'<span class="acts"><form class="inline" method="post" '
+                        f'<span class="acts">'
+                        f'<button type="button" class="icon" data-kv-edit="secret" '
+                        f'data-kv-profile="{safe}" data-kv-key="{n}" aria-label="Edit" '
+                        f'title="Replace the value of {n}">{ICON_PENCIL}</button>'
+                        f'<form class="inline" method="post" '
                         f'action="{base}/profiles/delsecret" '
                         f'onsubmit="return confirm(\'Remove secret {n} from profile {safe}?\');">'
                         f'<input type="hidden" name="name" value="{safe}">'
@@ -41294,21 +43688,14 @@ def render_profiles(profiles, usage=None, secrets=None, usage_unknown=False):
             secret_list = ('<ul class="tbl subs">' + "".join(rows_s) + "</ul>") if rows_s else (
                 '<p class="note">No secrets.</p>')
             secret_half = (
-                f'<p class="sub-head">Secrets for tools</p>'
+                f'<div class="kv-head"><p class="sub-head">Secrets for tools</p>'
+                f'<button type="button" class="btn" data-kv-add="secret" '
+                f'data-kv-profile="{safe}">Add</button></div>'
                 f'<p class="note">Values the assistant never sees. It can only '
                 f'ask a tool (<code>exec_with_secrets</code>) to run one command '
                 f'with chosen secrets. Values are hidden after you save them. '
                 f'A name can be a secret or a harness setting, not both.</p>'
-                f'{secret_list}'
-                f'<form class="row" method="post" action="{base}/profiles/setsecret">'
-                f'<input type="hidden" name="name" value="{safe}">'
-                f'<input type="text" name="key" placeholder="SECRET_NAME" required '
-                f'pattern="[A-Za-z_][A-Za-z0-9_]*" autocomplete="off" '
-                f'aria-label="Secret name for {safe}">'
-                f'<textarea name="value" class="secret-value" rows="1" '
-                f'spellcheck="false" placeholder="value" required '
-                f'autocomplete="off" aria-label="Secret value for {safe}"></textarea>'
-                f'<button type="submit" class="btn">Add secret</button></form>')
+                f'{secret_list}')
         # Pre-filled edit form: the launch fields come back as they are
         # stored, so an edit is an edit and not a retype. SYSTEM_PROMPT is a
         # textarea for the same reason it is one above — it can span lines.
@@ -41376,21 +43763,15 @@ def render_profiles(profiles, usage=None, secrets=None, usage_unknown=False):
             f'spellcheck="false" placeholder="instructions" '
             f'aria-label="Instructions for {safe}">{prompt_val}</textarea></div>'
             f'</form>'
-            f'<p class="sub-head">Harness environment</p>'
+            f'<div class="kv-head"><p class="sub-head">Harness environment</p>'
+            f'<button type="button" class="btn" data-kv-add="env" '
+            f'data-kv-profile="{safe}">Add</button></div>'
             f'<p class="note">Variables the assistant itself starts with: API '
             f'keys, endpoint URLs and other settings that control how it runs. '
             f'The assistant and every tool it runs can read them, and so can '
             f'other sessions under the same account. Do not use profiles to '
             f'separate trusted and untrusted work. Values are hidden here.</p>'
             f'{env_list}'
-            f'<form class="row" method="post" action="{base}/profiles/setkey">'
-            f'<input type="hidden" name="name" value="{safe}">'
-            f'<input type="text" name="key" placeholder="KEY_NAME" required '
-            f'pattern="[A-Za-z_][A-Za-z0-9_]*" autocomplete="off" '
-            f'aria-label="Setting name for {safe}">'
-            f'<input type="password" name="value" placeholder="value" required '
-            f'autocomplete="off" aria-label="Value for that key">'
-            f'<button type="submit" class="btn">Add setting</button></form>'
             f'{secret_half}'
             f'</div></details></li>'
         )
@@ -42888,6 +45269,8 @@ def render_page(message="", kind="ok", prefer_connect_feedback=False,
                                          read_profile_secrets(profiles),
                                          usage_unknown),
                 modelhints=render_model_hints(profiles),
+                new_secrets=NEW_PROFILE_SECRETS if secrets_enabled() else "",
+                kv_dialog=kv_dialog_html(html.escape(BASE)),
             ) if want("profiles-list") else "",
             webhooks_section=webhooks_section,
             connect_section=connect_section,
@@ -42976,6 +45359,7 @@ def render_home(message="", selected=None, kind="ok", view="tabs"):
             restart_banner=restart_html,
             icon_info=ICON_INFO,
             icon_gear=ICON_GEAR,
+            icon_chat=ICON_CHAT,
         )
         + SCRIPT
     )
@@ -43391,7 +45775,16 @@ def portal_prune(now=None):
                     expires = int(json.load(handle).get("expires", 0))
             except (OSError, ValueError, TypeError, AttributeError):
                 # An unreadable record is not a valid session either. Drop
-                # it rather than leaving something no reader can judge.
+                # it rather than leaving something no reader can judge --
+                # unless it is young: a writer may still be filling it (a
+                # spent-marker is created before its JSON, a session is a
+                # dot-prefixed temp file until os.replace), and removing it
+                # now would break that sign-in or reopen a replay.
+                try:
+                    if now - os.stat(path).st_mtime < 300:
+                        continue
+                except OSError:
+                    continue
                 expires = 0
             if expires <= now:
                 with contextlib.suppress(OSError):
@@ -43587,10 +45980,12 @@ def passkey_lock():
         yield
 
 
-def passkey_load():
+def passkey_load(strict=False):
     """{"user": handle, "credentials": [...]}; empty when there is no store.
     An unreadable store reads as empty, which fails CLOSED: no passkey can
-    sign in, and the password still works."""
+    sign in, and the password still works. A caller that is about to WRITE
+    the store passes strict=True: replacing an unreadable store with an
+    empty one would destroy the passkeys in it, so that raises instead."""
     empty = {"user": "", "credentials": []}
     if not WEB_SESSION_DIR:
         return empty
@@ -43601,8 +45996,12 @@ def passkey_load():
         return empty
     except (OSError, ValueError):
         sys.stderr.write("agent-box-settings: passkey store unreadable\n")
+        if strict:
+            raise PasskeyError("the passkey store is unreadable; try again")
         return empty
     if not isinstance(doc, dict):
+        if strict:
+            raise PasskeyError("the passkey store is unreadable; try again")
         return empty
     creds = [c for c in doc.get("credentials") or []
              if isinstance(c, dict)
@@ -43777,7 +46176,7 @@ def passkey_register(body, host):
     if not hmac.compare_digest(attested, credential):
         raise PasskeyError("credential id does not match the authenticator data")
     with passkey_lock():
-        doc = passkey_load()
+        doc = passkey_load(strict=True)
         if len(doc["credentials"]) >= PASSKEY_MAX:
             raise PasskeyError("this box already has %d passkeys" % PASSKEY_MAX)
         if passkey_find(doc, passkey_b64u(credential)):
@@ -43797,7 +46196,7 @@ def passkey_user_handle():
     the credentials, and the same for every passkey this user enrolls.
     Created (and saved) the first time enrollment options are asked for."""
     with passkey_lock():
-        doc = passkey_load()
+        doc = passkey_load(strict=True)
         if not doc["user"]:
             doc["user"] = passkey_b64u(secrets.token_bytes(16))
             passkey_save(doc)
@@ -43841,13 +46240,14 @@ def passkey_authenticate(body):
 
 def passkey_remove(credential_id):
     with passkey_lock():
-        doc = passkey_load()
+        doc = passkey_load(strict=True)
         kept = [c for c in doc["credentials"] if c["id"] != credential_id]
         if len(kept) == len(doc["credentials"]):
             return False
         doc["credentials"] = kept
         passkey_save(doc)
-    passkey_revoke_sessions(credential_id)
+    if not passkey_revoke_sessions(credential_id):
+        raise PasskeyError("passkey removed, but a session could not be ended; remove it again")
     return True
 
 
@@ -43856,10 +46256,13 @@ def passkey_remove_all():
     this box to another owner (#774), whose box the old owner's passkeys
     must not open."""
     with passkey_lock():
-        doc = passkey_load()
+        # strict: if the store cannot be read, the transfer must not go on
+        # to publish the new identity with the old credentials still there.
+        doc = passkey_load(strict=True)
         if doc["credentials"]:
             passkey_save({"user": "", "credentials": []})
-    passkey_revoke_sessions(None)
+    if not passkey_revoke_sessions(None):
+        raise PasskeyError("could not end every passkey session")
 
 
 # The passkey sign-in page (issue #999), served WITHOUT auth at
@@ -43948,7 +46351,8 @@ def passkey_next(raw):
     """A safe place to go after sign-in: a path inside this user's tree."""
     if (isinstance(raw, str) and raw.startswith(TERM_HOME) and len(raw) <= 2048
             and "//" not in raw and "\\" not in raw
-            and not re.search(r"[\x00-\x20<>\"']", raw)):
+            and not re.search(r"[\x00-\x20<>\"']", raw)
+            and not re.search(r"(^|/)(\.|%2e|\.%2e|%2e\.|%2e%2e)(/|\?|#|$)", raw, re.I)):
         return raw
     return TERM_HOME
 
@@ -43972,11 +46376,15 @@ def passkey_session_new(credential_id):
 
 
 def passkey_revoke_sessions(credential_id):
-    """End the passkey sessions of one credential, or of all (None)."""
+    """End the passkey sessions of one credential, or of all (None).
+    False when a record that should go could not be removed."""
     try:
         names = os.listdir(portal_dir("sessions"))
+    except FileNotFoundError:
+        return True
     except OSError:
-        return
+        return False
+    ok = True
     for name in names:
         path = os.path.join(portal_dir("sessions"), name)
         try:
@@ -43986,8 +46394,13 @@ def passkey_revoke_sessions(credential_id):
             continue
         if isinstance(record, dict) and record.get("kind") == "passkey" and (
                 credential_id is None or record.get("credential") == credential_id):
-            with contextlib.suppress(OSError):
+            try:
                 os.unlink(path)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                ok = False
+    return ok
 
 
 # --- Compare-and-swap the portalUser identity (issue #774) ------------
@@ -44945,6 +47358,2050 @@ def receive_finalize(record, offset):
     return record
 
 
+# --- Web chat app (installable PWA) -------------------------------------
+# A phone-friendly entry point to this workspace: one flat conversation, like
+# the WhatsApp self-chat, whose messages the box's message router delivers to
+# the right session (agent-box-chat; lib/chat-store.py holds the log both
+# share). Everything lives under BASE, so it sits behind exactly the auth the
+# settings page does (portal cookie, login cookie or basic auth, in Caddy)
+# and its POSTs pass the same _same_origin CSRF guard. Nothing here is
+# reachable without the box's own login.
+#
+# This daemon only ACCEPTS a message (appends it to the log, durably, and
+# answers 202) and serves history. Routing can take minutes (a model call and
+# a session start) and runs in agent-box-chat serve, under the supervisor.
+CHAT_BASE = BASE + "/chat"
+CHAT_API = CHAT_BASE + "/api/"
+CHAT_BODY_MAX = 96 * 1024
+CHAT_HISTORY_MESSAGES = 200   # how far back a fresh app load goes
+CHAT_CID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
+CHAT_ICON_RE = re.compile(r"icon-(180|192|512)\.png")
+CHAT_HOST_RE = re.compile(r"[A-Za-z0-9.:-]{1,200}")
+CHAT_COLORS = ("#1f7a5a", "#2563eb", "#7c3aed", "#c2410c", "#0f766e", "#be123c", "#4d7c0f", "#a16207")
+CHAT_ICONS = {}
+
+CHAT_STYLE = """
+:root {
+  color-scheme: light dark;
+  --bg: #efeae2;
+  --panel: #f7f7f7;
+  --mine: #d9fdd3;
+  --theirs: #ffffff;
+  --field: #ffffff;
+  --ink: #111b21;
+  --muted: #667781;
+  --accent: #1f7a5a;
+  --quote: rgba(0, 0, 0, 0.05);
+  --err: #b3261e;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0b141a;
+    --panel: #202c33;
+    --mine: #005c4b;
+    --theirs: #202c33;
+    --field: #2a3942;
+    --ink: #e9edef;
+    --muted: #8696a0;
+    --accent: #53bdeb;
+    --quote: rgba(255, 255, 255, 0.07);
+    --err: #f28b82;
+  }
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body {
+  font: 16px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  background: var(--bg);
+  color: var(--ink);
+  -webkit-text-size-adjust: 100%;
+}
+#chat {
+  position: relative;
+  height: 100%;
+  height: 100dvh;
+  max-width: 900px;
+  margin: 0 auto;
+}
+header {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px;
+  padding-top: calc(10px + env(safe-area-inset-top));
+  border-bottom: 1px solid rgba(127, 127, 127, 0.2);
+}
+/* The header and the composer float over the message list, which scrolls
+   underneath them: translucent panels with a blur. chat.js sets
+   --top-h/--bottom-h to their heights so the first and last message can
+   still scroll clear of them. */
+#top, #bottom {
+  position: absolute;
+  left: 0;
+  right: 0;
+  z-index: 2;
+  background: rgba(247, 247, 247, 0.72);
+  -webkit-backdrop-filter: blur(14px) saturate(1.4);
+  backdrop-filter: blur(14px) saturate(1.4);
+}
+#top { top: 0; }
+#bottom { bottom: 0; }
+@supports (background: color-mix(in srgb, red 50%, transparent)) {
+  #top, #bottom { background: color-mix(in srgb, var(--panel) 72%, transparent); }
+}
+header h1 {
+  flex: 1;
+  margin: 0;
+  font-size: 17px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+header h1 small { display: block; font-size: 12px; font-weight: 400; color: var(--muted); }
+#status { width: 10px; height: 10px; border-radius: 50%; background: var(--muted); flex: none; }
+#status.on { background: #25d366; }
+#status.off { background: var(--err); }
+header button, header a {
+  border: 0;
+  background: none;
+  color: var(--accent);
+  font: inherit;
+  font-size: 14px;
+  padding: 4px 6px;
+  cursor: pointer;
+  text-decoration: none;
+}
+#signin {
+  padding: 10px 14px;
+  background: var(--err);
+  color: #fff;
+  font-size: 14px;
+}
+#signin a { color: #fff; font-weight: 600; }
+#messages {
+  height: 100%;
+  overflow-y: auto;
+  padding: calc(12px + var(--top-h, 60px)) 10px calc(12px + var(--bottom-h, 60px));
+  -webkit-overflow-scrolling: touch;
+}
+.row { display: flex; margin: 3px 0; }
+.row.mine { justify-content: flex-end; }
+.bubble {
+  max-width: min(85%, 640px);
+  padding: 6px 9px 4px;
+  border-radius: 10px;
+  background: var(--theirs);
+  box-shadow: 0 1px 0.5px rgba(0, 0, 0, 0.13);
+  overflow-wrap: anywhere;
+  cursor: pointer;
+  transition: box-shadow 0.3s;
+}
+.mine .bubble { background: var(--mine); }
+.bubble.flash, .row.flash .bubble { box-shadow: 0 0 0 3px var(--accent); }
+.body { white-space: pre-wrap; }
+.theirs .body { white-space: normal; }
+.body pre {
+  margin: 6px 0;
+  padding: 8px;
+  overflow-x: auto;
+  background: var(--quote);
+  border-radius: 6px;
+  white-space: pre;
+}
+.body code { font: 13px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; }
+.body a { color: var(--accent); }
+.body p { margin: 0 0 6px; }
+.body p:last-child { margin-bottom: 0; }
+.body .h { margin: 6px 0 3px; font-weight: 700; }
+.body .h1 { font-size: 1.2em; }
+.body .h2 { font-size: 1.1em; }
+.body ul, .body ol { margin: 4px 0; padding-left: 22px; }
+.body blockquote { margin: 4px 0; padding: 2px 8px; border-left: 3px solid var(--accent); color: inherit; opacity: 0.85; }
+.q {
+  display: block;
+  width: 100%;
+  margin: 0 0 5px;
+  padding: 4px 8px;
+  border: 0;
+  border-left: 4px solid var(--accent);
+  border-radius: 6px;
+  background: var(--quote);
+  color: inherit;
+  font: inherit;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+.qwho { display: block; color: var(--accent); font-weight: 600; font-size: 12px; }
+.qtext { color: var(--muted); overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+.meta {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 8px;
+  margin-top: 2px;
+  font-size: 11px;
+  color: var(--muted);
+}
+.st { text-align: right; }
+.st.err { color: var(--err); }
+.tm, .meta .cancel { flex: none; white-space: nowrap; }
+.meta .cancel {
+  border: 0;
+  background: none;
+  color: var(--err);
+  font: inherit;
+  font-weight: 600;
+  padding: 0;
+  cursor: pointer;
+}
+.empty {
+  margin: 20vh auto 0;
+  max-width: 360px;
+  padding: 14px;
+  border-radius: 10px;
+  background: var(--panel);
+  color: var(--muted);
+  font-size: 14px;
+  text-align: center;
+}
+#quote {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px 0;
+}
+#quote[hidden] { display: none; }
+#quote-text {
+  flex: 1;
+  padding: 4px 8px;
+  border-left: 4px solid var(--accent);
+  border-radius: 6px;
+  background: var(--quote);
+  color: var(--muted);
+  font-size: 13px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#quote-clear, #send, #attach, #mic {
+  flex: none;
+  display: grid;
+  place-items: center;
+  border: 0;
+  border-radius: 50%;
+  cursor: pointer;
+}
+#quote-clear { width: 28px; height: 28px; background: none; color: var(--muted); }
+#composer {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  padding: 8px 10px;
+  padding-bottom: calc(8px + env(safe-area-inset-bottom));
+}
+#text {
+  flex: 1;
+  min-height: 42px;
+  max-height: 160px;
+  padding: 10px 14px;
+  border: 0;
+  border-radius: 21px;
+  background: var(--field);
+  color: var(--ink);
+  font: inherit;
+  resize: none;
+  outline: none;
+}
+#mic[hidden] { display: none; }
+#attach, #mic { width: 42px; height: 42px; background: none; color: var(--muted); }
+#mic.on { color: #c0392b; animation: rec 1s ease-in-out infinite; }
+@keyframes rec { 50% { opacity: .35; } }
+@media (prefers-reduced-motion: reduce) { #mic.on { animation: none; } }
+.voice button.play { border: 0; border-radius: 8px; padding: 8px 10px; background: var(--quote); color: inherit; cursor: pointer; font: inherit; text-align: left; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.transcript { margin-top: 4px; font-style: italic; opacity: .85; white-space: pre-wrap; overflow-wrap: anywhere; }
+#send { width: 42px; height: 42px; background: var(--accent); color: #fff; }
+svg { width: 18px; height: 18px; fill: currentColor; }
+
+#chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 10px 0;
+  background: var(--panel);
+}
+#chips[hidden] { display: none; }
+.chip {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  max-width: 100%;
+  padding: 4px 6px;
+  border-radius: 8px;
+  background: var(--quote);
+  color: var(--ink);
+  font-size: 13px;
+}
+.chip img { width: 40px; height: 40px; object-fit: cover; border-radius: 6px; }
+.chip .nm { max-width: 160px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chip .sz { color: var(--muted); }
+.chip.bad { outline: 2px solid #c0392b; }
+.chip .why { color: #c0392b; }
+.chip button { border: 0; background: none; color: var(--muted); cursor: pointer; padding: 2px; display: grid; place-items: center; }
+.files { display: flex; flex-direction: column; gap: 6px; margin-top: 4px; }
+.files a.thumb { display: block; line-height: 0; }
+.files img { max-width: 100%; max-height: 260px; border-radius: 8px; background: var(--quote); }
+.files a.file {
+  display: flex;
+  gap: 8px;
+  align-items: baseline;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: var(--quote);
+  color: var(--ink);
+  font-size: 13px;
+  text-decoration: none;
+}
+.files a.file .nm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.files a.file .sz { color: var(--muted); flex: none; }
+#dropzone { outline: 3px dashed var(--accent); outline-offset: -6px; }
+"""
+
+CHAT_SCRIPT = """
+// The web chat app (served at <base>/chat/ by the settings daemon).
+//
+// One flat conversation with this workspace, like the WhatsApp self-chat: the
+// owner types, the box's message router picks the session, and the session's
+// answer comes back quoting the message it answers. Tap a bubble to quote it
+// in the next message; the router then continues that same session without a
+// model call.
+//
+// State lives on the box (the chat log). This page keeps only an outbox of
+// messages it has not yet seen accepted, in localStorage, so a message typed
+// while offline is sent when the connection returns and is never sent twice
+// (the server deduplicates on the client id). Every change to the outbox runs
+// inside a Web Lock, re-reads the stored outbox first and touches only its own
+// entry, and other tabs pick the change up from the storage event, so two open
+// tabs never drop each other's queued messages. If the browser refuses the
+// write (storage full), the in-memory outbox becomes the source of truth and
+// the queued messages are marked as not surviving a reload.
+(function () {
+  "use strict";
+  var root = document.getElementById("chat");
+  var api = root.getAttribute("data-api");
+  var list = document.getElementById("messages");
+  var form = document.getElementById("composer");
+  var input = document.getElementById("text");
+  var quoteBar = document.getElementById("quote");
+  var quoteText = document.getElementById("quote-text");
+  var statusDot = document.getElementById("status");
+  var notifyButton = document.getElementById("notify");
+  // Keyed by the absolute API URL: every workspace on this origin has its own
+  // outbox, so a queue typed in one can never be sent to another.
+  var storeKey = "agent-box-chat:" + new URL(api, location.href).href;
+  var TEXT_MAX = 16000;   // the server's CHAT_TEXT_MAX
+  var FILE_MAX = 10 * 1024 * 1024;   // the server's CHAT_MEDIA_MAX
+  var FILE_COUNT = 5;                // the server's CHAT_MEDIA_COUNT
+  var RASTER = {"image/png": 1, "image/jpeg": 1, "image/gif": 1, "image/webp": 1};
+  var chips = document.getElementById("chips");
+  var attachButton = document.getElementById("attach");
+  var micButton = document.getElementById("mic");
+  var AUDIO = {"audio/webm": 1, "audio/ogg": 1, "audio/mp4": 1, "audio/mpeg": 1, "audio/wav": 1};
+  var recording = null;     // the live recording: {recorder, stream, chunks, timer, started, cancelled}
+  var fileInput = document.getElementById("file");
+  var staged = [];          // files picked for the next message: {file, error, url}
+  var sending = false;      // uploading the staged files
+
+  var epoch = "";
+  var next = 0;
+  var records = [];
+  var quoting = null;
+  var quoteVersion = 0;     // bumped when the owner picks or clears a quote, not when an id is remapped
+  var outbox = loadOutbox();
+  var unsaved = false;      // the last outbox write was refused: memory is the only copy
+  var localOnly = {};       // cids only this tab holds (added while writes fail)
+  var removedHere = {};     // cids this tab discarded while writes fail
+  var seenAnswers = null;   // answer ids already shown; null until first load
+  var fetching = null;
+  var refetch = false;
+
+  function loadOutbox() {
+    try {
+      var value = JSON.parse(localStorage.getItem(storeKey + ":outbox") || "[]");
+      return Array.isArray(value) ? value : [];
+    } catch (e) {
+      return [];
+    }
+  }
+
+  // True when the write went through. localStorage can accept a small probe
+  // and still refuse the whole outbox, so the real write is the only test.
+  function saveOutbox() {
+    try {
+      localStorage.setItem(storeKey + ":outbox", JSON.stringify(outbox));
+      return true;
+    } catch (e) {
+      return false;   // private mode or full: the outbox lives in memory only
+    }
+  }
+
+  // Read-modify-write, atomic across tabs: it runs under a Web Lock (every tab
+  // of this workspace asks for the same one), starting from what is stored now
+  // rather than this tab's snapshot. While a write is failing, this tab's own
+  // list is the superset, so it is the base instead. Returns a promise; the
+  // change itself runs in one synchronous step.
+  function changeOutbox(change) {
+    function run() {
+      var items = unsaved ? outbox : loadOutbox();
+      var before = {};
+      items.forEach(function (o) { before[o.cid] = true; });
+      outbox = change(items) || items;
+      var after = {};
+      outbox.forEach(function (o) { after[o.cid] = true; });
+      unsaved = !saveOutbox();
+      if (!unsaved) {
+        localOnly = {};
+        removedHere = {};
+        return;
+      }
+      // Track what this tab changed that storage does not have, so a later
+      // storage event from another tab can be merged without resurrecting a
+      // draft that tab discarded, and without losing one only this tab holds.
+      var stored = {};
+      loadOutbox().forEach(function (o) { stored[o.cid] = true; });
+      outbox.forEach(function (o) { if (!stored[o.cid]) localOnly[o.cid] = true; });
+      Object.keys(before).forEach(function (cid) {
+        if (!after[cid]) { removedHere[cid] = true; delete localOnly[cid]; }
+      });
+    }
+    if (navigator.locks && navigator.locks.request) {
+      return navigator.locks.request(storeKey + ":outbox-lock", run);
+    }
+    return Promise.resolve().then(run);
+  }
+
+  window.addEventListener("storage", function (event) {
+    if (event.key !== storeKey + ":outbox") return;
+    var stored = loadOutbox();
+    if (unsaved) {
+      // What storage holds now (so a draft another tab discarded stays gone),
+      // minus what this tab discarded, plus what only this tab has.
+      var inStorage = {};
+      stored.forEach(function (o) { inStorage[o.cid] = true; });
+      var mine = outbox.filter(function (o) { return localOnly[o.cid] && !inStorage[o.cid]; });
+      outbox = stored.filter(function (o) { return !removedHere[o.cid]; }).concat(mine);
+    } else {
+      outbox = stored;
+    }
+    render();
+    flush();
+  });
+
+  function newCid() {
+    var bytes = new Uint8Array(12);
+    crypto.getRandomValues(bytes);
+    return Array.prototype.map.call(bytes, function (b) {
+      return ("0" + b.toString(16)).slice(-2);
+    }).join("");
+  }
+
+  // ------------------------------------------------------------ rendering
+
+  function el(tag, cls, text) {
+    var node = document.createElement(tag);
+    if (cls) node.className = cls;
+    if (text !== undefined) node.textContent = text;
+    return node;
+  }
+
+  // A small, safe Markdown subset for answers. Blocks: fenced code, headings
+  // (# to ###), bullet and numbered lists, block quotes and paragraphs. Inline:
+  // code, bold, italics, [text](http-link), bare links and line breaks.
+  // Everything is built as DOM nodes from text, never as HTML, so an answer
+  // cannot inject markup. Anything else (tables, images, nesting) shows as the
+  // plain text it is.
+  function renderText(container, text) {
+    var parts = String(text).split(/```/);
+    parts.forEach(function (part, i) {
+      if (i % 2 === 1) {
+        var pre = el("pre");
+        pre.appendChild(el("code", null, part.replace(/^[A-Za-z0-9_+-]*\\n/, "").replace(/\\n$/, "")));
+        container.appendChild(pre);
+      } else {
+        renderBlocks(container, part);
+      }
+    });
+  }
+
+  var BLOCK = {
+    heading: /^(#{1,3})[ \\t]+(.+?)[ \\t#]*$/,
+    bullet: /^[ \\t]{0,3}[-*+][ \\t]+(.*)$/,
+    number: /^[ \\t]{0,3}\\d{1,9}[.)][ \\t]+(.*)$/,
+    quote: /^[ \\t]{0,3}>[ \\t]?(.*)$/,
+  };
+
+  function renderBlocks(container, text) {
+    var lines = text.replace(/^\\n+|\\n+$/g, "").split("\\n");
+    var i = 0;
+    while (i < lines.length) {
+      var line = lines[i];
+      var m;
+      if (line.trim() === "") {
+        i++;
+      } else if ((m = BLOCK.heading.exec(line))) {
+        renderInline(container.appendChild(el("div", "h h" + m[1].length)), m[2]);
+        i++;
+      } else if (BLOCK.bullet.test(line) || BLOCK.number.test(line)) {
+        var kind = BLOCK.bullet.test(line) ? "bullet" : "number";
+        var list = el(kind === "bullet" ? "ul" : "ol");
+        while (i < lines.length && (m = BLOCK[kind].exec(lines[i]))) {
+          renderInline(list.appendChild(el("li")), m[1]);
+          i++;
+        }
+        container.appendChild(list);
+      } else if (BLOCK.quote.test(line)) {
+        var quote = el("blockquote");
+        var inner = [];
+        while (i < lines.length && (m = BLOCK.quote.exec(lines[i]))) {
+          inner.push(m[1]);
+          i++;
+        }
+        renderInline(quote, inner.join("\\n"));
+        container.appendChild(quote);
+      } else {
+        var para = [];
+        while (i < lines.length && lines[i].trim() !== "" && !BLOCK.heading.test(lines[i]) &&
+               !BLOCK.bullet.test(lines[i]) && !BLOCK.number.test(lines[i]) && !BLOCK.quote.test(lines[i])) {
+          para.push(lines[i]);
+          i++;
+        }
+        renderInline(container.appendChild(el("p")), para.join("\\n"));
+      }
+    }
+  }
+
+  function link(container, href, label) {
+    var a = el("a", null, label);
+    a.href = href;
+    a.target = "_blank";
+    a.rel = "noopener noreferrer";
+    container.appendChild(a);
+  }
+
+  function renderInline(container, text) {
+    var pattern = new RegExp([
+      "(`[^`\\\\n]+`)",                                  // 1 code
+      "(\\\\*\\\\*[^*\\\\n]+\\\\*\\\\*)",                        // 2 bold
+      "(\\\\[[^\\\\]\\\\n]+\\\\]\\\\(https?:\\\\/\\\\/[^\\\\s()<>]+\\\\))", // 3 [text](url)
+      "(https?:\\\\/\\\\/[^\\\\s<>()]+[^\\\\s<>().,;:!?'\\"])",   // 4 bare link
+      "((?:^|[\\\\s(])\\\\*[^*\\\\s][^*\\\\n]*?\\\\*(?![\\\\w*]))",  // 5 *italic*
+      "((?:^|[\\\\s(])_[^_\\\\s][^_\\\\n]*?_(?![\\\\w]))",     // 6 _italic_
+      "(\\\\n)",                                        // 7 line break
+    ].join("|"), "g");
+    var last = 0;
+    var match;
+    while ((match = pattern.exec(text))) {
+      if (match.index > last) container.appendChild(document.createTextNode(text.slice(last, match.index)));
+      if (match[1]) {
+        container.appendChild(el("code", null, match[1].slice(1, -1)));
+      } else if (match[2]) {
+        container.appendChild(el("strong", null, match[2].slice(2, -2)));
+      } else if (match[3]) {
+        var split = match[3].lastIndexOf("](");
+        link(container, match[3].slice(split + 2, -1), match[3].slice(1, split));
+      } else if (match[4]) {
+        link(container, match[4], match[4]);
+      } else if (match[5]) {
+        var star = match[5].indexOf("*");
+        if (star > 0) container.appendChild(document.createTextNode(match[5].slice(0, star)));
+        container.appendChild(el("em", null, match[5].slice(star + 1, -1)));
+      } else if (match[6]) {
+        var lead = match[6].indexOf("_");
+        if (lead > 0) container.appendChild(document.createTextNode(match[6].slice(0, lead)));
+        container.appendChild(el("em", null, match[6].slice(lead + 1, -1)));
+      } else {
+        container.appendChild(el("br"));
+      }
+      last = pattern.lastIndex;
+    }
+    if (last < text.length) container.appendChild(document.createTextNode(text.slice(last)));
+  }
+
+  function fold() {
+    var byId = {};
+    var order = [];
+    var answers = {};
+    records.forEach(function (r) {
+      if (r.t === "in" && !byId[r.id]) {
+        byId[r.id] = {id: r.id, text: r.text || "", files: r.files || [], re: r.re, at: r.at, cid: r.cid, claimed: false,
+                      state: "pending", session: null, error: null, acked: false, answers: []};
+        order.push(r.id);
+      } else if (r.t === "out") {
+        var parent = byId[r.re];
+        if (parent) {
+          var answer = {id: r.id, text: r.text || "", files: r.files || [], at: r.at, re: r.re};
+          parent.answers.push(answer);
+          answers[r.id] = answer;
+        }
+      } else if (byId[r.id]) {
+        var m = byId[r.id];
+        if (r.t === "claim" && m.state === "pending") m.claimed = true;
+        else if (r.t === "wait" && m.state === "pending") { m.error = r.error; m.claimed = false; }
+        else if (r.t === "routed") { m.state = "routed"; m.session = r.session; m.error = null; m.claimed = false; }
+        else if (r.t === "cancel" && m.state === "pending" && !m.claimed) m.state = "cancelled";
+        else if (r.t === "ack") m.acked = true;
+        else if (r.t === "transcript") m.transcript = r.text || "";
+      }
+    });
+    return {byId: byId, order: order, answers: answers};
+  }
+
+  function lookup(view, id) {
+    return view.byId[id] || view.answers[id] || null;
+  }
+
+  function ofItem(item) {
+    // What stands for a message in a quote or a notification: its text, or
+    // the names of its files when it has none.
+    if (item.text) return item.text;
+    if (item.transcript) return item.transcript;
+    return (item.files || []).map(function (f) { return f.name; }).join(", ");
+  }
+
+  function sizeText(n) {
+    if (n < 1024) return n + " B";
+    if (n < 1024 * 1024) return Math.round(n / 1024) + " KB";
+    return (n / (1024 * 1024)).toFixed(1) + " MB";
+  }
+
+  // Attachments of a message. The box decides what shows inline: only a
+  // common raster image (its own check of the file's bytes) is an <img>;
+  // everything else is a download chip. The names are text, never markup.
+  function filesBlock(files) {
+    var box = el("div", "files");
+    files.forEach(function (f) {
+      if (!f || typeof f.id !== "string") return;
+      var url = api + "media/" + encodeURIComponent(f.id);
+      if (AUDIO[f.type]) {
+        box.appendChild(audioPlayer(f, url));
+      } else if (RASTER[f.type]) {
+        var a = el("a", "thumb");
+        a.href = url;
+        a.target = "_blank";
+        a.rel = "noopener noreferrer";
+        var img = el("img");
+        img.src = url;
+        img.alt = f.name || "image";
+        img.loading = "lazy";
+        a.appendChild(img);
+        box.appendChild(a);
+      } else {
+        var d = el("a", "file");
+        d.href = url + "?download=1";
+        d.setAttribute("download", f.name || "file");
+        d.appendChild(el("span", "nm", f.name || "file"));
+        d.appendChild(el("span", "sz", sizeText(f.size || 0)));
+        box.appendChild(d);
+      }
+    });
+    return box;
+  }
+
+  // A voice message plays from a blob: the page fetches the bytes with its own
+  // sign-in and gives the player a blob URL, so the box serves audio as a plain
+  // download like every other file and no range requests are needed.
+  var audioCache = {};   // attachment url -> {audio, objectUrl}: one blob per clip, however often the rows are rebuilt
+  function audioPlayer(f, url) {
+    var row = el("div", "voice");
+    var play = el("button", "play", "\\u25b6 " + (f.name || "voice message"));
+    play.type = "button";
+    var audio = null;
+    function bind(a) {
+      audio = a;
+      a.addEventListener("play", function () { play.textContent = "\\u275a\\u275a " + (f.name || "voice message"); });
+      a.addEventListener("pause", function () { play.textContent = "\\u25b6 " + (f.name || "voice message"); });
+      a.addEventListener("ended", function () { play.textContent = "\\u25b6 " + (f.name || "voice message"); });
+      if (!a.paused) play.textContent = "\\u275a\\u275a " + (f.name || "voice message");
+    }
+    if (audioCache[url]) bind(audioCache[url]);
+    play.addEventListener("click", function (event) {
+      event.stopPropagation();
+      if (audio) { if (audio.paused) audio.play(); else audio.pause(); return; }
+      play.disabled = true;
+      fetch(url, {credentials: "same-origin"}).then(function (r) {
+        if (!r.ok) throw new Error("http " + r.status);
+        return r.arrayBuffer();
+      }).then(function (bytes) {
+        audioCache[url] = new Audio(URL.createObjectURL(new Blob([bytes], {type: f.type})));
+        bind(audioCache[url]);
+        play.disabled = false;
+        return audio.play();
+      }).catch(function () {
+        play.disabled = false;
+        play.textContent = "Could not play";
+      });
+    });
+    row.appendChild(play);
+    return row;
+  }
+
+  function clip(text, n) {
+    // Quotes and notifications show plain text: drop the Markdown markers.
+    text = String(text).replace(/```[A-Za-z0-9_+-]*/g, " ").replace(/\\[([^\\]\\n]+)\\]\\(https?:\\/\\/[^\\s()]+\\)/g, "$1").replace(/^[ \\t]*(#{1,3}[ \\t]+|>[ \\t]?)/gm, "").replace(/\\*\\*|`/g, "").replace(/\\s+/g, " ").trim();
+    return text.length > n ? text.slice(0, n - 3) + "..." : text;
+  }
+
+  function quoteBlock(view, id) {
+    var target = lookup(view, id);
+    var block = el("button", "q");
+    block.type = "button";
+    block.appendChild(el("span", "qwho", target && view.answers[id] ? "Box" : "You"));
+    block.appendChild(el("span", "qtext", target ? clip(ofItem(target), 140) : "(an older message)"));
+    block.addEventListener("click", function (event) {
+      event.stopPropagation();
+      var node = document.getElementById("m-" + id);
+      if (node) {
+        node.scrollIntoView({behavior: "smooth", block: "center"});
+        node.classList.add("flash");
+        setTimeout(function () { node.classList.remove("flash"); }, 1200);
+      }
+    });
+    return block;
+  }
+
+  function time(at) {
+    if (!at) return "";
+    var d = new Date(at * 1000);
+    var now = new Date();
+    var hm = d.toLocaleTimeString([], {hour: "2-digit", minute: "2-digit"});
+    return d.toDateString() === now.toDateString() ? hm : d.toLocaleDateString([], {month: "short", day: "numeric"}) + " " + hm;
+  }
+
+  function ownerStatus(m) {
+    if (m.state === "cancelled") return "cancelled";
+    if (m.state === "pending") return m.error && !m.claimed ? "waiting to route: " + m.error : "routing...";
+    var s = "to " + m.session;
+    if (m.answers.length) return s;
+    return m.acked ? s + " - working" : s;
+  }
+
+  // tap-to-reply begin
+  // A tap on a bubble quotes it. The decision waits a moment: a double-click
+  // (its second click cancels the first) selects a word, and a tap inside
+  // selected text clears the selection only after the click event, so the
+  // selection is read when the timer fires, not at click time. Text that is
+  // still selected then is a selection, not a tap.
+  var TAP_DELAY = 250;
+  function tapToReply(item) {
+    var timer = null;
+    return function (event) {
+      if (event.target.closest("a, button")) return;
+      if (timer !== null) { clearTimeout(timer); timer = null; return; }
+      timer = setTimeout(function () {
+        timer = null;
+        var sel = window.getSelection && window.getSelection();
+        if (sel && !sel.isCollapsed && sel.toString().length > 0) return;
+        startQuote(item.id, ofItem(item));
+      }, TAP_DELAY);
+    };
+  }
+  // tap-to-reply end
+
+  function bubble(view, item, mine) {
+    var row = el("div", "row " + (mine ? "mine" : "theirs"));
+    row.id = "m-" + item.id;
+    var b = el("div", "bubble");
+    if (item.re) b.appendChild(quoteBlock(view, item.re));
+    var body = el("div", "body");
+    if (mine) body.textContent = item.text;
+    else renderText(body, item.text);
+    if (body.childNodes.length || !(item.files || []).length) b.appendChild(body);
+    if ((item.files || []).length) b.appendChild(filesBlock(item.files));
+    var meta = el("div", "meta");
+    if (mine && item.state !== undefined) {
+      var st = el("span", "st " + item.state + (item.error ? " err" : ""), ownerStatus(item));
+      meta.appendChild(st);
+      if (item.state === "pending" && item.error && !item.claimed) {
+        var cancel = el("button", "cancel", "Cancel");
+        cancel.type = "button";
+        cancel.addEventListener("click", function (event) {
+          event.stopPropagation();
+          post("cancel", {id: item.id}).then(sync, function (error) {
+            // 409: it was routed meanwhile; the refreshed history shows where.
+            if (error.message === "auth") authLost();
+            sync();
+          });
+        });
+        meta.appendChild(cancel);
+      }
+    }
+    if (mine && item.transcript !== undefined && (item.files || []).some(function (f) { return AUDIO[f.type]; })) {
+      b.insertBefore(el("div", "transcript", item.transcript || "(no speech recognised)"), b.querySelector(".meta") || null);
+    }
+    meta.appendChild(el("span", "tm", time(item.at)));
+    b.appendChild(meta);
+    b.addEventListener("click", tapToReply(item));
+    row.appendChild(b);
+    return row;
+  }
+
+  function render() {
+    var view = fold();
+    var atBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 80;
+    var frag = document.createDocumentFragment();
+    var accepted = {};
+    view.order.forEach(function (id) {
+      var m = view.byId[id];
+      if (m.cid) accepted[m.cid] = true;
+      frag.appendChild(bubble(view, m, true));
+      m.answers.forEach(function (a) { frag.appendChild(bubble(view, a, false)); });
+    });
+    // Messages still on their way to the box.
+    outbox.forEach(function (o) {
+      if (accepted[o.cid]) return;
+      var row = bubble(view, {id: "local-" + o.cid, text: o.text, files: o.files, re: o.re, at: o.at}, true);
+      var meta = row.querySelector(".meta");
+      var tm = row.querySelector(".tm");
+      if (o.failed) {
+        // Refused for good (too long, bad text): it no longer blocks the
+        // queue, and the owner decides what to do with it.
+        meta.insertBefore(el("span", "st pending err", "not sent: " + o.failed), tm);
+        meta.insertBefore(outboxButton("Edit", function () {
+          var back = o.files || [];
+          if (staged.length + back.length > FILE_COUNT) {
+            note("Cannot edit: the message has " + back.length + " files and the composer already holds " +
+                 staged.length + " (at most " + FILE_COUNT + "). Send or remove some first.");
+            return;
+          }
+          input.value = o.text;
+          // Files the box already holds go back as chips that need no upload.
+          var gone = /no longer on the box/.test(o.failed || "");
+          back.forEach(function (f) {
+            staged.push({file: {name: f.name, size: f.size, type: f.type}, url: null,
+                         error: gone ? "expired: remove it and attach it again" : null, uploaded: gone ? null : f});
+          });
+          renderChips();
+          grow();
+          dropLocal(o.cid);
+          input.focus();
+        }), tm);
+        meta.insertBefore(outboxButton("Discard", function () { dropLocal(o.cid); }), tm);
+      } else {
+        var problem = quoteProblem(o);
+        if (problem && problem.broken) {
+          meta.insertBefore(el("span", "st pending err", "not sent: " + problem.broken), tm);
+          meta.insertBefore(outboxButton("Send without quote", function () {
+            changeOutbox(function (items) {
+              items.forEach(function (x) { if (x.cid === o.cid) x.re = null; });
+            }).then(outboxChanged, outboxChanged);
+          }), tm);
+          meta.insertBefore(outboxButton("Discard", function () { dropLocal(o.cid); }), tm);
+        } else {
+          meta.insertBefore(el("span", "st pending" + (unsaved ? " err" : ""),
+            unsaved ? "sending... (not saved: it will be lost if you close the app)" : "sending..."), tm);
+        }
+      }
+      frag.appendChild(row);
+    });
+    if (!view.order.length && !outbox.length) {
+      var empty = el("div", "empty");
+      empty.appendChild(el("p", null, "Send a message to this workspace. The box picks the session it belongs to, or starts a new one, and the answer appears here quoting your message."));
+      empty.appendChild(el("p", null, "Tap any message to reply to it: the reply goes to the same session."));
+      frag.appendChild(empty);
+    }
+    list.replaceChildren(frag);
+    if (atBottom || render.first !== false) list.scrollTop = list.scrollHeight;
+    render.first = false;
+    notifyNew(view);
+  }
+
+  function outboxButton(label, action) {
+    var button = el("button", "cancel", label);
+    button.type = "button";
+    button.addEventListener("click", function (event) {
+      event.stopPropagation();
+      action();
+    });
+    return button;
+  }
+
+  function dropLocal(cid) {
+    changeOutbox(function (items) {
+      return items.filter(function (o) { return o.cid !== cid; });
+    }).then(outboxChanged, outboxChanged);
+  }
+
+  // After an outbox change, whether or not the lock request succeeded: show
+  // what this tab holds and try to send.
+  function outboxChanged() {
+    render();
+    flush();
+  }
+
+  // ------------------------------------------------------------ quoting
+
+  function startQuote(id, text) {
+    quoting = id;
+    quoteVersion++;
+    quoteText.textContent = clip(text, 160);
+    quoteBar.hidden = false;
+    input.focus();
+  }
+
+  document.getElementById("quote-clear").addEventListener("click", function () {
+    quoting = null;
+    quoteVersion++;
+    quoteBar.hidden = true;
+  });
+
+  // ------------------------------------------------------------ network
+
+  function setStatus(ok) {
+    statusDot.className = ok ? "on" : "off";
+    statusDot.title = ok ? "Connected" : "Offline - messages wait here until the box is reachable";
+  }
+
+  function post(action, body) {
+    return fetch(api + action, {
+      method: "POST",
+      credentials: "same-origin",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify(body),
+    }).then(function (r) {
+      if (r.status === 401 || r.status === 403) throw new Error("auth");
+      if (r.ok) return r.json();
+      return r.json().catch(function () { return {}; }).then(function (body) {
+        var error = new Error("http " + r.status);
+        error.status = r.status;
+        error.reason = body.reason || "refused (" + r.status + ")";
+        throw error;
+      });
+    });
+  }
+
+  // A quote of a message that was itself still in the outbox carries its
+  // local id until that message is accepted. The accepted id replaces it (the
+  // acceptance below rewrites the queue, and history can map it too); until
+  // then the dependent message waits, and if the quoted one can never arrive
+  // the owner chooses: send without the quote, or discard. A local id is never
+  // sent: the box refuses it, and dropping the quote silently would lose the
+  // router's reply hint.
+  function resolveQuote(re) {
+    if (typeof re !== "string" || re.indexOf("local-") !== 0) return re;
+    var cid = re.slice(6);
+    for (var i = 0; i < records.length; i++) {
+      if (records[i].t === "in" && records[i].cid === cid) return records[i].id;
+    }
+    return null;
+  }
+
+  // null: ready to send. {wait: true}: the quoted message is still on its way.
+  // {broken: "..."}: it never will be, and the owner has to decide.
+  function quoteProblem(item) {
+    if (typeof item.re !== "string" || item.re.indexOf("local-") !== 0) return null;
+    if (resolveQuote(item.re)) return null;
+    var cid = item.re.slice(6);
+    var earlier = outbox.filter(function (o) { return o.cid === cid; })[0];
+    if (earlier) {
+      return earlier.failed || quoteProblem(earlier) ? {broken: "the message it quotes was not sent"} : {wait: true};
+    }
+    return {broken: "the message it quotes is no longer available"};
+  }
+
+  var flushing = false;
+  function flush() {
+    // The oldest message that can go now. One that is parked, or whose quote
+    // cannot be resolved, does not hold back the messages that do not depend on it.
+    var item = outbox.filter(function (o) { return !o.failed && !quoteProblem(o); })[0];
+    if (flushing || !item) return;
+    flushing = true;
+    post("send", {text: item.text, files: item.files, re: resolveQuote(item.re), cid: item.cid}).then(function (answer) {
+      var accepted = answer && answer.id ? answer.id : null;
+      // The message being composed may quote this one too.
+      if (quoting === "local-" + item.cid && accepted) quoting = accepted;
+      return changeOutbox(function (items) {
+        return items.filter(function (o) { return o.cid !== item.cid; }).map(function (o) {
+          // Later messages quoting this one now quote its accepted id. With no
+          // id (accepted long ago and compacted away) the local id stays and
+          // the dependent message asks the owner what to do.
+          if (o.re === "local-" + item.cid && accepted) o.re = accepted;
+          return o;
+        });
+      }).then(function () {
+        setStatus(true);
+        flushing = false;
+        sync();
+        flush();
+      });
+    }, function (error) {
+      flushing = false;
+      if (error.message === "auth") { setStatus(false); return authLost(); }
+      if (error.status === 400 || error.status === 413 || error.status === 415) {
+        // Refused for good: park it, so the messages behind it still go.
+        setStatus(true);
+        return changeOutbox(function (items) {
+          items.forEach(function (o) { if (o.cid === item.cid) o.failed = error.reason; });
+        }).then(function () {
+          render();
+          flush();
+        });
+      }
+      setStatus(!!error.status);
+      setTimeout(flush, error.status === 429 ? 30000 : 5000);
+    });
+  }
+
+  function sync() {
+    if (fetching) { refetch = true; return fetching; }
+    var url = api + "history?after=" + next + "&epoch=" + encodeURIComponent(epoch);
+    fetching = fetch(url, {credentials: "same-origin", cache: "no-store"}).then(function (r) {
+      if (r.status === 401 || r.status === 403) throw new Error("auth");
+      if (!r.ok) throw new Error("http " + r.status);
+      return r.json();
+    }).then(function (data) {
+      if (data.full) records = [];
+      epoch = data.epoch;
+      next = data.next;
+      // Questions of answers that arrived in this update, which the first
+      // load left out as too old: they go in front, and only the ones the
+      // app does not hold already.
+      var held = {};
+      records.forEach(function (r) { if (r.t === "in") held[r.id] = true; });
+      var older = (data.older || []).filter(function (r) {
+        return !held[r.t === "out" ? r.re : r.id];
+      });
+      records = older.concat(records, data.records);
+      setStatus(true);
+      render();
+    }, function (error) {
+      setStatus(false);
+      if (error.message === "auth") { authLost(); return; }
+      // The poll skips history while the event stream is open, and the stream
+      // only speaks when the log changes: without this, an answer announced
+      // by an event whose fetch failed stays hidden until the next change.
+      setTimeout(sync, 5000);
+    }).then(function () {
+      fetching = null;
+      if (refetch) { refetch = false; sync(); }
+    });
+    return fetching;
+  }
+
+  function authLost() {
+    // The box's login cookie expired (it lasts 30 days). A full navigation
+    // gets the browser's sign-in prompt; a fetch never shows one.
+    document.getElementById("signin").hidden = false;
+  }
+
+  var stream = null;
+  function listen() {
+    if (!window.EventSource || stream) return;
+    stream = new EventSource(api + "events");
+    stream.addEventListener("chat", function () { sync(); });
+    stream.onopen = function () { setStatus(true); };
+    stream.onerror = function () {
+      setStatus(false);
+      // The daemon caps open streams; when it is busy, fall back to polling.
+      if (stream.readyState === EventSource.CLOSED) { stream = null; setTimeout(listen, 10000); }
+    };
+  }
+
+  setInterval(function () { if (!stream || stream.readyState !== 1) sync(); flush(); }, 15000);
+  document.addEventListener("visibilitychange", function () {
+    if (!document.hidden) { sync(); flush(); }
+  });
+  window.addEventListener("online", function () { sync(); flush(); });
+
+  // ------------------------------------------------------------ floating bars
+
+  // The header and composer float over the list (see chat.css); tell the list
+  // how tall they are, and keep the view pinned to the end if it was there.
+  var topBar = document.getElementById("top");
+  var bottomBar = document.getElementById("bottom");
+  function measureBars() {
+    var atEnd = list.scrollHeight - list.scrollTop - list.clientHeight < 80;
+    root.style.setProperty("--top-h", topBar.offsetHeight + "px");
+    root.style.setProperty("--bottom-h", bottomBar.offsetHeight + "px");
+    if (atEnd) list.scrollTop = list.scrollHeight;
+  }
+  if (window.ResizeObserver) {
+    var barObserver = new ResizeObserver(measureBars);
+    barObserver.observe(topBar);
+    barObserver.observe(bottomBar);
+  }
+  measureBars();
+
+  // ------------------------------------------------------------ composing
+
+  function grow() {
+    input.style.height = "auto";
+    input.style.height = Math.min(input.scrollHeight, 160) + "px";
+  }
+  input.addEventListener("input", function () {
+    input.setCustomValidity("");
+    grow();
+  });
+
+  function send() {
+    var text = input.value.trim();
+    if (sending || (!text && !staged.length)) return;
+    if (text.length > TEXT_MAX) {
+      input.setCustomValidity("Too long: " + text.length + " characters, the limit is " + TEXT_MAX + ".");
+      input.reportValidity();
+      return;
+    }
+    if (staged.some(function (s) { return s.error; })) return;
+    var quoteAtSend = quoteVersion;
+    var item = {cid: newCid(), text: text, re: quoting, at: Math.floor(Date.now() / 1000)};
+    function clearDraft() {
+      // Text or a quote changed while the files were uploading is the next
+      // draft: only what was submitted is cleared.
+      if (input.value.trim() === text) {
+        input.value = "";
+        // iOS keeps a dictation session open across a programmatic clear and
+        // types the rest of the phrase into the emptied field. Blurring ends it;
+        // the submit handler focuses the field again.
+        input.blur();
+        grow();
+      }
+      if (quoteVersion === quoteAtSend) {
+        quoting = null;
+        quoteBar.hidden = true;
+      }
+    }
+    function queue() {
+      clearDraft();
+      changeOutbox(function (items) { items.push(item); }).then(function () {
+        list.scrollTop = list.scrollHeight;
+        outboxChanged();
+      }, outboxChanged);
+    }
+    if (!staged.length) { queue(); return; }
+    // A message with files is never queued offline (the files live only in
+    // this page until the box holds them): it is sent now, in order, and if
+    // the box cannot be reached the draft and its chips stay, with the reason.
+    if (outbox.some(function (o) { return !o.failed; })) {
+      note("Earlier messages are still sending. Send this one when they are through.");
+      return;
+    }
+    sending = true;
+    renderChips();
+    var batch = staged.slice();   // a file picked during the upload is the next draft
+    batch.reduce(function (chain, s) {
+      return chain.then(function () {
+        if (s.uploaded) return null;
+        return upload(s.file).then(function (file) { s.uploaded = file; });
+      });
+    }, Promise.resolve()).then(function () {
+      item.files = batch.map(function (s) { return s.uploaded; });
+      // The same attempt keeps its id, so a send whose answer was lost is not
+      // sent twice; an edited draft is a new message.
+      var key = JSON.stringify([text, item.re, item.files.map(function (f) { return f.id; })]);
+      if (!attempt || attempt.key !== key) attempt = {key: key, cid: item.cid};
+      return post("send", {text: text, files: item.files, re: resolveQuote(item.re), cid: attempt.cid});
+    }).then(function () {
+      attempt = null;
+      batch.forEach(function (s) { if (s.url) URL.revokeObjectURL(s.url); });
+      staged = staged.filter(function (s) { return batch.indexOf(s) < 0; });
+      sending = false;
+      chipNote = "";
+      clearDraft();
+      renderChips();
+      sync();
+    }, function (error) {
+      sending = false;
+      if (error && error.message === "auth") { authLost(); }
+      if (error && /no longer on the box/.test(error.reason || "")) {
+        // The box swept an upload before the send: a chip with its file goes up
+        // again next time; one restored from the box has nothing to send.
+        batch.forEach(function (s) {
+          if (s.file instanceof Blob) delete s.uploaded;
+          else { s.error = "expired: remove it and attach it again"; delete s.uploaded; }
+        });
+      }
+      note("Not sent: " + ((error && error.reason) || "is the box reachable? Your message and files are still here. Send again."));
+      renderChips();
+    });
+  }
+  var attempt = null;
+
+  function upload(file) {
+    return fetch(api + "upload", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: {"Content-Type": "application/octet-stream", "X-Chat-Name": encodeURIComponent(file.name || "file")},
+      body: file,
+    }).then(function (r) {
+      if (r.status === 401 || r.status === 403) throw new Error("auth");
+      return r.json().catch(function () { return {}; }).then(function (body) {
+        if (r.ok && body.file) return body.file;
+        var error = new Error("http " + r.status);
+        error.reason = body.reason || "upload refused (" + r.status + ")";
+        throw error;
+      });
+    });
+  }
+
+  function note(text) {
+    chipNote = text;
+    renderChips();
+  }
+  var chipNote = "";
+
+  function stage(files) {
+    chipNote = "";
+    Array.prototype.forEach.call(files, function (file) {
+      // A live or starting recording holds the last slot for its clip.
+      if (staged.length >= FILE_COUNT - (recording || starting ? 1 : 0)) { chipNote = "At most " + FILE_COUNT + " files per message."; return; }
+      var entry = {file: file, error: null, url: null};
+      if (file.size > FILE_MAX) entry.error = "larger than " + (FILE_MAX / (1024 * 1024)) + " MB";
+      else if (!file.size) entry.error = "empty";
+      if (RASTER[file.type] && !entry.error) entry.url = URL.createObjectURL(file);
+      staged.push(entry);
+    });
+    renderChips();
+  }
+
+  function renderChips() {
+    chips.replaceChildren();
+    staged.forEach(function (s, i) {
+      var chip = el("div", "chip" + (s.error ? " bad" : ""));
+      if (s.url) {
+        var img = el("img");
+        img.src = s.url;
+        img.alt = "";
+        chip.appendChild(img);
+      }
+      chip.appendChild(el("span", "nm", s.file.name || "file"));
+      chip.appendChild(el("span", s.error ? "why" : "sz", s.error || sizeText(s.file.size)));
+      var remove = el("button");
+      remove.type = "button";
+      remove.title = "Remove";
+      remove.setAttribute("aria-label", "Remove " + (s.file.name || "file"));
+      remove.disabled = sending;
+      remove.textContent = "\\u00d7";
+      remove.addEventListener("click", function () {
+        if (s.url) URL.revokeObjectURL(s.url);
+        staged.splice(staged.indexOf(s), 1);
+        renderChips();
+      });
+      chip.appendChild(remove);
+      chips.appendChild(chip);
+    });
+    if (chipNote) chips.appendChild(el("div", "chip bad", chipNote));
+    chips.hidden = !staged.length && !chipNote;
+  }
+
+  // ---------------------------------------------------------- voice messages
+
+  var RECORD_MAX = 5 * 60 * 1000;   // five minutes: the box transcribes at most 15, and a note stays short
+  function recorderType() {
+    var wanted = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4", "audio/ogg;codecs=opus"];
+    for (var i = 0; i < wanted.length; i++) {
+      if (window.MediaRecorder && MediaRecorder.isTypeSupported && MediaRecorder.isTypeSupported(wanted[i])) return wanted[i];
+    }
+    return "";
+  }
+
+  function micState(text) {
+    micButton.classList.toggle("on", !!recording);
+    micButton.title = recording ? "Stop and attach the recording" : "Record a voice message";
+    micButton.setAttribute("aria-label", micButton.title);
+    if (text !== undefined) note(text);
+  }
+
+  function stopRecording(cancel) {
+    if (!recording) return;
+    recording.cancelled = !!cancel;
+    clearInterval(recording.timer);
+    if (recording.recorder.state !== "inactive") recording.recorder.stop();
+  }
+
+  var starting = false;   // getUserMedia is pending: a second tap must not start a second recorder
+  function startRecording() {
+    chipNote = "";
+    if (starting) return;
+    if (staged.length >= FILE_COUNT) { note("At most " + FILE_COUNT + " files per message. Remove one first."); return; }
+    starting = true;
+    navigator.mediaDevices.getUserMedia({audio: true}).then(function (stream) {
+      var recorder, type = recorderType();
+      try {
+        recorder = type ? new MediaRecorder(stream, {mimeType: type}) : new MediaRecorder(stream);
+        recorder.start();
+      } catch (e) {
+        stream.getTracks().forEach(function (t) { t.stop(); });
+        throw e;
+      }
+      starting = false;
+      var state = {recorder: recorder, stream: stream, chunks: [], started: Date.now(), cancelled: false, timer: 0};
+      recording = state;
+      recorder.addEventListener("dataavailable", function (event) { if (event.data && event.data.size) state.chunks.push(event.data); });
+      recorder.addEventListener("stop", function () {
+        clearInterval(state.timer);
+        state.stream.getTracks().forEach(function (t) { t.stop(); });
+        recording = null;
+        var blob = new Blob(state.chunks, {type: recorder.mimeType || type || "audio/webm"});
+        if (state.cancelled || !blob.size) { micState(""); return; }
+        var ext = /mp4/.test(blob.type) ? "m4a" : /ogg/.test(blob.type) ? "ogg" : "webm";
+        var stamp = new Date().toISOString().slice(0, 16).replace(/[-:T]/g, "");
+        micState("");
+        stage([new File([blob], "voice-" + stamp + "." + ext, {type: blob.type})]);
+      });
+      state.timer = setInterval(function () {
+        var seconds = Math.floor((Date.now() - state.started) / 1000);
+        note("Recording " + Math.floor(seconds / 60) + ":" + ("0" + (seconds % 60)).slice(-2) + " - tap the mic to stop");
+        if (Date.now() - state.started >= RECORD_MAX) stopRecording(false);
+      }, 500);
+      micState("Recording 0:00 - tap the mic to stop");
+    }).catch(function (error) {
+      starting = false;
+      recording = null;
+      micState(error && error.name === "NotAllowedError"
+        ? "The microphone is blocked. Allow it for this site in the browser settings."
+        : "Could not start the microphone.");
+    });
+  }
+
+  if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia && window.MediaRecorder) {
+    micButton.addEventListener("click", function () {
+      if (recording) stopRecording(false);
+      else if (!sending) startRecording();
+    });
+  } else {
+    micButton.hidden = true;
+  }
+
+  attachButton.addEventListener("click", function () { fileInput.click(); });
+  fileInput.addEventListener("change", function () {
+    stage(fileInput.files);
+    fileInput.value = "";
+  });
+  // Paste of an image (or file) from the clipboard. Pasted text still pastes.
+  input.addEventListener("paste", function (event) {
+    var files = event.clipboardData && event.clipboardData.files;
+    if (files && files.length) {
+      event.preventDefault();
+      stage(files);
+    }
+  });
+  // Drag and drop anywhere on the page.
+  function hasFiles(event) {
+    return event.dataTransfer && Array.prototype.indexOf.call(event.dataTransfer.types || [], "Files") >= 0;
+  }
+  document.addEventListener("dragover", function (event) {
+    if (!hasFiles(event)) return;
+    event.preventDefault();
+    document.body.id = "dropzone";
+  });
+  document.addEventListener("dragleave", function (event) {
+    if (event.target === document.documentElement || !event.relatedTarget) document.body.removeAttribute("id");
+  });
+  document.addEventListener("drop", function (event) {
+    document.body.removeAttribute("id");
+    if (!hasFiles(event)) return;
+    event.preventDefault();
+    stage(event.dataTransfer.files);
+  });
+
+  form.addEventListener("submit", function (event) {
+    event.preventDefault();
+    send();
+    input.focus();
+  });
+  input.addEventListener("keydown", function (event) {
+    // Enter sends on a keyboard; Shift+Enter is a new line. On a phone the
+    // return key stays a new line, and the send button sends.
+    if (event.key === "Enter" && !event.shiftKey && !event.isComposing && matchMedia("(pointer: fine)").matches) {
+      event.preventDefault();
+      send();
+      input.focus();
+    }
+  });
+
+  // ------------------------------------------------------------ notifications
+
+  var registration = null;
+  if ("serviceWorker" in navigator) {
+    navigator.serviceWorker.register(root.getAttribute("data-sw"), {scope: "./"}).then(function (reg) {
+      registration = reg;
+    }, function () { /* the app still works without it */ });
+  }
+
+  function updateNotifyButton() {
+    var can = "Notification" in window;
+    notifyButton.hidden = !can || Notification.permission !== "default";
+  }
+  notifyButton.addEventListener("click", function () {
+    Notification.requestPermission().then(updateNotifyButton, updateNotifyButton);
+  });
+  updateNotifyButton();
+
+  function notifyNew(view) {
+    var ids = Object.keys(view.answers);
+    if (seenAnswers === null) {
+      seenAnswers = {};
+      ids.forEach(function (id) { seenAnswers[id] = true; });
+      return;
+    }
+    ids.forEach(function (id) {
+      if (seenAnswers[id]) return;
+      seenAnswers[id] = true;
+      if (!document.hidden || !("Notification" in window) || Notification.permission !== "granted") return;
+      var answer = view.answers[id];
+      var title = root.getAttribute("data-title");
+      var options = {body: clip(ofItem(answer) || "Sent a file", 200), tag: id, data: {url: location.href}};
+      if (registration && registration.showNotification) registration.showNotification(title, options);
+      else new Notification(title, options);
+    });
+  }
+
+  // ------------------------------------------------------------ start
+
+  render.first = true;
+  sync().then(function () { flush(); listen(); });
+})();
+"""
+
+CHAT_SERVICE_WORKER = """
+// Service worker for the web chat app. Its scope is the app's own directory.
+//
+// It keeps the app usable offline: the page is fetched from the network and
+// the last good copy is served when the box cannot be reached, so the owner
+// can still open the app and queue a message (the page's outbox sends it
+// later). API calls always go to the network. A tap on a notification opens
+// or focuses the app.
+"use strict";
+var CACHE = "agent-box-chat-v1";
+
+// Install primes the cache with the app shell, so an app installed from its
+// first visit also opens offline: that visit navigated before this worker
+// existed, so no fetch below ever saw it. API calls stay network-only.
+self.addEventListener("install", function (event) {
+  event.waitUntil(caches.open(CACHE).then(function (cache) {
+    return cache.add(new Request(self.registration.scope, {credentials: "same-origin"}));
+  }).catch(function () { /* offline or signed out now: the first online visit fills it */ })
+    .then(function () { return self.skipWaiting(); }));
+});
+self.addEventListener("activate", function (event) {
+  event.waitUntil(caches.keys().then(function (keys) {
+    return Promise.all(keys.filter(function (k) { return k !== CACHE; }).map(function (k) {
+      return caches.delete(k);
+    }));
+  }).then(function () { return self.clients.claim(); }));
+});
+
+self.addEventListener("fetch", function (event) {
+  var request = event.request;
+  // Only the app shell is ever cached. An attachment opened from a thumbnail
+  // (api/media/...) is also a navigation, so the URL is checked, not just the
+  // mode; every other API call bypasses the worker too.
+  if (request.method !== "GET" || request.mode !== "navigate") return;
+  if (request.url.split("#")[0] !== self.registration.scope) return;
+  event.respondWith(fetch(request).then(function (response) {
+    if (response.ok) {
+      var copy = response.clone();
+      caches.open(CACHE).then(function (cache) { return cache.put(request, copy); })
+        .catch(function () { /* a full or missing cache only loses the offline copy */ });
+    }
+    return response;
+  }, function () {
+    return caches.match(request).then(function (cached) {
+      return cached || new Response("Offline", {status: 503, headers: {"Content-Type": "text/plain"}});
+    });
+  }));
+});
+
+self.addEventListener("push", function (event) {
+  var data = {};
+  try { data = event.data ? event.data.json() : {}; } catch (e) { data = {}; }
+  event.waitUntil(self.registration.showNotification(data.title || "Agent Box", {
+    body: data.body || "New answer",
+    tag: data.tag || undefined,
+    data: {url: self.registration.scope},
+  }));
+});
+
+self.addEventListener("notificationclick", function (event) {
+  event.notification.close();
+  var url = (event.notification.data && event.notification.data.url) || self.registration.scope;
+  event.waitUntil(self.clients.matchAll({type: "window", includeUncontrolled: true}).then(function (list) {
+    for (var i = 0; i < list.length; i++) {
+      if (list[i].url.indexOf(self.registration.scope) === 0 && "focus" in list[i]) return list[i].focus();
+    }
+    return self.clients.openWindow(url);
+  }));
+});
+"""
+
+CHAT_PAGE = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="robots" content="noindex">
+<meta name="theme-color" content="@COLOR@">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="@SHORT@">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<link rel="manifest" href="manifest.webmanifest" crossorigin="use-credentials">
+<link rel="apple-touch-icon" href="icon-180.png">
+<link rel="icon" href="icon-192.png">
+<title>@TITLE@</title>
+<style nonce="@NONCE@">@STYLE@</style>
+</head>
+<body>
+<div id="chat" data-api="api/" data-sw="sw.js" data-title="@TITLE@">
+<div id="top">
+<header>
+  <span id="status" title="Connecting"></span>
+  <h1>@USER@<small>@HOST@</small></h1>
+  <button type="button" id="notify" hidden>Notify me</button>
+  <a href="@WORKSPACE@" title="Open the terminal workspace">Terminal</a>
+</header>
+<div id="signin" hidden>Your sign-in to this box expired. <a href="./">Sign in again</a></div>
+</div>
+<main id="messages" aria-live="polite"></main>
+<div id="bottom">
+<div id="quote" hidden><span id="quote-text"></span>
+  <button type="button" id="quote-clear" title="Do not quote" aria-label="Do not quote">@ICON_X@</button></div>
+<div id="chips" hidden></div>
+<form id="composer" autocomplete="off">
+  <button type="button" id="attach" title="Attach files" aria-label="Attach files">@ICON_CLIP@</button>
+  <button type="button" id="mic" title="Record a voice message" aria-label="Record a voice message">@ICON_MIC@</button>
+  <input type="file" id="file" multiple hidden>
+  <textarea id="text" rows="1" placeholder="Message" aria-label="Message" enterkeyhint="enter"></textarea>
+  <button type="submit" id="send" title="Send" aria-label="Send">@ICON_SEND@</button>
+</form>
+</div>
+</div>
+<script nonce="@NONCE@">@SCRIPT@</script>
+</body>
+</html>
+"""
+
+
+def chat_host(handler):
+    host = handler.headers.get("Host", "")
+    return host if CHAT_HOST_RE.fullmatch(host) else "agent-box"
+
+
+def chat_color(host):
+    """One colour per workspace, so two installed apps are told apart at a
+    glance on a home screen."""
+    digest = hashlib.sha256((USER + "@" + host).encode()).digest()
+    return CHAT_COLORS[digest[0] % len(CHAT_COLORS)]
+
+
+def chat_manifest(host):
+    color = chat_color(host)
+    return {
+        # id, start_url and scope are this workspace's own path: two
+        # workspaces on one box (two users) install as two apps.
+        "id": CHAT_BASE + "/",
+        "name": "%s @ %s" % (USER, host),
+        "short_name": USER[:12],
+        "description": "Messages to the %s workspace on %s" % (USER, host),
+        "start_url": CHAT_BASE + "/",
+        "scope": CHAT_BASE + "/",
+        "display": "standalone",
+        "background_color": color,
+        "theme_color": color,
+        "icons": [
+            {"src": "icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any maskable"},
+            {"src": "icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable"},
+        ],
+    }
+
+
+CHAT_ICON_GLYPH = """\
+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
+RU5ErkJggg==
+"""
+CHAT_GLYPH_CACHE = []
+
+
+def chat_glyph():
+    """The Agent box potato (docs/potato.svg) as 512x512 8-bit RGBA rows on a
+    transparent ground, shipped as base64 PNG (unfiltered, so decoding needs
+    only zlib). It is drawn inside the maskable safe zone. Decoded once."""
+    if not CHAT_GLYPH_CACHE:
+        raw = base64.b64decode("".join(CHAT_ICON_GLYPH.split()))
+        pos, idat, width = 8, b"", 0
+        while pos < len(raw):
+            length, tag = struct.unpack(">I4s", raw[pos:pos + 8])
+            body = raw[pos + 8:pos + 8 + length]
+            if tag == b"IHDR":
+                width = struct.unpack(">I", body[:4])[0]
+            elif tag == b"IDAT":
+                idat += body
+            pos += 12 + length
+        data = zlib.decompress(idat)
+        stride = width * 4 + 1
+        CHAT_GLYPH_CACHE.append((width, [data[i * stride + 1:(i + 1) * stride] for i in range(width)]))
+    return CHAT_GLYPH_CACHE[0]
+
+
+def chat_icon_png(size, color):
+    """The potato on a full-bleed square in the workspace colour, so two
+    installed apps differ on a home screen. Square and unrounded: iOS and
+    Android mask it themselves. Cached per size and colour."""
+    key = (size, color)
+    if key in CHAT_ICONS:
+        return CHAT_ICONS[key]
+    bg = tuple(int(color[i:i + 2], 16) for i in (1, 3, 5))
+    width, glyph = chat_glyph()
+    ratio = width / size
+    rows = bytearray()
+    for py in range(size):
+        rows.append(0)
+        y0 = int(py * ratio)
+        y1 = max(y0 + 1, int((py + 1) * ratio))
+        for px in range(size):
+            x0 = int(px * ratio)
+            x1 = max(x0 + 1, int((px + 1) * ratio))
+            acc = [0, 0, 0]
+            count = 0
+            for gy in range(y0, y1):
+                row = glyph[gy]
+                for gx in range(x0, x1):
+                    r, g, b, a = row[gx * 4:gx * 4 + 4]
+                    acc[0] += bg[0] + (r - bg[0]) * a // 255
+                    acc[1] += bg[1] + (g - bg[1]) * a // 255
+                    acc[2] += bg[2] + (b - bg[2]) * a // 255
+                    count += 1
+            rows.extend(v // count for v in acc)
+
+    def chunk(tag, data):
+        return (struct.pack(">I", len(data)) + tag + data
+                + struct.pack(">I", zlib.crc32(tag + data) & 0xffffffff))
+    png = (b"\x89PNG\r\n\x1a\n"
+           + chunk(b"IHDR", struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0))
+           + chunk(b"IDAT", zlib.compress(bytes(rows), 9))
+           + chunk(b"IEND", b""))
+    CHAT_ICONS[key] = png
+    return png
+
+
+def chat_public(record):
+    """The fields a record may carry to the browser: an allow-list, so a field
+    added to the log later does not leak by being there."""
+    return {k: record[k] for k in ("t", "id", "text", "re", "at", "session", "action", "error", "cid", "files")
+            if k in record}
+
+
+def chat_history(after, epoch):
+    # One read supplies the epoch AND the records of a delta, so a compaction
+    # between two reads can never pair the old epoch's offset with the new file.
+    # A client on another epoch (or with no cursor) gets a full load instead.
+    if epoch and after > 0:
+        current, end, records = chat_read(after)
+        if current == epoch:
+            fresh = {r.get("id") for _, r in records if r.get("t") == "in"}
+            # The message each record belongs to: an answer's question, or
+            # the message a claim, route, cancel or ack is about.
+            missing = {(r.get("re") if r.get("t") == "out" else r.get("id"))
+                       for _, r in records}
+            missing -= fresh
+            older = []
+            if missing:
+                # An answer whose question the client may not hold (it was
+                # older than the first load's window): send the question and
+                # its records too. The client keeps only the ones it lacks.
+                whole, _, everything = chat_read(0)
+                if whole != epoch:
+                    missing = None   # compacted meanwhile: reload in full
+                else:
+                    older = [r for off, r in everything
+                             if off < after
+                             and (r.get("re") if r.get("t") == "out" else r.get("id")) in missing]
+            if missing is not None:
+                return {"epoch": current, "next": end, "full": False,
+                        "older": [chat_public(r) for r in older],
+                        "records": [chat_public(r) for _, r in records]}
+    current, end, records = chat_read(0)
+    ins = [i for i, (_, r) in enumerate(records) if r.get("t") == "in"]
+    start = ins[-CHAT_HISTORY_MESSAGES] if len(ins) > CHAT_HISTORY_MESSAGES else 0
+    # A message still waiting to route stays visible however old it is:
+    # it blocks every later one, and its error and Cancel are the fix. So does
+    # the message a shown answer belongs to: the app cannot place an answer
+    # whose question it was not given.
+    shown = {r.get("id") for _, r in records[start:] if r.get("t") == "in"}
+    wanted = {m["id"] for m in chat_fold(records)
+              if m["state"] == "pending" and m["id"] not in shown}
+    wanted.update(r.get("re") for _, r in records[start:]
+                  if r.get("t") == "out" and r.get("re") not in shown)
+    older = [r for _, r in records[:start]
+             if (r.get("re") if r.get("t") == "out" else r.get("id")) in wanted]
+    return {"epoch": current, "next": end, "full": True,
+            "records": [chat_public(r) for r in older + [r for _, r in records[start:]]]}
+
+
+def chat_accept(text, quoted, cid, files=()):
+    """Append an owner message; the existing id when this client id was
+    already accepted (a retry after a lost response), or None when it was
+    accepted so long ago that a compaction dropped the message itself."""
+    def accept():
+        records = chat_read(0)[2]
+        if cid:
+            for _, record in reversed(records):
+                if record.get("t") == "in" and record.get("cid") == cid:
+                    # A retry: make sure the first attempt's directory sync
+                    # took before this one is acknowledged too.
+                    _chat_sync_tree()
+                    return record["id"]
+            if cid in chat_receipts():
+                return None
+        if files:
+            # Checked under the writer lock: a compaction sweep cannot delete
+            # an unreferenced upload between this and the append.
+            checked = chat_media_files(files)
+        else:
+            checked = []
+        messages = chat_fold(records)
+        if sum(1 for m in messages if m["state"] == "pending") >= CHAT_MAX_PENDING:
+            raise ChatFull("%d messages are already waiting to route" % CHAT_MAX_PENDING)
+        parent = None
+        if isinstance(quoted, str) and quoted.startswith("o"):
+            # An answer quoted: pin the owner message it belongs to now, while
+            # the answer is still in the log. A compaction before the worker
+            # routes this message must not leave the router without the
+            # session the quote points at.
+            parent = next((m["id"] for m in messages
+                           if any(a["id"] == quoted for a in m.get("answers") or [])), None)
+            if parent is None:
+                raise ChatBadQuote("the answer you quoted is no longer available")
+        mid = chat_new_id("w")
+        record = {"t": "in", "id": mid, "text": text, "re": quoted, "cid": cid, "rp": parent}
+        if checked:
+            record["files"] = checked
+        _chat_append_locked(record)
+        return mid
+    return chat_locked(accept)
+
+
+def chat_cancel(mid):
+    """Withdraw a message still waiting to route. Under the log's lock, so it
+    cannot land while the worker has claimed the message for a route."""
+    def cancel():
+        for message in chat_fold(chat_read(0)[2]):
+            if message["id"] == mid:
+                if message["state"] != "pending" or message["claimed"]:
+                    return False
+                _chat_append_locked({"t": "cancel", "id": mid})
+                return True
+        return False
+    return chat_locked(cancel)
+
+
 class Handler(http.server.BaseHTTPRequestHandler):
     """Serve the authenticated settings UI and its actions."""
 
@@ -45690,6 +50147,231 @@ class Handler(http.server.BaseHTTPRequestHandler):
         finally:
             WATCHER.release(topics)
 
+    # ------------------------------------------------------------ web chat
+
+    def _chat_send(self, data, content_type, cache="no-cache", extra=None):
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", cache)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        for name, value in (extra or {}).items():
+            self.send_header(name, value)
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _chat_get(self, path, params):
+        rest = path[len(CHAT_BASE):]
+        host = chat_host(self)
+        if rest == "":
+            self._redirect(page=CHAT_BASE + "/")
+        elif rest == "/":
+            nonce = secrets.token_urlsafe(18)
+            title = html.escape("%s @ %s" % (USER, host))
+            page = (CHAT_PAGE.replace("@STYLE@", CHAT_STYLE).replace("@SCRIPT@", CHAT_SCRIPT)
+                    .replace("@NONCE@", nonce).replace("@TITLE@", title)
+                    .replace("@USER@", html.escape(USER)).replace("@HOST@", html.escape(host))
+                    .replace("@SHORT@", html.escape(USER[:12])).replace("@COLOR@", chat_color(host))
+                    .replace("@WORKSPACE@", html.escape(TERM_HOME))
+                    .replace("@ICON_X@", ICON_X).replace("@ICON_SEND@", ICON_SEND)
+                    .replace("@ICON_CLIP@", ICON_CLIP).replace("@ICON_MIC@", ICON_MIC))
+            self._chat_send(page.encode("utf-8"), "text/html; charset=utf-8", "no-store", {
+                "Referrer-Policy": "no-referrer",
+                "Content-Security-Policy":
+                    "default-src 'none'; script-src 'nonce-%s'; style-src 'nonce-%s'; "
+                    "connect-src 'self'; img-src 'self' blob:; media-src blob:; manifest-src 'self'; worker-src 'self'; "
+                    "base-uri 'none'; form-action 'none'; frame-ancestors 'none'" % (nonce, nonce),
+            })
+        elif rest == "/manifest.webmanifest":
+            self._chat_send(json.dumps(chat_manifest(host)).encode(), "application/manifest+json")
+        elif rest == "/sw.js":
+            self._chat_send(CHAT_SERVICE_WORKER.encode("utf-8"), "text/javascript; charset=utf-8")
+        elif CHAT_ICON_RE.fullmatch(rest[1:]):
+            size = int(CHAT_ICON_RE.fullmatch(rest[1:]).group(1))
+            self._chat_send(chat_icon_png(size, chat_color(host)), "image/png", "max-age=86400")
+        elif rest == "/api/history":
+            try:
+                after = int(params.get("after", ["0"])[0] or "0")
+            except ValueError:
+                after = 0
+            try:
+                self._send_json(chat_history(after, params.get("epoch", [""])[0]))
+            except (OSError, ChatError) as exc:
+                self._send_json({"ok": False, "reason": str(exc)}, status=503)
+        elif rest == "/api/events":
+            self._send_events(("chat",))
+        elif rest.startswith("/api/media/"):
+            self._chat_media(rest[len("/api/media/"):], params)
+        else:
+            self._send_html("<h1>404</h1>", status=404)
+
+    def _chat_media(self, ident, params):
+        """One attachment. Only a raster image type found in the file's own
+        bytes is ever shown inline; everything else is a download. The type
+        and the file name come from the box (sniffed bytes, the log), never
+        from the client that uploaded it."""
+        opened = chat_media_open(ident) if chat_valid_media(ident) else None
+        if opened is None:
+            self._send_json({"ok": False, "reason": "not found"}, status=404)
+            return
+        fd, info = opened
+        with os.fdopen(fd, "rb") as handle:
+            inline = info["type"] in CHAT_RASTER and params.get("download", [""])[0] != "1"
+            name = info["name"]
+            ascii_name = re.sub(r'[^\x20-\x7e]|["\\]', "_", name)
+            self.send_response(200)
+            self.send_header("Content-Type", info["type"] if info["type"] in CHAT_RASTER
+                             else "application/octet-stream")
+            self.send_header("Content-Length", str(info["size"]))
+            self.send_header("Content-Disposition", "%s; filename=\"%s\"; filename*=UTF-8'''%s" % (
+                "inline" if inline else "attachment", ascii_name, urllib.parse.quote(name, safe="")))
+            self.send_header("Cache-Control", "private, no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Content-Security-Policy", "sandbox; default-src 'none'; frame-ancestors 'none'")
+            self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.end_headers()
+            if self.command == "HEAD":
+                return
+            remaining = info["size"]
+            while remaining > 0:
+                block = handle.read(min(1 << 16, remaining))
+                if not block:
+                    break
+                remaining -= len(block)
+                self.wfile.write(block)
+
+    def _chat_upload(self):
+        """Store one attachment sent as the raw request body (the name rides in
+        X-Chat-Name, percent-encoded). The size is checked against
+        Content-Length BEFORE any of the body is read, and again while it is
+        read; the custom header also makes a cross-site request preflight."""
+        try:
+            length = int(self.headers.get("Content-Length", ""))
+        except ValueError:
+            length = -1
+        if length < 0:
+            self.close_connection = True
+            self._send_json({"ok": False, "reason": "Content-Length required"}, status=411)
+            return
+        if length > CHAT_MEDIA_MAX:
+            self.close_connection = True
+            self._send_json({"ok": False, "reason": "file larger than %d MB" % (CHAT_MEDIA_MAX // (1024 * 1024))},
+                            status=413)
+            return
+        raw_name = self.headers.get("X-Chat-Name")
+        if raw_name is None:
+            self.close_connection = True
+            self._send_json({"ok": False, "reason": "X-Chat-Name required"}, status=400)
+            return
+        name = urllib.parse.unquote(raw_name[:2048], errors="replace")
+
+        class Body:
+            left = length
+
+            def read(_, count):
+                data = self.rfile.read(min(count, Body.left))
+                Body.left -= len(data)
+                return data
+
+        try:
+            entry = chat_media_store(Body(), name, length)
+        except ChatError as exc:
+            self.close_connection = True
+            self._send_json({"ok": False, "reason": str(exc)}, status=400)
+            return
+        if Body.left:
+            # The client hung up mid-body: nothing usable was stored.
+            with contextlib.suppress(OSError):
+                os.unlink(os.path.join(chat_media_dir(), entry["id"]))
+            self.close_connection = True
+            return
+        self._send_json({"ok": True, "file": entry}, status=201)
+
+    def _chat_body(self):
+        """The JSON body of a chat API call, or None after answering the
+        error. JSON only: a cross-site form cannot send that content type
+        without a preflight, on top of the _same_origin guard already run."""
+        length = int(self.headers.get("Content-Length", "0") or "0")
+        if length > CHAT_BODY_MAX:
+            self.close_connection = True
+            self._send_json({"ok": False, "reason": "message too large"}, status=413)
+            return None
+        raw = self.rfile.read(length) if length else b""
+        if not self.headers.get("Content-Type", "").lower().startswith("application/json"):
+            self._send_json({"ok": False, "reason": "JSON body required"}, status=415)
+            return None
+        try:
+            body = json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            body = None
+        if not isinstance(body, dict):
+            self._send_json({"ok": False, "reason": "bad request"}, status=400)
+            return None
+        return body
+
+    def _chat_post(self, action):
+        if action == "upload":
+            try:
+                self._chat_upload()
+            except (OSError, ChatError) as exc:
+                self.close_connection = True
+                self._send_json({"ok": False, "reason": str(exc)}, status=503)
+            return
+        body = self._chat_body()
+        if body is None:
+            return
+        try:
+            if action == "send":
+                text = body.get("text")
+                quoted = body.get("re")
+                cid = body.get("cid")
+                # Shape only here; the box's copy of each file is checked under
+                # the writer lock in chat_accept, after the client-id receipt,
+                # so a retry of an accepted send still answers 202.
+                files = body.get("files")
+                if files and (not isinstance(files, list) or len(files) > CHAT_MEDIA_COUNT):
+                    self._send_json({"ok": False, "reason": "at most %d files per message" % CHAT_MEDIA_COUNT},
+                                    status=400)
+                    return
+                if not isinstance(text, str) or (not text.strip() and not files):
+                    self._send_json({"ok": False, "reason": "empty message"}, status=400)
+                elif len(text) > CHAT_TEXT_MAX:
+                    self._send_json({"ok": False, "reason": "message too long"}, status=413)
+                elif quoted is not None and not chat_valid_id(quoted):
+                    self._send_json({"ok": False, "reason": "bad quote"}, status=400)
+                elif cid is not None and not (isinstance(cid, str) and CHAT_CID_RE.fullmatch(cid)):
+                    self._send_json({"ok": False, "reason": "bad client id"}, status=400)
+                else:
+                    try:
+                        chat_check_text(text)
+                    except ChatError as exc:
+                        self._send_json({"ok": False, "reason": str(exc)}, status=400)
+                        return
+                    try:
+                        mid = chat_accept(text.strip(), quoted, cid, files)
+                    except ChatFull as exc:
+                        self._send_json({"ok": False, "reason": str(exc)}, status=429)
+                        return
+                    except (ChatBadQuote, ChatError) as exc:
+                        self._send_json({"ok": False, "reason": str(exc)}, status=400)
+                        return
+                    # id None: accepted long ago, already compacted away.
+                    self._send_json({"ok": True, "id": mid}, status=202)
+            elif action == "cancel":
+                mid = body.get("id")
+                if not chat_valid_id(mid):
+                    self._send_json({"ok": False, "reason": "bad id"}, status=400)
+                elif chat_cancel(mid):
+                    self._send_json({"ok": True})
+                else:
+                    self._send_json({"ok": False, "reason": "only a message still waiting to route, and not"
+                                     " being routed right now, can be cancelled"}, status=409)
+            else:
+                self._send_json({"ok": False, "reason": "not found"}, status=404)
+        except (OSError, ChatError) as exc:
+            self._send_json({"ok": False, "reason": str(exc)}, status=503)
+
     def _wants_json(self):
         """A portal caller (issue #787): it asks for JSON, so a refusal
         carries {"ok": false, "reason": ...} instead of a page to scrape."""
@@ -46030,6 +50712,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except PortalTransferBusy:
             self._send_json({"ok": False, "reason": "busy"}, status=503)
             return
+        except PasskeyError:
+            # Old passkeys could not be cleared: nothing was published, so
+            # the same request can be retried.
+            self._send_json({"ok": False, "reason": "busy"}, status=503)
+            return
         # Non-secret context only: never the bearer token, never a session
         # value (see portal_session_new / portal_record_path for why those
         # are never logged either).
@@ -46189,6 +50876,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self._send_json({"fp": session_fingerprint()})
             else:
                 self._send_events(parse_topics(params.get("topics", [""])[0]))
+            return
+        if parsed.path == CHAT_BASE or parsed.path.startswith(CHAT_BASE + "/"):
+            self._chat_get(parsed.path, params)
             return
         message = ""
         kind = "ok"
@@ -46451,8 +51141,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
         session = portal_cookie_value(self.headers.get("Cookie", ""))
         if action == "signout":
             if session:
-                with contextlib.suppress(OSError):
+                try:
                     os.unlink(portal_record_path("sessions", session))
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    # Still live server-side: do not clear the cookie or
+                    # claim success, so the user can retry.
+                    self._send_json({"ok": False, "reason": "could not end the session; try again"},
+                                    status=500)
+                    return
             data = json.dumps({"ok": True, "next": TERM_HOME}).encode("utf-8")
             self.send_response(200)
             self.send_header(
@@ -46464,7 +51162,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.wfile.write(data)
             return
         if action == "remove":
-            ok = isinstance(body.get("id"), str) and passkey_remove(body["id"])
+            try:
+                ok = isinstance(body.get("id"), str) and passkey_remove(body["id"])
+            except PasskeyError as exc:
+                self._send_json({"ok": False, "reason": str(exc)}, status=500)
+                return
             self._send_json({"ok": ok} if ok else {"ok": False, "reason": "no such passkey"},
                             status=200 if ok else 404)
             return
@@ -46562,7 +51264,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             # and close, so the response still goes out.
             self.close_connection = True
             return urllib.parse.parse_qs("")
-        raw = self.rfile.read(length).decode("utf-8") if length else ""
+        # errors="replace": the refusal of a cross-site POST drains its body
+        # through here, and a chat upload's body is binary, not UTF-8.
+        raw = self.rfile.read(length).decode("utf-8", errors="replace") if length else ""
         return urllib.parse.parse_qs(raw)
 
     def _same_origin(self):
@@ -46678,6 +51382,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 status=403,
             )
             return
+        if path.startswith(CHAT_API):
+            self._chat_post(path[len(CHAT_API):])
+            return
         if path in (BASE + "/sk/enroll", BASE + "/sk/delete",
                     BASE + "/sk/answer"):
             self._sk_post(path)
@@ -46723,6 +51430,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     status=403,
                 )
                 return
+            if result in (0, 5):
+                # Code 5: the password WAS replaced but Caddy's reload
+                # failed. Passkey sessions do not depend on the cookie
+                # secret, so cut them off either way (issue #999).
+                if not passkey_revoke_sessions(None):
+                    self._send_html(
+                        render_page("Password changed, but a passkey session could not "
+                                    "be ended. Change the password again.", kind="error"),
+                        status=500,
+                    )
+                    return
             if result != 0:
                 self._send_html(
                     render_page("Could not update the password. Try again or "
@@ -46732,7 +51450,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return
             # "Signed out on every device" covers passkey sign-ins too; the
             # passkeys themselves stay, and sign in again (issue #999).
-            passkey_revoke_sessions(None)
             self._redirect("ok=password_changed")
         elif path == BASE + "/set":
             key = (form.get("key", [""])[0]).strip()
@@ -47138,6 +51855,57 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     return
                 seen.add(env_key)
                 assignments.append((env_key, env_value.replace("\r\n", "\n").replace("\r", "\n")))
+            # Secrets for tools, from the Add profile form: validated with the
+            # rest so a bad row saves nothing, written to the broker once the
+            # profile file exists.
+            new_secrets = []
+            secret_indices = set()
+            for field in form:
+                match = re.fullmatch(r"secret_(?:key|value)_([0-9]+)", field)
+                if match:
+                    secret_indices.add(match.group(1))
+            existing_env = (read_profiles().get(name) or {}).get("env", {})
+            secret_seen = set()
+            for index in sorted(secret_indices, key=int):
+                secret_key = form.get("secret_key_" + index, [""])[0].strip()
+                secret_value = form.get("secret_value_" + index, [""])[0]
+                if not secret_key:
+                    if secret_value:
+                        self._send_html(render_page(
+                            "Enter a name for each secret value.",
+                            kind="error"), status=400)
+                        return
+                    continue
+                message = None
+                if not secrets_enabled():
+                    message = ("This box has no secret broker, so there is "
+                               "nowhere to keep a secret.")
+                elif not KEY_RE.match(secret_key):
+                    message = ("Invalid secret name. Use letters, digits and "
+                               "underscores; do not start with a digit.")
+                elif secret_key in secret_seen:
+                    message = "Each secret must have a different name."
+                elif secret_key in seen or secret_key in existing_env:
+                    message = ("%s is also a harness setting of profile %s. A "
+                               "name can be a secret or a harness setting, "
+                               "not both." % (secret_key, name))
+                if message:
+                    self._send_html(render_page(message, kind="error"), status=400)
+                    return
+                secret_value = secret_value.replace("\r\n", "\n").replace("\r", "\n")
+                # The broker's own limits (secret-protocol.py), checked here so
+                # a bad row cannot leave the profile half saved.
+                if len(secret_key) > 64:
+                    message = "A secret name is at most 64 characters."
+                elif (not secret_value or "\0" in secret_value
+                        or len(secret_value.encode("utf-8")) > 32 * 1024):
+                    message = ("The value of secret %s must be text, not "
+                               "empty, at most 32 KiB." % secret_key)
+                if message:
+                    self._send_html(render_page(message, kind="error"), status=400)
+                    return
+                secret_seen.add(secret_key)
+                new_secrets.append((secret_key, secret_value))
             try:
                 profile_write(name, assignments, drop=drop)
             except EnvStoreError as exc:
@@ -47146,6 +51914,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                 kind="error"),
                     status=400)
                 return
+            for secret_key, secret_value in new_secrets:
+                ok, answer = secret_call(name, "set", secret_key, secret_value)
+                if not ok:
+                    self._send_html(render_page(
+                        "Profile saved, but secret %s was not: %s"
+                        % (secret_key, answer), kind="error"), status=400)
+                    return
             # The resolver has the last word on what this profile actually
             # starts, so a key its harness cannot use is reported HERE and not
             # at the next session start (codex has no --append-system-prompt).
@@ -48177,6 +52952,17 @@ if __name__ == "__main__":
           request_body {
             max_size 32KB
           }
+          reverse_proxy unix/@SETTINGS_SOCKET@
+        }
+        # The chat app's manifest and home-screen icons carry no secret, and a
+        # phone fetches them WITHOUT the login cookie (iOS apple-touch-icon, the
+        # Android install prompt): behind the login they were 401, and the phone
+        # fell back to a bare letter tile. Public, read-only, exact names.
+        @chat_assets_@USER@ {
+          method GET HEAD
+          path_regexp chat_assets_@USER@ ^/@USER@/settings/chat/(manifest\.webmanifest|icon-(180|192|512)\.png)$
+        }
+        handle @chat_assets_@USER@ {
           reverse_proxy unix/@SETTINGS_SOCKET@
         }
         # @USER@'s settings page (issue #36). Same auth surface as the

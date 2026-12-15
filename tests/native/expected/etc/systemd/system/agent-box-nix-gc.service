@@ -4,6 +4,8 @@ Description=agent-box: collect nix store garbage
 
 [Service]
 Type=oneshot
-ExecStart=/nix/var/nix/profiles/default/bin/nix-collect-garbage --delete-older-than 7d
+ExecStart=-/nix/var/nix/profiles/default/bin/nix-env --profile @PROFILE@ --delete-generations +3
+ExecStart=-/nix/var/nix/profiles/default/bin/nix-env --profile /nix/var/nix/profiles/default --delete-generations 7d
+ExecStart=/nix/var/nix/profiles/default/bin/nix-collect-garbage
 Nice=19
 IOSchedulingClass=idle

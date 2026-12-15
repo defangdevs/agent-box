@@ -922,7 +922,17 @@ class RenderTest(unittest.TestCase):
         self.assertIn("Persistent=true", timer)
         self.assertIn("WantedBy=timers.target", timer)
         service = (units / "agent-box-nix-gc.service").read_text()
-        self.assertIn("nix-collect-garbage --delete-older-than 7d", service)
+        # The runtime profile is kept by COUNT: an age rule leaves a box
+        # that has not updated in a week with no previous release to roll
+        # back to. nix-collect-garbage must not carry its own age rule, or
+        # it deletes those generations by age again.
+        self.assertIn("--delete-generations +3", service)
+        self.assertRegex(
+            service, r"(?m)^ExecStart=\S*nix-collect-garbage$")
+        self.assertNotIn("--delete-older-than", service)
+        # The prune comes first so the collection sees the freed roots.
+        self.assertLess(service.index("--delete-generations +3"),
+                        service.index("nix-collect-garbage"))
         # nix is NOT in the runtime profile — it comes from the Determinate
         # installer's default profile — and a unit inherits no PATH.
         self.assertIn("/nix/var/nix/profiles/default/bin/nix-collect-garbage",
@@ -5412,6 +5422,66 @@ class PortalHandoff(unittest.TestCase):
         caddyfile = files["/etc/agent-box/Caddyfile"]
         self.assertIn("handle /agent/auth/*", caddyfile)
         self.assertIn("handle /bob/auth/*", caddyfile)
+
+
+class RollbackDiscardsFailedGenerationTest(unittest.TestCase):
+    """A rollback must not leave the failed release's generation behind.
+
+    `nix-env --delete-generations +N` (the daily GC) counts back from the
+    CURRENT generation and never deletes a newer one, so a generation left
+    by a failed update stays rooted until some later update succeeds.
+    """
+
+    def setUp(self):
+        self.mod = load_agentbox()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.profile = Path(self.tmp.name) / "agent-box"
+        self.deleted = []
+        self.mod.run = self._run
+
+    def _make(self, gens, current):
+        for n in gens:
+            link = Path(f"{self.profile}-{n}-link")
+            link.symlink_to(f"/nix/store/fake-{n}")
+        self.profile.symlink_to(f"agent-box-{current}-link")
+
+    def _run(self, cmd, check=True, capture=False):
+        cmd = [str(c) for c in cmd]
+        if "rollback" in cmd:
+            # What `nix profile rollback` does: move the symlink one back.
+            cur = self.mod.profile_generation(self.profile)
+            self.profile.unlink()
+            self.profile.symlink_to(f"agent-box-{cur - 1}-link")
+        elif "--delete-generations" in cmd:
+            self.deleted.append(cmd[cmd.index("--delete-generations") + 1:])
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    def test_the_failed_generation_is_deleted_after_a_rollback(self):
+        self._make([3, 4, 5], current=5)
+        self.assertTrue(self.mod.rollback_to(self.profile, 4))
+        self.assertEqual([["5"]], self.deleted)
+
+    def test_every_generation_walked_past_is_deleted(self):
+        self._make([3, 4, 5, 6], current=6)
+        self.assertTrue(self.mod.rollback_to(self.profile, 4))
+        self.assertEqual([["5", "6"]], self.deleted)
+
+    def test_a_profile_already_at_the_target_keeps_older_and_newer_alone(self):
+        # Nothing newer: no delete call at all (and never an older one).
+        self._make([3, 4], current=4)
+        self.assertTrue(self.mod.rollback_to(self.profile, 4))
+        self.assertEqual([], self.deleted)
+
+    def test_nothing_is_deleted_when_the_rollback_did_not_get_there(self):
+        self._make([3, 4, 5], current=5)
+        self.mod.run = lambda cmd, check=True, capture=False: (
+            self.deleted.append(["unexpected"]) if "--delete-generations"
+            in [str(c) for c in cmd] else None) or subprocess.CompletedProcess(
+                cmd, 0, "", "")
+        # `nix profile rollback` that does not move: rollback_to gives up.
+        self.assertFalse(self.mod.rollback_to(self.profile, 4))
+        self.assertEqual([], self.deleted)
 
 
 if __name__ == "__main__":

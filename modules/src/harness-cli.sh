@@ -21,10 +21,14 @@ _hc_usage() {
   cat >&2 <<'USAGE'
 usage: agent-box-harness ls
        agent-box-harness upgrade [NAME...]
+       agent-box-harness prune
 
   ls        what this box installed for you, and the pin it came from
   upgrade   move those onto the pin this box carries now; no NAME means
             every harness this box installed for you
+  prune     remove the old ~/.nix-profile-*-link generations and all but the
+            newest 3 generations of your profile, so the daily garbage
+            collection can free them (the box does this after an upgrade)
 
 A harness is the CLI PROGRAM a session runs (claude, codex, agy) — not an agent
 profile, which is a harness plus a model and an effort level. `agent-box-
@@ -79,8 +83,11 @@ _hc_main() {
       echo "" >&2
       echo "This moved only what agent-box installed. For the rest of" \
            "your own profile: nix profile upgrade --all" >&2
+      # Old generations pin the builds this just replaced (issue #1182).
+      agent_prune || true
       return $_hc_rc
       ;;
+    (prune) shift; [ $# -eq 0 ] || { _hc_usage; return 2; }; agent_prune ;;
     (""|-h|--help|help) _hc_usage; return 0 ;;
     (*) echo "agent-box-harness: unknown command '$1'" >&2; _hc_usage; return 2 ;;
   esac

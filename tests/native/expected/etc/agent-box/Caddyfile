@@ -243,6 +243,17 @@ handle /agent/auth/passkey* {
   }
   reverse_proxy unix//run/agent-box-settings/agent.sock
 }
+# The chat app's manifest and home-screen icons carry no secret, and a
+# phone fetches them WITHOUT the login cookie (iOS apple-touch-icon, the
+# Android install prompt): behind the login they were 401, and the phone
+# fell back to a bare letter tile. Public, read-only, exact names.
+@chat_assets_agent {
+  method GET HEAD
+  path_regexp chat_assets_agent ^/agent/settings/chat/(manifest\.webmanifest|icon-(180|192|512)\.png)$
+}
+handle @chat_assets_agent {
+  reverse_proxy unix//run/agent-box-settings/agent.sock
+}
 # agent's settings page (issue #36). Same auth surface as the
 # terminal (cookie-or-basic-auth, same user name), just a different
 # upstream — the settings daemon over its user+caddy-only unix socket
@@ -530,6 +541,17 @@ handle /robot/auth/passkey* {
   request_body {
     max_size 32KB
   }
+  reverse_proxy unix//run/agent-box-settings/robot.sock
+}
+# The chat app's manifest and home-screen icons carry no secret, and a
+# phone fetches them WITHOUT the login cookie (iOS apple-touch-icon, the
+# Android install prompt): behind the login they were 401, and the phone
+# fell back to a bare letter tile. Public, read-only, exact names.
+@chat_assets_robot {
+  method GET HEAD
+  path_regexp chat_assets_robot ^/robot/settings/chat/(manifest\.webmanifest|icon-(180|192|512)\.png)$
+}
+handle @chat_assets_robot {
   reverse_proxy unix//run/agent-box-settings/robot.sock
 }
 # robot's settings page (issue #36). Same auth surface as the

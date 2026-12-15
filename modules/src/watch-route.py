@@ -32,23 +32,24 @@ uses. The receiving session sees it labelled untrusted, like any GitHub event.
 """
 
 import fcntl
-import glob
 import hashlib
-import importlib.util
 import json
 import os
+import stat
 from pathlib import Path
 import re
 import shutil
+import socket
 import string
 import subprocess
 import sys
+import tempfile
 import time
 from urllib.request import urlopen
 
 
-REV = "1d352170c148a30e9bc52899cc22bbc7dd35c740"
-ROUTER_FILE = ("local-router/router.py", "285338d85139eacf22e2de8e5053367cfbfe04f5877022bffbc37163494dfc79")
+REV = "3b2255c613feb9151707b836634e0a32054f1ee7"
+ROUTER_FILE = ("local-router/router.py", "3f4d198d031ff803cdadb36ada687bd7a26084b1acae9d6f5a7ea0ea4b4bc17f")
 HOME = Path.home()
 RUNTIME = HOME / ".local/share/agent-box/watch-route"
 STATE = HOME / ".local/state/agent-box/watch-route"
@@ -57,7 +58,11 @@ BACKEND_CACHE = HOME / ".local/state/agent-box/router/backend.json"
 REGISTRY = Path(os.environ.get("AGENT_BOX_SESSIONS_FILE") or HOME / ".config/agent-box/sessions.json")
 SESSION_STATE = HOME / ".local/state/agent-box/session"
 CODEX_THREADS = HOME / ".local/state/local-whatsapp/codex-threads.json"
-CLAUDE_PROJECTS = HOME / ".claude/projects"
+CLAUDE_CONFIG = Path(os.environ.get("CLAUDE_CONFIG_DIR") or HOME / ".claude")
+CLAUDE_PROJECTS = CLAUDE_CONFIG / "projects"
+CLAUDE_SESSIONS = CLAUDE_CONFIG / "sessions"
+WEBHOOK_STATE = Path(os.environ.get("LOCAL_WEBHOOK_STATE_DIR") or HOME / ".local/state/local-webhook")
+WEBHOOK_INSTANCES = WEBHOOK_STATE / "instances"
 CODEX_SESSIONS = Path(os.environ.get("CODEX_HOME") or HOME / ".codex") / "sessions"
 SESSION_BIN = os.environ.get("AGENT_BOX_SESSION_BIN", "agent-box-session")
 WEBHOOK_BIN = os.environ.get("AGENT_BOX_WEBHOOK_BIN", "agent-box-webhook")
@@ -261,17 +266,20 @@ def transcript_of(name, harness, entry):
             native = None
     if not isinstance(native, str) or not re.fullmatch(r"[0-9a-fA-F-]{36}", native):
         return None
-    pattern = (str(CLAUDE_PROJECTS / "*" / (native + ".jsonl")) if harness == "claude"
-               else str(CODEX_SESSIONS / "**" / ("rollout-*-" + native + ".jsonl")))
-    hits = glob.glob(pattern, recursive=True)
-    return Path(hits[0]) if hits else None
+    # Path.glob treats the base directory literally, so a configured directory
+    # named like "claude[work]" still resolves.
+    if harness == "claude":
+        hits = list(CLAUDE_PROJECTS.glob("*/" + native + ".jsonl"))
+    else:
+        hits = list(CODEX_SESSIONS.glob("**/rollout-*-" + native + ".jsonl"))
+    return hits[0] if hits else None
 
 
 def recent_transcripts():
     """Transcript files of any harness touched in the last LINK_DAYS, newest first."""
     cutoff = time.time() - LINK_DAYS * 86400
-    files = glob.glob(str(CLAUDE_PROJECTS / "*" / "*.jsonl")) + \
-        glob.glob(str(CODEX_SESSIONS / "**" / "rollout-*.jsonl"), recursive=True)
+    files = [str(f) for f in CLAUDE_PROJECTS.glob("*/*.jsonl")] + \
+        [str(f) for f in CODEX_SESSIONS.glob("**/rollout-*.jsonl")]
     found = []
     for f in files:
         try:
@@ -298,6 +306,116 @@ def registry():
     return value if isinstance(value, dict) else {}
 
 
+def accepts_connections(path):
+    """True when a process listens on the Unix socket. A bound-only socket file
+    is not a recipient. Bounded: a stuck peer must not stall routing."""
+    # Connect through a directory fd: a long path (a 60-character daemon name
+    # under the default state directory) exceeds the AF_UNIX limit, and the
+    # peer itself binds and connects this way.
+    path = str(path)
+    probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        fd = os.open(os.path.dirname(path), os.O_RDONLY)
+        try:
+            probe.settimeout(1)
+            probe.connect("/proc/self/fd/%d/%s" % (fd, os.path.basename(path)))
+        finally:
+            os.close(fd)
+        return True
+    except OSError:
+        return False
+    finally:
+        probe.close()
+
+
+def claude_target_matches(env, target):
+    override = env.get(b"LOCAL_WEBHOOK_CLAUDE_TARGET", b"").decode().strip()
+    return not override or override == target
+
+
+def claude_daemon_children(name):
+    """Live daemon children with an exact transcript and an attached webhook peer.
+
+    A daemon pane is not a recipient. Bind a session record to its live PID and
+    a peer descended from that PID; never infer a child from recency or title.
+    """
+    children = []
+    for record in CLAUDE_SESSIONS.glob("*.json"):
+        try:
+            data = json.loads(record.read_text())
+            pid = int(data["pid"])
+            native = data["sessionId"]
+            if record.stem != str(pid) or not re.fullmatch(r"[0-9a-fA-F-]{36}", native):
+                continue
+            if not str(data.get("tmux", "")).startswith(name + ":"):
+                continue
+            if data.get("entrypoint") != "sdk-cli":
+                continue
+            target_socket = data.get("messagingSocketPath", "")
+            if not target_socket or not stat.S_ISSOCK(os.stat(target_socket).st_mode):
+                continue
+            if not accepts_connections(target_socket):
+                continue
+            proc = Path("/proc") / str(pid)
+            fields = (proc / "stat").read_text().rpartition(")")[2].split()
+            if str(data.get("procStart")) != fields[19]:
+                continue
+            paths = [str(f) for f in CLAUDE_PROJECTS.glob("*/" + native + ".jsonl")]
+            if len(paths) != 1:
+                continue
+            peers = []
+            for sock in WEBHOOK_INSTANCES.glob("*.sock"):
+                key, sep, peer_pid = sock.name[:-5].rpartition(".")
+                prefix = "%s-%s.c" % (os.environ.get("USER") or "", name)
+                if not sep or not re.fullmatch(re.escape(prefix) + r"[0-9a-f]{8}", key):
+                    continue
+                try:
+                    pp = Path("/proc") / str(int(peer_pid))
+                    ppid = int((pp / "stat").read_text().rpartition(")")[2].split()[1])
+                    env = dict(x.split(b"=", 1) for x in (pp / "environ").read_bytes().split(b"\0") if b"=" in x)
+                    peer_id = env.get(b"CLAUDE_CODE_SESSION_ID", b"").decode()
+                    suffix = re.sub(r"[^0-9a-f]", "", peer_id.lower())[:8]
+                    valid = [ppid == pid, stat.S_ISSOCK(sock.stat().st_mode),
+                             env.get(b"LOCAL_WEBHOOK_CLAUDE_DELIVERY") == b"send",
+                             env.get(b"LOCAL_WEBHOOK_SESSION", b"").decode() == prefix[:-2],
+                             claude_target_matches(env, target_socket),
+                             suffix == key[-8:]]
+                    valid.append(all(valid) and accepts_connections(sock))
+                    if all(valid):
+                        peers.append((key, str(sock), peer_pid, env[b"CLAUDE_CODE_SESSION_ID"].decode()))
+                except (OSError, ValueError, UnicodeError):
+                    continue
+            if len(peers) == 1:
+                key, peer_socket, peer_pid, peer_native = peers[0]
+                children.append({"id": name + ".c" + native, "parent": name, "native": native,
+                                 "peer_key": key, "peer_socket": peer_socket, "peer_pid": peer_pid,
+                                 "pid": pid, "proc_start": fields[19], "path": paths[0],
+                                 "peer_native": peer_native, "target_socket": target_socket})
+        except (OSError, ValueError, KeyError, TypeError, IndexError):
+            continue
+
+    # The receiver shares one inbox for every live peer with the key, even
+    # when the other peer has no discoverable transcript or session record.
+    def unique_peer(child):
+        live = []
+        pattern = re.compile(re.escape(child["peer_key"]) + r"\.([0-9]+)\.sock")
+        for sock in WEBHOOK_INSTANCES.glob("*.sock"):
+            match = pattern.fullmatch(sock.name)
+            if not match:
+                continue
+            try:
+                # A zombie holds no listener, so it is not a live peer.
+                state = (Path("/proc") / match.group(1) / "stat").read_text().rpartition(")")[2].split()[0]
+                if state != "Z" and stat.S_ISSOCK(sock.stat().st_mode):
+                    live.append(str(sock))
+            except OSError:
+                continue
+        # The one live socket must be the peer validated above, not a
+        # same-key replacement that appeared in between.
+        return live == [child["peer_socket"]]
+    return [c for c in children if unique_peer(c)]
+
+
 def gather(objs):
     """(candidates, links). A candidate is a registered Claude or Codex session
     whose transcript names the object, or one that touched the repo lately. A
@@ -309,7 +427,27 @@ def gather(objs):
         if not isinstance(entry, dict) or not NAME_RE.fullmatch(str(name)):
             continue
         harness = entry.get("agent")
-        if harness not in ("claude", "codex") or entry.get("remoteControlDaemon") or entry.get("remoteControlServer"):
+        if harness not in ("claude", "codex"):
+            continue
+        if entry.get("remoteControlDaemon") or entry.get("remoteControlServer"):
+            if harness == "claude":
+                for child in claude_daemon_children(name):
+                    path = Path(child["path"])
+                    claimed_paths.add(str(path))
+                    blob = tail(path, SESSION_TAIL_BYTES)
+                    score, found, repo, said = evidence(blob, objs)
+                    try:
+                        age = now - path.stat().st_mtime
+                    except OSError:
+                        continue
+                    if not score and not (repo and age < RECENT_HOURS * 3600):
+                        continue
+                    said = said or convo(blob)
+                    child.update({"harness": "claude", "interactive": True, "stopped": False,
+                                  "score": score, "found": found, "age": age,
+                                  "history": [t for r, t in said if r == "user"][-MESSAGES_SHOWN:],
+                                  "last": next((t for r, t in reversed(said) if r == "assistant"), "")})
+                    candidates.append(child)
             continue
         path = transcript_of(name, harness, entry)
         if path is None:
@@ -350,11 +488,7 @@ def deliverable(candidate):
     """Can a message reach this session by name? Claude sessions with the webhook
     channel can; a Codex session needs its thread registered."""
     if candidate["harness"] == "codex":
-        try:
-            thread = json.loads(CODEX_THREADS.read_text())[candidate["id"]]["thread"]
-        except (OSError, ValueError, KeyError, TypeError):
-            return False
-        return isinstance(thread, str) and bool(re.fullmatch(r"[0-9a-fA-F-]{36}", thread))
+        return rc_codex_thread(CODEX_THREADS, candidate["id"]) is not None
     return True
 
 
@@ -401,17 +535,13 @@ def load_router():
         pending = target.with_name("router.py.%d.tmp" % os.getpid())
         pending.write_bytes(content)
         pending.replace(target)
-    spec = importlib.util.spec_from_file_location("local_router", str(target))
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    return rc_import_router(target)
 
 
 def backend_for(router):
     """The same backend choice the WhatsApp router makes (AGENT_BOX_ROUTER_BACKEND,
     AGENT_BOX_ROUTER_MODEL, and its cached probe), with the shorter limit used here."""
-    name = os.environ.get("AGENT_BOX_ROUTER_BACKEND", "auto").strip().lower() or "auto"
-    model = os.environ.get("AGENT_BOX_ROUTER_MODEL", "").strip()
+    name, model = rc_backend_setting()
     if name == "none":
         return None
     if name == "auto":
@@ -457,14 +587,11 @@ def run(argv, **kwargs):
 
 def ensure_routed_source():
     """The `routed` source: untrusted (no trust field), routed by session name."""
-    sources = HOME / ".local/state/local-webhook/sources.json"
+    sources = WEBHOOK_STATE / "sources.json"
 
     def good():
-        try:
-            entry = json.loads(sources.read_text())["sources"]["routed"]
-        except (OSError, ValueError, KeyError, TypeError):
-            return False
-        if not isinstance(entry, dict) or entry.get("trust") == "owner":
+        entry = rc_source_entry(sources, "routed")
+        if entry is None or entry.get("trust") == "owner":
             return False
         return (entry.get("keyPath"), entry.get("format"), entry.get("retainPayload")) == ("session", "generic", True)
     if good():
@@ -483,10 +610,26 @@ def deliver(name, candidate, request, why):
     text = str(request.get("text") or "")
     if len(text) > MAX_TEXT:
         raise RuntimeError("batch is %d characters, more than one message carries" % len(text))
-    run([SESSION_BIN, "whatsapp", "wake", name], timeout=180).check_returncode()
+    if candidate.get("parent"):
+        # Revalidate the entire binding before writing a child-scoped filter.
+        matches = [c for c in claude_daemon_children(candidate["parent"])
+                   if all(c.get(k) == candidate.get(k) for k in
+                          ("id", "pid", "proc_start", "peer_key", "peer_pid", "peer_socket", "target_socket", "peer_native"))]
+        if len(matches) != 1:
+            raise RuntimeError("Claude daemon child or its webhook peer changed")
+    else:
+        run([SESSION_BIN, "whatsapp", "wake", name], timeout=180).check_returncode()
     ensure_routed_source()
-    env = dict(os.environ, LOCAL_WEBHOOK_SESSION="%s-%s" % (os.environ.get("USER") or "", name))
+    scope = candidate.get("peer_key") or "%s-%s" % (os.environ.get("USER") or "", name)
+    env = dict(os.environ, LOCAL_WEBHOOK_SESSION=scope)
     env.pop("LOCAL_WEBHOOK_CODEX_THREAD", None)
+    if candidate.get("parent"):
+        # The supplied key is already scoped. Never inherit the router's own
+        # native thread identity or start a Codex peer for a Claude child.
+        for key in ("CODEX_THREAD_ID", "CODEX_SESSION_ID"):
+            env.pop(key, None)
+        env["CLAUDE_CODE_SESSION_ID"] = candidate["peer_native"]
+        env["LOCAL_WEBHOOK_CLAUDE_DELIVERY"] = "send"
     if candidate["harness"] == "codex":
         thread = json.loads(CODEX_THREADS.read_text())[name]["thread"]
         if thread.lower() != str(candidate.get("native") or "").lower():
@@ -619,10 +762,34 @@ def links_text(result):
     return "\n".join(lines)
 
 
+def use_private_tmp():
+    """The receiver unit runs with ProtectSystem=strict, no TMPDIR and no
+    writable /tmp, so the router's tempfile.TemporaryDirectory() (its model call
+    runs in an empty temp cwd) raised, ask() swallowed it, and every batch came
+    back "no-answer" and started a worker: the router never once chose a session.
+    Keep temp files under our own state directory, which the unit can write."""
+    directory = STATE / "tmp"
+    try:
+        # STATE first and private, so umask 022 cannot leave it 0755.
+        STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+        directory.mkdir(mode=0o700, exist_ok=True)
+        # Really create and remove an entry: os.access passes on a full
+        # filesystem. Unusable: keep the default temp-dir fallback.
+        with tempfile.TemporaryDirectory(dir=str(directory)):
+            pass
+    except OSError:
+        return
+    tempfile.tempdir = str(directory)
+
+
 def main():
     if len(sys.argv) < 2 or sys.argv[1] not in ("route", "links"):
         raise RuntimeError("usage: agent-box-watch-route route < batch.json | links < decision.json")
     data = json.loads(sys.stdin.read(2_000_000) or "{}")
+    try:
+        use_private_tmp()
+    except OSError as error:
+        log("no private temp directory: %s" % str(error)[:200])
     if sys.argv[1] == "links":
         print(links_text(data))
         return

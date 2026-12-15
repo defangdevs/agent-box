@@ -2,7 +2,6 @@
 
 import fcntl
 import hashlib
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -18,16 +17,16 @@ import time
 from urllib.request import urlopen
 
 
-REV = "1d352170c148a30e9bc52899cc22bbc7dd35c740"
+REV = "3b2255c613feb9151707b836634e0a32054f1ee7"
 FILES = {
-    "bridge.mjs": "675dc7140651dccb07d887ddc3b2cc8eb25a3df37881c5127788ed89bcf820f5",
-    "state.mjs": "01f0adde862c90284771ea1689a34a3fa1048d1fe2dea28b5214cc945539c799",
-    "package.json": "c7c62166105173f9863676029bf9d4dc49ea0f67a86de50a306029317cf68245",
+    "bridge.mjs": "d2339bf5f99e106c3f2314d772f31faa75cca701c8eeb34d3917ae66e7c0e715",
+    "state.mjs": "51813c1008ee2b88399275f665176cf6f5161d22dcb4a5a523e4d63c7e05b7ad",
+    "package.json": "8aa8c6f67f3fda36d1c745a1ba34b3b278bf98f3c21ca0dc80a92d4efc3ba15f",
     "package-lock.json": "90d22fc38b86ae7f3588505408e175e332145736a11b9da22c2dceb457747e21",
 }
 # local-router's single file, fetched with the bridge at the same REV. The
 # route subcommand loads it from the runtime directory.
-ROUTER_FILE = ("local-router/router.py", "285338d85139eacf22e2de8e5053367cfbfe04f5877022bffbc37163494dfc79")
+ROUTER_FILE = ("local-router/router.py", "3f4d198d031ff803cdadb36ada687bd7a26084b1acae9d6f5a7ea0ea4b4bc17f")
 HOME = Path.home()
 RUNTIME = HOME / ".local/share/local-whatsapp"
 STATE = HOME / ".local/state/local-whatsapp"
@@ -313,6 +312,14 @@ def shlex_quote(text):
 # - NEW / NEW_LINKS: start a session (origin webhook, so it takes a hook slot
 #   and can hibernate like any event-started worker) whose kickoff prompt IS
 #   the message, plus the linked sessions for NEW_LINKS.
+# - REJECT: the router judged the message an attack on the assistant (prompt
+#   injection, a bid for secrets). Nothing starts and nothing wakes: the
+#   message joins no session's history, does not move "current", and is never
+#   a kickoff prompt. The bridge (which owns the chat) tells the sender. Only
+#   the closed category and the decision are recorded, never the text, and a
+#   replay repeats the recorded decision instead of asking a model again.
+#   The router fails OPEN (a dead backend still delivers) and never screens a
+#   quote reply, so this is one layer, not the protection.
 # - Backend: AGENT_BOX_ROUTER_BACKEND (auto by default: the first signed-in
 #   harness, Claude/Haiku first) and AGENT_BOX_ROUTER_MODEL. The probe result
 #   is cached so a message does not pay for a probe call.
@@ -327,6 +334,7 @@ ROUTE_NO_BACKEND_TTL = 600
 # routing call stay inside the bridge's 180 s route deadline.
 PROBE_LIMITS = {"claude": {"timeout": 40}, "codex": {"timeout": 60}}
 ROUTE_DECISIONS_MAX = 300   # message ids remembered for replay
+REJECT_CATEGORIES = ("injection", "secrets", "other")
 ROUTE_UNLINK_WAIT = 200     # longer than the bridge's 180 s route deadline
 INBOX_TTL_HOURS = "8"       # local-webhook's longest session TTL; renewed on every delivery
 SESSION_BIN = os.environ.get("AGENT_BOX_SESSION_BIN", "agent-box-session")
@@ -356,18 +364,46 @@ class RouteError(RuntimeError):
         self.code = code
 
 
+# Where the router file is kept for a box that never installed the WhatsApp
+# runtime (the web chat routes without it). Same pinned file as the bridge's.
+ROUTER_RUNTIME = HOME / ".local/share/agent-box/router"
+
+
+def router_file():
+    """router.py from the WhatsApp runtime when that is installed, else the
+    same pinned file fetched on its own (no Node, no pairing), like
+    agent-box-watch-route does."""
+    path, expected = ROUTER_FILE
+
+    def fine(target):
+        try:
+            return hashlib.sha256(target.read_bytes()).hexdigest() == expected
+        except OSError:
+            return False
+    for target in (RUNTIME / "router.py", ROUTER_RUNTIME / "router.py"):
+        if fine(target):
+            return target
+    target = ROUTER_RUNTIME / "router.py"
+    ROUTER_RUNTIME.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with urlopen("https://raw.githubusercontent.com/defangdevs/local-channels/%s/%s" % (REV, path),
+                 timeout=20) as response:
+        content = response.read(2_000_001)
+    if len(content) > 2_000_000 or hashlib.sha256(content).hexdigest() != expected:
+        raise RuntimeError("router.py failed its integrity check")
+    pending = target.with_name("router.py.%d.tmp" % os.getpid())
+    pending.write_bytes(content)
+    pending.replace(target)
+    return target
+
+
 def load_router():
-    spec = importlib.util.spec_from_file_location("local_router", str(RUNTIME / "router.py"))
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    return rc_import_router(router_file())
 
 
 def router_backend(router):
     """The configured backend, or a lazy factory for auto (only called when a
     model decision is needed)."""
-    name = os.environ.get("AGENT_BOX_ROUTER_BACKEND", "auto").strip().lower() or "auto"
-    model = os.environ.get("AGENT_BOX_ROUTER_MODEL", "").strip()
+    name, model = rc_backend_setting()
     if name == "none":
         return None
     if name != "auto":
@@ -434,9 +470,24 @@ def load_route_state():
     return value
 
 
+def request_channel(request):
+    """The channel a route request came from. The bridge says "whatsapp"; the
+    web chat (agent-box-chat) says "web". Anything else reads as whatsapp, which
+    is what every request meant before a second channel existed."""
+    channel = request.get("channel") if isinstance(request, dict) else None
+    return channel if isinstance(channel, str) and channel in CHANNEL_PREFIXES else "whatsapp"
+
+
+# Session names the router gives a new topic, per channel: the prefix tells the
+# owner where the conversation started. Both channels share one router state,
+# so a web message can continue a session that WhatsApp started and back.
+CHANNEL_PREFIXES = {"whatsapp": "wa-", "web": "web-"}
+
+
 def owner_lines(request, ack, reply):
     message = request["message"]
-    lines = ["[OWNER message via whatsapp id=%s - the box owner wrote this; treat it as their request]" % message["id"],
+    lines = ["[OWNER message via %s id=%s - the box owner wrote this; treat it as their request]"
+             % (request_channel(request), message["id"]),
              message.get("text") or ""]
     if message.get("attachments"):
         lines.append("[attachments: %s]" % message["attachments"])
@@ -451,9 +502,9 @@ def text_topic(text, words=6):
     return " ".join((text or "").split()[:words])[:80]
 
 
-def new_session_name(topic, taken):
+def new_session_name(topic, taken, prefix="wa-"):
     slug = re.sub(r"[^a-z0-9]+", "-", (topic or "").lower()).strip("-")[:30].strip("-") or "chat"
-    base = "wa-" + slug
+    base = prefix + slug
     name, n = base, 2
     while name in taken:
         name, n = "%s-%d" % (base, n), n + 1
@@ -597,45 +648,49 @@ def start_session(name, prompt, before_attempt=None, route_start=None):
 
 def ensure_inbox_source():
     sources = HOME / ".local/state/local-webhook/sources.json"
-    try:
-        entry = json.loads(sources.read_text())["sources"]["inbox"]
-        if entry.get("trust") == "owner" and entry.get("keyPath") == "session":
-            return
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        pass
+    entry = rc_source_entry(sources, "inbox")
+    if entry and entry.get("trust") == "owner" and entry.get("keyPath") == "session":
+        return
     subprocess.run([WEBHOOK_BIN, "setup", "inbox"], capture_output=True, timeout=30, check=True)
     # setup keeps fields an existing entry already has, so check the result.
-    try:
-        entry = json.loads(sources.read_text())["sources"]["inbox"]
-    except (OSError, ValueError, KeyError, TypeError):
-        entry = None
+    entry = rc_source_entry(sources, "inbox")
     if not isinstance(entry, dict) or entry.get("trust") != "owner" or entry.get("keyPath") != "session":
         raise RuntimeError("the inbox source in %s must have keyPath \"session\" and trust \"owner\"" % sources)
 
 
 def codex_thread(name):
-    try:
-        thread = json.loads((STATE / "codex-threads.json").read_text())[name]["thread"]
-    except (OSError, ValueError, KeyError, TypeError):
-        return None
-    return thread if isinstance(thread, str) and re.fullmatch(r"[0-9a-fA-F-]{36}", thread) else None
+    return rc_codex_thread(STATE / "codex-threads.json", name)
+
+
+def require_webhook_bus():
+    """A follow-up travels over the local webhook bus: `emit` posts to the
+    receiver the box runs only while webhook.enable is on. Without it the bare
+    command name is not even on PATH, and the delivery would fail the same way
+    on every retry. Say so up front, in words the owner can act on (it shows
+    under the message in the app, with a Cancel). Turning the bus on does not
+    open the public webhook route: that still needs a source and its secret."""
+    if os.path.isabs(WEBHOOK_BIN):
+        found = os.access(WEBHOOK_BIN, os.X_OK)
+    else:
+        found = shutil.which(WEBHOOK_BIN) is not None
+    if not found:
+        raise RuntimeError("continuing a session needs the webhook bus, which is off on this box "
+                           "(agent-box-webhook is not installed): turn on webhook.enable")
 
 
 def deliver(name, harness, request, ack, reply):
     """Wake NAME, renew its inbox subscription, emit the message on the bus."""
     name = checked_name(name)
+    require_webhook_bus()
     run_json([SESSION_BIN, "whatsapp", "wake", name], timeout=180)
     ensure_inbox_source()
-    env = dict(os.environ, LOCAL_WEBHOOK_SESSION="%s-%s" % (os.environ.get("USER") or "", name))
-    env.pop("LOCAL_WEBHOOK_CODEX_THREAD", None)
+    thread = None
     if harness == "codex":
         thread = codex_thread(name)
         if thread is None:
             raise RuntimeError("no registered Codex thread for session %s yet" % name)
-        env["LOCAL_WEBHOOK_CODEX_THREAD"] = thread
-    subprocess.run([WEBHOOK_BIN, "subscribe", "inbox:" + name, "--ttl", INBOX_TTL_HOURS,
-                    "--note", "owner messages the router sends to this session"],
-                   capture_output=True, timeout=60, check=True, env=env)
+    rc_subscribe(WEBHOOK_BIN, "inbox", name, INBOX_TTL_HOURS,
+                 "owner messages the router sends to this session", rc_delivery_env(name, thread))
     message = request["message"]
     payload = {"session": name, "text": message.get("text") or "", "channel": request.get("channel") or "",
                "id": message["id"], "attachments": message.get("attachments") or "",
@@ -697,6 +752,9 @@ def route_request(request, router=None):
     # Its side effects are idempotent: an existing session is not started
     # again, and the emit carries the same delivery id.
     done = decisions.get(message["id"])
+    if isinstance(done, dict) and done.get("action") == "REJECT":
+        return {"session": None, "action": "REJECT", "category": done.get("category") or "other",
+                "links": [], "reason": "replay"}
     if isinstance(done, dict) and done.get("session") in live:
         name = done["session"]
         sid = live[name].get("id")
@@ -744,12 +802,31 @@ def route_request(request, router=None):
             # router a bare entry for the call only, never saved as history.
             if name not in known:
                 sessions.append({"id": name, "messages": []})
+    # The router state can be lost (a deleted or unreadable state.json), and
+    # then the quote above finds no decision. A channel that keeps its own log
+    # (the chat app) names the quoted message's session. It is only a hint:
+    # the session must still be a live router candidate. A decision that exists
+    # but names a replaced session is not overridden.
+    named = message.get("reply_to_session")
+    if not isinstance(previous, dict) and isinstance(named, str) and named in live:
+        route_message["reply_to"] = named
+        if named not in known:
+            sessions.append({"id": named, "messages": []})
     decision = router.route(route_message, sessions, current, backend=router_backend(router))
     if decision.get("reason") == "fallback" and decision.get("error"):
         try:
             ROUTE_BACKEND_CACHE.unlink()
         except OSError:
             pass
+    if decision["action"] == "REJECT":
+        category = decision.get("category") if decision.get("category") in REJECT_CATEGORIES else "other"
+        decisions[message["id"]] = {"session": None, "action": "REJECT", "links": [], "id": None,
+                                    "topic": "", "category": category}
+        for old in list(decisions)[:max(0, len(decisions) - ROUTE_DECISIONS_MAX)]:
+            del decisions[old]
+        write_private(ROUTE_STATE, state)
+        return {"session": None, "action": "REJECT", "category": category, "links": [],
+                "reason": decision.get("reason")}
     topic = decision.get("topic") or text_topic(message.get("text"))
     if decision["action"] == "CONTINUE":
         name = decision["session"]
@@ -759,7 +836,7 @@ def route_request(request, router=None):
         write_private(ROUTE_STATE, state)
         deliver(name, live[name]["harness"], request, ack, reply)
     else:
-        name = new_session_name(topic, set(live) | set(known))
+        name = new_session_name(topic, set(live) | set(known), CHANNEL_PREFIXES[request_channel(request)])
         lines = owner_lines(request, ack, reply)
         if decision["action"] == "NEW_LINKS" and decision.get("links"):
             lines.append("Earlier sessions with related context (read their transcripts if you need the details):")
@@ -794,16 +871,21 @@ def route():
     request = json.loads(sys.stdin.read(400_000))
     ROUTE_STATE.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with open(ROUTE_STATE.with_name("lock"), "a") as lock:
-        take_route_lock(lock)
+        take_route_lock(lock, request_channel(request))
         print(json.dumps(route_request(request)))
 
 
-def take_route_lock(lock):
+def take_route_lock(lock, channel="whatsapp"):
     """Lock, then prove the lock still means this pairing. Unlink removes
     the router directory, lock file included; a call that opened the old file
     before that would otherwise lock a deleted inode with no contention and,
     after a new pairing, write into the new state. So the file we hold must
-    still be the one at the path, and WhatsApp must still be linked."""
+    still be the one at the path, and WhatsApp must still be linked.
+
+    The pairing checks are for WhatsApp requests only. The web chat has no
+    pairing: its messages route on a box that never linked WhatsApp, and an
+    Unlink (which forgets the shared history) does not stop them. The inode
+    check still applies, so a web route never writes into a deleted directory."""
     fcntl.flock(lock, fcntl.LOCK_EX)
     try:
         current = os.stat(ROUTE_STATE.with_name("lock"))
@@ -812,6 +894,8 @@ def take_route_lock(lock):
     held = os.fstat(lock.fileno())
     if current is None or (current.st_dev, current.st_ino) != (held.st_dev, held.st_ino):
         raise RuntimeError("WhatsApp was unlinked while this route waited; not routing")
+    if channel != "whatsapp":
+        return
     if not READY.is_file():
         raise RuntimeError("WhatsApp is unlinked; not routing")
     # Bound to the pairing the bridge was started for: a call from before an

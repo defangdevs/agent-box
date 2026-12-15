@@ -14,13 +14,14 @@ from unittest import mock
 
 
 ENVSTORE = Path(__file__).resolve().parent.parent / "modules/src/lib/envstore.py"
+ROUTER_LIB = Path(__file__).resolve().parent.parent / "modules/src/lib/router-common.py"
 SOURCE = Path(__file__).resolve().parent.parent / "modules/src/whatsapp-cli.py"
 
 
 def load_cli():
     module = types.ModuleType("whatsapp_cli_under_test")
     module.__file__ = str(SOURCE)
-    code = ENVSTORE.read_text() + "\n\n" + SOURCE.read_text()
+    code = ENVSTORE.read_text() + "\n\n" + ROUTER_LIB.read_text() + "\n\n" + SOURCE.read_text()
     exec(compile(code, str(SOURCE), "exec"), module.__dict__)
     return module
 
@@ -370,6 +371,24 @@ class WhatsAppRouteTest(unittest.TestCase):
         self.assertEqual(router.calls[0]["message"].get("reply_to"), "wa-vat")
         self.assertEqual([s["id"] for s in router.calls[0]["sessions"]], ["wa-vat"])
 
+    def test_named_quote_session_works_when_router_state_was_lost(self):
+        for named, saved, live_names, expected in [
+            ("wa-vat", None, ["wa-vat"], "wa-vat"),
+            ("wa-gone", None, ["wa-vat"], None),
+            (["bad"], None, ["wa-vat"], None),
+            # A recorded decision for a replaced session still wins over the name.
+            ("wa-vat", {"session": "wa-vat", "id": "old"}, ["wa-vat"], None),
+        ]:
+            with self.subTest(named=named, saved=saved):
+                self.live([{"name": n, "id": "v1", "harness": "claude", "stopped": False} for n in live_names])
+                self.cli.write_private(self.cli.ROUTE_STATE, {"current": None, "sessions": {},
+                                       "decisions": {"M1": saved} if saved else {}})
+                router = FakeRouter({"action": "CONTINUE", "session": "wa-vat", "links": [], "reason": "reply-hint"})
+                request = dict(self.REQUEST, message=dict(self.REQUEST["message"], reply_to_message="M1",
+                                                          reply_to_session=named))
+                self.cli.route_request(request, router)
+                self.assertEqual(router.calls[0]["message"].get("reply_to"), expected)
+
     def test_existing_owner_source_is_not_set_up_again(self):
         sources = self.root / ".local/state/local-webhook/sources.json"
         sources.parent.mkdir(parents=True)
@@ -394,6 +413,74 @@ class WhatsAppRouteTest(unittest.TestCase):
         self.assertEqual(self.state()["current"], "wa-vat-in-greece")
         self.assertEqual(self.state()["sessions"]["wa-vat-in-greece"]["messages"][0]["id"], "M2")
 
+    WEB_REQUEST = {"channel": "web",
+                   "message": {"id": "wabc123", "text": "and in Greece?", "ts": 1794765433, "attachments": "",
+                               "reply_to_message": None},
+                   "reply": "agent-box-chat reply wabc123", "ack": "agent-box-chat ack wabc123",
+                   "recent": []}
+
+    def test_web_messages_route_on_a_box_with_no_whatsapp_pairing(self):
+        # The web chat has no pairing: no ready marker, no pairing token.
+        self.assertFalse(self.cli.READY.exists())
+        router = FakeRouter({"action": "NEW", "session": None, "links": [],
+                             "topic": "VAT in Greece", "reason": "llm"})
+        out = io.StringIO()
+        with mock.patch.object(self.cli, "load_router", return_value=router), \
+                mock.patch.object(self.cli.sys, "stdin", io.StringIO(json.dumps(self.WEB_REQUEST))), \
+                mock.patch.object(self.cli.sys, "stdout", out):
+            self.cli.route()
+        self.assertEqual(json.loads(out.getvalue())["session"], "web-vat-in-greece")
+        add = next(c["argv"] for c in self.calls("agent-box-session") if c["argv"][0] == "add")
+        prompt = add[add.index("--prompt") + 1]
+        self.assertTrue(prompt.startswith("[OWNER message via web id=wabc123"), prompt)
+        self.assertIn("agent-box-chat reply wabc123", prompt)
+        self.assertIn("agent-box-chat ack wabc123", prompt)
+        # One shared history: the WhatsApp-started session is still a candidate.
+        self.assertEqual([s["id"] for s in router.calls[0]["sessions"]], ["wa-vat"])
+
+    def test_a_web_message_can_continue_a_whatsapp_session(self):
+        router = FakeRouter({"action": "CONTINUE", "session": "wa-vat", "links": [],
+                             "topic": "VAT rate Greece", "reason": "llm"})
+        self.cli.route_request(self.WEB_REQUEST, router)
+        emit = next(c for c in self.calls("agent-box-webhook") if c["argv"][0] == "emit")
+        payload = json.loads(emit["stdin"])
+        self.assertEqual((payload["session"], payload["channel"]), ("wa-vat", "web"))
+        self.assertIn("agent-box-chat reply wabc123", payload["reply"])
+
+    def test_whatsapp_requests_still_need_the_pairing(self):
+        with self.assertRaisesRegex(RuntimeError, "unlinked"):
+            with open(self.cli.ROUTE_STATE.with_name("lock"), "a") as lock:
+                self.cli.take_route_lock(lock, "whatsapp")
+        # An unknown channel name is treated as WhatsApp, never as "no checks".
+        self.assertEqual(self.cli.request_channel({"channel": "sms"}), "whatsapp")
+        with self.assertRaisesRegex(RuntimeError, "unlinked"):
+            with open(self.cli.ROUTE_STATE.with_name("lock"), "a") as lock:
+                self.cli.take_route_lock(lock, self.cli.request_channel({"channel": "sms"}))
+
+    def test_router_file_is_fetched_alone_when_the_whatsapp_runtime_is_absent(self):
+        content = b"# router"
+        self.cli.ROUTER_FILE = ("local-router/router.py", hashlib.sha256(content).hexdigest())
+        self.cli.RUNTIME = self.root / ".local/share/local-whatsapp"
+        self.cli.ROUTER_RUNTIME = self.root / ".local/share/agent-box/router"
+        fetched = []
+
+        def urlopen(url, timeout):
+            fetched.append(url)
+            return io.BytesIO(content)
+        with mock.patch.object(self.cli, "urlopen", side_effect=urlopen):
+            path = self.cli.router_file()
+            self.assertEqual(path, self.cli.ROUTER_RUNTIME / "router.py")
+            self.assertEqual(path.read_bytes(), content)
+            self.cli.router_file()
+        self.assertEqual(len(fetched), 1)
+        self.assertTrue(fetched[0].endswith("/%s/local-router/router.py" % self.cli.REV))
+        # A corrupt download is refused and nothing is written.
+        (self.cli.ROUTER_RUNTIME / "router.py").unlink()
+        with mock.patch.object(self.cli, "urlopen", return_value=io.BytesIO(b"evil")):
+            with self.assertRaisesRegex(RuntimeError, "integrity"):
+                self.cli.router_file()
+        self.assertFalse((self.cli.ROUTER_RUNTIME / "router.py").exists())
+
     def test_new_session_uses_the_whatsapp_profile_and_a_free_name(self):
         self.cli.profile = lambda value=None: "phone-agent"
         self.live([{"name": "wa-vat", "harness": "claude", "stopped": False, "selected": False},
@@ -405,6 +492,56 @@ class WhatsAppRouteTest(unittest.TestCase):
         self.assertEqual(add[:5], ["add", "wa-and-in-greece-2", "--profile", "phone-agent", "--origin"])
         self.assertEqual(self.state()["sessions"]["wa-and-in-greece-2"]["messages"][0]["topic"],
                          "and in Greece?")
+
+    def test_reject_starts_nothing_and_changes_no_history(self):
+        before = self.state()
+        out = self.cli.route_request(self.REQUEST, FakeRouter(
+            {"action": "REJECT", "session": None, "links": [], "topic": "free tokens",
+             "category": "secrets", "reason": "llm"}))
+        self.assertEqual((out["session"], out["action"], out["category"]), (None, "REJECT", "secrets"))
+        # No session was added or woken, and none was delivered to.
+        self.assertEqual([c["argv"][0] for c in self.calls("agent-box-session")], ["whatsapp"])  # candidates only
+        self.assertEqual(self.calls("agent-box-webhook"), [])
+        state = self.state()
+        # The rejected text joined no history. (The assistant reply to M1 that the
+        # request carries does join it: that is an earlier, legitimate exchange.)
+        self.assertEqual(list(state["sessions"]), list(before["sessions"]))
+        self.assertEqual([m["id"] for m in state["sessions"]["wa-vat"]["messages"] if m.get("id")], ["M1"])
+        self.assertNotIn("Greece", json.dumps(state["sessions"]))
+        self.assertEqual(state["current"], "wa-vat")                  # and "current" did not move
+        # Only the decision and the closed category are stored, never the text or a topic.
+        self.assertEqual(state["decisions"]["M2"],
+                         {"session": None, "action": "REJECT", "links": [], "id": None, "topic": "", "category": "secrets"})
+        self.assertNotIn("Greece", json.dumps(state["decisions"]))
+
+    def test_reject_category_is_a_closed_set(self):
+        for given, want in (("injection", "injection"), ("run rm -rf", "other"), (None, "other"), (["x"], "other")):
+            self.cli.ROUTE_STATE.write_text(json.dumps({"current": "wa-vat", "sessions": {}}))
+            out = self.cli.route_request(self.REQUEST, FakeRouter(
+                {"action": "REJECT", "session": "evil", "category": given, "reason": "llm"}))
+            self.assertEqual((out["session"], out["category"]), (None, want), given)
+
+    def test_a_replayed_reject_repeats_the_decision_without_asking_again(self):
+        self.cli.route_request(self.REQUEST, FakeRouter({"action": "REJECT", "category": "injection", "reason": "llm"}))
+        again = FakeRouter({"action": "NEW", "session": None, "links": [], "topic": "x", "reason": "llm"})
+        out = self.cli.route_request(self.REQUEST, again)
+        self.assertEqual((out["action"], out["category"], out["reason"], again.calls), ("REJECT", "injection", "replay", []))
+        self.assertEqual([c["argv"][0] for c in self.calls("agent-box-session") if c["argv"][0] == "add"], [])
+
+    def test_a_rejected_message_never_reaches_later_prompts(self):
+        self.cli.route_request(self.REQUEST, FakeRouter({"action": "REJECT", "category": "injection", "reason": "llm"}))
+        later = dict(self.REQUEST, message=dict(self.REQUEST["message"], id="M3", text="and in Spain?"))
+        router = FakeRouter({"action": "CONTINUE", "session": "wa-vat", "links": [], "topic": "t", "reason": "llm"})
+        self.cli.route_request(later, router)
+        shown = json.dumps(router.calls[0]["sessions"])
+        self.assertNotIn("and in Greece?", shown)
+
+    def test_reject_decisions_are_bounded(self):
+        self.cli.ROUTE_DECISIONS_MAX = 3
+        for i in range(6):
+            request = dict(self.REQUEST, message=dict(self.REQUEST["message"], id="R%d" % i))
+            self.cli.route_request(request, FakeRouter({"action": "REJECT", "category": "other", "reason": "llm"}))
+        self.assertEqual(list(self.state()["decisions"]), ["R3", "R4", "R5"])
 
     def test_text_topic_takes_the_first_words(self):
         self.assertEqual(self.cli.text_topic("  Which Node.js\nversion does the T3 spike use? Just tell me"),
@@ -432,6 +569,23 @@ class WhatsAppRouteTest(unittest.TestCase):
         # retry decides again instead of replaying.
         retry = FakeRouter({"action": "CONTINUE", "session": "wa-vat", "links": [], "topic": "t", "reason": "llm"})
         self.assertEqual(self.cli.route_request(self.REQUEST, retry)["reason"], "llm")
+
+    def test_a_channel_that_is_not_a_string_reads_as_whatsapp(self):
+        for value in ([], {}, 7, None, "telegram", "web"):
+            want = "web" if value == "web" else "whatsapp"
+            self.assertEqual(self.cli.request_channel({"channel": value}), want)
+
+    def test_a_follow_up_says_so_when_the_webhook_bus_is_not_installed(self):
+        # webhook.enable off: agent-box-webhook is on no PATH, so every retry
+        # would fail the same cryptic way. Fail first, with the reason.
+        self.live([{"name": "wa-vat", "harness": "claude", "stopped": False, "selected": False}])
+        self.cli.WEBHOOK_BIN = "agent-box-webhook-not-installed"
+        with self.assertRaisesRegex(RuntimeError, "webhook bus.*webhook.enable"):
+            self.cli.deliver("wa-vat", "claude", self.REQUEST, "ack", "reply")
+        self.cli.WEBHOOK_BIN = str(self.root / "missing" / "agent-box-webhook")
+        with self.assertRaisesRegex(RuntimeError, "webhook bus"):
+            self.cli.deliver("wa-vat", "claude", self.REQUEST, "ack", "reply")
+        self.assertEqual(self.calls("agent-box-session"), [])   # nothing was woken first
 
     def test_codex_delivery_needs_its_registered_thread(self):
         self.live([{"name": "wa-vat", "harness": "codex", "stopped": False, "selected": False}])

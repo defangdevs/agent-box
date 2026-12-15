@@ -111,6 +111,7 @@ import shutil
 import signal
 import socket
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -119,6 +120,7 @@ import time
 import unicodedata
 import urllib.parse
 import urllib.request
+import zlib
 
 # The env store's format lives in ONE place (issue #212): src/lib/envstore.py,
 # which the generated module prepends to this file (see settingsDaemon in
@@ -4998,7 +5000,7 @@ EVENTS_MAX_STREAMS = 8    # a stream costs a thread; past this, clients poll
 # is in flight, which is when the poll it replaces used to run: a render that
 # shows a busy card opens a CONNECT_ACTIVE window, a sample that still finds
 # one busy extends it, and once every card has settled sampling stops.
-EVENTS_TOPICS = ("sessions", "resources", "connect")
+EVENTS_TOPICS = ("sessions", "resources", "connect", "chat")
 EVENTS_RESOURCES_TICK = 5.0
 EVENTS_CONNECT_TICK = 2.5
 EVENTS_CONNECT_ACTIVE = 15.0
@@ -5214,11 +5216,16 @@ class SessionWatcher:
                     return
                 want_sessions = self.wants["sessions"] > 0
                 want_resources = self.wants["resources"] > 0
+                want_chat = self.wants["chat"] > 0
                 want_connect = (self.wants["connect"] > 0
                                 and time.monotonic() < self.connect_until)
             updates = {}
             if want_sessions:
                 updates["sessions"] = session_fingerprint()
+            # The web chat's log: a stat() per tick, only while an open app
+            # follows it. The app re-fetches what is new when this moves.
+            if want_chat:
+                updates["chat"] = json.dumps({"fp": chat_fingerprint()})
             now = time.monotonic()
             # A failure in either extra topic must not end this thread: it
             # would stay registered as running and no stream would ever
@@ -5407,6 +5414,51 @@ SESSIONS_SECTION_TPL = """<section>
 # own, it is a thing you pick in the row above, and the two panels read in
 # the order the work happens. The note says which way the override runs,
 # because the session row now has two controls that both name a harness.
+# The secrets half of the Add profile form, drawn only when the box has a
+# secret broker. Same split as the edit pane: harness environment above, secrets
+# for tools here. Values reach the broker after the profile file is written.
+NEW_PROFILE_SECRETS = """<div class="kv-head">
+          <p class="sub-head">Secrets for tools</p>
+          <button type="button" class="btn" data-kv-add="secret" data-kv-stage>Add</button>
+        </div>
+        <p class="note">Optional. Values the assistant never sees. It can only
+        ask a tool (<code>exec_with_secrets</code>) to run one command with
+        chosen secrets. A name can be a secret or a harness setting, not both.</p>
+        <ul class="tbl subs" data-kv-list="secret" hidden></ul>"""
+
+# One dialog for every add/edit of a harness setting or secret, the way
+# GitHub's "environment secrets" pane does it: a single Add button in the
+# section header, edit and delete beside each name, and a name/value popup.
+# settings.js points the form at the right endpoint, or stages the row in the
+# Add profile form. The row template there is what a staged row looks like.
+def kv_dialog_html(base):
+    return (
+        f'<dialog id="kv-dialog" class="kv-dialog" data-base="{base}">'
+        f'<form method="post" id="kv-form">'
+        f'<h3 data-kv-title></h3>'
+        f'<input type="hidden" name="name">'
+        f'<label>Name<input type="text" name="key" required '
+        f'pattern="[A-Za-z_][A-Za-z0-9_]*" autocomplete="off" '
+        f'spellcheck="false" placeholder="NAME"></label>'
+        f'<label>Value<input type="password" name="value" data-kv-env '
+        f'autocomplete="off" placeholder="value">'
+        f'<textarea name="value" class="secret-value" rows="3" data-kv-secret '
+        f'spellcheck="false" autocomplete="off" placeholder="value" hidden '
+        f'disabled></textarea></label>'
+        f'<div class="row kv-actions">'
+        f'<button type="button" class="btn" data-kv-cancel>Cancel</button>'
+        f'<button type="submit" class="btn">Save</button></div>'
+        f'</form>'
+        f'<template id="kv-row-tpl"><li data-kv-staged>'
+        f'<span class="nm">{ICON_LOCK}<code></code></span>'
+        f'<span class="acts">'
+        f'<button type="button" class="icon" data-kv-edit aria-label="Edit" '
+        f'title="Edit">{ICON_PENCIL}</button>'
+        f'<button type="button" class="icon idanger" data-kv-del '
+        f'aria-label="Remove" title="Remove">{ICON_TRASH}</button></span>'
+        f'</li></template></dialog>')
+
+
 PROFILES_SECTION_TPL = """<section>
     <div class="sec-head">
       <h2 id="profiles">Profiles<a class="heading-anchor" href="#profiles" aria-label="Copy link to Profiles" title="Copy link to Profiles"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M7.775 3.275a3.25 3.25 0 0 1 4.596 0l.354.354a3.25 3.25 0 0 1 0 4.596l-2.25 2.25a3.25 3.25 0 0 1-4.596 0 .75.75 0 0 1 1.06-1.06 1.75 1.75 0 0 0 2.475 0l2.25-2.25a1.75 1.75 0 0 0 0-2.475l-.354-.354a1.75 1.75 0 0 0-2.475 0L7.7 5.47a.75.75 0 1 1-1.06-1.06Zm.45 9.45a3.25 3.25 0 0 1-4.596 0l-.354-.354a3.25 3.25 0 0 1 0-4.596l2.25-2.25a3.25 3.25 0 0 1 4.596 0 .75.75 0 0 1-1.06 1.06 1.75 1.75 0 0 0-2.475 0l-2.25 2.25a1.75 1.75 0 0 0 0 2.475l.354.354a1.75 1.75 0 0 0 2.475 0L8.3 10.53a.75.75 0 1 1 1.06 1.06Z"/></svg></a></h2>
@@ -5436,17 +5488,15 @@ PROFILES_SECTION_TPL = """<section>
           <textarea name="SYSTEM_PROMPT" rows="2" spellcheck="false"
                     placeholder="instructions (optional) &mdash; used for every session with this profile"></textarea>
         </div>
-        <div data-profile-env-rows>
-          <div class="row env-row" data-profile-env-row>
-            <input type="text" name="env_key_0" placeholder="KEY_NAME (optional)"
-                   pattern="[A-Za-z_][A-Za-z0-9_]*" autocomplete="off"
-                   aria-label="Environment setting name">
-            <input type="password" name="env_value_0" placeholder="value"
-                   autocomplete="off" aria-label="Value for that setting">
-            <button type="button" class="btn" data-remove-profile-env>Remove</button>
-          </div>
+        <div class="kv-head">
+          <p class="sub-head">Harness environment</p>
+          <button type="button" class="btn" data-kv-add="env" data-kv-stage>Add</button>
         </div>
-        <button type="button" class="btn" data-add-profile-env>Add setting</button>
+        <p class="note">Optional variables the assistant itself starts with:
+        API keys, endpoint URLs and other settings that control how it runs.
+        The assistant and every tool it runs can read them.</p>
+        <ul class="tbl subs" data-kv-list="env" hidden></ul>
+        {new_secrets}
         <p class="note">Saving a profile with the same name updates it.
         Leave an optional launch field blank to remove its current value.
         Sessions under the same account can access one another&rsquo;s values;
@@ -5457,6 +5507,7 @@ PROFILES_SECTION_TPL = """<section>
       </form>
     </div>
     <div id="profiles-list">{profiles}{modelhints}</div>
+    {kv_dialog}
   </section>"""
 
 # The webhook panel (issue #227), settings page only: the workspace root
@@ -5616,6 +5667,8 @@ HOME_BODY = """<body class="ws" data-view="{view}">
   <span class="hint" tabindex="0"
         aria-label="Terminal mouse tip. Mouse wheel scrolls the pane's history. Hold Shift (Option on a Mac) while clicking and dragging to select and copy text."
         title="Mouse wheel scrolls the pane's history. Hold Shift (Option on a Mac) while clicking and dragging to select and copy text.">{icon_info}</span>
+  <a class="gear chat" href="{base}/chat/" title="Chat with this workspace (installable app)"
+     aria-label="Chat app">{icon_chat}</a>
   <a class="gear" href="{base}/" title="Settings" aria-label="Settings">{icon_gear}</a>
 </nav>
 <div id="session-editor" class="editor">
@@ -5971,6 +6024,40 @@ ICON_STAR_FILL = (
     '<path d="M8 .25a.75.75 0 0 1 .673.418l1.882 3.815 4.21.612a.75.75 0 0 1 .416 1.279l-3.046 '
     '2.97.719 4.192a.751.751 0 0 1-1.088.791L8 12.347l-3.766 1.98a.75.75 0 0 1-1.088-.79l.72'
     '-4.194L.818 6.374a.75.75 0 0 1 .416-1.28l4.21-.611L7.327.668A.75.75 0 0 1 8 .25Z"/></svg>'
+)
+ICON_CHAT = (
+    '<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">'
+    '<path d="M1 2.75C1 1.784 1.784 1 2.75 1h10.5c.966 0 1.75.784 1.75 1.75v7.5A1.75 1.75 0 0 1 '
+    '13.25 12H9.06l-2.573 2.573A1.458 1.458 0 0 1 4 13.543V12H2.75A1.75 1.75 0 0 1 1 10.25Zm1.75'
+    '-.25a.25.25 0 0 0-.25.25v7.5c0 .138.112.25.25.25h2a.75.75 0 0 1 .75.75v2.19l2.72-2.72a.749.749 '
+    '0 0 1 .53-.22h4.5a.25.25 0 0 0 .25-.25v-7.5a.25.25 0 0 0-.25-.25Z"/></svg>'
+)
+ICON_SEND = (
+    '<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">'
+    '<path d="M.989 8 .064 2.68a1.342 1.342 0 0 1 1.85-1.462l13.402 5.744a1.13 1.13 0 0 1 0 '
+    '2.076L1.913 14.782a1.343 1.343 0 0 1-1.85-1.463L.99 8Zm.603-5.288L2.38 7.25h4.87a.75.75 '
+    '0 0 1 0 1.5H2.38l-.788 4.538L13.929 8Z"/></svg>'
+)
+ICON_CLIP = (
+    '<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">'
+    '<path d="M12.212 3.02a1.753 1.753 0 0 0-2.478.003l-5.83 5.83a3.007 3.007 0 0 0-.88 2.127c0 '
+    '.8.317 1.57.88 2.131.56.563 1.322.88 2.126.88.796 0 1.564-.317 2.127-.88l5.83-5.83a.75.75 0 0 1 '
+    '1.061 1.06l-5.83 5.83a4.5 4.5 0 0 1-6.364-6.364l5.83-5.83a3.25 3.25 0 0 1 4.6 4.6L7.67 11.35a2 '
+    '2 0 1 1-2.828-2.83l5.83-5.829a.75.75 0 0 1 1.06 1.061L5.9 9.58a.5.5 0 1 0 .707.707l5.605-5.606'
+    'a1.751 1.751 0 0 0 0-2.478Z" transform="translate(0 1)"/></svg>'
+)
+ICON_MIC = (
+    '<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">'
+    '<path d="M8 1a2.5 2.5 0 0 0-2.5 2.5v4a2.5 2.5 0 0 0 5 0v-4A2.5 2.5 0 0 0 8 1Zm-4 6.5a.75.75 0 '
+    '0 0-1.5 0 5.5 5.5 0 0 0 4.75 5.45V14.5h-1.5a.75.75 0 0 0 0 1.5h4.5a.75.75 0 0 0 0-1.5h-1.5v-1.55'
+    'A5.5 5.5 0 0 0 13.5 7.5a.75.75 0 0 0-1.5 0 4 4 0 0 1-8 0Z" transform="translate(0 -.5)"/></svg>'
+)
+ICON_X = (
+    '<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">'
+    '<path d="M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.749.749 0 0 1 1.275.326.749.749 '
+    '0 0 1-.215.734L9.06 8l3.22 3.22a.749.749 0 0 1-.326 1.275.749.749 0 0 1-.734-.215L8 9.06'
+    'l-3.22 3.22a.751.751 0 0 1-1.042-.018.751.751 0 0 1-.018-1.042L6.94 8 3.72 4.78a.75.75 0 '
+    '0 1 0-1.06Z"/></svg>'
 )
 ICON_TRASH = (
     '<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">'
@@ -6547,7 +6634,11 @@ def render_profiles(profiles, usage=None, secrets=None, usage_unknown=False):
             k = html.escape(key)
             chips.append(
                 f'<li><span class="nm">{ICON_LOCK}<code>{k}</code></span>'
-                f'<span class="acts"><form class="inline" method="post" '
+                f'<span class="acts">'
+                f'<button type="button" class="icon" data-kv-edit="env" '
+                f'data-kv-profile="{safe}" data-kv-key="{k}" aria-label="Edit" '
+                f'title="Replace the value of {k}">{ICON_PENCIL}</button>'
+                f'<form class="inline" method="post" '
                 f'action="{base}/profiles/delkey" '
                 f'onsubmit="return confirm(\'Remove {k} from profile {safe}?\');">'
                 f'<input type="hidden" name="name" value="{safe}">'
@@ -6566,7 +6657,11 @@ def render_profiles(profiles, usage=None, secrets=None, usage_unknown=False):
                 if item["configured"]:
                     rows_s.append(
                         f'<li><span class="nm">{ICON_LOCK}<code>{n}</code></span>'
-                        f'<span class="acts"><form class="inline" method="post" '
+                        f'<span class="acts">'
+                        f'<button type="button" class="icon" data-kv-edit="secret" '
+                        f'data-kv-profile="{safe}" data-kv-key="{n}" aria-label="Edit" '
+                        f'title="Replace the value of {n}">{ICON_PENCIL}</button>'
+                        f'<form class="inline" method="post" '
                         f'action="{base}/profiles/delsecret" '
                         f'onsubmit="return confirm(\'Remove secret {n} from profile {safe}?\');">'
                         f'<input type="hidden" name="name" value="{safe}">'
@@ -6581,21 +6676,14 @@ def render_profiles(profiles, usage=None, secrets=None, usage_unknown=False):
             secret_list = ('<ul class="tbl subs">' + "".join(rows_s) + "</ul>") if rows_s else (
                 '<p class="note">No secrets.</p>')
             secret_half = (
-                f'<p class="sub-head">Secrets for tools</p>'
+                f'<div class="kv-head"><p class="sub-head">Secrets for tools</p>'
+                f'<button type="button" class="btn" data-kv-add="secret" '
+                f'data-kv-profile="{safe}">Add</button></div>'
                 f'<p class="note">Values the assistant never sees. It can only '
                 f'ask a tool (<code>exec_with_secrets</code>) to run one command '
                 f'with chosen secrets. Values are hidden after you save them. '
                 f'A name can be a secret or a harness setting, not both.</p>'
-                f'{secret_list}'
-                f'<form class="row" method="post" action="{base}/profiles/setsecret">'
-                f'<input type="hidden" name="name" value="{safe}">'
-                f'<input type="text" name="key" placeholder="SECRET_NAME" required '
-                f'pattern="[A-Za-z_][A-Za-z0-9_]*" autocomplete="off" '
-                f'aria-label="Secret name for {safe}">'
-                f'<textarea name="value" class="secret-value" rows="1" '
-                f'spellcheck="false" placeholder="value" required '
-                f'autocomplete="off" aria-label="Secret value for {safe}"></textarea>'
-                f'<button type="submit" class="btn">Add secret</button></form>')
+                f'{secret_list}')
         # Pre-filled edit form: the launch fields come back as they are
         # stored, so an edit is an edit and not a retype. SYSTEM_PROMPT is a
         # textarea for the same reason it is one above — it can span lines.
@@ -6663,21 +6751,15 @@ def render_profiles(profiles, usage=None, secrets=None, usage_unknown=False):
             f'spellcheck="false" placeholder="instructions" '
             f'aria-label="Instructions for {safe}">{prompt_val}</textarea></div>'
             f'</form>'
-            f'<p class="sub-head">Harness environment</p>'
+            f'<div class="kv-head"><p class="sub-head">Harness environment</p>'
+            f'<button type="button" class="btn" data-kv-add="env" '
+            f'data-kv-profile="{safe}">Add</button></div>'
             f'<p class="note">Variables the assistant itself starts with: API '
             f'keys, endpoint URLs and other settings that control how it runs. '
             f'The assistant and every tool it runs can read them, and so can '
             f'other sessions under the same account. Do not use profiles to '
             f'separate trusted and untrusted work. Values are hidden here.</p>'
             f'{env_list}'
-            f'<form class="row" method="post" action="{base}/profiles/setkey">'
-            f'<input type="hidden" name="name" value="{safe}">'
-            f'<input type="text" name="key" placeholder="KEY_NAME" required '
-            f'pattern="[A-Za-z_][A-Za-z0-9_]*" autocomplete="off" '
-            f'aria-label="Setting name for {safe}">'
-            f'<input type="password" name="value" placeholder="value" required '
-            f'autocomplete="off" aria-label="Value for that key">'
-            f'<button type="submit" class="btn">Add setting</button></form>'
             f'{secret_half}'
             f'</div></details></li>'
         )
@@ -8175,6 +8257,8 @@ def render_page(message="", kind="ok", prefer_connect_feedback=False,
                                          read_profile_secrets(profiles),
                                          usage_unknown),
                 modelhints=render_model_hints(profiles),
+                new_secrets=NEW_PROFILE_SECRETS if secrets_enabled() else "",
+                kv_dialog=kv_dialog_html(html.escape(BASE)),
             ) if want("profiles-list") else "",
             webhooks_section=webhooks_section,
             connect_section=connect_section,
@@ -8263,6 +8347,7 @@ def render_home(message="", selected=None, kind="ok", view="tabs"):
             restart_banner=restart_html,
             icon_info=ICON_INFO,
             icon_gear=ICON_GEAR,
+            icon_chat=ICON_CHAT,
         )
         + SCRIPT
     )
@@ -8678,7 +8763,16 @@ def portal_prune(now=None):
                     expires = int(json.load(handle).get("expires", 0))
             except (OSError, ValueError, TypeError, AttributeError):
                 # An unreadable record is not a valid session either. Drop
-                # it rather than leaving something no reader can judge.
+                # it rather than leaving something no reader can judge --
+                # unless it is young: a writer may still be filling it (a
+                # spent-marker is created before its JSON, a session is a
+                # dot-prefixed temp file until os.replace), and removing it
+                # now would break that sign-in or reopen a replay.
+                try:
+                    if now - os.stat(path).st_mtime < 300:
+                        continue
+                except OSError:
+                    continue
                 expires = 0
             if expires <= now:
                 with contextlib.suppress(OSError):
@@ -8874,10 +8968,12 @@ def passkey_lock():
         yield
 
 
-def passkey_load():
+def passkey_load(strict=False):
     """{"user": handle, "credentials": [...]}; empty when there is no store.
     An unreadable store reads as empty, which fails CLOSED: no passkey can
-    sign in, and the password still works."""
+    sign in, and the password still works. A caller that is about to WRITE
+    the store passes strict=True: replacing an unreadable store with an
+    empty one would destroy the passkeys in it, so that raises instead."""
     empty = {"user": "", "credentials": []}
     if not WEB_SESSION_DIR:
         return empty
@@ -8888,8 +8984,12 @@ def passkey_load():
         return empty
     except (OSError, ValueError):
         sys.stderr.write("agent-box-settings: passkey store unreadable\n")
+        if strict:
+            raise PasskeyError("the passkey store is unreadable; try again")
         return empty
     if not isinstance(doc, dict):
+        if strict:
+            raise PasskeyError("the passkey store is unreadable; try again")
         return empty
     creds = [c for c in doc.get("credentials") or []
              if isinstance(c, dict)
@@ -9064,7 +9164,7 @@ def passkey_register(body, host):
     if not hmac.compare_digest(attested, credential):
         raise PasskeyError("credential id does not match the authenticator data")
     with passkey_lock():
-        doc = passkey_load()
+        doc = passkey_load(strict=True)
         if len(doc["credentials"]) >= PASSKEY_MAX:
             raise PasskeyError("this box already has %d passkeys" % PASSKEY_MAX)
         if passkey_find(doc, passkey_b64u(credential)):
@@ -9084,7 +9184,7 @@ def passkey_user_handle():
     the credentials, and the same for every passkey this user enrolls.
     Created (and saved) the first time enrollment options are asked for."""
     with passkey_lock():
-        doc = passkey_load()
+        doc = passkey_load(strict=True)
         if not doc["user"]:
             doc["user"] = passkey_b64u(secrets.token_bytes(16))
             passkey_save(doc)
@@ -9128,13 +9228,14 @@ def passkey_authenticate(body):
 
 def passkey_remove(credential_id):
     with passkey_lock():
-        doc = passkey_load()
+        doc = passkey_load(strict=True)
         kept = [c for c in doc["credentials"] if c["id"] != credential_id]
         if len(kept) == len(doc["credentials"]):
             return False
         doc["credentials"] = kept
         passkey_save(doc)
-    passkey_revoke_sessions(credential_id)
+    if not passkey_revoke_sessions(credential_id):
+        raise PasskeyError("passkey removed, but a session could not be ended; remove it again")
     return True
 
 
@@ -9143,10 +9244,13 @@ def passkey_remove_all():
     this box to another owner (#774), whose box the old owner's passkeys
     must not open."""
     with passkey_lock():
-        doc = passkey_load()
+        # strict: if the store cannot be read, the transfer must not go on
+        # to publish the new identity with the old credentials still there.
+        doc = passkey_load(strict=True)
         if doc["credentials"]:
             passkey_save({"user": "", "credentials": []})
-    passkey_revoke_sessions(None)
+    if not passkey_revoke_sessions(None):
+        raise PasskeyError("could not end every passkey session")
 
 
 # The passkey sign-in page (issue #999), served WITHOUT auth at
@@ -9235,7 +9339,8 @@ def passkey_next(raw):
     """A safe place to go after sign-in: a path inside this user's tree."""
     if (isinstance(raw, str) and raw.startswith(TERM_HOME) and len(raw) <= 2048
             and "//" not in raw and "\\" not in raw
-            and not re.search(r"[\x00-\x20<>\"']", raw)):
+            and not re.search(r"[\x00-\x20<>\"']", raw)
+            and not re.search(r"(^|/)(\.|%2e|\.%2e|%2e\.|%2e%2e)(/|\?|#|$)", raw, re.I)):
         return raw
     return TERM_HOME
 
@@ -9259,11 +9364,15 @@ def passkey_session_new(credential_id):
 
 
 def passkey_revoke_sessions(credential_id):
-    """End the passkey sessions of one credential, or of all (None)."""
+    """End the passkey sessions of one credential, or of all (None).
+    False when a record that should go could not be removed."""
     try:
         names = os.listdir(portal_dir("sessions"))
+    except FileNotFoundError:
+        return True
     except OSError:
-        return
+        return False
+    ok = True
     for name in names:
         path = os.path.join(portal_dir("sessions"), name)
         try:
@@ -9273,8 +9382,13 @@ def passkey_revoke_sessions(credential_id):
             continue
         if isinstance(record, dict) and record.get("kind") == "passkey" and (
                 credential_id is None or record.get("credential") == credential_id):
-            with contextlib.suppress(OSError):
+            try:
                 os.unlink(path)
+            except FileNotFoundError:
+                pass
+            except OSError:
+                ok = False
+    return ok
 
 
 # --- Compare-and-swap the portalUser identity (issue #774) ------------
@@ -10232,6 +10346,300 @@ def receive_finalize(record, offset):
     return record
 
 
+# --- Web chat app (installable PWA) -------------------------------------
+# A phone-friendly entry point to this workspace: one flat conversation, like
+# the WhatsApp self-chat, whose messages the box's message router delivers to
+# the right session (agent-box-chat; lib/chat-store.py holds the log both
+# share). Everything lives under BASE, so it sits behind exactly the auth the
+# settings page does (portal cookie, login cookie or basic auth, in Caddy)
+# and its POSTs pass the same _same_origin CSRF guard. Nothing here is
+# reachable without the box's own login.
+#
+# This daemon only ACCEPTS a message (appends it to the log, durably, and
+# answers 202) and serves history. Routing can take minutes (a model call and
+# a session start) and runs in agent-box-chat serve, under the supervisor.
+CHAT_BASE = BASE + "/chat"
+CHAT_API = CHAT_BASE + "/api/"
+CHAT_BODY_MAX = 96 * 1024
+CHAT_HISTORY_MESSAGES = 200   # how far back a fresh app load goes
+CHAT_CID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
+CHAT_ICON_RE = re.compile(r"icon-(180|192|512)\.png")
+CHAT_HOST_RE = re.compile(r"[A-Za-z0-9.:-]{1,200}")
+CHAT_COLORS = ("#1f7a5a", "#2563eb", "#7c3aed", "#c2410c", "#0f766e", "#be123c", "#4d7c0f", "#a16207")
+CHAT_ICONS = {}
+
+CHAT_STYLE = """
+@@include:chat.css@@
+"""
+
+CHAT_SCRIPT = """
+@@include:chat.js@@
+"""
+
+CHAT_SERVICE_WORKER = """
+@@include:chat-sw.js@@
+"""
+
+CHAT_PAGE = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="robots" content="noindex">
+<meta name="theme-color" content="@COLOR@">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="@SHORT@">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<link rel="manifest" href="manifest.webmanifest" crossorigin="use-credentials">
+<link rel="apple-touch-icon" href="icon-180.png">
+<link rel="icon" href="icon-192.png">
+<title>@TITLE@</title>
+<style nonce="@NONCE@">@STYLE@</style>
+</head>
+<body>
+<div id="chat" data-api="api/" data-sw="sw.js" data-title="@TITLE@">
+<div id="top">
+<header>
+  <span id="status" title="Connecting"></span>
+  <h1>@USER@<small>@HOST@</small></h1>
+  <button type="button" id="notify" hidden>Notify me</button>
+  <a href="@WORKSPACE@" title="Open the terminal workspace">Terminal</a>
+</header>
+<div id="signin" hidden>Your sign-in to this box expired. <a href="./">Sign in again</a></div>
+</div>
+<main id="messages" aria-live="polite"></main>
+<div id="bottom">
+<div id="quote" hidden><span id="quote-text"></span>
+  <button type="button" id="quote-clear" title="Do not quote" aria-label="Do not quote">@ICON_X@</button></div>
+<div id="chips" hidden></div>
+<form id="composer" autocomplete="off">
+  <button type="button" id="attach" title="Attach files" aria-label="Attach files">@ICON_CLIP@</button>
+  <button type="button" id="mic" title="Record a voice message" aria-label="Record a voice message">@ICON_MIC@</button>
+  <input type="file" id="file" multiple hidden>
+  <textarea id="text" rows="1" placeholder="Message" aria-label="Message" enterkeyhint="enter"></textarea>
+  <button type="submit" id="send" title="Send" aria-label="Send">@ICON_SEND@</button>
+</form>
+</div>
+</div>
+<script nonce="@NONCE@">@SCRIPT@</script>
+</body>
+</html>
+"""
+
+
+def chat_host(handler):
+    host = handler.headers.get("Host", "")
+    return host if CHAT_HOST_RE.fullmatch(host) else "agent-box"
+
+
+def chat_color(host):
+    """One colour per workspace, so two installed apps are told apart at a
+    glance on a home screen."""
+    digest = hashlib.sha256((USER + "@" + host).encode()).digest()
+    return CHAT_COLORS[digest[0] % len(CHAT_COLORS)]
+
+
+def chat_manifest(host):
+    color = chat_color(host)
+    return {
+        # id, start_url and scope are this workspace's own path: two
+        # workspaces on one box (two users) install as two apps.
+        "id": CHAT_BASE + "/",
+        "name": "%s @ %s" % (USER, host),
+        "short_name": USER[:12],
+        "description": "Messages to the %s workspace on %s" % (USER, host),
+        "start_url": CHAT_BASE + "/",
+        "scope": CHAT_BASE + "/",
+        "display": "standalone",
+        "background_color": color,
+        "theme_color": color,
+        "icons": [
+            {"src": "icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any maskable"},
+            {"src": "icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable"},
+        ],
+    }
+
+
+CHAT_ICON_GLYPH = """\
+@@include:chat-icon-glyph.b64@@
+"""
+CHAT_GLYPH_CACHE = []
+
+
+def chat_glyph():
+    """The Agent box potato (docs/potato.svg) as 512x512 8-bit RGBA rows on a
+    transparent ground, shipped as base64 PNG (unfiltered, so decoding needs
+    only zlib). It is drawn inside the maskable safe zone. Decoded once."""
+    if not CHAT_GLYPH_CACHE:
+        raw = base64.b64decode("".join(CHAT_ICON_GLYPH.split()))
+        pos, idat, width = 8, b"", 0
+        while pos < len(raw):
+            length, tag = struct.unpack(">I4s", raw[pos:pos + 8])
+            body = raw[pos + 8:pos + 8 + length]
+            if tag == b"IHDR":
+                width = struct.unpack(">I", body[:4])[0]
+            elif tag == b"IDAT":
+                idat += body
+            pos += 12 + length
+        data = zlib.decompress(idat)
+        stride = width * 4 + 1
+        CHAT_GLYPH_CACHE.append((width, [data[i * stride + 1:(i + 1) * stride] for i in range(width)]))
+    return CHAT_GLYPH_CACHE[0]
+
+
+def chat_icon_png(size, color):
+    """The potato on a full-bleed square in the workspace colour, so two
+    installed apps differ on a home screen. Square and unrounded: iOS and
+    Android mask it themselves. Cached per size and colour."""
+    key = (size, color)
+    if key in CHAT_ICONS:
+        return CHAT_ICONS[key]
+    bg = tuple(int(color[i:i + 2], 16) for i in (1, 3, 5))
+    width, glyph = chat_glyph()
+    ratio = width / size
+    rows = bytearray()
+    for py in range(size):
+        rows.append(0)
+        y0 = int(py * ratio)
+        y1 = max(y0 + 1, int((py + 1) * ratio))
+        for px in range(size):
+            x0 = int(px * ratio)
+            x1 = max(x0 + 1, int((px + 1) * ratio))
+            acc = [0, 0, 0]
+            count = 0
+            for gy in range(y0, y1):
+                row = glyph[gy]
+                for gx in range(x0, x1):
+                    r, g, b, a = row[gx * 4:gx * 4 + 4]
+                    acc[0] += bg[0] + (r - bg[0]) * a // 255
+                    acc[1] += bg[1] + (g - bg[1]) * a // 255
+                    acc[2] += bg[2] + (b - bg[2]) * a // 255
+                    count += 1
+            rows.extend(v // count for v in acc)
+
+    def chunk(tag, data):
+        return (struct.pack(">I", len(data)) + tag + data
+                + struct.pack(">I", zlib.crc32(tag + data) & 0xffffffff))
+    png = (b"\x89PNG\r\n\x1a\n"
+           + chunk(b"IHDR", struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0))
+           + chunk(b"IDAT", zlib.compress(bytes(rows), 9))
+           + chunk(b"IEND", b""))
+    CHAT_ICONS[key] = png
+    return png
+
+
+def chat_public(record):
+    """The fields a record may carry to the browser: an allow-list, so a field
+    added to the log later does not leak by being there."""
+    return {k: record[k] for k in ("t", "id", "text", "re", "at", "session", "action", "error", "cid", "files")
+            if k in record}
+
+
+def chat_history(after, epoch):
+    # One read supplies the epoch AND the records of a delta, so a compaction
+    # between two reads can never pair the old epoch's offset with the new file.
+    # A client on another epoch (or with no cursor) gets a full load instead.
+    if epoch and after > 0:
+        current, end, records = chat_read(after)
+        if current == epoch:
+            fresh = {r.get("id") for _, r in records if r.get("t") == "in"}
+            # The message each record belongs to: an answer's question, or
+            # the message a claim, route, cancel or ack is about.
+            missing = {(r.get("re") if r.get("t") == "out" else r.get("id"))
+                       for _, r in records}
+            missing -= fresh
+            older = []
+            if missing:
+                # An answer whose question the client may not hold (it was
+                # older than the first load's window): send the question and
+                # its records too. The client keeps only the ones it lacks.
+                whole, _, everything = chat_read(0)
+                if whole != epoch:
+                    missing = None   # compacted meanwhile: reload in full
+                else:
+                    older = [r for off, r in everything
+                             if off < after
+                             and (r.get("re") if r.get("t") == "out" else r.get("id")) in missing]
+            if missing is not None:
+                return {"epoch": current, "next": end, "full": False,
+                        "older": [chat_public(r) for r in older],
+                        "records": [chat_public(r) for _, r in records]}
+    current, end, records = chat_read(0)
+    ins = [i for i, (_, r) in enumerate(records) if r.get("t") == "in"]
+    start = ins[-CHAT_HISTORY_MESSAGES] if len(ins) > CHAT_HISTORY_MESSAGES else 0
+    # A message still waiting to route stays visible however old it is:
+    # it blocks every later one, and its error and Cancel are the fix. So does
+    # the message a shown answer belongs to: the app cannot place an answer
+    # whose question it was not given.
+    shown = {r.get("id") for _, r in records[start:] if r.get("t") == "in"}
+    wanted = {m["id"] for m in chat_fold(records)
+              if m["state"] == "pending" and m["id"] not in shown}
+    wanted.update(r.get("re") for _, r in records[start:]
+                  if r.get("t") == "out" and r.get("re") not in shown)
+    older = [r for _, r in records[:start]
+             if (r.get("re") if r.get("t") == "out" else r.get("id")) in wanted]
+    return {"epoch": current, "next": end, "full": True,
+            "records": [chat_public(r) for r in older + [r for _, r in records[start:]]]}
+
+
+def chat_accept(text, quoted, cid, files=()):
+    """Append an owner message; the existing id when this client id was
+    already accepted (a retry after a lost response), or None when it was
+    accepted so long ago that a compaction dropped the message itself."""
+    def accept():
+        records = chat_read(0)[2]
+        if cid:
+            for _, record in reversed(records):
+                if record.get("t") == "in" and record.get("cid") == cid:
+                    # A retry: make sure the first attempt's directory sync
+                    # took before this one is acknowledged too.
+                    _chat_sync_tree()
+                    return record["id"]
+            if cid in chat_receipts():
+                return None
+        if files:
+            # Checked under the writer lock: a compaction sweep cannot delete
+            # an unreferenced upload between this and the append.
+            checked = chat_media_files(files)
+        else:
+            checked = []
+        messages = chat_fold(records)
+        if sum(1 for m in messages if m["state"] == "pending") >= CHAT_MAX_PENDING:
+            raise ChatFull("%d messages are already waiting to route" % CHAT_MAX_PENDING)
+        parent = None
+        if isinstance(quoted, str) and quoted.startswith("o"):
+            # An answer quoted: pin the owner message it belongs to now, while
+            # the answer is still in the log. A compaction before the worker
+            # routes this message must not leave the router without the
+            # session the quote points at.
+            parent = next((m["id"] for m in messages
+                           if any(a["id"] == quoted for a in m.get("answers") or [])), None)
+            if parent is None:
+                raise ChatBadQuote("the answer you quoted is no longer available")
+        mid = chat_new_id("w")
+        record = {"t": "in", "id": mid, "text": text, "re": quoted, "cid": cid, "rp": parent}
+        if checked:
+            record["files"] = checked
+        _chat_append_locked(record)
+        return mid
+    return chat_locked(accept)
+
+
+def chat_cancel(mid):
+    """Withdraw a message still waiting to route. Under the log's lock, so it
+    cannot land while the worker has claimed the message for a route."""
+    def cancel():
+        for message in chat_fold(chat_read(0)[2]):
+            if message["id"] == mid:
+                if message["state"] != "pending" or message["claimed"]:
+                    return False
+                _chat_append_locked({"t": "cancel", "id": mid})
+                return True
+        return False
+    return chat_locked(cancel)
+
+
 class Handler(http.server.BaseHTTPRequestHandler):
     """Serve the authenticated settings UI and its actions."""
 
@@ -10977,6 +11385,231 @@ class Handler(http.server.BaseHTTPRequestHandler):
         finally:
             WATCHER.release(topics)
 
+    # ------------------------------------------------------------ web chat
+
+    def _chat_send(self, data, content_type, cache="no-cache", extra=None):
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", cache)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        for name, value in (extra or {}).items():
+            self.send_header(name, value)
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _chat_get(self, path, params):
+        rest = path[len(CHAT_BASE):]
+        host = chat_host(self)
+        if rest == "":
+            self._redirect(page=CHAT_BASE + "/")
+        elif rest == "/":
+            nonce = secrets.token_urlsafe(18)
+            title = html.escape("%s @ %s" % (USER, host))
+            page = (CHAT_PAGE.replace("@STYLE@", CHAT_STYLE).replace("@SCRIPT@", CHAT_SCRIPT)
+                    .replace("@NONCE@", nonce).replace("@TITLE@", title)
+                    .replace("@USER@", html.escape(USER)).replace("@HOST@", html.escape(host))
+                    .replace("@SHORT@", html.escape(USER[:12])).replace("@COLOR@", chat_color(host))
+                    .replace("@WORKSPACE@", html.escape(TERM_HOME))
+                    .replace("@ICON_X@", ICON_X).replace("@ICON_SEND@", ICON_SEND)
+                    .replace("@ICON_CLIP@", ICON_CLIP).replace("@ICON_MIC@", ICON_MIC))
+            self._chat_send(page.encode("utf-8"), "text/html; charset=utf-8", "no-store", {
+                "Referrer-Policy": "no-referrer",
+                "Content-Security-Policy":
+                    "default-src 'none'; script-src 'nonce-%s'; style-src 'nonce-%s'; "
+                    "connect-src 'self'; img-src 'self' blob:; media-src blob:; manifest-src 'self'; worker-src 'self'; "
+                    "base-uri 'none'; form-action 'none'; frame-ancestors 'none'" % (nonce, nonce),
+            })
+        elif rest == "/manifest.webmanifest":
+            self._chat_send(json.dumps(chat_manifest(host)).encode(), "application/manifest+json")
+        elif rest == "/sw.js":
+            self._chat_send(CHAT_SERVICE_WORKER.encode("utf-8"), "text/javascript; charset=utf-8")
+        elif CHAT_ICON_RE.fullmatch(rest[1:]):
+            size = int(CHAT_ICON_RE.fullmatch(rest[1:]).group(1))
+            self._chat_send(chat_icon_png(size, chat_color(host)), "image/png", "max-age=86400")
+        elif rest == "/api/history":
+            try:
+                after = int(params.get("after", ["0"])[0] or "0")
+            except ValueError:
+                after = 0
+            try:
+                self._send_json(chat_history(after, params.get("epoch", [""])[0]))
+            except (OSError, ChatError) as exc:
+                self._send_json({"ok": False, "reason": str(exc)}, status=503)
+        elif rest == "/api/events":
+            self._send_events(("chat",))
+        elif rest.startswith("/api/media/"):
+            self._chat_media(rest[len("/api/media/"):], params)
+        else:
+            self._send_html("<h1>404</h1>", status=404)
+
+    def _chat_media(self, ident, params):
+        """One attachment. Only a raster image type found in the file's own
+        bytes is ever shown inline; everything else is a download. The type
+        and the file name come from the box (sniffed bytes, the log), never
+        from the client that uploaded it."""
+        opened = chat_media_open(ident) if chat_valid_media(ident) else None
+        if opened is None:
+            self._send_json({"ok": False, "reason": "not found"}, status=404)
+            return
+        fd, info = opened
+        with os.fdopen(fd, "rb") as handle:
+            inline = info["type"] in CHAT_RASTER and params.get("download", [""])[0] != "1"
+            name = info["name"]
+            ascii_name = re.sub(r'[^\x20-\x7e]|["\\]', "_", name)
+            self.send_response(200)
+            self.send_header("Content-Type", info["type"] if info["type"] in CHAT_RASTER
+                             else "application/octet-stream")
+            self.send_header("Content-Length", str(info["size"]))
+            self.send_header("Content-Disposition", "%s; filename=\"%s\"; filename*=UTF-8''%s" % (
+                "inline" if inline else "attachment", ascii_name, urllib.parse.quote(name, safe="")))
+            self.send_header("Cache-Control", "private, no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Content-Security-Policy", "sandbox; default-src 'none'; frame-ancestors 'none'")
+            self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.end_headers()
+            if self.command == "HEAD":
+                return
+            remaining = info["size"]
+            while remaining > 0:
+                block = handle.read(min(1 << 16, remaining))
+                if not block:
+                    break
+                remaining -= len(block)
+                self.wfile.write(block)
+
+    def _chat_upload(self):
+        """Store one attachment sent as the raw request body (the name rides in
+        X-Chat-Name, percent-encoded). The size is checked against
+        Content-Length BEFORE any of the body is read, and again while it is
+        read; the custom header also makes a cross-site request preflight."""
+        try:
+            length = int(self.headers.get("Content-Length", ""))
+        except ValueError:
+            length = -1
+        if length < 0:
+            self.close_connection = True
+            self._send_json({"ok": False, "reason": "Content-Length required"}, status=411)
+            return
+        if length > CHAT_MEDIA_MAX:
+            self.close_connection = True
+            self._send_json({"ok": False, "reason": "file larger than %d MB" % (CHAT_MEDIA_MAX // (1024 * 1024))},
+                            status=413)
+            return
+        raw_name = self.headers.get("X-Chat-Name")
+        if raw_name is None:
+            self.close_connection = True
+            self._send_json({"ok": False, "reason": "X-Chat-Name required"}, status=400)
+            return
+        name = urllib.parse.unquote(raw_name[:2048], errors="replace")
+
+        class Body:
+            left = length
+
+            def read(_, count):
+                data = self.rfile.read(min(count, Body.left))
+                Body.left -= len(data)
+                return data
+
+        try:
+            entry = chat_media_store(Body(), name, length)
+        except ChatError as exc:
+            self.close_connection = True
+            self._send_json({"ok": False, "reason": str(exc)}, status=400)
+            return
+        if Body.left:
+            # The client hung up mid-body: nothing usable was stored.
+            with contextlib.suppress(OSError):
+                os.unlink(os.path.join(chat_media_dir(), entry["id"]))
+            self.close_connection = True
+            return
+        self._send_json({"ok": True, "file": entry}, status=201)
+
+    def _chat_body(self):
+        """The JSON body of a chat API call, or None after answering the
+        error. JSON only: a cross-site form cannot send that content type
+        without a preflight, on top of the _same_origin guard already run."""
+        length = int(self.headers.get("Content-Length", "0") or "0")
+        if length > CHAT_BODY_MAX:
+            self.close_connection = True
+            self._send_json({"ok": False, "reason": "message too large"}, status=413)
+            return None
+        raw = self.rfile.read(length) if length else b""
+        if not self.headers.get("Content-Type", "").lower().startswith("application/json"):
+            self._send_json({"ok": False, "reason": "JSON body required"}, status=415)
+            return None
+        try:
+            body = json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            body = None
+        if not isinstance(body, dict):
+            self._send_json({"ok": False, "reason": "bad request"}, status=400)
+            return None
+        return body
+
+    def _chat_post(self, action):
+        if action == "upload":
+            try:
+                self._chat_upload()
+            except (OSError, ChatError) as exc:
+                self.close_connection = True
+                self._send_json({"ok": False, "reason": str(exc)}, status=503)
+            return
+        body = self._chat_body()
+        if body is None:
+            return
+        try:
+            if action == "send":
+                text = body.get("text")
+                quoted = body.get("re")
+                cid = body.get("cid")
+                # Shape only here; the box's copy of each file is checked under
+                # the writer lock in chat_accept, after the client-id receipt,
+                # so a retry of an accepted send still answers 202.
+                files = body.get("files")
+                if files and (not isinstance(files, list) or len(files) > CHAT_MEDIA_COUNT):
+                    self._send_json({"ok": False, "reason": "at most %d files per message" % CHAT_MEDIA_COUNT},
+                                    status=400)
+                    return
+                if not isinstance(text, str) or (not text.strip() and not files):
+                    self._send_json({"ok": False, "reason": "empty message"}, status=400)
+                elif len(text) > CHAT_TEXT_MAX:
+                    self._send_json({"ok": False, "reason": "message too long"}, status=413)
+                elif quoted is not None and not chat_valid_id(quoted):
+                    self._send_json({"ok": False, "reason": "bad quote"}, status=400)
+                elif cid is not None and not (isinstance(cid, str) and CHAT_CID_RE.fullmatch(cid)):
+                    self._send_json({"ok": False, "reason": "bad client id"}, status=400)
+                else:
+                    try:
+                        chat_check_text(text)
+                    except ChatError as exc:
+                        self._send_json({"ok": False, "reason": str(exc)}, status=400)
+                        return
+                    try:
+                        mid = chat_accept(text.strip(), quoted, cid, files)
+                    except ChatFull as exc:
+                        self._send_json({"ok": False, "reason": str(exc)}, status=429)
+                        return
+                    except (ChatBadQuote, ChatError) as exc:
+                        self._send_json({"ok": False, "reason": str(exc)}, status=400)
+                        return
+                    # id None: accepted long ago, already compacted away.
+                    self._send_json({"ok": True, "id": mid}, status=202)
+            elif action == "cancel":
+                mid = body.get("id")
+                if not chat_valid_id(mid):
+                    self._send_json({"ok": False, "reason": "bad id"}, status=400)
+                elif chat_cancel(mid):
+                    self._send_json({"ok": True})
+                else:
+                    self._send_json({"ok": False, "reason": "only a message still waiting to route, and not"
+                                     " being routed right now, can be cancelled"}, status=409)
+            else:
+                self._send_json({"ok": False, "reason": "not found"}, status=404)
+        except (OSError, ChatError) as exc:
+            self._send_json({"ok": False, "reason": str(exc)}, status=503)
+
     def _wants_json(self):
         """A portal caller (issue #787): it asks for JSON, so a refusal
         carries {"ok": false, "reason": ...} instead of a page to scrape."""
@@ -11317,6 +11950,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except PortalTransferBusy:
             self._send_json({"ok": False, "reason": "busy"}, status=503)
             return
+        except PasskeyError:
+            # Old passkeys could not be cleared: nothing was published, so
+            # the same request can be retried.
+            self._send_json({"ok": False, "reason": "busy"}, status=503)
+            return
         # Non-secret context only: never the bearer token, never a session
         # value (see portal_session_new / portal_record_path for why those
         # are never logged either).
@@ -11476,6 +12114,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self._send_json({"fp": session_fingerprint()})
             else:
                 self._send_events(parse_topics(params.get("topics", [""])[0]))
+            return
+        if parsed.path == CHAT_BASE or parsed.path.startswith(CHAT_BASE + "/"):
+            self._chat_get(parsed.path, params)
             return
         message = ""
         kind = "ok"
@@ -11738,8 +12379,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
         session = portal_cookie_value(self.headers.get("Cookie", ""))
         if action == "signout":
             if session:
-                with contextlib.suppress(OSError):
+                try:
                     os.unlink(portal_record_path("sessions", session))
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    # Still live server-side: do not clear the cookie or
+                    # claim success, so the user can retry.
+                    self._send_json({"ok": False, "reason": "could not end the session; try again"},
+                                    status=500)
+                    return
             data = json.dumps({"ok": True, "next": TERM_HOME}).encode("utf-8")
             self.send_response(200)
             self.send_header(
@@ -11751,7 +12400,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.wfile.write(data)
             return
         if action == "remove":
-            ok = isinstance(body.get("id"), str) and passkey_remove(body["id"])
+            try:
+                ok = isinstance(body.get("id"), str) and passkey_remove(body["id"])
+            except PasskeyError as exc:
+                self._send_json({"ok": False, "reason": str(exc)}, status=500)
+                return
             self._send_json({"ok": ok} if ok else {"ok": False, "reason": "no such passkey"},
                             status=200 if ok else 404)
             return
@@ -11849,7 +12502,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             # and close, so the response still goes out.
             self.close_connection = True
             return urllib.parse.parse_qs("")
-        raw = self.rfile.read(length).decode("utf-8") if length else ""
+        # errors="replace": the refusal of a cross-site POST drains its body
+        # through here, and a chat upload's body is binary, not UTF-8.
+        raw = self.rfile.read(length).decode("utf-8", errors="replace") if length else ""
         return urllib.parse.parse_qs(raw)
 
     def _same_origin(self):
@@ -11965,6 +12620,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 status=403,
             )
             return
+        if path.startswith(CHAT_API):
+            self._chat_post(path[len(CHAT_API):])
+            return
         if path in (BASE + "/sk/enroll", BASE + "/sk/delete",
                     BASE + "/sk/answer"):
             self._sk_post(path)
@@ -12010,6 +12668,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     status=403,
                 )
                 return
+            if result in (0, 5):
+                # Code 5: the password WAS replaced but Caddy's reload
+                # failed. Passkey sessions do not depend on the cookie
+                # secret, so cut them off either way (issue #999).
+                if not passkey_revoke_sessions(None):
+                    self._send_html(
+                        render_page("Password changed, but a passkey session could not "
+                                    "be ended. Change the password again.", kind="error"),
+                        status=500,
+                    )
+                    return
             if result != 0:
                 self._send_html(
                     render_page("Could not update the password. Try again or "
@@ -12019,7 +12688,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return
             # "Signed out on every device" covers passkey sign-ins too; the
             # passkeys themselves stay, and sign in again (issue #999).
-            passkey_revoke_sessions(None)
             self._redirect("ok=password_changed")
         elif path == BASE + "/set":
             key = (form.get("key", [""])[0]).strip()
@@ -12425,6 +13093,57 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     return
                 seen.add(env_key)
                 assignments.append((env_key, env_value.replace("\r\n", "\n").replace("\r", "\n")))
+            # Secrets for tools, from the Add profile form: validated with the
+            # rest so a bad row saves nothing, written to the broker once the
+            # profile file exists.
+            new_secrets = []
+            secret_indices = set()
+            for field in form:
+                match = re.fullmatch(r"secret_(?:key|value)_([0-9]+)", field)
+                if match:
+                    secret_indices.add(match.group(1))
+            existing_env = (read_profiles().get(name) or {}).get("env", {})
+            secret_seen = set()
+            for index in sorted(secret_indices, key=int):
+                secret_key = form.get("secret_key_" + index, [""])[0].strip()
+                secret_value = form.get("secret_value_" + index, [""])[0]
+                if not secret_key:
+                    if secret_value:
+                        self._send_html(render_page(
+                            "Enter a name for each secret value.",
+                            kind="error"), status=400)
+                        return
+                    continue
+                message = None
+                if not secrets_enabled():
+                    message = ("This box has no secret broker, so there is "
+                               "nowhere to keep a secret.")
+                elif not KEY_RE.match(secret_key):
+                    message = ("Invalid secret name. Use letters, digits and "
+                               "underscores; do not start with a digit.")
+                elif secret_key in secret_seen:
+                    message = "Each secret must have a different name."
+                elif secret_key in seen or secret_key in existing_env:
+                    message = ("%s is also a harness setting of profile %s. A "
+                               "name can be a secret or a harness setting, "
+                               "not both." % (secret_key, name))
+                if message:
+                    self._send_html(render_page(message, kind="error"), status=400)
+                    return
+                secret_value = secret_value.replace("\r\n", "\n").replace("\r", "\n")
+                # The broker's own limits (secret-protocol.py), checked here so
+                # a bad row cannot leave the profile half saved.
+                if len(secret_key) > 64:
+                    message = "A secret name is at most 64 characters."
+                elif (not secret_value or "\0" in secret_value
+                        or len(secret_value.encode("utf-8")) > 32 * 1024):
+                    message = ("The value of secret %s must be text, not "
+                               "empty, at most 32 KiB." % secret_key)
+                if message:
+                    self._send_html(render_page(message, kind="error"), status=400)
+                    return
+                secret_seen.add(secret_key)
+                new_secrets.append((secret_key, secret_value))
             try:
                 profile_write(name, assignments, drop=drop)
             except EnvStoreError as exc:
@@ -12433,6 +13152,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                 kind="error"),
                     status=400)
                 return
+            for secret_key, secret_value in new_secrets:
+                ok, answer = secret_call(name, "set", secret_key, secret_value)
+                if not ok:
+                    self._send_html(render_page(
+                        "Profile saved, but secret %s was not: %s"
+                        % (secret_key, answer), kind="error"), status=400)
+                    return
             # The resolver has the last word on what this profile actually
             # starts, so a key its harness cannot use is reported HERE and not
             # at the next session start (codex has no --append-system-prompt).
