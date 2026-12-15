@@ -195,6 +195,9 @@ let
     "whatsapp" = ''
       @@include:src/guide-topics/whatsapp.md@@
     '';
+    "simplex" = ''
+      @@include:src/guide-topics/simplex.md@@
+    '';
   };
   # The canonical guide is published READ-ONLY under /etc (see
   # environment.etc below) rather than seeded into $HOME. environment.etc
