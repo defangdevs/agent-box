@@ -163,7 +163,7 @@ header button, header a {
 }
 .st { text-align: right; }
 .st.err { color: var(--err); }
-.meta .open { flex: none; white-space: nowrap; color: inherit; text-decoration: underline; }
+.st .open { color: inherit; text-decoration: underline; }
 .tm, .meta .cancel { flex: none; white-space: nowrap; }
 .meta .cancel {
   border: 0;

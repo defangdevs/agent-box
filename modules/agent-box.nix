@@ -47067,7 +47067,7 @@ header button, header a {
 }
 .st { text-align: right; }
 .st.err { color: var(--err); }
-.meta .open { flex: none; white-space: nowrap; color: inherit; text-decoration: underline; }
+.st .open { color: inherit; text-decoration: underline; }
 .tm, .meta .cancel { flex: none; white-space: nowrap; }
 .meta .cancel {
   border: 0;
@@ -47660,13 +47660,16 @@ CHAT_SCRIPT = """
       var st = el("span", "st " + item.state + (item.error ? " err" : ""), ownerStatus(item));
       meta.appendChild(st);
       if (item.state === "routed" && item.session) {
-        // The session's own terminal tab, one level above /chat/.
-        var open = el("a", "open", "Open terminal");
-        open.href = "../" + encodeURIComponent(item.session) + "/";
-        open.target = "_blank";
-        open.rel = "noopener";
-        open.addEventListener("click", function (event) { event.stopPropagation(); });
-        meta.appendChild(open);
+        // The existing "to <session>" text becomes a link to the session's
+        // terminal tab, one level above /chat/.
+        var link = el("a", "open", "to " + item.session);
+        link.href = "../" + encodeURIComponent(item.session) + "/";
+        link.target = "_blank";
+        link.rel = "noopener";
+        link.addEventListener("click", function (event) { event.stopPropagation(); });
+        st.textContent = "";
+        st.appendChild(link);
+        if (item.acked && !item.answers.length) st.appendChild(document.createTextNode(" - working"));
       }
       if (item.state === "pending" && item.error && !item.claimed) {
         var cancel = el("button", "cancel", "Cancel");
