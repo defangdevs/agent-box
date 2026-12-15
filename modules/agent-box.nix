@@ -12526,9 +12526,16 @@ case "$cmd" in
            exit 2 ;;
       esac
     fi
-    if [ "$remote_control_daemon" = true ] && [ "$harness" = claude ] \
-         && { [ "$has_prompt" = 1 ] || [ "$has_rprompt" = 1 ]; }; then
-      echo "Claude daemon mode cannot target one initial or resume prompt" >&2
+    # A daemon hosts app-created conversations and a shell has no agent to
+    # prompt, so a stored prompt would never be used (issue #1201): refuse it
+    # instead of accepting it silently.
+    if { [ "$has_prompt" = 1 ] || [ "$has_rprompt" = 1 ]; } \
+         && { [ "$remote_control_daemon" = true ] || [ "$harness" = shell ]; }; then
+      if [ "$harness" = shell ]; then
+        echo "A shell session cannot take an initial or resume prompt" >&2
+      else
+        echo "''${harness^} daemon mode cannot target one initial or resume prompt" >&2
+      fi
       exit 2
     fi
     if [ "$remote_control_daemon" = true ] && [ "$harness" = claude ] && [ "$whatsapp" = true ]; then
@@ -14159,7 +14166,17 @@ def status():
 USAGE = "usage: agent-box-chat reply ID [TEXT...|-] | ack ID | serve | status"
 
 
+HELP_FLAGS = ("-h", "--help")
+
+
 def main(argv):
+    # `reply ID --help` must not send "--help" as the message: a lone help
+    # flag where the text would start prints usage instead. A longer text that
+    # merely starts with a flag is still a message.
+    if argv[:1] in (["-h"], ["--help"]) or (
+            len(argv) == 3 and argv[0] == "reply" and argv[2] in HELP_FLAGS):
+        print(USAGE)
+        return 0
     if len(argv) >= 2 and argv[0] == "reply":
         reply(argv[1], argv[2:])
     elif len(argv) == 2 and argv[0] == "ack":
@@ -14234,6 +14251,7 @@ import socket
 import string
 import subprocess
 import sys
+import tempfile
 import time
 from urllib.request import urlopen
 
@@ -14963,10 +14981,34 @@ def links_text(result):
     return "\n".join(lines)
 
 
+def use_private_tmp():
+    """The receiver unit runs with ProtectSystem=strict, no TMPDIR and no
+    writable /tmp, so the router's tempfile.TemporaryDirectory() (its model call
+    runs in an empty temp cwd) raised, ask() swallowed it, and every batch came
+    back "no-answer" and started a worker: the router never once chose a session.
+    Keep temp files under our own state directory, which the unit can write."""
+    directory = STATE / "tmp"
+    try:
+        # STATE first and private, so umask 022 cannot leave it 0755.
+        STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+        directory.mkdir(mode=0o700, exist_ok=True)
+        # Really create and remove an entry: os.access passes on a full
+        # filesystem. Unusable: keep the default temp-dir fallback.
+        with tempfile.TemporaryDirectory(dir=str(directory)):
+            pass
+    except OSError:
+        return
+    tempfile.tempdir = str(directory)
+
+
 def main():
     if len(sys.argv) < 2 or sys.argv[1] not in ("route", "links"):
         raise RuntimeError("usage: agent-box-watch-route route < batch.json | links < decision.json")
     data = json.loads(sys.stdin.read(2_000_000) or "{}")
+    try:
+        use_private_tmp()
+    except OSError as error:
+        log("no private temp directory: %s" % str(error)[:200])
     if sys.argv[1] == "links":
         print(links_text(data))
         return
@@ -46327,6 +46369,13 @@ header button, header a {
 }
 .body code { font: 13px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; }
 .body a { color: var(--accent); }
+.body p { margin: 0 0 6px; }
+.body p:last-child { margin-bottom: 0; }
+.body .h { margin: 6px 0 3px; font-weight: 700; }
+.body .h1 { font-size: 1.2em; }
+.body .h2 { font-size: 1.1em; }
+.body ul, .body ol { margin: 4px 0; padding-left: 22px; }
+.body blockquote { margin: 4px 0; padding: 2px 8px; border-left: 3px solid var(--accent); color: inherit; opacity: 0.85; }
 .q {
   display: block;
   width: 100%;
@@ -46562,9 +46611,12 @@ CHAT_SCRIPT = """
     return node;
   }
 
-  // A small, safe Markdown subset for answers: fenced and inline code, bold,
-  // italics, bare links and line breaks. Everything is built as DOM nodes from
-  // text, never as HTML, so an answer cannot inject markup.
+  // A small, safe Markdown subset for answers. Blocks: fenced code, headings
+  // (# to ###), bullet and numbered lists, block quotes and paragraphs. Inline:
+  // code, bold, italics, [text](http-link), bare links and line breaks.
+  // Everything is built as DOM nodes from text, never as HTML, so an answer
+  // cannot inject markup. Anything else (tables, images, nesting) shows as the
+  // plain text it is.
   function renderText(container, text) {
     var parts = String(text).split(/```/);
     parts.forEach(function (part, i) {
@@ -46573,13 +46625,76 @@ CHAT_SCRIPT = """
         pre.appendChild(el("code", null, part.replace(/^[A-Za-z0-9_+-]*\\n/, "").replace(/\\n$/, "")));
         container.appendChild(pre);
       } else {
-        renderInline(container, part);
+        renderBlocks(container, part);
       }
     });
   }
 
+  var BLOCK = {
+    heading: /^(#{1,3})[ \\t]+(.+?)[ \\t#]*$/,
+    bullet: /^[ \\t]{0,3}[-*+][ \\t]+(.*)$/,
+    number: /^[ \\t]{0,3}\\d{1,9}[.)][ \\t]+(.*)$/,
+    quote: /^[ \\t]{0,3}>[ \\t]?(.*)$/,
+  };
+
+  function renderBlocks(container, text) {
+    var lines = text.replace(/^\\n+|\\n+$/g, "").split("\\n");
+    var i = 0;
+    while (i < lines.length) {
+      var line = lines[i];
+      var m;
+      if (line.trim() === "") {
+        i++;
+      } else if ((m = BLOCK.heading.exec(line))) {
+        renderInline(container.appendChild(el("div", "h h" + m[1].length)), m[2]);
+        i++;
+      } else if (BLOCK.bullet.test(line) || BLOCK.number.test(line)) {
+        var kind = BLOCK.bullet.test(line) ? "bullet" : "number";
+        var list = el(kind === "bullet" ? "ul" : "ol");
+        while (i < lines.length && (m = BLOCK[kind].exec(lines[i]))) {
+          renderInline(list.appendChild(el("li")), m[1]);
+          i++;
+        }
+        container.appendChild(list);
+      } else if (BLOCK.quote.test(line)) {
+        var quote = el("blockquote");
+        var inner = [];
+        while (i < lines.length && (m = BLOCK.quote.exec(lines[i]))) {
+          inner.push(m[1]);
+          i++;
+        }
+        renderInline(quote, inner.join("\\n"));
+        container.appendChild(quote);
+      } else {
+        var para = [];
+        while (i < lines.length && lines[i].trim() !== "" && !BLOCK.heading.test(lines[i]) &&
+               !BLOCK.bullet.test(lines[i]) && !BLOCK.number.test(lines[i]) && !BLOCK.quote.test(lines[i])) {
+          para.push(lines[i]);
+          i++;
+        }
+        renderInline(container.appendChild(el("p")), para.join("\\n"));
+      }
+    }
+  }
+
+  function link(container, href, label) {
+    var a = el("a", null, label);
+    a.href = href;
+    a.target = "_blank";
+    a.rel = "noopener noreferrer";
+    container.appendChild(a);
+  }
+
   function renderInline(container, text) {
-    var pattern = /(`[^`\\n]+`)|(\\*\\*[^*\\n]+\\*\\*)|(https?:\\/\\/[^\\s<>()]+[^\\s<>().,;:!?'"])|(\\n)/g;
+    var pattern = new RegExp([
+      "(`[^`\\\\n]+`)",                                  // 1 code
+      "(\\\\*\\\\*[^*\\\\n]+\\\\*\\\\*)",                        // 2 bold
+      "(\\\\[[^\\\\]\\\\n]+\\\\]\\\\(https?:\\\\/\\\\/[^\\\\s()<>]+\\\\))", // 3 [text](url)
+      "(https?:\\\\/\\\\/[^\\\\s<>()]+[^\\\\s<>().,;:!?'\\"])",   // 4 bare link
+      "((?:^|[\\\\s(])\\\\*[^*\\\\s][^*\\\\n]*?\\\\*(?![\\\\w*]))",  // 5 *italic*
+      "((?:^|[\\\\s(])_[^_\\\\s][^_\\\\n]*?_(?![\\\\w]))",     // 6 _italic_
+      "(\\\\n)",                                        // 7 line break
+    ].join("|"), "g");
     var last = 0;
     var match;
     while ((match = pattern.exec(text))) {
@@ -46589,11 +46704,18 @@ CHAT_SCRIPT = """
       } else if (match[2]) {
         container.appendChild(el("strong", null, match[2].slice(2, -2)));
       } else if (match[3]) {
-        var a = el("a", null, match[3]);
-        a.href = match[3];
-        a.target = "_blank";
-        a.rel = "noopener noreferrer";
-        container.appendChild(a);
+        var split = match[3].lastIndexOf("](");
+        link(container, match[3].slice(split + 2, -1), match[3].slice(1, split));
+      } else if (match[4]) {
+        link(container, match[4], match[4]);
+      } else if (match[5]) {
+        var star = match[5].indexOf("*");
+        if (star > 0) container.appendChild(document.createTextNode(match[5].slice(0, star)));
+        container.appendChild(el("em", null, match[5].slice(star + 1, -1)));
+      } else if (match[6]) {
+        var lead = match[6].indexOf("_");
+        if (lead > 0) container.appendChild(document.createTextNode(match[6].slice(0, lead)));
+        container.appendChild(el("em", null, match[6].slice(lead + 1, -1)));
       } else {
         container.appendChild(el("br"));
       }
@@ -46636,7 +46758,7 @@ CHAT_SCRIPT = """
 
   function clip(text, n) {
     // Quotes and notifications show plain text: drop the Markdown markers.
-    text = String(text).replace(/```[A-Za-z0-9_+-]*/g, " ").replace(/\\*\\*|`/g, "").replace(/\\s+/g, " ").trim();
+    text = String(text).replace(/```[A-Za-z0-9_+-]*/g, " ").replace(/\\[([^\\]\\n]+)\\]\\(https?:\\/\\/[^\\s()]+\\)/g, "$1").replace(/^[ \\t]*(#{1,3}[ \\t]+|>[ \\t]?)/gm, "").replace(/\\*\\*|`/g, "").replace(/\\s+/g, " ").trim();
     return text.length > n ? text.slice(0, n - 3) + "..." : text;
   }
 
@@ -46674,6 +46796,28 @@ CHAT_SCRIPT = """
     return m.acked ? s + " - working" : s;
   }
 
+  // tap-to-reply begin
+  // A tap on a bubble quotes it. The decision waits a moment: a double-click
+  // (its second click cancels the first) selects a word, and a tap inside
+  // selected text clears the selection only after the click event, so the
+  // selection is read when the timer fires, not at click time. Text that is
+  // still selected then is a selection, not a tap.
+  var TAP_DELAY = 250;
+  function tapToReply(item) {
+    var timer = null;
+    return function (event) {
+      if (event.target.closest("a, button")) return;
+      if (timer !== null) { clearTimeout(timer); timer = null; return; }
+      timer = setTimeout(function () {
+        timer = null;
+        var sel = window.getSelection && window.getSelection();
+        if (sel && !sel.isCollapsed && sel.toString().length > 0) return;
+        startQuote(item.id, item.text);
+      }, TAP_DELAY);
+    };
+  }
+  // tap-to-reply end
+
   function bubble(view, item, mine) {
     var row = el("div", "row " + (mine ? "mine" : "theirs"));
     row.id = "m-" + item.id;
@@ -46703,10 +46847,7 @@ CHAT_SCRIPT = """
     }
     meta.appendChild(el("span", "tm", time(item.at)));
     b.appendChild(meta);
-    b.addEventListener("click", function (event) {
-      if (event.target.closest("a, button")) return;
-      startQuote(item.id, item.text);
-    });
+    b.addEventListener("click", tapToReply(item));
     row.appendChild(b);
     return row;
   }
@@ -47219,45 +47360,369 @@ def chat_manifest(host):
     }
 
 
+CHAT_ICON_GLYPH = """\
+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
+RU5ErkJggg==
+"""
+CHAT_GLYPH_CACHE = []
+
+
+def chat_glyph():
+    """The Agent box potato (docs/potato.svg) as 512x512 8-bit RGBA rows on a
+    transparent ground, shipped as base64 PNG (unfiltered, so decoding needs
+    only zlib). It is drawn inside the maskable safe zone. Decoded once."""
+    if not CHAT_GLYPH_CACHE:
+        raw = base64.b64decode("".join(CHAT_ICON_GLYPH.split()))
+        pos, idat, width = 8, b"", 0
+        while pos < len(raw):
+            length, tag = struct.unpack(">I4s", raw[pos:pos + 8])
+            body = raw[pos + 8:pos + 8 + length]
+            if tag == b"IHDR":
+                width = struct.unpack(">I", body[:4])[0]
+            elif tag == b"IDAT":
+                idat += body
+            pos += 12 + length
+        data = zlib.decompress(idat)
+        stride = width * 4 + 1
+        CHAT_GLYPH_CACHE.append((width, [data[i * stride + 1:(i + 1) * stride] for i in range(width)]))
+    return CHAT_GLYPH_CACHE[0]
+
+
 def chat_icon_png(size, color):
-    """A full-bleed square in the workspace colour with a white speech bubble,
-    drawn here (standard library only) so the page needs no binary asset. The
-    bubble stays inside the maskable safe zone. Cached per size and colour."""
+    """The potato on a full-bleed square in the workspace colour, so two
+    installed apps differ on a home screen. Square and unrounded: iOS and
+    Android mask it themselves. Cached per size and colour."""
     key = (size, color)
     if key in CHAT_ICONS:
         return CHAT_ICONS[key]
     bg = tuple(int(color[i:i + 2], 16) for i in (1, 3, 5))
-    ss = 2 if size <= 256 else 1
-    step = 1.0 / (size * ss)
-
-    def inside(x, y):
-        # Rounded rectangle body.
-        left, right, top, bottom, radius = 0.25, 0.75, 0.29, 0.64, 0.08
-        if left <= x <= right and top <= y <= bottom:
-            cx = min(max(x, left + radius), right - radius)
-            cy = min(max(y, top + radius), bottom - radius)
-            if (x - cx) ** 2 + (y - cy) ** 2 <= radius * radius:
-                for dot in (0.38, 0.5, 0.62):
-                    if (x - dot) ** 2 + (y - 0.465) ** 2 <= 0.035 ** 2:
-                        return False
-                return True
-            return False
-        # Tail: a triangle under the lower-left of the bubble.
-        if 0.64 <= y <= 0.75:
-            t = (y - 0.64) / 0.11
-            return 0.33 <= x <= 0.45 - 0.12 * t
-        return False
+    width, glyph = chat_glyph()
+    ratio = width / size
     rows = bytearray()
     for py in range(size):
         rows.append(0)
+        y0 = int(py * ratio)
+        y1 = max(y0 + 1, int((py + 1) * ratio))
         for px in range(size):
-            hits = 0
-            for sy in range(ss):
-                for sx in range(ss):
-                    if inside((px * ss + sx + 0.5) * step, (py * ss + sy + 0.5) * step):
-                        hits += 1
-            a = hits / (ss * ss)
-            rows.extend(int(c + (255 - c) * a) for c in bg)
+            x0 = int(px * ratio)
+            x1 = max(x0 + 1, int((px + 1) * ratio))
+            acc = [0, 0, 0]
+            count = 0
+            for gy in range(y0, y1):
+                row = glyph[gy]
+                for gx in range(x0, x1):
+                    r, g, b, a = row[gx * 4:gx * 4 + 4]
+                    acc[0] += bg[0] + (r - bg[0]) * a // 255
+                    acc[1] += bg[1] + (g - bg[1]) * a // 255
+                    acc[2] += bg[2] + (b - bg[2]) * a // 255
+                    count += 1
+            rows.extend(v // count for v in acc)
 
     def chunk(tag, data):
         return (struct.pack(">I", len(data)) + tag + data
@@ -50607,6 +51072,17 @@ if __name__ == "__main__":
         }
         handle /@USER@/receive/* {
           respond 404
+        }
+        # The chat app's manifest and home-screen icons carry no secret, and a
+        # phone fetches them WITHOUT the login cookie (iOS apple-touch-icon, the
+        # Android install prompt): behind the login they were 401, and the phone
+        # fell back to a bare letter tile. Public, read-only, exact names.
+        @chat_assets_@USER@ {
+          method GET HEAD
+          path_regexp chat_assets_@USER@ ^/@USER@/settings/chat/(manifest\.webmanifest|icon-(180|192|512)\.png)$
+        }
+        handle @chat_assets_@USER@ {
+          reverse_proxy unix/@SETTINGS_SOCKET@
         }
         # @USER@'s settings page (issue #36). Same auth surface as the
         # terminal (cookie-or-basic-auth, same user name), just a different

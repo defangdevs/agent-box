@@ -128,6 +128,13 @@ header button, header a {
 }
 .body code { font: 13px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; }
 .body a { color: var(--accent); }
+.body p { margin: 0 0 6px; }
+.body p:last-child { margin-bottom: 0; }
+.body .h { margin: 6px 0 3px; font-weight: 700; }
+.body .h1 { font-size: 1.2em; }
+.body .h2 { font-size: 1.1em; }
+.body ul, .body ol { margin: 4px 0; padding-left: 22px; }
+.body blockquote { margin: 4px 0; padding: 2px 8px; border-left: 3px solid var(--accent); color: inherit; opacity: 0.85; }
 .q {
   display: block;
   width: 100%;

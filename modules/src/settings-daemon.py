@@ -9850,45 +9850,62 @@ def chat_manifest(host):
     }
 
 
+CHAT_ICON_GLYPH = """\
+@@include:chat-icon-glyph.b64@@
+"""
+CHAT_GLYPH_CACHE = []
+
+
+def chat_glyph():
+    """The Agent box potato (docs/potato.svg) as 512x512 8-bit RGBA rows on a
+    transparent ground, shipped as base64 PNG (unfiltered, so decoding needs
+    only zlib). It is drawn inside the maskable safe zone. Decoded once."""
+    if not CHAT_GLYPH_CACHE:
+        raw = base64.b64decode("".join(CHAT_ICON_GLYPH.split()))
+        pos, idat, width = 8, b"", 0
+        while pos < len(raw):
+            length, tag = struct.unpack(">I4s", raw[pos:pos + 8])
+            body = raw[pos + 8:pos + 8 + length]
+            if tag == b"IHDR":
+                width = struct.unpack(">I", body[:4])[0]
+            elif tag == b"IDAT":
+                idat += body
+            pos += 12 + length
+        data = zlib.decompress(idat)
+        stride = width * 4 + 1
+        CHAT_GLYPH_CACHE.append((width, [data[i * stride + 1:(i + 1) * stride] for i in range(width)]))
+    return CHAT_GLYPH_CACHE[0]
+
+
 def chat_icon_png(size, color):
-    """A full-bleed square in the workspace colour with a white speech bubble,
-    drawn here (standard library only) so the page needs no binary asset. The
-    bubble stays inside the maskable safe zone. Cached per size and colour."""
+    """The potato on a full-bleed square in the workspace colour, so two
+    installed apps differ on a home screen. Square and unrounded: iOS and
+    Android mask it themselves. Cached per size and colour."""
     key = (size, color)
     if key in CHAT_ICONS:
         return CHAT_ICONS[key]
     bg = tuple(int(color[i:i + 2], 16) for i in (1, 3, 5))
-    ss = 2 if size <= 256 else 1
-    step = 1.0 / (size * ss)
-
-    def inside(x, y):
-        # Rounded rectangle body.
-        left, right, top, bottom, radius = 0.25, 0.75, 0.29, 0.64, 0.08
-        if left <= x <= right and top <= y <= bottom:
-            cx = min(max(x, left + radius), right - radius)
-            cy = min(max(y, top + radius), bottom - radius)
-            if (x - cx) ** 2 + (y - cy) ** 2 <= radius * radius:
-                for dot in (0.38, 0.5, 0.62):
-                    if (x - dot) ** 2 + (y - 0.465) ** 2 <= 0.035 ** 2:
-                        return False
-                return True
-            return False
-        # Tail: a triangle under the lower-left of the bubble.
-        if 0.64 <= y <= 0.75:
-            t = (y - 0.64) / 0.11
-            return 0.33 <= x <= 0.45 - 0.12 * t
-        return False
+    width, glyph = chat_glyph()
+    ratio = width / size
     rows = bytearray()
     for py in range(size):
         rows.append(0)
+        y0 = int(py * ratio)
+        y1 = max(y0 + 1, int((py + 1) * ratio))
         for px in range(size):
-            hits = 0
-            for sy in range(ss):
-                for sx in range(ss):
-                    if inside((px * ss + sx + 0.5) * step, (py * ss + sy + 0.5) * step):
-                        hits += 1
-            a = hits / (ss * ss)
-            rows.extend(int(c + (255 - c) * a) for c in bg)
+            x0 = int(px * ratio)
+            x1 = max(x0 + 1, int((px + 1) * ratio))
+            acc = [0, 0, 0]
+            count = 0
+            for gy in range(y0, y1):
+                row = glyph[gy]
+                for gx in range(x0, x1):
+                    r, g, b, a = row[gx * 4:gx * 4 + 4]
+                    acc[0] += bg[0] + (r - bg[0]) * a // 255
+                    acc[1] += bg[1] + (g - bg[1]) * a // 255
+                    acc[2] += bg[2] + (b - bg[2]) * a // 255
+                    count += 1
+            rows.extend(v // count for v in acc)
 
     def chunk(tag, data):
         return (struct.pack(">I", len(data)) + tag + data
