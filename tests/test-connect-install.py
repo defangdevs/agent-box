@@ -173,7 +173,9 @@ class ConnectInstallScriptTest(HermeticHome):
         super().setUp()
         self.nix = fake_nix(self.tmp.name)
         self.daemon.CONNECT_NIX_FALLBACKS = (self.nix,)
-        self.flock = fake_nix(self.tmp.name).replace("/nix", "/flock")
+        # Rename the file, not the first "/nix" in the path: a build
+        # directory such as /tmp/nix-build-*.drv-0 contains one too.
+        self.flock = str(pathlib.Path(fake_nix(self.tmp.name)).with_name("flock"))
         pathlib.Path(self.flock).write_text("#!/bin/sh\nexit 0\n")
         os.chmod(self.flock, 0o755)
         self.daemon.CONNECT_FLOCK_FALLBACKS = (self.flock,)

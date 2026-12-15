@@ -348,6 +348,8 @@ standard runner. New native checks need no workflow list edit. Run
 architecture. Workflow lint uses the flake's pinned actionlint, and
 `vm-image-eval` forces both image derivations without building the qcow image.
 
+**CI cache and post-merge skip.** Each `native`/`vm` job restores its own Nix store from GitHub's Actions cache (`cache-nix-action`, key `nix-cachix-<os>-<job>.<flake.lock hash>-<sha>`). Only master (a push or the daily 03:17 UTC run) saves and purges; pull requests restore master's cache and never save, because a PR-scoped cache is unreadable from master and the six caches (about 1.2-1.5 GB each, 8.8 GB together) nearly fill the 10 GB repository limit. Keep the delimiter after the job name a `.`: the cache API reads `_` as a wildcard, so a `_` key let `vm-sessions` purge `vm-sessions-lifecycle`. On a push to master, `changes` skips the run when a pull request's `CI gate` already recorded the same tree (`scripts/ci_verified_tree.py`); the gate still reports, so `promote.yml` is unaffected. Anything unknown runs the full suite.
+
 Register VM tests in `vmTestsFor` and assign each to exactly one `ciVmLanes`
 entry in `flake.nix`. The `ci-scheduling` check rejects missing or duplicate
 assignments and mismatches with the workflow matrix. Each lane prepares only
