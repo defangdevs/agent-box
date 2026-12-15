@@ -6519,7 +6519,7 @@ def normalize_custom_domain(raw):
     if not name or len(name) > 253:
         return "!Enter a DNS name such as box.example.com."
     labels = name.split(".")
-    if len(labels) < 2 or not all(_DOMAIN_LABEL.match(x) for x in labels):
+    if len(labels) < 2 or not all(_DOMAIN_LABEL.fullmatch(x) for x in labels):
         return ("!Use a DNS name with at least two parts, such as "
                 "box.example.com. Letters, digits and hyphens only.")
     if labels[-1].isdigit():
@@ -6537,11 +6537,23 @@ def read_custom_domain_file():
     """(text, error). text is None when the file is absent; error is a
     message when it exists but cannot be read, so callers refuse to replace
     it instead of crashing the page."""
+    # O_NOFOLLOW: a dangling symlink is an entry that is not ours, not an
+    # absent one. O_NONBLOCK: a named pipe with no writer must not hang the
+    # page; the fstat below then refuses anything but a regular file.
     try:
-        with open(custom_domain_path(), encoding="utf-8") as handle:
-            return handle.read(), ""
+        fd = os.open(custom_domain_path(),
+                     os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
     except FileNotFoundError:
         return None, ""
+    except OSError as exc:
+        return None, "%s cannot be read (%s)." % (
+            CUSTOM_DOMAIN_FILE, exc.strerror or "not a regular file")
+    try:
+        with os.fdopen(fd, encoding="utf-8") as handle:
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                return None, ("%s is not a regular file, so it was left "
+                              "alone." % CUSTOM_DOMAIN_FILE)
+            return handle.read(), ""
     except (OSError, UnicodeDecodeError) as exc:
         return None, "%s cannot be read (%s)." % (
             CUSTOM_DOMAIN_FILE, getattr(exc, "strerror", None) or "not text")
@@ -6593,6 +6605,11 @@ def private_web_domain():
         "127.0.0.0/8", "169.254.0.0/16"))
 
 
+_DNS_ABSENT = {getattr(socket, n) for n in
+               ("EAI_NONAME", "EAI_NODATA", "EAI_ADDRFAMILY")
+               if hasattr(socket, n)}
+
+
 def dns_points_here(name):
     """(ok, problem). Every A answer must be this box and no AAAA may exist:
     a stale record sends some clients (and the CA) to another server."""
@@ -6601,8 +6618,16 @@ def dns_points_here(name):
     for family, label in ((socket.AF_INET, "A"), (socket.AF_INET6, "AAAA")):
         try:
             infos = socket.getaddrinfo(name, 443, family, socket.SOCK_STREAM)
-        except OSError:
+        except socket.gaierror as exc:
+            # Only a definite "no such record" counts as absence. A resolver
+            # failure (timeout, SERVFAIL) proves nothing about the AAAA.
+            if exc.errno not in _DNS_ABSENT:
+                return False, ("The %s lookup failed (%s). Try again in a "
+                               "moment." % (label, exc.strerror or exc))
             infos = []
+        except OSError as exc:
+            return False, ("The %s lookup failed (%s). Try again in a "
+                           "moment." % (label, exc.strerror or exc))
         found[label] = sorted({info[4][0] for info in infos})
     if found["A"] != [here]:
         return False, ("DNS answered A: %s." % (", ".join(found["A"])
@@ -6618,7 +6643,8 @@ def caddy_reload():
     Caddyfile is refused and leaves the running configuration in place. The
     timeout outlasts systemd's own 90 s limit on the reload job, so the answer
     is the job's final result and not a guess."""
-    systemctl = (shutil.which("systemctl")
+    # The bound path first: a native box's runtime ships no systemctl.
+    systemctl = (SYSTEMCTL or shutil.which("systemctl")
                  or "/run/current-system/sw/bin/systemctl")
     try:
         proc = subprocess.run([systemctl, "reload", "caddy.service"],
@@ -6711,7 +6737,9 @@ def set_custom_domain(raw):
                 "delete it in ~/sites." % CUSTOM_DOMAIN_FILE, "error")
 
 
-def clear_custom_domain():
+def clear_custom_domain(shown=None):
+    """`shown` is the name the user's form displayed; when it is given and no
+    longer matches, nothing is removed (another tab changed it)."""
     if not SITES_DIR:
         return "Custom domains are not available on this box.", "error"
     with _domain_lock:
@@ -6719,6 +6747,10 @@ def clear_custom_domain():
         error = error or custom_domain_conflict(previous)
         if error:
             return error, "error"
+        if shown is not None and shown != current_custom_domain():
+            return ("The custom domain changed since this page loaded. It is "
+                    "now %s. Check it and press Remove again."
+                    % (current_custom_domain() or "empty"), "error")
         try:
             _write_custom_domain(None)
         except OSError as exc:
@@ -6747,8 +6779,9 @@ def render_domain_row():
         clear = ("""<form method="post" action="%s/domain" data-native
               onsubmit="return confirm('Stop serving this name?');">
           <input type="hidden" name="action" value="clear">
+          <input type="hidden" name="shown" value="%s">
           <button type="submit" class="btn danger-btn">Remove</button>
-        </form>""" % html.escape(BASE))
+        </form>""" % (html.escape(BASE), html.escape(name)))
     else:
         state, clear = "", ""
     return """<li>
@@ -21842,7 +21875,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._redirect("ok=restarted")
         elif path == BASE + "/domain" and SITES_DIR:
             if form.get("action", [""])[0] == "clear":
-                message, kind = clear_custom_domain()
+                message, kind = clear_custom_domain(
+                    form.get("shown", [""])[0])
             else:
                 message, kind = set_custom_domain(form.get("name", [""])[0])
             self._send_html(render_page(message, kind=kind),
