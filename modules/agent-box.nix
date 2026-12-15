@@ -47546,10 +47546,19 @@ CHAT_SCRIPT = """
   var workspace = document.getElementById("workspace");
   var form = document.getElementById("composer");
   var input = document.getElementById("text");
-  // With the keyboard up the home indicator is covered, so the composer must
-  // not keep its bottom safe-area padding (it shows as a large empty margin).
-  input.addEventListener("focus", function () { form.classList.add("kbd"); });
-  input.addEventListener("blur", function () { form.classList.remove("kbd"); });
+  // With the software keyboard up the home indicator is covered, so the
+  // composer must not keep its bottom safe-area padding (it shows as a large
+  // empty margin). A hardware keyboard also focuses the field but does not
+  // shrink the viewport, so detect the keyboard by the lost height.
+  var baseHeight = window.innerHeight;
+  function syncKeyboard() {
+    var focused = document.activeElement === input;
+    if (!focused) baseHeight = Math.max(baseHeight, window.innerHeight);
+    form.classList.toggle("kbd", focused && window.innerHeight < baseHeight - 120);
+  }
+  input.addEventListener("focus", syncKeyboard);
+  input.addEventListener("blur", function () { baseHeight = window.innerHeight; syncKeyboard(); });
+  window.addEventListener("resize", syncKeyboard);
   var quoteBar = document.getElementById("quote");
   var quoteText = document.getElementById("quote-text");
   var statusDot = document.getElementById("status");
