@@ -116,6 +116,9 @@ INTERNAL = {
                                 "backend to the WhatsApp bridge",
     "AGENT_BOX_ROUTER_MODEL": "supervisor hands the env store's router "
                               "model to the WhatsApp bridge",
+    "AGENT_BOX_ROUTER_REMOTE_CONTROL": "supervisor hands the env store's "
+                                       "switch to the WhatsApp bridge and "
+                                       "the web chat worker",
 }
 
 # Divergences that are CORRECT. Each needs a reason a reader can check -
