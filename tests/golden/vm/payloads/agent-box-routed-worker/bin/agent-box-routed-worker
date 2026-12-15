@@ -119,12 +119,14 @@ class RoutedQueue:
                 WHERE route_id = ? AND seq = ? AND status = 'running'
             """, (reply, error, route, seq))
 
-    def poll(self, source):
+    def poll(self, source, after=0):
+        # A window of 50 after SEQ AFTER: a caller that keeps failed events
+        # for a retry pages past them with the last seq it saw.
         return [dict(row) for row in self.db.execute("""
             SELECT seq, route_id, message_id, status, reply, error, acknowledged
-            FROM turns WHERE source = ? AND (status = 'ready' OR (status = 'running' AND acknowledged = 0))
+            FROM turns WHERE source = ? AND seq > ? AND (status = 'ready' OR (status = 'running' AND acknowledged = 0))
             ORDER BY seq LIMIT 50
-        """, (checked_source(source),))]
+        """, (checked_source(source), int(after)))]
 
     def confirm(self, source, seq, *, delivered=False):
         with self.db:

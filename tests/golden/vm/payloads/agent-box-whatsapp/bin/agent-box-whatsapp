@@ -523,12 +523,14 @@ class RoutedQueue:
                 WHERE route_id = ? AND seq = ? AND status = 'running'
             """, (reply, error, route, seq))
 
-    def poll(self, source):
+    def poll(self, source, after=0):
+        # A window of 50 after SEQ AFTER: a caller that keeps failed events
+        # for a retry pages past them with the last seq it saw.
         return [dict(row) for row in self.db.execute("""
             SELECT seq, route_id, message_id, status, reply, error, acknowledged
-            FROM turns WHERE source = ? AND (status = 'ready' OR (status = 'running' AND acknowledged = 0))
+            FROM turns WHERE source = ? AND seq > ? AND (status = 'ready' OR (status = 'running' AND acknowledged = 0))
             ORDER BY seq LIMIT 50
-        """, (checked_source(source),))]
+        """, (checked_source(source), int(after)))]
 
     def confirm(self, source, seq, *, delivered=False):
         with self.db:
@@ -866,7 +868,19 @@ def worker_bridge_request(pairing, op, message_id, text=None):
 
 
 def relay_worker_messages(queue, pairing):
-    for event in queue.poll(WORKER_SOURCE):
+    """One pass over every waiting event, a window at a time: events that keep
+    failing stay queued but cannot hide the ones behind them."""
+    after = 0
+    while True:
+        events = queue.poll(WORKER_SOURCE, after)
+        if not events:
+            return
+        relay_worker_window(queue, pairing, events)
+        after = events[-1]["seq"]
+
+
+def relay_worker_window(queue, pairing, events):
+    for event in events:
         try:
             if not event["acknowledged"]:
                 ack = worker_bridge_request(pairing, "ack", event["message_id"])

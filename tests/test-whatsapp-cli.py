@@ -1049,6 +1049,21 @@ class WhatsAppRouteTest(unittest.TestCase):
         with self.cli.RoutedQueue(self.root) as queue:
             self.assertIsNone(queue.next_turn(nonce))
 
+    def test_fifty_failing_replies_do_not_hide_the_next_one(self):
+        with self.cli.RoutedQueue(self.root) as queue:
+            for n in range(51):
+                route = "%032x" % (n + 1)
+                queue.submit(route, self.cli.WORKER_SOURCE, "M%d" % n, "question")
+                queue.finish(route, queue.next_turn(route)["seq"], reply="answer %d" % n)
+
+            def bridge(pairing, op, message_id, text=None):
+                return {"ok": True} if op == "ack" or message_id == "M50" else {"ok": False, "error": "reply outbox full"}
+            with mock.patch.object(self.cli, "worker_bridge_request", side_effect=bridge):
+                self.cli.relay_worker_messages(queue, "pairing")
+            left = [row["message_id"] for row in queue.poll(self.cli.WORKER_SOURCE)]
+        self.assertEqual(len(left), 50)
+        self.assertNotIn("M50", left)
+
     def test_a_refused_reply_does_not_hold_back_other_replies(self):
         with self.cli.RoutedQueue(self.root) as queue:
             for route, mid in (("a" * 32, "M1"), ("b" * 32, "M2")):

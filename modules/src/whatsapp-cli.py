@@ -318,7 +318,19 @@ def worker_bridge_request(pairing, op, message_id, text=None):
 
 
 def relay_worker_messages(queue, pairing):
-    for event in queue.poll(WORKER_SOURCE):
+    """One pass over every waiting event, a window at a time: events that keep
+    failing stay queued but cannot hide the ones behind them."""
+    after = 0
+    while True:
+        events = queue.poll(WORKER_SOURCE, after)
+        if not events:
+            return
+        relay_worker_window(queue, pairing, events)
+        after = events[-1]["seq"]
+
+
+def relay_worker_window(queue, pairing, events):
+    for event in events:
         try:
             if not event["acknowledged"]:
                 ack = worker_bridge_request(pairing, "ack", event["message_id"])
