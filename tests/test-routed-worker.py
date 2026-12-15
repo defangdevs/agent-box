@@ -24,6 +24,15 @@ log = Path(environ["HOME"]) / "agy-calls.jsonl"
 thread = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
 print(json.dumps({"event": "init", "conversation_id": thread}), flush=True)
 message = json.loads(sys.stdin.readline())["message"]["content"]
+mode = (Path(environ["HOME"]) / "mode").read_text().strip() if (Path(environ["HOME"]) / "mode").exists() else ""
+if mode == "stall":
+    sys.stdout.write("{")
+    sys.stdout.flush()
+    import time
+    time.sleep(60)
+if mode == "string-result":
+    print(json.dumps({"event": "result", "result": "failed"}))
+    sys.exit(0)
 with log.open("a") as f:
     f.write(json.dumps({"argv": sys.argv[1:], "prompt": message}) + "\\n")
 response = {"status": "SUCCESS", "response": message}
@@ -106,6 +115,63 @@ class RoutedWorkerTest(unittest.TestCase):
                             "--disable-slash-commands", "--model=gemini-4-hydrogen-low", "--effort=low"]
         self.assertEqual(calls[0]["argv"], expected_options)
         self.assertEqual(calls[1]["argv"], expected_options + ["--conversation=" + NATIVE])
+
+    def failed_turn(self, source):
+        """Run the worker until SOURCE's turn finishes with an error; the worker must survive it."""
+        process = subprocess.Popen([sys.executable, str(self.worker), "run", ROUTE],
+                                   env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        try:
+            deadline = time.monotonic() + 8
+            while time.monotonic() < deadline:
+                rows = [row for row in self.poll(source) if row["status"] == "ready"]
+                if rows:
+                    self.assertEqual(rows[0]["error"], "turn_failed")
+                    self.assertIsNone(process.poll(), "the worker exited on a bad turn")
+                    self.call("confirm", source, str(rows[0]["seq"]), "--delivered")
+                    return
+                time.sleep(0.05)
+            self.fail("the failed turn was never reported")
+        finally:
+            process.terminate()
+            process.communicate(timeout=5)
+
+    def test_stalled_cli_times_out_and_keeps_its_conversation(self):
+        (self.home / "mode").write_text("stall")
+        self.env["ROUTED_AGY_TURN_SECONDS"] = "2"
+        self.submit("adapter-a", "Hang")
+        self.failed_turn("adapter-a")
+        # The conversation opened before the turn failed, so the next turn resumes it.
+        (self.home / "mode").write_text("")
+        self.submit("adapter-b", "After the stall")
+        self.assertEqual(self.run_turn("adapter-b")["reply"], "After the stall")
+        calls = [json.loads(line) for line in (self.home / "agy-calls.jsonl").read_text().splitlines()]
+        self.assertIn("--conversation=" + NATIVE, calls[-1]["argv"])
+
+    def test_result_that_is_not_an_object_fails_only_that_turn(self):
+        (self.home / "mode").write_text("string-result")
+        self.submit("adapter-a", "Bad result")
+        self.failed_turn("adapter-a")
+
+    def test_executable_name_is_free_but_must_be_absolute(self):
+        renamed = self.home / "antigravity-wrapper"
+        (self.home / "agy").rename(renamed)
+        self.env["ROUTED_AGY_BIN"] = str(renamed)
+        self.submit("adapter-a", "Renamed")
+        self.assertEqual(self.run_turn("adapter-a")["reply"], "Renamed")
+        self.env["ROUTED_AGY_BIN"] = "agy"
+        result = subprocess.run([sys.executable, str(self.worker), "run", ROUTE], env=self.env,
+                                text=True, capture_output=True, timeout=10)
+        self.assertNotEqual(result.returncode, 0)
+
+    def test_escaped_prompt_larger_than_two_million_characters_is_accepted(self):
+        prompt = "\U0001F600" * 166_667  # 2,000,000+ characters once JSON-escaped
+        data = json.dumps({"message_id": "big", "prompt": prompt})
+        self.assertGreater(len(data), 2_000_000)
+        self.call("submit", ROUTE, "adapter-a", data=data)
+        import sqlite3
+        db = sqlite3.connect(self.home / ".local/state/agent-box/routed-worker/queue.sqlite3")
+        self.assertEqual(db.execute("SELECT length(prompt) FROM turns").fetchone()[0], 166_667)
+        db.close()
 
 
 if __name__ == "__main__":

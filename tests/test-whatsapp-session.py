@@ -194,6 +194,25 @@ class WhatsAppSessionTest(unittest.TestCase):
         refused = session("add", "shell-worker", "--harness", "shell", "--route-start", nonce)
         self.assertEqual(refused.returncode, 2)
 
+        # A routed Antigravity session gets its turns from the queue, so a
+        # kickoff prompt cannot be delivered; a changed profile is refused.
+        prompted = session("add", "agy-prompt", "--origin", "webhook", "--route-start", "c" * 32, "--prompt", "hi")
+        self.assertEqual(prompted.returncode, 2)
+        self.assertIn("agent-box-routed-worker submit", prompted.stderr)
+        changed = session("add", "agy-changed", "--origin", "webhook", "--route-start", "d" * 32,
+                          "--expect-harness", "claude")
+        self.assertEqual(changed.returncode, 2)
+        self.assertIn("route the message again", changed.stderr)
+
+        # A worker that exited is not woken: its follow-up would wait unread.
+        registry = json.loads(self.registry.read_text())
+        registry["sessions"]["agy-worker"].pop("stopped", None)
+        registry["sessions"]["agy-worker"]["died"] = "1"
+        self.registry.write_text(json.dumps(registry))
+        dead = session("route", "wake", "agy-worker", nonce)
+        self.assertEqual(dead.returncode, 2)
+        self.assertIn("exited", dead.stderr)
+
     def test_interrupted_route_start_is_adopted_through_the_real_session_cli(self):
         """End to end with the generated session CLI and a real registry: the
         route dies right after `add`, the first spawn clears the kickoff

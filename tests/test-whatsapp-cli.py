@@ -793,7 +793,8 @@ class WhatsAppRouteTest(unittest.TestCase):
         # name appears from elsewhere.
         real_start = self.cli.start_session
 
-        def dies_before_add(name, prompt, before_attempt=None, route_start=None, agy_message=None):
+        def dies_before_add(name, prompt, before_attempt=None, route_start=None, agy_message=None,
+                            channel="whatsapp"):
             before_attempt(name)
             raise KeyboardInterrupt("bridge killed")
         with mock.patch.object(self.cli, "start_session", side_effect=dies_before_add):
@@ -1023,9 +1024,44 @@ class WhatsAppRouteTest(unittest.TestCase):
                 self.cli.relay_worker_messages(queue, "pairing")
             self.assertEqual(queue.poll(self.cli.WORKER_SOURCE), [])
             self.assertIsNone(queue.next_turn(nonce))
-        text = "🙂" * 1999 + "…"
+        # 2,001 emoji are 4,002 UTF-16 units but 24,000 escaped characters: the
+        # reply is cut to what the bridge's frame limit carries.
+        text = self.cli.fit_reply("M2", "🙂" * 2001)
+        self.assertLessEqual(len(self.cli.bridge_frame("reply", "M2", text)), self.cli.BRIDGE_FRAME_LIMIT)
+        self.assertLess(len(text), 2000)
         self.assertEqual(bridge.call_args_list, [mock.call("pairing", "ack", "M2"),
                          mock.call("pairing", "reply", "M2", text), mock.call("pairing", "reply", "M2", text)])
+
+    def test_web_chat_cannot_use_an_antigravity_worker(self):
+        with self.assertRaises(self.cli.RouteError) as raised:
+            self.cli.require_worker_channel("web")
+        self.assertEqual(raised.exception.code, 2)
+        self.cli.require_worker_channel("whatsapp")
+
+    def test_a_turn_for_a_session_that_failed_to_start_is_withdrawn(self):
+        nonce = "e" * 32
+        (self.root / ".config/agent-box/profiles").mkdir(parents=True)
+        with mock.patch.object(self.cli, "resolved_profile_harness", return_value=("gem", "agy")), \
+                mock.patch.object(self.cli.subprocess, "run",
+                                  return_value=mock.Mock(returncode=2, stdout="", stderr="boom")):
+            with self.assertRaises(self.cli.RouteError):
+                self.cli.start_session("topic", "p", route_start=nonce, agy_message=("M9", "prompt"))
+        with self.cli.RoutedQueue(self.root) as queue:
+            self.assertIsNone(queue.next_turn(nonce))
+
+    def test_a_refused_reply_does_not_hold_back_other_replies(self):
+        with self.cli.RoutedQueue(self.root) as queue:
+            for route, mid in (("a" * 32, "M1"), ("b" * 32, "M2")):
+                queue.submit(route, self.cli.WORKER_SOURCE, mid, "question")
+                job = queue.next_turn(route)
+                queue.finish(route, job["seq"], reply="answer " + mid)
+            with mock.patch.object(self.cli, "worker_bridge_request", side_effect=[
+                    {"ok": True}, {"ok": False, "error": "reply already queued"},
+                    {"ok": True}, {"ok": True},
+            ]) as bridge:
+                self.cli.relay_worker_messages(queue, "pairing")
+            self.assertEqual([row["message_id"] for row in queue.poll(self.cli.WORKER_SOURCE)], ["M1"])
+        self.assertIn(mock.call("pairing", "reply", "M2", "answer M2"), bridge.call_args_list)
 
     def test_agy_box_default_profile_is_used_without_whatsapp_override(self):
         profiles = self.root / ".config/agent-box/profiles"

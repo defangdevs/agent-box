@@ -618,6 +618,10 @@ wake_delivery_session() {
         echo "Route for '$selected' no longer matches its Antigravity worker" >&2
         exit 2
       }
+      "$JQ" -e --arg n "$selected" '(.sessions[$n].died // "") == ""' "$REGISTRY_FILE" >/dev/null || {
+        echo "The Antigravity worker for '$selected' exited; restart it with agent-box-session restart $selected" >&2
+        exit 2
+      }
     elif [ "$harness" != claude ] && [ "$harness" != codex ]; then
       echo "WhatsApp delivery to '$harness' sessions is not supported" >&2
       exit 2
@@ -1119,7 +1123,7 @@ case "$cmd" in
     esac
     harness="$DEFAULT_AGENT"; cwd=""; prompt=""; rprompt=""; has_prompt=0; has_rprompt=0
     profile=""; has_harness=0; ephemeral=0; remote_control=""; remote_control_daemon=false; daemon_option=false; whatsapp=false
-    origin="user"; hook_source=""; hook_repo=""; route_start=""
+    origin="user"; hook_source=""; hook_repo=""; route_start=""; expect_harness=""
     while [ $# -gt 0 ]; do
       case "$1" in
         --harness) harness="${2:?--harness needs a value}"; has_harness=1; shift 2 ;;
@@ -1170,6 +1174,8 @@ case "$cmd" in
         # (agent-box-whatsapp route). Unlike the kickoff prompt, which the
         # supervisor clears at the first spawn, it stays for the session's
         # life, so an interrupted route can prove the session is its own.
+        --expect-harness)
+          expect_harness="${2:?--expect-harness needs a harness name}"; shift 2 ;;
         --route-start)
           case "${2:?--route-start needs 32 hex characters}" in
             (*[!0-9a-f]*) echo "agent-box-session: --route-start must be 32 lowercase hex characters" >&2; exit 2 ;;
@@ -1364,6 +1370,14 @@ case "$cmd" in
     fi
     if [ -n "$route_start" ] && [ "$harness" != claude ] && [ "$harness" != codex ] && [ "$harness" != agy ]; then
       echo "Routed delivery to '$harness' sessions is not supported" >&2
+      exit 2
+    fi
+    if [ -n "$expect_harness" ] && [ "$harness" != "$expect_harness" ]; then
+      echo "agent-box-session: the profile now selects '$harness', not the expected '$expect_harness'; route the message again" >&2
+      exit 2
+    fi
+    if [ -n "$route_start" ] && [ "$harness" = agy ] && { [ "$has_prompt" = 1 ] || [ "$has_rprompt" = 1 ]; }; then
+      echo "agent-box-session: a routed Antigravity session takes no --prompt or --resume-prompt; queue the message with agent-box-routed-worker submit" >&2
       exit 2
     fi
     registry_ensure

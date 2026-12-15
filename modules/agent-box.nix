@@ -1842,7 +1842,7 @@ let
       `openai`, `none`) and `AGENT_BOX_ROUTER_MODEL` in the env store override the model;
       `AGENT_BOX_WHATSAPP_ROUTER=off` turns routing off.
       Antigravity can make the routing decision. WhatsApp worker sessions use
-      Claude Code or Codex.
+      Claude Code, Codex or Antigravity.
 
       For an Antigravity worker, choose a signed-in `HARNESS=agy` profile in
       Connections or with `/profile NAME`. New topics open managed `wa-*` sessions.
@@ -12160,6 +12160,10 @@ wake_delivery_session() {
         echo "Route for '$selected' no longer matches its Antigravity worker" >&2
         exit 2
       }
+      "$JQ" -e --arg n "$selected" '(.sessions[$n].died // "") == ""' "$REGISTRY_FILE" >/dev/null || {
+        echo "The Antigravity worker for '$selected' exited; restart it with agent-box-session restart $selected" >&2
+        exit 2
+      }
     elif [ "$harness" != claude ] && [ "$harness" != codex ]; then
       echo "WhatsApp delivery to '$harness' sessions is not supported" >&2
       exit 2
@@ -12661,7 +12665,7 @@ case "$cmd" in
     esac
     harness="$DEFAULT_AGENT"; cwd=""; prompt=""; rprompt=""; has_prompt=0; has_rprompt=0
     profile=""; has_harness=0; ephemeral=0; remote_control=""; remote_control_daemon=false; daemon_option=false; whatsapp=false
-    origin="user"; hook_source=""; hook_repo=""; route_start=""
+    origin="user"; hook_source=""; hook_repo=""; route_start=""; expect_harness=""
     while [ $# -gt 0 ]; do
       case "$1" in
         --harness) harness="''${2:?--harness needs a value}"; has_harness=1; shift 2 ;;
@@ -12712,6 +12716,8 @@ case "$cmd" in
         # (agent-box-whatsapp route). Unlike the kickoff prompt, which the
         # supervisor clears at the first spawn, it stays for the session's
         # life, so an interrupted route can prove the session is its own.
+        --expect-harness)
+          expect_harness="''${2:?--expect-harness needs a harness name}"; shift 2 ;;
         --route-start)
           case "''${2:?--route-start needs 32 hex characters}" in
             (*[!0-9a-f]*) echo "agent-box-session: --route-start must be 32 lowercase hex characters" >&2; exit 2 ;;
@@ -12906,6 +12912,14 @@ case "$cmd" in
     fi
     if [ -n "$route_start" ] && [ "$harness" != claude ] && [ "$harness" != codex ] && [ "$harness" != agy ]; then
       echo "Routed delivery to '$harness' sessions is not supported" >&2
+      exit 2
+    fi
+    if [ -n "$expect_harness" ] && [ "$harness" != "$expect_harness" ]; then
+      echo "agent-box-session: the profile now selects '$harness', not the expected '$expect_harness'; route the message again" >&2
+      exit 2
+    fi
+    if [ -n "$route_start" ] && [ "$harness" = agy ] && { [ "$has_prompt" = 1 ] || [ "$has_rprompt" = 1 ]; }; then
+      echo "agent-box-session: a routed Antigravity session takes no --prompt or --resume-prompt; queue the message with agent-box-routed-worker submit" >&2
       exit 2
     fi
     registry_ensure
@@ -13384,6 +13398,12 @@ class RoutedQueue:
                 ON CONFLICT (route_id, source, message_id) DO NOTHING
             """, (route, source, message_id, prompt))
 
+    def cancel(self, route, source, message_id):
+        """Drop a turn that never started, for a route whose session was not created."""
+        with self.db:
+            self.db.execute("DELETE FROM turns WHERE route_id = ? AND source = ? AND message_id = ? "
+                            "AND status = 'queued'", (checked_route_id(route), checked_source(source), message_id))
+
     def lock(self, route):
         lock = (self.root / (checked_route_id(route) + ".lock")).open("a")
         try:
@@ -13407,6 +13427,10 @@ class RoutedQueue:
     def conversation(self, route):
         row = self.db.execute("SELECT native_id FROM conversations WHERE route_id = ?", (route,)).fetchone()
         return row["native_id"] if row else None
+
+    def remember(self, route, native_id):
+        with self.db:
+            self.db.execute("INSERT OR IGNORE INTO conversations VALUES (?, ?)", (route, native_id))
 
     def finish(self, route, seq, *, native_id=None, reply=None, error=None):
         # The result and native ID commit together. A delivery retry therefore
@@ -13450,11 +13474,23 @@ import argparse
 import json
 import os
 from pathlib import Path
-import select
 import subprocess
 import sys
+import threading
 import time
 from uuid import UUID
+
+
+STARTUP_SECONDS = 60
+TURN_SECONDS = 1800        # one turn, from launch to exit; override for slow models
+FRAME_LIMIT = 5_000_000    # an escaped 400,000-character prompt is at most 12 bytes a character
+
+
+def turn_seconds():
+    try:
+        return max(1, int(os.environ.get("ROUTED_AGY_TURN_SECONDS", "") or TURN_SECONDS))
+    except ValueError:
+        return TURN_SECONDS
 
 
 def agy_command():
@@ -13462,8 +13498,9 @@ def agy_command():
     # after env-exec applies the profile environment. Request data cannot
     # name executables, add options, or change the CLI's permission mode.
     executable = Path(os.environ["ROUTED_AGY_BIN"])
-    if not executable.is_absolute() or executable.name != "agy":
-        raise ValueError("expected the supervisor's Antigravity executable")
+    # The package that supplies the CLI may name its executable differently.
+    if not executable.is_absolute():
+        raise ValueError("expected the supervisor's absolute Antigravity executable path")
     command = [str(executable), "--input-format", "stream-json", "--output-format", "stream-json",
                "--disable-slash-commands"]
     model = os.environ.get("ROUTED_AGY_MODEL", "")
@@ -13481,34 +13518,65 @@ def agy_command():
     return command
 
 
-def agy_turn(thread, prompt):
+def frame(line, what):
+    """A JSON object from one line of the CLI's output; anything else is a
+    protocol error, so it fails the turn instead of ending the worker."""
+    value = json.loads(line)
+    if not isinstance(value, dict):
+        raise RuntimeError("Antigravity sent a %s that is not an object" % what)
+    return value
+
+
+def agy_turn(thread, prompt, remember=lambda native_id: None):
     command = agy_command()
     if thread:
         # The native CLI's only data-derived argument is a canonical UUID
         # attached to its option with '=', never an independent token.
         command.append("--conversation=" + str(UUID(thread)))
+    expired = []
+
+    def expire(reason):
+        expired.append(reason)
+        process.kill()  # closes the pipes, so a blocked read or write returns
     with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           text=True, encoding="utf-8") as process:
+        startup = threading.Timer(STARTUP_SECONDS, expire, ("startup",))
+        overall = threading.Timer(turn_seconds(), expire, ("turn",))
+        startup.daemon = overall.daemon = True
+        startup.start()
+        overall.start()
         try:
-            if not select.select([process.stdout], [], [], 60)[0]:
-                raise RuntimeError("Antigravity timed out during startup")
-            init = json.loads(process.stdout.readline())
+            init = frame(process.stdout.readline(), "init frame")
             if init.get("event") != "init" or not isinstance(init.get("conversation_id"), str):
                 raise RuntimeError("Antigravity did not initialize a conversation")
             native_id = str(UUID(init["conversation_id"]))
             if thread and thread != native_id:
                 raise RuntimeError("Antigravity did not open the requested conversation")
+            startup.cancel()
+            # Saved before the prompt runs, so a failed turn or a stopped
+            # worker does not orphan the conversation.
+            remember(native_id)
             process.stdin.write(json.dumps({"event": "user", "message": {"content": prompt}}) + "\n")
             process.stdin.close()
             result = None
             for line in process.stdout:
-                event = json.loads(line)
+                event = frame(line, "event")
                 if event.get("event") == "result":
                     result = event.get("result")
             code = process.wait()
+        except (OSError, ValueError, RuntimeError) as error:
+            if expired:
+                raise RuntimeError("Antigravity timed out (%s)" % expired[0]) from error
+            raise
         finally:
+            startup.cancel()
+            overall.cancel()
             if process.poll() is None:
                 process.kill()
+    if expired:
+        raise RuntimeError("Antigravity timed out (%s)" % expired[0])
+    if result is not None and not isinstance(result, dict):
+        raise RuntimeError("Antigravity sent a result that is not an object")
     if code or not result or result.get("status") != "SUCCESS":
         detail = (result or {}).get("error") or "no successful result"
         raise RuntimeError("Antigravity: %s" % str(detail)[:250])
@@ -13524,7 +13592,8 @@ def run_next(queue, route):
         return False
     print("Starting routed turn %d" % job["seq"], flush=True)
     try:
-        native_id, reply = agy_turn(queue.conversation(route), job["prompt"])
+        native_id, reply = agy_turn(queue.conversation(route), job["prompt"],
+                                    lambda native_id: queue.remember(route, native_id))
     except (OSError, ValueError, RuntimeError) as error:
         print("Antigravity turn failed: %r" % str(error), file=sys.stderr, flush=True)
         queue.finish(route, job["seq"], error="turn_failed")
@@ -13555,7 +13624,10 @@ def main():
                     if not run_next(queue, args.route):
                         time.sleep(1)
         elif args.verb == "submit":
-            request = json.loads(sys.stdin.read(2_000_000))
+            text = sys.stdin.read(FRAME_LIMIT + 1)
+            if len(text) > FRAME_LIMIT:
+                raise ValueError("the message is larger than one frame carries")
+            request = json.loads(text)
             queue.submit(args.route, args.source, request["message_id"], request["prompt"])
         elif args.verb == "poll":
             print(json.dumps(queue.poll(args.source)))
@@ -13859,6 +13931,28 @@ def discard_worker_messages():
             queue.discard(WORKER_SOURCE)
 
 
+BRIDGE_FRAME_LIMIT = 19_000  # the bridge closes the socket above 20,000 characters
+
+
+def bridge_frame(op, message_id, text=None):
+    request = {"op": op, "id": message_id}
+    if text is not None:
+        request["text"] = text
+    return json.dumps(request) + "\n"
+
+
+def fit_reply(message_id, text):
+    """TEXT shortened until both the bridge's text limit (UTF-16 code units)
+    and its frame limit (the escaped JSON line) hold. A reply that fits both
+    is returned unchanged."""
+    utf16 = text.encode("utf-16-le")
+    if len(utf16) > 8000:
+        text = utf16[:7998].decode("utf-16-le", "ignore") + "…"
+    while len(bridge_frame("reply", message_id, text)) > BRIDGE_FRAME_LIMIT:
+        text = text[:max(1, int(len(text) * 0.9) - 1)].rstrip() + "…"
+    return text
+
+
 def worker_bridge_request(pairing, op, message_id, text=None):
     request = {"op": op, "id": message_id}
     if text is not None:
@@ -13868,7 +13962,7 @@ def worker_bridge_request(pairing, op, message_id, text=None):
         peer.connect(str(STATE / "bridge.sock"))
         if not READY.is_file() or pairing_token() != pairing:
             raise RuntimeError("WhatsApp pairing changed")
-        peer.sendall((json.dumps(request) + "\n").encode())
+        peer.sendall(bridge_frame(op, message_id, text).encode())
         with peer.makefile("rb") as response:
             value = json.loads(response.readline(16384))
         if not isinstance(value, dict):
@@ -13886,16 +13980,15 @@ def relay_worker_messages(queue, pairing):
             if event["status"] != "ready":
                 continue
             text = event["reply"] or "Box: Antigravity could not complete this turn. Check its session for details."
-            # The bridge's limit is measured in JavaScript UTF-16 code units.
-            utf16 = text.encode("utf-16-le")
-            if len(utf16) > 8000:
-                text = utf16[:7998].decode("utf-16-le", "ignore") + "…"
+            text = fit_reply(event["message_id"], text)
             reply = worker_bridge_request(pairing, "reply", event["message_id"], text)
         except (OSError, ValueError, RuntimeError):
-            return
+            # One event's failure must not hold back the others; this one
+            # stays queued and is offered again by the next poll.
+            continue
         if not reply.get("ok") and reply.get("error") not in (
                 "unknown message id", "message belongs to a cleared conversation"):
-            return
+            continue
         queue.confirm(WORKER_SOURCE, event["seq"], delivered=True)
 
 
@@ -14255,7 +14348,8 @@ def fallback_harness():
     return env_default or None
 
 
-def start_session(name, prompt, before_attempt=None, route_start=None, agy_message=None):
+def start_session(name, prompt, before_attempt=None, route_start=None, agy_message=None,
+                  channel="whatsapp"):
     """Start the session; returns the name it got. A name taken by a session
     the candidate list does not show (a shell, say) moves to the next suffix.
     before_attempt(name) runs before each `add`, so the caller can save it."""
@@ -14276,6 +14370,9 @@ def start_session(name, prompt, before_attempt=None, route_start=None, agy_messa
             "select a Claude, Codex or Antigravity profile with '/profile NAME' or in Settings)"
             % (source, harness),
         )
+    if harness == "agy":
+        require_worker_channel(channel)
+    submitted = False
     for _ in range(12):
         if before_attempt:
             before_attempt(name)
@@ -14283,8 +14380,13 @@ def start_session(name, prompt, before_attempt=None, route_start=None, agy_messa
         if harness == "agy" and agy_message:
             with RoutedQueue(HOME) as queue:
                 queue.submit(route_start, WORKER_SOURCE, *agy_message)
+            submitted = True
         else:
             argv += ["--prompt", prompt]
+        if harness:
+            # The session manager refuses a profile that changed harness since
+            # this read, instead of starting a session the prompt cannot reach.
+            argv += ["--expect-harness", harness]
         if route_start:
             argv += ["--route-start", route_start]
         if selected_profile:
@@ -14302,7 +14404,14 @@ def start_session(name, prompt, before_attempt=None, route_start=None, agy_messa
                 subprocess.run([SESSION_BIN, "hibernate"], capture_output=True, timeout=120).returncode == 0:
             hibernated = True
             continue
+        if submitted:
+            # No session was created, so no worker will ever run this turn.
+            with RoutedQueue(HOME) as queue:
+                queue.cancel(route_start, WORKER_SOURCE, agy_message[0])
         raise RouteError(result.returncode, detail)
+    if submitted:
+        with RoutedQueue(HOME) as queue:
+            queue.cancel(route_start, WORKER_SOURCE, agy_message[0])
     raise RuntimeError("no free session name near %s" % base)
 
 
@@ -14338,11 +14447,19 @@ def require_webhook_bus():
                            "(agent-box-webhook is not installed): turn on webhook.enable")
 
 
+def require_worker_channel(channel):
+    """Antigravity workers return results through the WhatsApp relay only."""
+    if channel != WORKER_SOURCE:
+        raise RouteError(2, "the %s chat cannot use an Antigravity worker yet; select a Claude or Codex "
+                            "profile (agent-box-profile ls)" % channel)
+
+
 def deliver(name, session, request, ack, reply):
     """Wake NAME, renew its inbox subscription, emit the message on the bus."""
     name = checked_name(name)
     harness = session["harness"]
     if harness == "agy":
+        require_worker_channel(request_channel(request))
         nonce = checked_route_id(session.get("start"))
         run_json([SESSION_BIN, "route", "wake", name, nonce], timeout=180)
         prompt = "\n".join(owner_lines(request, ack, reply, automatic=True))
@@ -14528,7 +14645,7 @@ def route_request(request, router=None):
             write_private(ROUTE_STATE, state)
         agy_prompt = "\n".join(owner_lines(request, ack, reply, automatic=True) + context)
         name = start_session(name, "\n".join(lines), attempt, route_start=nonce,
-                             agy_message=(message["id"], agy_prompt))
+                             agy_message=(message["id"], agy_prompt), channel=request_channel(request))
         started = (run_json([SESSION_BIN, "route", "candidates"]) or [])
         sid = next((i.get("id") for i in started if isinstance(i, dict) and i.get("name") == name), None)
         live[name] = {"name": name, "id": sid}
@@ -15639,7 +15756,10 @@ def ask(router, candidates, event):
     prompt = PROMPT.format(threads="\n\n".join(blocks), event=safe_event)
     for backend in backends_for(router):
         try:
-            return router.parse_answer(backend.complete(SYSTEM, prompt), letters)
+            answer = router.parse_answer(backend.complete(SYSTEM, prompt), letters)
+            if answer is not None:
+                return answer
+            log("model answer was not usable; trying the next backend")
         except Exception as error:
             log("model call failed: %s" % str(error)[:200])
     return None
@@ -28275,10 +28395,22 @@ esac
             # Routed sessions use their saved model and effort. The worker accepts
             # those settings individually, not a command line from a source.
             agy_model=""; agy_effort=""
-            while IFS= read -r -d ''' option && IFS= read -r -d ''' value; do
-              case "$option" in
-                --model) agy_model="$value" ;;
-                --effort) agy_effort="$value" ;;
+            # One item at a time: a flag without a value must not shift the pairs,
+            # and --model=VALUE is as good as --model VALUE. The last one wins.
+            agy_flag=""
+            while IFS= read -r -d ''' arg; do
+              if [ -n "$agy_flag" ]; then
+                case "$agy_flag" in
+                  --model) agy_model="$arg" ;;
+                  --effort) agy_effort="$arg" ;;
+                esac
+                agy_flag=""
+                continue
+              fi
+              case "$arg" in
+                --model|--effort) agy_flag="$arg" ;;
+                --model=*) agy_model="''${arg#--model=}" ;;
+                --effort=*) agy_effort="''${arg#--effort=}" ;;
               esac
             done < <("$JQ" -j '(.extraArgs // [])[] + "\u0000"' <<<"$sjson")
             cmd="env ROUTED_AGY_BIN=$(printf '%q' "$bin")"

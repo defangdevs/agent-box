@@ -570,7 +570,10 @@ def ask(router, candidates, event):
     prompt = PROMPT.format(threads="\n\n".join(blocks), event=safe_event)
     for backend in backends_for(router):
         try:
-            return router.parse_answer(backend.complete(SYSTEM, prompt), letters)
+            answer = router.parse_answer(backend.complete(SYSTEM, prompt), letters)
+            if answer is not None:
+                return answer
+            log("model answer was not usable; trying the next backend")
         except Exception as error:
             log("model call failed: %s" % str(error)[:200])
     return None

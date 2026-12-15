@@ -73,6 +73,12 @@ class RoutedQueue:
                 ON CONFLICT (route_id, source, message_id) DO NOTHING
             """, (route, source, message_id, prompt))
 
+    def cancel(self, route, source, message_id):
+        """Drop a turn that never started, for a route whose session was not created."""
+        with self.db:
+            self.db.execute("DELETE FROM turns WHERE route_id = ? AND source = ? AND message_id = ? "
+                            "AND status = 'queued'", (checked_route_id(route), checked_source(source), message_id))
+
     def lock(self, route):
         lock = (self.root / (checked_route_id(route) + ".lock")).open("a")
         try:
@@ -96,6 +102,10 @@ class RoutedQueue:
     def conversation(self, route):
         row = self.db.execute("SELECT native_id FROM conversations WHERE route_id = ?", (route,)).fetchone()
         return row["native_id"] if row else None
+
+    def remember(self, route, native_id):
+        with self.db:
+            self.db.execute("INSERT OR IGNORE INTO conversations VALUES (?, ?)", (route, native_id))
 
     def finish(self, route, seq, *, native_id=None, reply=None, error=None):
         # The result and native ID commit together. A delivery retry therefore

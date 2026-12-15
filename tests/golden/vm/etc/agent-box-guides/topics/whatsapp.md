@@ -45,7 +45,7 @@ contains the `router` token, `1`, or `*`.
 `openai`, `none`) and `AGENT_BOX_ROUTER_MODEL` in the env store override the model;
 `AGENT_BOX_WHATSAPP_ROUTER=off` turns routing off.
 Antigravity can make the routing decision. WhatsApp worker sessions use
-Claude Code or Codex.
+Claude Code, Codex or Antigravity.
 
 For an Antigravity worker, choose a signed-in `HARNESS=agy` profile in
 Connections or with `/profile NAME`. New topics open managed `wa-*` sessions.

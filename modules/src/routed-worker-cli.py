@@ -4,11 +4,23 @@ import argparse
 import json
 import os
 from pathlib import Path
-import select
 import subprocess
 import sys
+import threading
 import time
 from uuid import UUID
+
+
+STARTUP_SECONDS = 60
+TURN_SECONDS = 1800        # one turn, from launch to exit; override for slow models
+FRAME_LIMIT = 5_000_000    # an escaped 400,000-character prompt is at most 12 bytes a character
+
+
+def turn_seconds():
+    try:
+        return max(1, int(os.environ.get("ROUTED_AGY_TURN_SECONDS", "") or TURN_SECONDS))
+    except ValueError:
+        return TURN_SECONDS
 
 
 def agy_command():
@@ -16,8 +28,9 @@ def agy_command():
     # after env-exec applies the profile environment. Request data cannot
     # name executables, add options, or change the CLI's permission mode.
     executable = Path(os.environ["ROUTED_AGY_BIN"])
-    if not executable.is_absolute() or executable.name != "agy":
-        raise ValueError("expected the supervisor's Antigravity executable")
+    # The package that supplies the CLI may name its executable differently.
+    if not executable.is_absolute():
+        raise ValueError("expected the supervisor's absolute Antigravity executable path")
     command = [str(executable), "--input-format", "stream-json", "--output-format", "stream-json",
                "--disable-slash-commands"]
     model = os.environ.get("ROUTED_AGY_MODEL", "")
@@ -35,34 +48,65 @@ def agy_command():
     return command
 
 
-def agy_turn(thread, prompt):
+def frame(line, what):
+    """A JSON object from one line of the CLI's output; anything else is a
+    protocol error, so it fails the turn instead of ending the worker."""
+    value = json.loads(line)
+    if not isinstance(value, dict):
+        raise RuntimeError("Antigravity sent a %s that is not an object" % what)
+    return value
+
+
+def agy_turn(thread, prompt, remember=lambda native_id: None):
     command = agy_command()
     if thread:
         # The native CLI's only data-derived argument is a canonical UUID
         # attached to its option with '=', never an independent token.
         command.append("--conversation=" + str(UUID(thread)))
+    expired = []
+
+    def expire(reason):
+        expired.append(reason)
+        process.kill()  # closes the pipes, so a blocked read or write returns
     with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           text=True, encoding="utf-8") as process:
+        startup = threading.Timer(STARTUP_SECONDS, expire, ("startup",))
+        overall = threading.Timer(turn_seconds(), expire, ("turn",))
+        startup.daemon = overall.daemon = True
+        startup.start()
+        overall.start()
         try:
-            if not select.select([process.stdout], [], [], 60)[0]:
-                raise RuntimeError("Antigravity timed out during startup")
-            init = json.loads(process.stdout.readline())
+            init = frame(process.stdout.readline(), "init frame")
             if init.get("event") != "init" or not isinstance(init.get("conversation_id"), str):
                 raise RuntimeError("Antigravity did not initialize a conversation")
             native_id = str(UUID(init["conversation_id"]))
             if thread and thread != native_id:
                 raise RuntimeError("Antigravity did not open the requested conversation")
+            startup.cancel()
+            # Saved before the prompt runs, so a failed turn or a stopped
+            # worker does not orphan the conversation.
+            remember(native_id)
             process.stdin.write(json.dumps({"event": "user", "message": {"content": prompt}}) + "\n")
             process.stdin.close()
             result = None
             for line in process.stdout:
-                event = json.loads(line)
+                event = frame(line, "event")
                 if event.get("event") == "result":
                     result = event.get("result")
             code = process.wait()
+        except (OSError, ValueError, RuntimeError) as error:
+            if expired:
+                raise RuntimeError("Antigravity timed out (%s)" % expired[0]) from error
+            raise
         finally:
+            startup.cancel()
+            overall.cancel()
             if process.poll() is None:
                 process.kill()
+    if expired:
+        raise RuntimeError("Antigravity timed out (%s)" % expired[0])
+    if result is not None and not isinstance(result, dict):
+        raise RuntimeError("Antigravity sent a result that is not an object")
     if code or not result or result.get("status") != "SUCCESS":
         detail = (result or {}).get("error") or "no successful result"
         raise RuntimeError("Antigravity: %s" % str(detail)[:250])
@@ -78,7 +122,8 @@ def run_next(queue, route):
         return False
     print("Starting routed turn %d" % job["seq"], flush=True)
     try:
-        native_id, reply = agy_turn(queue.conversation(route), job["prompt"])
+        native_id, reply = agy_turn(queue.conversation(route), job["prompt"],
+                                    lambda native_id: queue.remember(route, native_id))
     except (OSError, ValueError, RuntimeError) as error:
         print("Antigravity turn failed: %r" % str(error), file=sys.stderr, flush=True)
         queue.finish(route, job["seq"], error="turn_failed")
@@ -109,7 +154,10 @@ def main():
                     if not run_next(queue, args.route):
                         time.sleep(1)
         elif args.verb == "submit":
-            request = json.loads(sys.stdin.read(2_000_000))
+            text = sys.stdin.read(FRAME_LIMIT + 1)
+            if len(text) > FRAME_LIMIT:
+                raise ValueError("the message is larger than one frame carries")
+            request = json.loads(text)
             queue.submit(args.route, args.source, request["message_id"], request["prompt"])
         elif args.verb == "poll":
             print(json.dumps(queue.poll(args.source)))

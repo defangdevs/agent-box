@@ -278,6 +278,28 @@ def discard_worker_messages():
             queue.discard(WORKER_SOURCE)
 
 
+BRIDGE_FRAME_LIMIT = 19_000  # the bridge closes the socket above 20,000 characters
+
+
+def bridge_frame(op, message_id, text=None):
+    request = {"op": op, "id": message_id}
+    if text is not None:
+        request["text"] = text
+    return json.dumps(request) + "\n"
+
+
+def fit_reply(message_id, text):
+    """TEXT shortened until both the bridge's text limit (UTF-16 code units)
+    and its frame limit (the escaped JSON line) hold. A reply that fits both
+    is returned unchanged."""
+    utf16 = text.encode("utf-16-le")
+    if len(utf16) > 8000:
+        text = utf16[:7998].decode("utf-16-le", "ignore") + "…"
+    while len(bridge_frame("reply", message_id, text)) > BRIDGE_FRAME_LIMIT:
+        text = text[:max(1, int(len(text) * 0.9) - 1)].rstrip() + "…"
+    return text
+
+
 def worker_bridge_request(pairing, op, message_id, text=None):
     request = {"op": op, "id": message_id}
     if text is not None:
@@ -287,7 +309,7 @@ def worker_bridge_request(pairing, op, message_id, text=None):
         peer.connect(str(STATE / "bridge.sock"))
         if not READY.is_file() or pairing_token() != pairing:
             raise RuntimeError("WhatsApp pairing changed")
-        peer.sendall((json.dumps(request) + "\n").encode())
+        peer.sendall(bridge_frame(op, message_id, text).encode())
         with peer.makefile("rb") as response:
             value = json.loads(response.readline(16384))
         if not isinstance(value, dict):
@@ -305,16 +327,15 @@ def relay_worker_messages(queue, pairing):
             if event["status"] != "ready":
                 continue
             text = event["reply"] or "Box: Antigravity could not complete this turn. Check its session for details."
-            # The bridge's limit is measured in JavaScript UTF-16 code units.
-            utf16 = text.encode("utf-16-le")
-            if len(utf16) > 8000:
-                text = utf16[:7998].decode("utf-16-le", "ignore") + "…"
+            text = fit_reply(event["message_id"], text)
             reply = worker_bridge_request(pairing, "reply", event["message_id"], text)
         except (OSError, ValueError, RuntimeError):
-            return
+            # One event's failure must not hold back the others; this one
+            # stays queued and is offered again by the next poll.
+            continue
         if not reply.get("ok") and reply.get("error") not in (
                 "unknown message id", "message belongs to a cleared conversation"):
-            return
+            continue
         queue.confirm(WORKER_SOURCE, event["seq"], delivered=True)
 
 
@@ -674,7 +695,8 @@ def fallback_harness():
     return env_default or None
 
 
-def start_session(name, prompt, before_attempt=None, route_start=None, agy_message=None):
+def start_session(name, prompt, before_attempt=None, route_start=None, agy_message=None,
+                  channel="whatsapp"):
     """Start the session; returns the name it got. A name taken by a session
     the candidate list does not show (a shell, say) moves to the next suffix.
     before_attempt(name) runs before each `add`, so the caller can save it."""
@@ -695,6 +717,9 @@ def start_session(name, prompt, before_attempt=None, route_start=None, agy_messa
             "select a Claude, Codex or Antigravity profile with '/profile NAME' or in Settings)"
             % (source, harness),
         )
+    if harness == "agy":
+        require_worker_channel(channel)
+    submitted = False
     for _ in range(12):
         if before_attempt:
             before_attempt(name)
@@ -702,8 +727,13 @@ def start_session(name, prompt, before_attempt=None, route_start=None, agy_messa
         if harness == "agy" and agy_message:
             with RoutedQueue(HOME) as queue:
                 queue.submit(route_start, WORKER_SOURCE, *agy_message)
+            submitted = True
         else:
             argv += ["--prompt", prompt]
+        if harness:
+            # The session manager refuses a profile that changed harness since
+            # this read, instead of starting a session the prompt cannot reach.
+            argv += ["--expect-harness", harness]
         if route_start:
             argv += ["--route-start", route_start]
         if selected_profile:
@@ -721,7 +751,14 @@ def start_session(name, prompt, before_attempt=None, route_start=None, agy_messa
                 subprocess.run([SESSION_BIN, "hibernate"], capture_output=True, timeout=120).returncode == 0:
             hibernated = True
             continue
+        if submitted:
+            # No session was created, so no worker will ever run this turn.
+            with RoutedQueue(HOME) as queue:
+                queue.cancel(route_start, WORKER_SOURCE, agy_message[0])
         raise RouteError(result.returncode, detail)
+    if submitted:
+        with RoutedQueue(HOME) as queue:
+            queue.cancel(route_start, WORKER_SOURCE, agy_message[0])
     raise RuntimeError("no free session name near %s" % base)
 
 
@@ -757,11 +794,19 @@ def require_webhook_bus():
                            "(agent-box-webhook is not installed): turn on webhook.enable")
 
 
+def require_worker_channel(channel):
+    """Antigravity workers return results through the WhatsApp relay only."""
+    if channel != WORKER_SOURCE:
+        raise RouteError(2, "the %s chat cannot use an Antigravity worker yet; select a Claude or Codex "
+                            "profile (agent-box-profile ls)" % channel)
+
+
 def deliver(name, session, request, ack, reply):
     """Wake NAME, renew its inbox subscription, emit the message on the bus."""
     name = checked_name(name)
     harness = session["harness"]
     if harness == "agy":
+        require_worker_channel(request_channel(request))
         nonce = checked_route_id(session.get("start"))
         run_json([SESSION_BIN, "route", "wake", name, nonce], timeout=180)
         prompt = "\n".join(owner_lines(request, ack, reply, automatic=True))
@@ -947,7 +992,7 @@ def route_request(request, router=None):
             write_private(ROUTE_STATE, state)
         agy_prompt = "\n".join(owner_lines(request, ack, reply, automatic=True) + context)
         name = start_session(name, "\n".join(lines), attempt, route_start=nonce,
-                             agy_message=(message["id"], agy_prompt))
+                             agy_message=(message["id"], agy_prompt), channel=request_channel(request))
         started = (run_json([SESSION_BIN, "route", "candidates"]) or [])
         sid = next((i.get("id") for i in started if isinstance(i, dict) and i.get("name") == name), None)
         live[name] = {"name": name, "id": sid}

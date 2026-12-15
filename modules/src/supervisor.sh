@@ -1725,10 +1725,22 @@ start_session() {
         # Routed sessions use their saved model and effort. The worker accepts
         # those settings individually, not a command line from a source.
         agy_model=""; agy_effort=""
-        while IFS= read -r -d '' option && IFS= read -r -d '' value; do
-          case "$option" in
-            --model) agy_model="$value" ;;
-            --effort) agy_effort="$value" ;;
+        # One item at a time: a flag without a value must not shift the pairs,
+        # and --model=VALUE is as good as --model VALUE. The last one wins.
+        agy_flag=""
+        while IFS= read -r -d '' arg; do
+          if [ -n "$agy_flag" ]; then
+            case "$agy_flag" in
+              --model) agy_model="$arg" ;;
+              --effort) agy_effort="$arg" ;;
+            esac
+            agy_flag=""
+            continue
+          fi
+          case "$arg" in
+            --model|--effort) agy_flag="$arg" ;;
+            --model=*) agy_model="${arg#--model=}" ;;
+            --effort=*) agy_effort="${arg#--effort=}" ;;
           esac
         done < <("$JQ" -j '(.extraArgs // [])[] + "\u0000"' <<<"$sjson")
         cmd="env ROUTED_AGY_BIN=$(printf '%q' "$bin")"
