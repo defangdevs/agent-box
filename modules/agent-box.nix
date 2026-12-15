@@ -47551,9 +47551,15 @@ CHAT_SCRIPT = """
   // empty margin). A hardware keyboard also focuses the field but does not
   // shrink the viewport, so detect the keyboard by the lost height.
   var baseHeight = window.innerHeight;
+  var baseWidth = window.innerWidth;
   function syncKeyboard() {
     var focused = document.activeElement === input;
-    if (!focused) baseHeight = Math.max(baseHeight, window.innerHeight);
+    // A width change is a rotation or window resize, not a keyboard: start over.
+    if (window.innerWidth !== baseWidth) {
+      baseWidth = window.innerWidth;
+      baseHeight = window.innerHeight;
+    }
+    if (!focused) baseHeight = window.innerHeight;
     form.classList.toggle("kbd", focused && window.innerHeight < baseHeight - 120);
   }
   input.addEventListener("focus", syncKeyboard);
