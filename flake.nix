@@ -2300,6 +2300,15 @@ open(sys.argv[3], "w").write(header + yaml.safe_dump(data, sort_keys=True))' \
               cp log "$out"
             '';
 
+          # The "skip the post-merge rerun" lookup in ci.yml: it must skip
+          # only on a matching, successful, github-actions gate annotation.
+          ci-verified-tree = pkgs.runCommand "agent-box-ci-verified-tree" {
+            nativeBuildInputs = [ pkgs.python3 ];
+          } ''
+            python3 ${./tests/test-ci-verified-tree.py} ${./scripts/ci_verified_tree.py}
+            touch "$out"
+          '';
+
           webhook-pin-update = pkgs.runCommand "agent-box-webhook-pin-update" {
             nativeBuildInputs = [ pkgs.bash (pkgs.python3.withPackages (ps: [ ps.pyyaml ])) ];
           } ''

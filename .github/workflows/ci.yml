@@ -5,10 +5,18 @@ on:
     branches: [ master ]
   pull_request:
   workflow_dispatch:
+  # Rebuilds everything once a day on master so the Nix store cache below
+  # stays fresh and inside GitHub's 7-day eviction window, even when every
+  # merge was skipped as "already verified" (see the `verified` step).
+  schedule:
+    - cron: '17 3 * * *'
 
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  # Only a pull request's superseded push is worth cancelling. A master run
+  # must finish: promote.yml needs a "CI gate" for that exact sha, and two
+  # quick merges used to cancel each other's run (21 of 44 in one week).
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # Nothing here writes to the repo — it builds and runs checks, some of them
 # over pull-request-controlled Nix and Python. aws-ci.yml already declares
@@ -24,8 +32,16 @@ jobs:
     name: Decide whether CI's build paths changed
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      # `verified` reads the pull request's check runs and annotations.
+      checks: read
+      pull-requests: read
     outputs:
-      build: ${{ steps.filter.outputs.build }}
+      # `verified` overrides the path filter: when the tree on master is
+      # byte-identical to one a pull request already passed, nothing runs.
+      build: ${{ steps.verified.outputs.build || steps.filter.outputs.build }}
+      tree: ${{ steps.filter.outputs.tree }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -50,6 +66,25 @@ jobs:
             .github/path-filters/ci.paths --base "$BASE" --head HEAD)
           echo "build=$answer" >> "$GITHUB_OUTPUT"
           echo "::notice::CI build paths changed: $answer"
+          echo "tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
+
+      # The merge commit used to re-run the identical tests the pull request
+      # had just passed. Identical tree means identical result, so on a push
+      # to master look for a pull request "CI gate" that recorded this tree.
+      # Anything unknown (no PR, API error, different tree because master
+      # moved) means the full suite runs: this step can only skip, never fail.
+      - name: Skip the run when this tree already passed in its pull request
+        id: verified
+        if: github.event_name == 'push' && steps.filter.outputs.build == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.sha }}
+          TREE: ${{ steps.filter.outputs.tree }}
+        run: |
+          if [ "$(python3 scripts/ci_verified_tree.py \
+                --repo "$GITHUB_REPOSITORY" --sha "$SHA" --tree "$TREE")" = true ]; then
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          fi
 
   native:
     name: Native checks
@@ -57,15 +92,37 @@ jobs:
     if: needs.changes.outputs.build == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: write   # cache-nix-action deletes the superseded cache
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
-      - uses: cachix/install-nix-action@08dcb3a5e62fa31e2da3d490afc4176ef55ecd72 # v30
+      - uses: nixbuild/nix-quick-install-action@2c9db80fb984ceb1bcaa77cdda3fdf8cfba92035 # v34
         with:
-          extra_nix_config: |
+          nix_conf: |
             experimental-features = nix-command flakes
             accept-flake-config = true
+            keep-env-derivations = true
+            keep-outputs = true
+      # The store lives in GitHub's Actions cache (10 GB per repository, LRU,
+      # 7 days idle). Pull requests restore master's cache and never save:
+      # their caches are unreadable from master and would crowd it out. Only
+      # master (push or the daily run) saves, replacing the previous one.
+      # No `gc-max-store-size`: the test outputs are not GC roots.
+      - name: Restore the Nix store
+        uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7.0.2
+        with:
+          primary-key: nix-${{ runner.os }}-native-${{ hashFiles('flake.lock') }}-${{ github.sha }}
+          restore-prefixes-first-match: |
+            nix-${{ runner.os }}-native-${{ hashFiles('flake.lock') }}-
+            nix-${{ runner.os }}-native-
+          save: ${{ github.ref == 'refs/heads/master' }}
+          purge: ${{ github.ref == 'refs/heads/master' }}
+          purge-prefixes: nix-${{ runner.os }}-native-
+          purge-created: 0
+          purge-primary-key: never
       # All native checks, pinned workflow lint and both image eval gates.
       - name: Run native checks
         timeout-minutes: 12
@@ -77,6 +134,9 @@ jobs:
     if: needs.changes.outputs.build == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    permissions:
+      contents: read
+      actions: write   # cache-nix-action deletes the superseded cache
     strategy:
       # A failed lane must not cancel the other regression results.
       fail-fast: false
@@ -96,11 +156,30 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
-      - uses: cachix/install-nix-action@08dcb3a5e62fa31e2da3d490afc4176ef55ecd72 # v30
+      - uses: nixbuild/nix-quick-install-action@2c9db80fb984ceb1bcaa77cdda3fdf8cfba92035 # v34
         with:
-          extra_nix_config: |
+          nix_conf: |
             experimental-features = nix-command flakes
             accept-flake-config = true
+            keep-env-derivations = true
+            keep-outputs = true
+      # The store lives in GitHub's Actions cache (10 GB per repository, LRU,
+      # 7 days idle). Pull requests restore master's cache and never save:
+      # their caches are unreadable from master and would crowd it out. Only
+      # master (push or the daily run) saves, replacing the previous one.
+      # No `gc-max-store-size`: the test outputs are not GC roots.
+      - name: Restore the Nix store
+        uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7.0.2
+        with:
+          primary-key: nix-${{ runner.os }}-vm-${{ matrix.lane }}-${{ hashFiles('flake.lock') }}-${{ github.sha }}
+          restore-prefixes-first-match: |
+            nix-${{ runner.os }}-vm-${{ matrix.lane }}-${{ hashFiles('flake.lock') }}-
+            nix-${{ runner.os }}-vm-${{ matrix.lane }}-
+          save: ${{ github.ref == 'refs/heads/master' }}
+          purge: ${{ github.ref == 'refs/heads/master' }}
+          purge-prefixes: nix-${{ runner.os }}-vm-${{ matrix.lane }}-
+          purge-created: 0
+          purge-primary-key: never
       # Only this lane's drivers are evaluated/built, with no guests running.
       - name: Prepare VM drivers
         timeout-minutes: 7
@@ -137,6 +216,7 @@ jobs:
           NATIVE: ${{ needs.native.result }}
           VM: ${{ needs.vm.result }}
           BUILD: ${{ needs.changes.outputs.build }}
+          TREE: ${{ needs.changes.outputs.tree }}
         run: |
           echo "changes=$CHANGES build=$BUILD native=$NATIVE vm=$VM"
           case "$BUILD" in
@@ -172,6 +252,8 @@ jobs:
           check_job vm "$VM"
 
           if [ "$BUILD" = "true" ]; then
+            # The evidence scripts/ci_verified_tree.py looks for on master.
+            echo "::notice title=verified-tree::$TREE"
             echo "CI passed."
           else
             echo "No build-relevant path changed; CI had nothing to run."
