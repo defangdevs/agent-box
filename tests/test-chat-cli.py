@@ -12,6 +12,7 @@ from pathlib import Path
 import stat
 import sys
 import tempfile
+import time
 import types
 import unittest
 from unittest import mock
@@ -430,6 +431,225 @@ class ChatTest(unittest.TestCase):
             fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
         os.close(first)   # what the lock's holder dying does
         fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+
+    def write(self, name, data):
+        path = self.home / name
+        path.write_bytes(data)
+        return str(path)
+
+    def test_reply_file_stores_media_outside_the_log_and_records_the_facts(self):
+        mid = self.accept("chart please")
+        picture = self.write("chart.txt", self.PNG)   # the name lies; the bytes decide
+        notes = self.write("notes.svg", b"<svg onload=alert(1)/>")
+        self.assertEqual(self.cli.main(["reply", mid, "--file", picture, "--file", notes, "here", "you", "go"]), 0)
+        answer = self.messages()[0]["answers"][0]
+        self.assertEqual(answer["text"], "here you go")
+        png, svg = answer["files"]
+        self.assertEqual((png["type"], png["name"], png["size"]), ("image/png", "chart.txt", len(self.PNG)))
+        self.assertTrue(png["id"].endswith(".png"))
+        self.assertEqual(svg["type"], "application/octet-stream")   # SVG is download-only
+        self.assertTrue(svg["id"].endswith(".svg"))
+        self.assertEqual(sorted(png), ["id", "name", "size", "type"])
+        stored = Path(self.cli.chat_media_dir()) / png["id"]
+        self.assertEqual(stored.read_bytes(), self.PNG)
+        self.assertEqual(stat.S_IMODE(stored.stat().st_mode), 0o600)
+        self.assertNotIn(self.PNG.decode("latin-1"), Path(self.cli.chat_paths()[0]).read_text())
+
+    def test_reply_with_only_files_needs_no_text_and_no_stdin(self):
+        mid = self.accept("x")
+        with mock.patch("sys.stdin", io.StringIO("")):
+            self.cli.main(["reply", mid, "--file", self.write("a.png", self.PNG)])
+        self.assertEqual(self.messages()[0]["answers"][0]["text"], "")
+
+    def test_reply_file_refuses_what_it_should(self):
+        mid = self.accept("x")
+        with self.assertRaises(self.cli.ChatError):
+            self.cli.main(["reply", mid, "--file", str(self.home / "missing")])
+        with self.assertRaises(self.cli.ChatError):
+            self.cli.main(["reply", mid, "--file", str(self.home)])          # a directory
+        fifo = self.home / "fifo"
+        os.mkfifo(fifo)
+        with self.assertRaises(self.cli.ChatError):
+            self.cli.main(["reply", mid, "--file", str(fifo)])               # would block a read
+        big = self.write("big.bin", b"\x01" * (self.cli.CHAT_MEDIA_MAX + 1))
+        with self.assertRaises(self.cli.ChatError):
+            self.cli.main(["reply", mid, "--file", big])
+        one = self.write("one.png", self.PNG)
+        with self.assertRaises(self.cli.ChatError):
+            self.cli.main(["reply", mid] + ["--file", one] * 6)
+        with self.assertRaises(self.cli.ChatError):
+            self.cli.main(["reply", mid, "--file", self.write("empty", b"")])
+        self.assertEqual(self.messages()[0].get("answers"), None)
+        media = Path(self.cli.chat_media_dir())
+        self.assertEqual([p.name for p in media.iterdir()] if media.exists() else [], [])
+
+    def test_a_double_dash_ends_the_options(self):
+        self.assertEqual(self.cli.split_files(["--", "--file", "x"]), (["--file", "x"], []))
+        self.assertEqual(self.cli.split_files(["--file=a", "hi", "--file", "b"]), (["hi"], ["a", "b"]))
+
+    def test_the_router_request_names_the_stored_attachments(self):
+        shot = self.cli.chat_media_store(io.BytesIO(self.PNG), "shot [1].png")
+        mid = self.cli.chat_new_id("w")
+        self.cli.chat_append({"t": "in", "id": mid, "text": "see this", "files": [shot]})
+        self.drain()
+        line = self.requests()[0]["message"]["attachments"]
+        self.assertEqual(line, "%s (shot _1_.png, image/png, %d bytes)" % (
+            os.path.join(self.cli.chat_media_dir(), shot["id"]), len(self.PNG)))
+
+    def test_media_validation_rebuilds_the_record_from_the_file(self):
+        shot = self.cli.chat_media_store(io.BytesIO(self.PNG), "a.png")
+        files = self.cli.chat_media_files([{"id": shot["id"], "name": "../../etc/passwd", "type": "text/html", "size": 1}])
+        self.assertEqual(files, [{"id": shot["id"], "name": "passwd", "type": "image/png", "size": len(self.PNG)}])
+        for bad in ({"id": "../x"}, {"id": "fabcdefghijklmnopqrst.png"}, {"id": shot["id"] + "/.."}, {}, "str"):
+            with self.assertRaises(self.cli.ChatError):
+                self.cli.chat_media_files([bad])
+        with self.assertRaises(self.cli.ChatError):
+            self.cli.chat_media_files([{"id": shot["id"]}] * 5 + [{"id": shot["id"]}])
+        link = Path(self.cli.chat_media_dir()) / "fzzzzzzzzzzzzzzzzzzzz.png"
+        link.symlink_to("/etc/hostname")
+        self.assertIsNone(self.cli.chat_media_describe({"id": link.name}))
+
+    def test_compaction_removes_the_media_of_dropped_messages_and_old_orphans(self):
+        cli = self.cli
+        old = cli.chat_media_store(io.BytesIO(self.PNG), "old.png")
+        orphan = cli.chat_media_store(io.BytesIO(self.PNG), "never-sent.png")
+        fresh = cli.chat_media_store(io.BytesIO(self.PNG), "fresh.png")
+        kept = cli.chat_media_store(io.BytesIO(self.PNG), "kept.png")
+        first = cli.chat_new_id("w")
+        cli.chat_append({"t": "in", "id": first, "text": "old", "files": [old]})
+        cli.chat_append({"t": "routed", "id": first, "session": "s", "action": "NEW"})
+        last = cli.chat_new_id("w")
+        cli.chat_append({"t": "in", "id": last, "text": "new", "files": [kept]})
+        cli.chat_append({"t": "routed", "id": last, "session": "s", "action": "NEW"})
+        past = __import__("time").time() - cli.CHAT_MEDIA_GRACE - 60
+        os.utime(Path(cli.chat_media_dir()) / orphan["id"], (past, past))
+        with mock.patch.object(cli, "CHAT_KEEP_MESSAGES", 1):
+            cli.chat_locked(lambda: cli._chat_compact(cli.chat_paths()[0]))
+        left = sorted(p.name for p in Path(cli.chat_media_dir()).iterdir())
+        self.assertEqual(left, sorted([kept["id"], fresh["id"]]))   # a recent upload may still be sent
+
+
+    WEBM = b"\x1a\x45\xdf\xa3" + b"\x00" * 40
+
+    def fake_transcriber(self, body):
+        script = self.home / "agent-box-transcribe"
+        script.write_text("#!%s\nimport os, sys\nopen(os.environ['FAKE_TRANSCRIBE_LOG'], 'a').write(' '.join(sys.argv[1:]) + '\\n')\n%s\n"
+                          % (sys.executable, body))
+        script.chmod(0o700)
+        patcher = mock.patch.dict(os.environ, {"AGENT_BOX_TRANSCRIBE_BIN": str(script),
+                                               "FAKE_TRANSCRIBE_LOG": str(self.home / "transcribe.log")})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def voice(self, text=""):
+        clip = self.cli.chat_media_store(io.BytesIO(self.WEBM), "voice-1.webm")
+        mid = self.cli.chat_new_id("w")
+        self.cli.chat_append({"t": "in", "id": mid, "text": text, "files": [clip]})
+        return mid, clip
+
+    def test_audio_is_recognised_from_its_bytes_not_its_name(self):
+        clip = self.cli.chat_media_store(io.BytesIO(self.WEBM), "notes.txt")
+        self.assertEqual((clip["type"], clip["id"].rsplit(".", 1)[1]), ("audio/webm", "webm"))
+        for head, kind in ((b"OggS" + b"\0" * 12, "audio/ogg"), (b"\0\0\0\x18ftypM4A ", "audio/mp4"),
+                           (b"ID3\x04" + b"\0" * 12, "audio/mpeg"), (b"RIFF\0\0\0\0WAVE", "audio/wav")):
+            self.assertEqual(self.cli.chat_sniff(head), kind)
+
+    def test_a_voice_message_is_transcribed_before_it_is_routed(self):
+        self.fake_transcriber("print('  new   topic: buy milk ')")
+        mid, clip = self.voice()
+        self.drain()
+        (request,) = self.requests()
+        self.assertEqual(request["message"]["text"], "[voice message, transcribed on this box] new topic: buy milk")
+        self.assertEqual(self.messages()[0]["transcript"], "new topic: buy milk")
+        args = (self.home / "transcribe.log").read_text().split()
+        self.assertEqual(args[:4], ["--model", "base", "--lang", "auto"])
+        self.assertEqual(args[4], os.path.join(self.cli.chat_media_dir(), clip["id"]))
+
+    def test_typed_text_and_a_transcript_are_both_routed(self):
+        self.fake_transcriber("print('hello there')")
+        self.voice("context first")
+        self.drain()
+        self.assertEqual(self.requests()[0]["message"]["text"],
+                         "context first\n[voice message, transcribed on this box] hello there")
+
+    def test_a_failed_transcription_routes_nothing_and_is_retried_without_overtaking(self):
+        self.fake_transcriber("sys.exit('whisper broke')")
+        self.voice()
+        later = self.accept("second")
+        self.drain()
+        self.assertEqual(self.requests(), [])
+        self.assertEqual(self.messages()[0]["error"], "whisper broke")
+        self.assertEqual(self.messages()[1]["id"], later)
+        self.assertEqual(self.messages()[1]["state"], "pending")
+
+    def test_a_transcript_is_made_once_across_route_retries(self):
+        self.fake_transcriber("print('hi')")
+        self.voice()
+        self.mode.write_text("fail")
+        state = self.drain(rounds=2)
+        self.mode.write_text("ok")
+        state["retry_at"] = 0
+        self.drain(state)
+        self.assertEqual(len((self.home / "transcribe.log").read_text().splitlines()), 1)
+        self.assertEqual(len(self.requests()), 2)
+
+    def test_silence_is_routed_with_a_marker_so_the_session_can_say_so(self):
+        self.fake_transcriber("print('')")
+        self.voice()
+        self.drain()
+        self.assertEqual(self.requests()[0]["message"]["text"],
+                         "[voice message, transcribed on this box] " + self.cli.NO_SPEECH)
+
+    def test_a_clip_cut_short_keeps_what_was_heard_and_says_so(self):
+        self.fake_transcriber("print('WARNING: the audio is longer than 15 minutes', file=sys.stderr); print('part')")
+        self.voice()
+        self.drain(rounds=1)
+        self.assertIn("part " + self.cli.CUT_SHORT, self.requests()[0]["message"]["text"])
+
+    def test_a_file_that_is_not_audio_does_not_block_later_messages(self):
+        self.fake_transcriber("print('could not decode x as audio: bad', file=sys.stderr); sys.exit(1)")
+        self.voice()
+        later = self.accept("second")
+        self.drain()
+        self.assertEqual([m["state"] for m in self.messages()], ["routed", "routed"])
+        self.assertIn(self.cli.NOT_AUDIO, self.requests()[0]["message"]["text"])
+        self.assertEqual(self.messages()[1]["id"], later)
+
+    def test_a_very_long_transcript_is_cut_to_fit_the_router(self):
+        self.fake_transcriber("print('x' * 50000)")
+        self.voice()
+        self.drain()
+        self.assertLess(len(self.requests()[0]["message"]["text"]), self.cli.TRANSCRIPT_MAX + 200)
+
+    def test_a_symlinked_media_directory_is_refused(self):
+        real = self.home / "elsewhere"
+        real.mkdir()
+        self.cli.chat_ensure_dir()
+        os.symlink(real, self.cli.chat_media_dir())
+        with self.assertRaises(self.cli.ChatError):
+            self.cli.chat_media_store(io.BytesIO(self.WEBM), "v.webm")
+        self.assertEqual(list(real.iterdir()), [])
+
+    def test_an_abandoned_upload_is_swept_without_the_log_growing(self):
+        old = self.cli.chat_media_store(io.BytesIO(self.WEBM), "v.webm")
+        fresh = self.cli.chat_media_store(io.BytesIO(self.WEBM), "w.webm")
+        path = os.path.join(self.cli.chat_media_dir(), old["id"])
+        past = time.time() - self.cli.CHAT_MEDIA_GRACE - 60
+        os.utime(path, (past, past))
+        self.cli.chat_sweep_media()
+        self.assertFalse(os.path.exists(path))
+        self.assertTrue(os.path.exists(os.path.join(self.cli.chat_media_dir(), fresh["id"])))
+
+    def test_a_message_without_audio_never_starts_the_transcriber(self):
+        self.fake_transcriber("print('x')")
+        self.accept("plain")
+        shot = self.cli.chat_media_store(io.BytesIO(self.PNG), "a.png")
+        self.cli.chat_append({"t": "in", "id": self.cli.chat_new_id("w"), "text": "pic", "files": [shot]})
+        self.drain()
+        self.assertFalse((self.home / "transcribe.log").exists())
+        self.assertEqual(len(self.requests()), 2)
 
 
 if __name__ == "__main__":

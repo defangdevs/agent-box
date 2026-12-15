@@ -11,15 +11,24 @@
 # down loses nothing. Records, one per line, each with "t" and "at":
 #
 #   head    {"epoch", "cids"}               first line; a new epoch = new file
-#   in      {"id", "text", "re", "cid", "rp"}  an owner message (re: the message it quotes;
+#   in      {"id", "text", "re", "cid", "rp", "files"}  an owner message (re: the message it quotes;
 #                                           rp: the owner message a quoted ANSWER belongs to,
-#                                           resolved when the message is accepted)
+#                                           resolved when the message is accepted; files: the
+#                                           attachments, see below)
 #   claim   {"id"}                          the worker is routing it; cannot be cancelled
 #   wait    {"id", "error"}                 routing failed (releases the claim); retried
 #   routed  {"id", "session", "action"}     the router delivered it
 #   cancel  {"id"}                          the owner withdrew a pending message
 #   ack     {"id"}                          the session started on it
-#   out     {"id", "re", "text"}            the session's answer to message re
+#   transcript {"id", "text"}               what a voice message in it says, made on this box by the
+#                                           worker before routing (empty: no speech found)
+#   out     {"id", "re", "text", "files"}   the session's answer to message re
+#
+# Attachments live OUTSIDE the log, one file per attachment under media/, named
+# by a generated id plus an extension taken from the sniffed type (never from
+# the client). A record holds only {"id", "name", "type", "size"} per file:
+# the name is kept for display, the type is what the box found in the first
+# bytes. Compaction removes a media file once no kept record names it.
 #
 # A record's position is its byte offset, which only grows, so a client asks
 # for "everything after N" with a seek. Compaction (past CHAT_MAX_BYTES) keeps
@@ -35,10 +44,13 @@
 # the writer lock too (shared), so it never sees an append that is about to be
 # rolled back, and the log and its directory entry are synced before a send is
 # acknowledged.
+import contextlib as chat_contextlib
 import fcntl as chat_fcntl
 import json as chat_json
 import os as chat_os
+import re as chat_re
 import secrets as chat_secrets
+import stat as chat_stat
 import sys as chat_sys
 import threading as chat_threading
 import time as chat_time
@@ -51,7 +63,11 @@ CHAT_MAX_PENDING = 200        # messages waiting to route before a send is refus
 CHAT_TEXT_MAX = 16000         # one owner message, in characters
 CHAT_REPLY_MAX = 64000        # one answer
 CHAT_ID_CHARS = "abcdefghijklmnopqrstuvwxyz0123456789"
-CHAT_TYPES = ("head", "in", "claim", "wait", "routed", "cancel", "ack", "out")
+CHAT_MEDIA_MAX = 10 * 1024 * 1024   # one attachment, in bytes
+CHAT_MEDIA_COUNT = 5                # attachments on one message or answer
+CHAT_MEDIA_GRACE = 24 * 3600        # an unreferenced upload is kept this long (a send may still follow)
+CHAT_NAME_MAX = 120
+CHAT_TYPES = ("head", "in", "claim", "wait", "routed", "cancel", "ack", "transcript", "out")
 
 
 class ChatError(Exception):
@@ -74,6 +90,214 @@ def chat_paths():
 
 def chat_new_id(prefix):
     return prefix + "".join(chat_secrets.choice(CHAT_ID_CHARS) for _ in range(20))
+
+
+CHAT_RASTER = ("image/png", "image/jpeg", "image/gif", "image/webp")
+CHAT_RASTER_EXT = {"image/png": "png", "image/jpeg": "jpg", "image/gif": "gif", "image/webp": "webp"}
+# Voice messages: the containers a browser's MediaRecorder (webm/opus, ogg, mp4/aac)
+# and a phone's voice memo (mp3, wav) produce. The type is only a hint for the
+# player and the transcriber; audio is still served as a download.
+CHAT_AUDIO = ("audio/webm", "audio/ogg", "audio/mp4", "audio/mpeg", "audio/wav")
+CHAT_AUDIO_EXT = {"audio/webm": "webm", "audio/ogg": "ogg", "audio/mp4": "m4a", "audio/mpeg": "mp3",
+                  "audio/wav": "wav"}
+CHAT_MEDIA_RE = chat_re.compile(r"f[a-z0-9]{20}\.[a-z0-9]{1,8}")
+
+
+def chat_media_dir():
+    return chat_os.path.join(CHAT_DIR, "media")
+
+
+def chat_media_dir_checked():
+    """The media directory, refused when it is a symlink (as the chat directory
+    is), so stored media can never resolve outside the store."""
+    directory = chat_media_dir()
+    try:
+        if chat_stat.S_ISLNK(chat_os.lstat(directory).st_mode):
+            raise ChatError("the chat media directory is a symlink")
+    except FileNotFoundError:
+        pass
+    return directory
+
+
+def chat_valid_media(value):
+    return isinstance(value, str) and CHAT_MEDIA_RE.fullmatch(value) is not None
+
+
+def chat_sniff(head):
+    """The type of a file from its first bytes: a common raster image or audio
+    type, or the generic binary type. The client's idea of the type is never used."""
+    if head[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    if head[:3] == b"\xff\xd8\xff":
+        return "image/jpeg"
+    if head[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
+    if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return "image/webp"
+    if head[:4] == b"\x1a\x45\xdf\xa3":
+        return "audio/webm"
+    if head[:4] == b"OggS":
+        return "audio/ogg"
+    if head[4:8] == b"ftyp":
+        return "audio/mp4"
+    if head[:3] == b"ID3" or head[:2] in (b"\xff\xfb", b"\xff\xf3", b"\xff\xf2"):
+        return "audio/mpeg"
+    if head[:4] == b"RIFF" and head[8:12] == b"WAVE":
+        return "audio/wav"
+    return "application/octet-stream"
+
+
+def chat_clean_name(name):
+    """A client's file name, for display only: no path, no control characters
+    or brackets (it is quoted into a prompt), a bounded length."""
+    name = str(name or "").replace("\\", "/").rsplit("/", 1)[-1]
+    name = "".join(c if c.isprintable() and c not in "[]\x7f" else "_" for c in name).strip()
+    return name[:CHAT_NAME_MAX] or "file"
+
+
+def chat_extension(name):
+    ext = chat_os.path.splitext(name)[1][1:].lower()
+    return ext if chat_re.fullmatch(r"[a-z0-9]{1,8}", ext) else "bin"
+
+
+def chat_media_store(source, name, size_hint=None):
+    """Store the bytes read from SOURCE (a binary file object) as a new media
+    file and return its record: {"id", "name", "type", "size"}. Refuses more
+    than CHAT_MEDIA_MAX bytes while reading, never after. The extension of a
+    raster image comes from its sniffed type; anything else keeps a safe
+    extension of the name and is only ever served as a download."""
+    if size_hint is not None and size_hint > CHAT_MEDIA_MAX:
+        raise ChatError("file larger than %d MB" % (CHAT_MEDIA_MAX // (1024 * 1024)))
+    directory = chat_media_dir_checked()
+    chat_os.makedirs(directory, mode=0o700, exist_ok=True)
+    chat_ensure_dir()
+    chat_os.chmod(directory, 0o700)
+    ident = chat_new_id("f")
+    partial = chat_os.path.join(directory, ident + ".part")
+    fd = _chat_open(partial, chat_os.O_WRONLY | chat_os.O_CREAT | chat_os.O_EXCL)
+    total, head = 0, b""
+    try:
+        while True:
+            block = source.read(1 << 16)
+            if not block:
+                break
+            total += len(block)
+            if total > CHAT_MEDIA_MAX:
+                raise ChatError("file larger than %d MB" % (CHAT_MEDIA_MAX // (1024 * 1024)))
+            if len(head) < 16:
+                head += block[:16 - len(head)]
+            _chat_write_all(fd, block)
+        if total == 0:
+            raise ChatError("the file is empty")
+        chat_os.fsync(fd)
+    except BaseException:
+        chat_os.close(fd)
+        chat_os.unlink(partial)
+        raise
+    chat_os.close(fd)
+    kind = chat_sniff(head)
+    clean = chat_clean_name(name)
+    final = "%s.%s" % (ident, CHAT_RASTER_EXT.get(kind) or CHAT_AUDIO_EXT.get(kind) or chat_extension(clean))
+    chat_os.rename(partial, chat_os.path.join(directory, final))
+    _chat_fsync_dir(directory)
+    return {"id": final, "name": clean, "type": kind, "size": total}
+
+
+def chat_media_describe(entry):
+    """The record for an attachment a client names ({"id", "name"}), rebuilt
+    from the file on disk so nothing but the display name comes from the
+    client; None when there is no such file."""
+    ident = entry.get("id") if isinstance(entry, dict) else None
+    if not chat_valid_media(ident):
+        return None
+    try:
+        fd = chat_os.open(chat_os.path.join(chat_media_dir_checked(), ident),
+                          chat_os.O_RDONLY | chat_os.O_NOFOLLOW | chat_os.O_NONBLOCK
+                          | getattr(chat_os, "O_CLOEXEC", 0))
+    except (OSError, ChatError):
+        return None
+    try:
+        info = chat_os.fstat(fd)
+        if not chat_stat.S_ISREG(info.st_mode):
+            return None
+        head = chat_os.read(fd, 16)
+    finally:
+        chat_os.close(fd)
+    return {"id": ident, "name": chat_clean_name(entry.get("name")),
+            "type": chat_sniff(head), "size": info.st_size}
+
+
+def chat_media_files(entries):
+    """Validate the attachments of one message: a list of at most
+    CHAT_MEDIA_COUNT {"id", "name"} the box holds. Raises ChatError."""
+    if not entries:
+        return []
+    if not isinstance(entries, list) or len(entries) > CHAT_MEDIA_COUNT:
+        raise ChatError("at most %d files per message" % CHAT_MEDIA_COUNT)
+    files, seen = [], set()
+    for entry in entries:
+        described = chat_media_describe(entry)
+        if described is None:
+            raise ChatError("an attached file is no longer on the box: attach it again")
+        if described["id"] not in seen:
+            seen.add(described["id"])
+            files.append(described)
+    return files
+
+
+def chat_media_open(ident):
+    """(fd, record) for a stored attachment, or None. The record's name is the
+    one the log holds for it (display only); the type is sniffed again."""
+    described = chat_media_describe({"id": ident})
+    if described is None:
+        return None
+    for _, record in reversed(chat_read(0)[2]):
+        for entry in record.get("files") or []:
+            if isinstance(entry, dict) and entry.get("id") == ident:
+                described["name"] = chat_clean_name(entry.get("name"))
+                break
+        else:
+            continue
+        break
+    try:
+        fd = chat_os.open(chat_os.path.join(chat_media_dir_checked(), ident),
+                          chat_os.O_RDONLY | chat_os.O_NOFOLLOW | chat_os.O_NONBLOCK
+                          | getattr(chat_os, "O_CLOEXEC", 0))
+    except (OSError, ChatError):
+        return None
+    return fd, described
+
+
+def chat_media_sweep(keep):
+    """Remove media files no kept record names, once past the grace period (a
+    freshly uploaded file has no record until its message is sent). Called
+    with the writer lock held."""
+    try:
+        directory = chat_media_dir_checked()
+        names = chat_os.listdir(directory)
+    except (OSError, ChatError):
+        return
+    now = chat_time.time()
+    for name in names:
+        if name in keep:
+            continue
+        path = chat_os.path.join(directory, name)
+        try:
+            if now - chat_os.lstat(path).st_mtime > CHAT_MEDIA_GRACE:
+                chat_os.unlink(path)
+        except OSError:
+            pass
+
+
+def chat_sweep_media():
+    """Expire abandoned uploads on their own clock: compaction only runs when
+    the log grows, and an upload that is never sent adds no record. Keeps every
+    file a record of the log still names. Takes the writer lock."""
+    def run():
+        keep = {entry.get("id") for _, record in chat_read(0)[2]
+                for entry in record.get("files") or [] if isinstance(entry, dict)}
+        chat_media_sweep(keep)
+    chat_locked(run)
 
 
 def chat_valid_id(value):
@@ -330,6 +554,19 @@ def _chat_compact(log):
     chat_os.close(fd)
     chat_os.replace(pending, log)
     _chat_fsync_dir(chat_os.path.dirname(log))
+    # The dropped messages' attachments go with them, at once; anything else
+    # nobody names (an upload never sent) goes once it is past the grace period.
+
+    def named(items):
+        return {entry.get("id") for _, record in items
+                for entry in record.get("files") or [] if isinstance(entry, dict)}
+    kept_files = named((o, r) for o, r in records
+                       if (r.get("re") if r.get("t") == "out" else r.get("id")) in keep)
+    for ident in named(records) - kept_files:
+        if chat_valid_media(ident):
+            with chat_contextlib.suppress(OSError):
+                chat_os.unlink(chat_os.path.join(chat_media_dir(), ident))
+    chat_media_sweep(kept_files)
 
 
 def chat_read(after=0):
@@ -394,7 +631,7 @@ def chat_fold(records):
         if kind == "in" and mid not in messages:
             messages[mid] = {"id": mid, "text": record.get("text") or "", "re": record.get("re"),
                              "at": record.get("at"), "cid": record.get("cid"), "rp": record.get("rp"),
-                             "state": "pending",
+                             "state": "pending", "files": record.get("files") or [],
                              "session": None, "error": None, "acked": False, "cancelled": False,
                              "claimed": False}
             order.append(mid)
@@ -402,7 +639,8 @@ def chat_fold(records):
             parent = messages.get(record.get("re"))
             if parent is not None:
                 parent.setdefault("answers", []).append(
-                    {"id": mid, "text": record.get("text") or "", "at": record.get("at")})
+                    {"id": mid, "text": record.get("text") or "", "at": record.get("at"),
+                     "files": record.get("files") or []})
         elif mid in messages:
             message = messages[mid]
             if kind == "claim" and message["state"] == "pending":
@@ -416,6 +654,8 @@ def chat_fold(records):
                 message.update(state="cancelled", cancelled=True)
             elif kind == "ack":
                 message["acked"] = True
+            elif kind == "transcript":
+                message["transcript"] = record.get("text") or ""
     return [messages[mid] for mid in order]
 
 
@@ -435,7 +675,9 @@ Everything after that happens here, outside the web request:
              route is in flight (the worker claims the message first).
   reply ID   what the chosen session runs to answer message ID: the text (the
              remaining arguments, or stdin with "-" or none) is appended as an
-             answer that quotes ID, and the open app shows it at once.
+             answer that quotes ID, and the open app shows it at once. Each
+             `--file PATH` (up to 5, 10 MB each) attaches a file; with files
+             and no text the answer is the files alone.
   ack ID     what the session runs when it starts on message ID.
   status     the log's counts, as JSON.
 
@@ -448,6 +690,7 @@ import fcntl
 import json
 import os
 import shutil
+import stat
 import signal
 import subprocess
 import sys
@@ -460,6 +703,15 @@ ROUTER_INPUT = 300_000     # the router reads at most 400,000 characters of JSON
 IDLE_TICK = 1.0
 RECENT = 50                # answers handed to the router as history
 CHAT_BIN = "agent-box-chat"
+# Voice messages are turned into text on this box, with the same transcriber and
+# the same defaults as the WhatsApp bridge (a multilingual model, language found
+# by the model), because the router decides from words.
+TRANSCRIBE_TIMEOUT = 600
+TRANSCRIBE_MODEL = os.environ.get("AGENT_BOX_CHAT_TRANSCRIBE_MODEL", "").strip() or "base"
+NO_SPEECH = "(no speech was recognised in this voice message)"
+TRANSCRIPT_MAX = 20_000    # characters kept per message: the router request must stay under its limit
+CUT_SHORT = "(the recording is longer than 15 minutes: only the start was transcribed)"
+NOT_AUDIO = "(this file could not be read as audio, so it was not transcribed)"
 
 
 def route_bin():
@@ -488,6 +740,80 @@ def answer_parent(messages, mid):
     return None
 
 
+def describe_files(files):
+    """The attachments of a message as the one string the router request (and
+    the session's prompt) carries, as the WhatsApp bridge does: each stored
+    path with its display name, type and size."""
+    parts = []
+    for entry in files or []:
+        if isinstance(entry, dict) and chat_valid_media(entry.get("id")):
+            parts.append("%s (%s, %s, %d bytes)" % (
+                os.path.join(chat_media_dir(), entry["id"]),
+                chat_clean_name(entry.get("name")), entry.get("type") or "file", int(entry.get("size") or 0)))
+    return "; ".join(parts)
+
+
+def audio_files(message):
+    return [e for e in message.get("files") or []
+            if isinstance(e, dict) and chat_valid_media(e.get("id")) and e.get("type") in CHAT_AUDIO]
+
+
+def transcribe(path):
+    """The words in one audio file, from agent-box-transcribe in its own process
+    group; raises ChatError when it fails for a reason that may pass (a busy
+    box, a missing model). A recording it had to cut short keeps what was
+    transcribed, marked so; a file that is not audio at all gives a marker, since
+    waiting would never change that and later messages must not wait for it."""
+    binary = os.environ.get("AGENT_BOX_TRANSCRIBE_BIN", "").strip() or shutil.which("agent-box-transcribe")
+    if not binary:
+        raise ChatError("agent-box-transcribe is not on PATH")
+    proc = subprocess.Popen([binary, "--model", TRANSCRIBE_MODEL, "--lang", "auto", path],
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            text=True, start_new_session=True)
+    try:
+        out, err = proc.communicate(timeout=TRANSCRIBE_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        proc.communicate()
+        raise ChatError("transcription took longer than %d s" % TRANSCRIBE_TIMEOUT)
+    if proc.returncode != 0:
+        detail = (err or out or "").strip().splitlines()
+        if "could not decode" in (err or ""):
+            return NOT_AUDIO
+        raise ChatError((detail[-1] if detail else "transcriber exit %d" % proc.returncode)[-300:])
+    text = " ".join((out or "").split())
+    if "WARNING: the audio is longer than" in (err or ""):
+        text = (text + " " + CUT_SHORT).strip()
+    return text
+
+
+def transcribe_message(message):
+    """Record what the voice message says, once, before routing. The text is
+    written to the log, so a retry of a failed route never transcribes again.
+    Several clips join in order. Returns the message with its transcript."""
+    if "transcript" in message or not audio_files(message):
+        return message
+    texts = [transcribe(os.path.join(chat_media_dir(), entry["id"])) for entry in audio_files(message)]
+    text = "\n".join(t for t in texts if t)
+    if len(text) > TRANSCRIPT_MAX:
+        text = text[:TRANSCRIPT_MAX] + " (transcript cut here: too long)"
+    chat_append({"t": "transcript", "id": message["id"], "text": text})
+    return dict(message, transcript=text)
+
+
+def spoken_text(message):
+    """The message text the router and the session get: what was typed, and the
+    transcript marked as speech. What a clip says is the owner's own words, but
+    it is data from a recogniser, so it is labelled and never trusted blindly."""
+    if "transcript" not in message:
+        return message["text"]
+    spoken = "[voice message, transcribed on this box] " + (message["transcript"] or NO_SPEECH)
+    return (message["text"] + "\n" + spoken) if message["text"] else spoken
+
+
 def route_request(messages, message):
     quoted = message.get("re")
     if isinstance(quoted, str) and quoted.startswith("o"):
@@ -508,8 +834,8 @@ def route_request(messages, message):
                            "reply": earlier["answers"][-1]["text"][:2000]})
     request = {
         "channel": "web",
-        "message": {"id": message["id"], "text": message["text"], "ts": message.get("at"),
-                    "attachments": "",
+        "message": {"id": message["id"], "text": spoken_text(message), "ts": message.get("at"),
+                    "attachments": describe_files(message.get("files")),
                     "reply_to_message": quoted if isinstance(quoted, str) and quoted.startswith("w") else None,
                     "reply_to_session": quoted_session if isinstance(quoted_session, str) else None},
         "reply": "%s reply %s" % (CHAT_BIN, message["id"]),
@@ -592,6 +918,7 @@ def serve_once(state):
     if not claimed:
         return 0
     try:
+        pending = transcribe_message(pending)
         session, action = run_route(route_request(messages, pending))
     except (ChatError, OSError, subprocess.SubprocessError) as error:
         detail = str(error) or error.__class__.__name__
@@ -628,11 +955,18 @@ def worker_lock():
     return fd
 
 
+SWEEP_EVERY = 3600
+
+
 def serve():
     lock = worker_lock()   # noqa: F841 - kept open on purpose
     state = {}
+    next_sweep = 0
     while True:
         try:
+            if time.monotonic() >= next_sweep:
+                next_sweep = time.monotonic() + SWEEP_EVERY
+                chat_sweep_media()
             delay = serve_once(state)
         except (ChatError, OSError) as error:
             print("agent-box-chat: %s" % error, file=sys.stderr, flush=True)
@@ -650,16 +984,47 @@ def owner_message(mid):
     return message
 
 
-def reply(mid, words):
+def store_file(path):
+    """Copy one file of the agent's into the chat's media folder. Opened once
+    and checked as a regular file, so a path swapped for a symlink or a fifo
+    between check and read cannot redirect or hang the copy."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0))
+    except OSError as error:
+        raise ChatError("cannot read %s: %s" % (path, error.strerror or error))
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ChatError("%s is not a regular file" % path)
+    except BaseException:
+        os.close(fd)
+        raise
+    with os.fdopen(fd, "rb") as handle:
+        return chat_media_store(handle, os.path.basename(path), info.st_size)
+
+
+def reply(mid, words, paths=()):
     owner_message(mid)
-    text = " ".join(words) if words and words != ["-"] else sys.stdin.read(CHAT_REPLY_MAX + 1)
+    text = " ".join(words) if words and words != ["-"] else (
+        "" if paths and not words else sys.stdin.read(CHAT_REPLY_MAX + 1))
     text = text.strip()
-    if not text:
+    if not text and not paths:
         raise ChatError("nothing to reply: give the text as arguments or on stdin")
+    if len(paths) > CHAT_MEDIA_COUNT:
+        raise ChatError("at most %d files per answer" % CHAT_MEDIA_COUNT)
     chat_check_text(text)
     if len(text) > CHAT_REPLY_MAX:
         raise ChatError("reply longer than %d characters" % CHAT_REPLY_MAX)
-    chat_append({"t": "out", "id": chat_new_id("o"), "re": mid, "text": text})
+    record = {"t": "out", "id": chat_new_id("o"), "re": mid, "text": text}
+    stored = [store_file(path) for path in paths]
+
+    def append():
+        # The copies were made outside the lock; a file swept meanwhile (a pause
+        # of more than the grace period) must not be named by an answer.
+        if stored:
+            record["files"] = chat_media_files([{"id": f["id"], "name": f["name"]} for f in stored])
+        _chat_append_locked(record)
+    chat_locked(append)
     print("replied to %s" % mid)
 
 
@@ -679,7 +1044,29 @@ def status():
     print(json.dumps({"epoch": epoch, "bytes": size, "messages": len(messages), "states": counts}))
 
 
-USAGE = "usage: agent-box-chat reply ID [TEXT...|-] | ack ID | serve | status"
+USAGE = "usage: agent-box-chat reply ID [--file PATH]... [TEXT...|-] | ack ID | serve | status"
+
+
+def split_files(args):
+    """(words, paths) from the arguments after a reply's id: each --file PATH
+    (repeatable) is an attachment; everything else is the text. A lone "--"
+    ends the options, so text that starts with "--file" can still be sent."""
+    words, paths = [], []
+    args = list(args)
+    while args:
+        word = args.pop(0)
+        if word == "--":
+            words.extend(args)
+            break
+        if word == "--file":
+            if not args:
+                raise ChatError("--file needs a path")
+            paths.append(args.pop(0))
+        elif word.startswith("--file="):
+            paths.append(word[len("--file="):])
+        else:
+            words.append(word)
+    return words, paths
 
 
 HELP_FLAGS = ("-h", "--help")
@@ -694,7 +1081,8 @@ def main(argv):
         print(USAGE)
         return 0
     if len(argv) >= 2 and argv[0] == "reply":
-        reply(argv[1], argv[2:])
+        words, paths = split_files(argv[2:])
+        reply(argv[1], words, paths)
     elif len(argv) == 2 and argv[0] == "ack":
         ack(argv[1])
     elif argv == ["serve"]:

@@ -19,6 +19,7 @@ function rig() {
     setTimeout: (fn) => { timers.push(fn); return timers.length; },
     clearTimeout: (n) => { timers[n - 1] = null; },
     startQuote: (id, text) => quoted.push([id, text]),
+    ofItem: (item) => item.text,
   };
   vm.createContext(sandbox);
   vm.runInContext(source.slice(start, end) + '\nthis.tapToReply = tapToReply;', sandbox);  // NOSONAR: runs this repo's own chat.js in a stub

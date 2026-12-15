@@ -27,7 +27,11 @@ self.addEventListener("activate", function (event) {
 
 self.addEventListener("fetch", function (event) {
   var request = event.request;
+  // Only the app shell is ever cached. An attachment opened from a thumbnail
+  // (api/media/...) is also a navigation, so the URL is checked, not just the
+  // mode; every other API call bypasses the worker too.
   if (request.method !== "GET" || request.mode !== "navigate") return;
+  if (request.url.split("#")[0] !== self.registration.scope) return;
   event.respondWith(fetch(request).then(function (response) {
     if (response.ok) {
       var copy = response.clone();
