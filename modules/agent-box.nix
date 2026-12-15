@@ -48041,17 +48041,27 @@ CHAT_SCRIPT = """
     stage(event.dataTransfer.files);
   });
 
+  // send-focus begin
   // send() blurs the field to end an iOS dictation session. Focusing it again
-  // in the same tick undoes that and the dictation keeps recording, so only a
-  // keyboard (fine pointer) gets the focus back; on a phone the keyboard closes.
-  function refocus() {
-    if (matchMedia("(pointer: fine)").matches) input.focus();
+  // in the same tick undoes that and the dictation keeps recording. So the
+  // field keeps the focus only when the send did not come from a finger: Enter
+  // in the field, Enter/Space on the send button (a click with detail 0), or a
+  // mouse or pen click. A touch tap leaves it off. The input method decides,
+  // not pointer precision: a phone can have a hardware keyboard.
+  function keepsFocus(event) {
+    return event.detail === 0 || (!!event.pointerType && event.pointerType !== "touch");
   }
+  var keepFocus = false;
+  function refocus(keep) {
+    if (keep) input.focus();
+  }
+  form.addEventListener("click", function (event) { keepFocus = keepsFocus(event); }, true);
+  // send-focus end
 
   form.addEventListener("submit", function (event) {
     event.preventDefault();
     send();
-    refocus();
+    refocus(keepFocus);
   });
   input.addEventListener("keydown", function (event) {
     // Enter sends on a keyboard; Shift+Enter is a new line. On a phone the
@@ -48059,7 +48069,7 @@ CHAT_SCRIPT = """
     if (event.key === "Enter" && !event.shiftKey && !event.isComposing && matchMedia("(pointer: fine)").matches) {
       event.preventDefault();
       send();
-      refocus();
+      refocus(true);
     }
   });
 

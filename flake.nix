@@ -2212,6 +2212,21 @@ open(sys.argv[3], "w").write(header + yaml.safe_dump(data, sort_keys=True))' \
               touch "$out"
             '';
 
+          # Focus after send in chat.js (iOS dictation), run in a stub browser.
+          chat-focus =
+            pkgs.runCommand "agent-box-chat-focus"
+              {
+                nativeBuildInputs = [ pkgs.nodejs ];
+                test = ./tests/test-chat-focus.cjs;
+                script = ./modules/src/chat.js;
+              } ''
+              mkdir -p repo/tests repo/modules/src
+              cp "$test" repo/tests/test-chat-focus.cjs
+              cp "$script" repo/modules/src/chat.js
+              node repo/tests/test-chat-focus.cjs
+              touch "$out"
+            '';
+
           assemble-module-escaping =
             pkgs.runCommand "agent-box-assemble-module-escaping"
               {
