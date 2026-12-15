@@ -2197,6 +2197,21 @@ open(sys.argv[3], "w").write(header + yaml.safe_dump(data, sort_keys=True))' \
               touch "$out"
             '';
 
+          # Tap-to-reply vs text selection in chat.js, run in a stub browser.
+          chat-tap =
+            pkgs.runCommand "agent-box-chat-tap"
+              {
+                nativeBuildInputs = [ pkgs.nodejs ];
+                test = ./tests/test-chat-tap.cjs;
+                script = ./modules/src/chat.js;
+              } ''
+              mkdir -p repo/tests repo/modules/src
+              cp "$test" repo/tests/test-chat-tap.cjs
+              cp "$script" repo/modules/src/chat.js
+              node repo/tests/test-chat-tap.cjs
+              touch "$out"
+            '';
+
           assemble-module-escaping =
             pkgs.runCommand "agent-box-assemble-module-escaping"
               {

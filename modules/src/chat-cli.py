@@ -379,7 +379,17 @@ def split_files(args):
     return words, paths
 
 
+HELP_FLAGS = ("-h", "--help")
+
+
 def main(argv):
+    # `reply ID --help` must not send "--help" as the message: a lone help
+    # flag where the text would start prints usage instead. A longer text that
+    # merely starts with a flag is still a message.
+    if argv[:1] in (["-h"], ["--help"]) or (
+            len(argv) == 3 and argv[0] == "reply" and argv[2] in HELP_FLAGS):
+        print(USAGE)
+        return 0
     if len(argv) >= 2 and argv[0] == "reply":
         words, paths = split_files(argv[2:])
         reply(argv[1], words, paths)
