@@ -127,6 +127,17 @@ class WatchRouteTest(unittest.TestCase):
                 "event": "issue_comment", "text": "[acme/widgets] comment on PR #42: please rebase",
                 "meta": dict({"number": "42"}, **meta)}
 
+    def test_temp_files_go_to_the_state_directory_not_a_read_only_tmp(self):
+        # The receiver unit has no writable /tmp and no TMPDIR: the router's
+        # TemporaryDirectory() raised there and every batch fell back to NEW.
+        self.addCleanup(setattr, tempfile, "tempdir", tempfile.tempdir)
+        tempfile.tempdir = None
+        self.wr.use_private_tmp()
+        self.assertEqual(Path(tempfile.gettempdir()), self.wr.STATE / "tmp")
+        with tempfile.TemporaryDirectory() as made:
+            self.assertEqual(Path(made).parent, self.wr.STATE / "tmp")
+        self.assertEqual((self.wr.STATE / "tmp").stat().st_mode & 0o777, 0o700)
+
     def test_routed_source_uses_configured_webhook_state(self):
         state = self.home / "custom-webhook"
         state.mkdir()

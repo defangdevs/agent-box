@@ -14251,6 +14251,7 @@ import socket
 import string
 import subprocess
 import sys
+import tempfile
 import time
 from urllib.request import urlopen
 
@@ -14980,10 +14981,25 @@ def links_text(result):
     return "\n".join(lines)
 
 
+def use_private_tmp():
+    """The receiver unit runs with ProtectSystem=strict, no TMPDIR and no
+    writable /tmp, so the router's tempfile.TemporaryDirectory() (its model call
+    runs in an empty temp cwd) raised, ask() swallowed it, and every batch came
+    back "no-answer" and started a worker: the router never once chose a session.
+    Keep temp files under our own state directory, which the unit can write."""
+    directory = STATE / "tmp"
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    tempfile.tempdir = str(directory)
+
+
 def main():
     if len(sys.argv) < 2 or sys.argv[1] not in ("route", "links"):
         raise RuntimeError("usage: agent-box-watch-route route < batch.json | links < decision.json")
     data = json.loads(sys.stdin.read(2_000_000) or "{}")
+    try:
+        use_private_tmp()
+    except OSError as error:
+        log("no private temp directory: %s" % str(error)[:200])
     if sys.argv[1] == "links":
         print(links_text(data))
         return
