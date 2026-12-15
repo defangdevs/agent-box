@@ -4809,6 +4809,219 @@ def restart_all():
             sys.stderr.write("restart_all: pid %d: %s\n" % (pid, exc))
 
 
+# Custom domain (issue #1235). The primary address of the box is fixed by the
+# root-owned config; this lets the user serve the same pages on a name of
+# their own with no root. The daemon writes ONE Caddy snippet into the
+# caddy-readable ~/sites backing dir and reloads caddy (the polkit grant that
+# ~/sites already relies on). The snippet imports the (agent_box_ui) snippet
+# of the generated Caddyfile, so the terminal, settings and downloads answer
+# on the new name exactly as they do on the primary. The portal handover
+# stays on the primary address.
+SITES_DIR = os.environ.get("AGENT_BOX_SITES_DIR", "")
+WEB_DOMAIN = os.environ.get("AGENT_BOX_WEB_DOMAIN", "")
+WEB_ALIASES = [a.lower() for a in
+               os.environ.get("AGENT_BOX_WEB_ALIASES", "").split(",") if a]
+CUSTOM_DOMAIN_FILE = "agent-box-domain.caddy"
+CUSTOM_DOMAIN_MARK = "# agent-box custom domain: "
+_DOMAIN_LABEL = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
+_domain_lock = threading.Lock()
+
+
+def normalize_custom_domain(raw):
+    """The lower-case DNS name, or an error string beginning "!".
+
+    Strict on purpose: the name is written into a Caddyfile, so anything but
+    letters, digits, hyphens and dots is refused instead of escaped.
+    """
+    name = (raw or "").strip().lower().rstrip(".")
+    if not name or len(name) > 253:
+        return "!Enter a DNS name such as box.example.com."
+    labels = name.split(".")
+    if len(labels) < 2 or not all(_DOMAIN_LABEL.match(x) for x in labels):
+        return ("!Use a DNS name with at least two parts, such as "
+                "box.example.com. Letters, digits and hyphens only.")
+    if labels[-1].isdigit():
+        return "!An IP address is not a DNS name."
+    if name == WEB_DOMAIN.lower() or name in WEB_ALIASES:
+        return "!The box already serves %s." % name
+    return name
+
+
+def custom_domain_path():
+    return os.path.join(SITES_DIR, CUSTOM_DOMAIN_FILE)
+
+
+def current_custom_domain():
+    """The name in the snippet this daemon wrote, or "" when there is none."""
+    try:
+        with open(custom_domain_path(), encoding="utf-8") as handle:
+            first = handle.readline().rstrip("\n")
+    except OSError:
+        return ""
+    if first.startswith(CUSTOM_DOMAIN_MARK):
+        name = first[len(CUSTOM_DOMAIN_MARK):]
+        if _DOMAIN_LABEL.match(name.split(".")[0] or "-"):
+            return name
+    return ""
+
+
+def box_ipv4():
+    """The IPv4 address the DNS record must point at, or "" if unknown."""
+    try:
+        socket.inet_aton(WEB_DOMAIN)
+        return WEB_DOMAIN
+    except OSError:
+        pass
+    try:
+        return socket.gethostbyname(WEB_DOMAIN) if WEB_DOMAIN else ""
+    except OSError:
+        return ""
+
+
+def dns_points_here(name):
+    """(ok, addresses seen). Only A records count: Let's Encrypt validates
+    over the address the box actually listens on."""
+    try:
+        infos = socket.getaddrinfo(name, 443, socket.AF_INET,
+                                   socket.SOCK_STREAM)
+    except OSError:
+        return False, []
+    seen = sorted({info[4][0] for info in infos})
+    return box_ipv4() in seen, seen
+
+
+def caddy_reload():
+    """True when caddy accepted the new configuration. A reload of an invalid
+    Caddyfile is refused and leaves the running configuration in place."""
+    systemctl = (shutil.which("systemctl")
+                 or "/run/current-system/sw/bin/systemctl")
+    try:
+        proc = subprocess.run([systemctl, "reload", "caddy.service"],
+                              check=False, capture_output=True, timeout=60)
+    except (OSError, subprocess.SubprocessError) as exc:
+        sys.stderr.write("custom_domain: reload: %s\n" % exc)
+        return False
+    sys.stderr.write("custom_domain: reload rc=%d\n" % proc.returncode)
+    return proc.returncode == 0
+
+
+def _write_custom_domain(text):
+    """Replace the snippet atomically; None removes it."""
+    path = custom_domain_path()
+    if text is None:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(path)
+        return
+    fd, tmp = tempfile.mkstemp(dir=SITES_DIR, prefix=".domain-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
+def custom_domain_snippet(name):
+    return (
+        CUSTOM_DOMAIN_MARK + name + "\n"
+        "# Written by Settings -> Maintenance -> Custom domain. Remove it\n"
+        "# there, or delete this file and reload caddy.\n"
+        + name + " {\n"
+        "  import acme_alpn_only\n"
+        "  import agent_box_ui\n"
+        "}\n")
+
+
+def set_custom_domain(raw):
+    """(message, kind) for the page. Refuses a name whose DNS does not point
+    at this box yet: asking Let's Encrypt for a certificate before that only
+    burns its failed-validation quota."""
+    if not SITES_DIR:
+        return "Custom domains are not available on this box.", "error"
+    name = normalize_custom_domain(raw)
+    if name.startswith("!"):
+        return name[1:], "error"
+    ok, seen = dns_points_here(name)
+    if not ok:
+        return ("%s does not point at this box yet. Create the A record "
+                "%s -> %s, wait for DNS, and try again. DNS answered: %s."
+                % (name, name, box_ipv4() or "(unknown)",
+                   ", ".join(seen) or "nothing"), "error")
+    with _domain_lock:
+        try:
+            with open(custom_domain_path(), encoding="utf-8") as handle:
+                previous = handle.read()
+        except OSError:
+            previous = None
+        try:
+            _write_custom_domain(custom_domain_snippet(name))
+        except OSError as exc:
+            return "Could not write the Caddy snippet: %s." % exc.strerror, "error"
+        if caddy_reload():
+            return ("Now serving https://%s/. Its certificate is requested on "
+                    "the first visit, which can take a few seconds." % name,
+                    "ok")
+        # Caddy refused the file (or is not reachable): put things back so a
+        # later, unrelated reload cannot trip over it.
+        with contextlib.suppress(OSError):
+            _write_custom_domain(previous)
+        return ("Caddy did not accept the new name, so nothing changed.",
+                "error")
+
+
+def clear_custom_domain():
+    if not SITES_DIR:
+        return "Custom domains are not available on this box.", "error"
+    with _domain_lock:
+        try:
+            _write_custom_domain(None)
+        except OSError as exc:
+            return "Could not remove the snippet: %s." % exc.strerror, "error"
+        if caddy_reload():
+            return "The custom domain is removed.", "ok"
+    return "The snippet is gone, but caddy did not reload.", "error"
+
+
+def render_domain_row():
+    if not SITES_DIR:
+        return ""
+    name = current_custom_domain()
+    ip = box_ipv4()
+    record = ("Create this DNS record at your DNS provider: <code>A</code> "
+              "record for your name, pointing at <code>%s</code>. "
+              % html.escape(ip)) if ip else ""
+    if name:
+        state = ("Serving <a href=\"https://%s/\">%s</a>. " %
+                 (html.escape(name), html.escape(name)))
+        clear = ("""<form method="post" action="%s/domain"
+              onsubmit="return confirm('Stop serving this name?');">
+          <input type="hidden" name="action" value="clear">
+          <button type="submit" class="btn danger-btn">Remove</button>
+        </form>""" % html.escape(BASE))
+    else:
+        state, clear = "", ""
+    return """<li>
+        <span class="dz"><strong>Custom domain</strong>
+        <span class="note">Serve this box on a name of your own, in addition
+        to its main address. {state}{record}Saving checks that the name
+        resolves to this box, then asks Caddy to accept it; the
+        certificate is issued on the first visit. Sign-in through the portal
+        stays on the main address.</span></span>
+        <form method="post" action="{base}/domain">
+          <input type="hidden" name="action" value="set">
+          <input type="text" name="name" placeholder="box.example.com"
+                 value="{value}" maxlength="253" spellcheck="false"
+                 autocomplete="off" required>
+          <button type="submit" class="btn" data-busy-label="Checking&hellip;">Save</button>
+        </form>
+        {clear}
+      </li>""".format(state=state, record=record, base=html.escape(BASE),
+                      value=html.escape(name), clear=clear)
+
+
 def update_box():
     """Trigger the box update oneshot via the allowlisted sudo command.
     --no-block (baked into UPDATE_CMD) means this returns immediately;
@@ -5772,6 +5985,7 @@ BODY = """<main>
           <button type="submit" class="btn danger-btn">Restart all sessions</button>
         </form>
       </li>
+      {domain_row}
       {update_row}
       {reboot_row}
     </ul>
@@ -8231,6 +8445,7 @@ def render_page(message="", kind="ok", prefer_connect_feedback=False,
             ) + (render_sk_section() if want("sk-section") else ""),
             # Neither row is a region a partial render can keep, and each
             # asks systemd for its unit's state.
+            domain_row=render_domain_row() if sections is None else "",
             update_row=(
                 UPDATE_ROW.format(base=html.escape(BASE), update_line=render_update_line())
                 if UPDATE_CMD and sections is None else ""
@@ -12872,6 +13087,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
             # EnvironmentFiles, which per-session restarts can't.
             restart_all()
             self._redirect("ok=restarted")
+        elif path == BASE + "/domain" and SITES_DIR:
+            if form.get("action", [""])[0] == "clear":
+                message, kind = clear_custom_domain()
+            else:
+                message, kind = set_custom_domain(form.get("name", [""])[0])
+            self._send_html(render_page(message, kind=kind),
+                            status=200 if kind == "ok" else 400)
         elif path == BASE + "/update" and UPDATE_CMD:
             update_box()
             self._redirect("ok=update")

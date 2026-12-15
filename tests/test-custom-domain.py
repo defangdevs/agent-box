@@ -1,0 +1,119 @@
+#!/usr/bin/env python3
+"""The settings page's custom-domain row (issue #1235).
+
+The daemon writes a Caddy snippet from a name the user typed, so what these
+tests pin is the part that must not go wrong quietly:
+
+* a name is refused unless it is a plain DNS name, because it is written into
+  a Caddyfile (no braces, spaces, newlines, IPs, or the names Caddy already
+  serves, which would make the whole reload fail);
+* DNS that does not point at the box is refused BEFORE anything is written, so
+  no certificate request is wasted;
+* a reload caddy rejects puts the previous file back.
+
+Subject: the golden payload, as in test-profile-panel.py.
+"""
+import importlib.machinery
+import importlib.util
+import os
+import pathlib
+import tempfile
+import unittest
+
+REPO = pathlib.Path(__file__).resolve().parent.parent
+DAEMON = (REPO / "tests" / "golden" / "web" / "payloads"
+          / "agent-box-settings" / "bin" / "agent-box-settings")
+
+
+def load(sites):
+    saved = dict(os.environ)
+    os.environ.clear()
+    os.environ.update({
+        "PATH": saved.get("PATH", "/usr/bin:/bin"),
+        "AGENT_BOX_SETTINGS_USER": "agent",
+        "AGENT_BOX_SETTINGS_ENV_FILE": os.path.join(sites or "/tmp", "env"),
+        "AGENT_BOX_SESSIONS_FILE": os.path.join(sites or "/tmp", "sessions"),
+        "AGENT_BOX_AGENTS": "claude,shell",
+        "AGENT_BOX_DEFAULT_AGENT": "claude",
+        "HOME": sites or "/tmp",
+        "AGENT_BOX_SITES_DIR": sites,
+        "AGENT_BOX_WEB_DOMAIN": "203.0.113.7",
+        "AGENT_BOX_WEB_ALIASES": "203-0-113-7.sslip.io",
+    })
+    try:
+        loader = importlib.machinery.SourceFileLoader("daemon_cd", str(DAEMON))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+        return mod
+    finally:
+        os.environ.clear()
+        os.environ.update(saved)
+
+
+class CustomDomain(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = tmp.name
+        self.d = load(self.dir)
+        self.reload_ok = True
+        self.dns = (True, ["203.0.113.7"])
+        self.d.caddy_reload = lambda: self.reload_ok
+        self.d.dns_points_here = lambda name: self.dns
+        self.path = os.path.join(self.dir, "agent-box-domain.caddy")
+
+    def test_refuses_names_that_are_not_plain_dns(self):
+        for bad in ["", "box", "a b.example.com", "x.example.com {",
+                    "x.example.com\nimport foo", "-a.example.com",
+                    "1.2.3.4", "203.0.113.7", "203-0-113-7.sslip.io",
+                    "{$X}.example.com", "a..example.com"]:
+            self.assertTrue(self.d.normalize_custom_domain(bad)
+                            .startswith("!"), bad)
+        self.assertEqual(self.d.normalize_custom_domain(" Box.Example.COM. "),
+                         "box.example.com")
+
+    def test_writes_snippet_and_reports_it(self):
+        msg, kind = self.d.set_custom_domain("box.example.com")
+        self.assertEqual(kind, "ok", msg)
+        with open(self.path) as fh:
+            text = fh.read()
+        self.assertIn("box.example.com {\n  import acme_alpn_only\n"
+                      "  import agent_box_ui\n}", text)
+        self.assertEqual(self.d.current_custom_domain(), "box.example.com")
+        self.assertIn("box.example.com", self.d.render_domain_row())
+
+    def test_dns_mismatch_writes_nothing(self):
+        self.dns = (False, ["198.51.100.1"])
+        msg, kind = self.d.set_custom_domain("box.example.com")
+        self.assertEqual(kind, "error")
+        self.assertIn("198.51.100.1", msg)
+        self.assertFalse(os.path.exists(self.path))
+
+    def test_rejected_reload_restores_previous_file(self):
+        self.d.set_custom_domain("old.example.com")
+        self.reload_ok = False
+        msg, kind = self.d.set_custom_domain("new.example.com")
+        self.assertEqual(kind, "error")
+        self.assertEqual(self.d.current_custom_domain(), "old.example.com")
+
+    def test_rejected_reload_without_previous_leaves_no_file(self):
+        self.reload_ok = False
+        self.d.set_custom_domain("box.example.com")
+        self.assertFalse(os.path.exists(self.path))
+
+    def test_clear(self):
+        self.d.set_custom_domain("box.example.com")
+        msg, kind = self.d.clear_custom_domain()
+        self.assertEqual(kind, "ok", msg)
+        self.assertEqual(self.d.current_custom_domain(), "")
+
+    def test_row_hidden_without_sites_dir(self):
+        self.assertEqual(load("").render_domain_row(), "")
+
+    def test_row_names_the_dns_record(self):
+        self.assertIn("203.0.113.7", self.d.render_domain_row())
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -104,7 +104,15 @@ https:// {
   respond 404
 }
 
-golden.example.org {
+# Everything the primary address serves lives in this snippet, so a name the
+# user adds at runtime (Settings -> Maintenance -> Custom domain, issue #1235)
+# can serve the same terminal, settings and downloads without root:
+#
+#     custom.example.com { import acme_alpn_only; import agent_box_ui }
+#
+# The primary block that imports it follows the per-user routes below. TLS is
+# chosen by each importing block, never here.
+(agent_box_ui) {
   # Delete separately: adding this to the block below would defer all of its
   # headers and override the downloads route's stricter CSP.
   header {
@@ -113,7 +121,6 @@ golden.example.org {
   }
   # Access log to the journal — the fail2ban jail counts 401s here.
   log
-  import acme_alpn_only
   # zstd only (no gzip fallback): the terminal, settings and downloads
   # payloads here are all served to browsers new enough to run this
   # page's JS in the first place, and zstd's default level is cheap on
@@ -802,6 +809,12 @@ handle {
   }
 }
 
+}
+
+
+golden.example.org {
+  import acme_alpn_only
+  import agent_box_ui
 }
 
 # Per-user snippet directories. Each agent user's ~/sites/ symlinks

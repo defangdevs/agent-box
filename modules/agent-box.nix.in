@@ -4534,6 +4534,12 @@ in
       + "\n"
       + lib.optionalString (rootUser != null) (indent "  " (rootBlock rootUser))
       + "}\n\n"
+      + lib.replaceStrings [ "@DOMAIN@" "@TLS_POLICY@" ]
+          [ cfg.web.domain
+            (if webDomainIsPrivateIpv4 then "internal_ca"
+             else if webDomainIsIpv4 then "acme_ip_shortlived" else "acme_alpn_only") ] ''
+        @@include:src/caddyfile-primary.caddy@@
+      '' + "\n"
       + lib.concatMapStrings (alias:
         lib.replaceStrings [ "@ALIAS@" "@DOMAIN@" "@WEBHOOK_ROUTES@" ]
           [ alias cfg.web.domain
@@ -4829,6 +4835,13 @@ in
             # what needs to know where the tree is. The same dir the
             # tmpfiles rule creates and ~/downloads points at.
             + "AGENT_BOX_DOWNLOADS_DIR=${downloadsDirOf name}\n"
+            # The custom-domain card (issue #1235) writes its Caddy snippet
+            # into this user's ~/sites backing dir and must refuse the names
+            # the Caddyfile already serves.
+            + "AGENT_BOX_SITES_DIR=/var/lib/agent-box-sites/${name}\n"
+            + "AGENT_BOX_WEB_DOMAIN=${cfg.web.domain}\n"
+            + lib.optionalString (webAliases != [ ])
+                "AGENT_BOX_WEB_ALIASES=${lib.concatStringsSep "," webAliases}\n"
             + lib.optionalString (name == rootUser) (
                 # This daemon also serves the vhost root: GET / picks a
                 # user (with one terminal user, the norm, it redirects
