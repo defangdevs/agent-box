@@ -16754,6 +16754,28 @@ CHAT_SCRIPT = """
     return m.acked ? s + " - working" : s;
   }
 
+  // tap-to-reply begin
+  // A tap on a bubble quotes it. The decision waits a moment: a double-click
+  // (its second click cancels the first) selects a word, and a tap inside
+  // selected text clears the selection only after the click event, so the
+  // selection is read when the timer fires, not at click time. Text that is
+  // still selected then is a selection, not a tap.
+  var TAP_DELAY = 250;
+  function tapToReply(item) {
+    var timer = null;
+    return function (event) {
+      if (event.target.closest("a, button")) return;
+      if (timer !== null) { clearTimeout(timer); timer = null; return; }
+      timer = setTimeout(function () {
+        timer = null;
+        var sel = window.getSelection && window.getSelection();
+        if (sel && !sel.isCollapsed && sel.toString().length > 0) return;
+        startQuote(item.id, item.text);
+      }, TAP_DELAY);
+    };
+  }
+  // tap-to-reply end
+
   function bubble(view, item, mine) {
     var row = el("div", "row " + (mine ? "mine" : "theirs"));
     row.id = "m-" + item.id;
@@ -16783,10 +16805,7 @@ CHAT_SCRIPT = """
     }
     meta.appendChild(el("span", "tm", time(item.at)));
     b.appendChild(meta);
-    b.addEventListener("click", function (event) {
-      if (event.target.closest("a, button")) return;
-      startQuote(item.id, item.text);
-    });
+    b.addEventListener("click", tapToReply(item));
     row.appendChild(b);
     return row;
   }
