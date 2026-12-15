@@ -7342,6 +7342,9 @@ STYLE = """<style>
   .dz { display: flex; flex-direction: column; min-width: 0; }
   .dz strong { font-size: 14px; }
   .dz .note { margin: 2px 0 0; }
+  /* Security keys: the key line fills the row; the trash button stays at the end. */
+  #sk-rows .dz { flex: 1 1 auto; }
+  #sk-rows .sk-line { box-sizing: border-box; width: 100%; margin-top: 6px; }
   .update-state { color: #8b949e; }
   .update-state[data-state=available] { color: #d29922; }
   .update-state[data-state=current] { color: #3fb950; }
