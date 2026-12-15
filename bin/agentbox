@@ -4287,7 +4287,8 @@ class Renderer:
                 ]:
                     text = text.replace(token, value)
             left = re.findall(r"@[A-Z_]+@", text.replace(
-                "@WEBHOOK_ROUTES@", "").replace("@PORTAL_HINT@", ""))
+                "@WEBHOOK_ROUTES@", "").replace("@PORTAL_HINT@", "")
+                .replace("@PORTAL_ROUTES@", ""))
             if left:
                 raise ConfigError(
                     f"caddyfile-{name}.caddy has unbound token(s) "
@@ -4303,12 +4304,14 @@ class Renderer:
                 parts.append(bind("webhook", u))
             # The handover route (issue #541), emitted only when it is
             # provisioned — same reason the webhook block is conditional.
-            if self.portal_handoff(u):
-                parts.append(bind("portal", u))
             parts.append(bind("terminal", u))
         parts.append(bind("root", root_user))
         parts.append("}\n\n")
-        parts.append(bind("primary"))
+        # The portal handover stays on the primary address only; it is not part
+        # of the (agent_box_ui) snippet a custom name imports.
+        portal = "".join(bind("portal", u) for u in self.spec.users
+                         if self.portal_handoff(u))
+        parts.append(bind("primary").replace("@PORTAL_ROUTES@", portal))
         routes = "".join(
             "".join(f"  {line}\n" if line else "\n"
                     for line in bind("webhook", u).splitlines())

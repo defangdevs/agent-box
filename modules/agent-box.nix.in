@@ -4529,15 +4529,18 @@ in
         @@include:src/caddyfile-header.caddy@@
       ''
       + lib.concatMapStringsSep "\n"
-          (name: indent "  " (webhookCaddyBlock name + portalCaddyBlock name
+          (name: indent "  " (webhookCaddyBlock name
                               + terminalCaddyBlock name)) terminalUsers
       + "\n"
       + lib.optionalString (rootUser != null) (indent "  " (rootBlock rootUser))
       + "}\n\n"
-      + lib.replaceStrings [ "@DOMAIN@" "@TLS_POLICY@" ]
+      + lib.replaceStrings [ "@DOMAIN@" "@TLS_POLICY@" "@PORTAL_ROUTES@" ]
           [ cfg.web.domain
             (if webDomainIsPrivateIpv4 then "internal_ca"
-             else if webDomainIsIpv4 then "acme_ip_shortlived" else "acme_alpn_only") ] ''
+             else if webDomainIsIpv4 then "acme_ip_shortlived" else "acme_alpn_only")
+            # The portal handover stays on the primary address only; it is not
+            # part of the (agent_box_ui) snippet a custom name imports.
+            (lib.concatMapStrings (name: indent "  " (portalCaddyBlock name)) terminalUsers) ] ''
         @@include:src/caddyfile-primary.caddy@@
       '' + "\n"
       + lib.concatMapStrings (alias:

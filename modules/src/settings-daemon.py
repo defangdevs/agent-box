@@ -99,6 +99,7 @@ import hashlib
 import hmac
 import html
 import http.server
+import ipaddress
 import json
 import mimetypes
 import os
@@ -4851,18 +4852,35 @@ def custom_domain_path():
     return os.path.join(SITES_DIR, CUSTOM_DOMAIN_FILE)
 
 
-def current_custom_domain():
-    """The name in the snippet this daemon wrote, or "" when there is none."""
+def read_custom_domain_file():
+    """(text, error). text is None when the file is absent; error is a
+    message when it exists but cannot be read, so callers refuse to replace
+    it instead of crashing the page."""
     try:
         with open(custom_domain_path(), encoding="utf-8") as handle:
-            first = handle.readline().rstrip("\n")
-    except OSError:
-        return ""
-    if first.startswith(CUSTOM_DOMAIN_MARK):
-        name = first[len(CUSTOM_DOMAIN_MARK):]
-        if _DOMAIN_LABEL.match(name.split(".")[0] or "-"):
-            return name
+            return handle.read(), ""
+    except FileNotFoundError:
+        return None, ""
+    except (OSError, UnicodeDecodeError) as exc:
+        return None, "%s cannot be read (%s)." % (
+            CUSTOM_DOMAIN_FILE, getattr(exc, "strerror", None) or "not text")
+
+
+def custom_domain_conflict(text):
+    """Message when an existing file is not ours to replace or delete."""
+    if text is not None and not text.startswith(CUSTOM_DOMAIN_MARK):
+        return ("%s in ~/sites was not written by Settings, so it was left "
+                "alone. Rename or remove it first." % CUSTOM_DOMAIN_FILE)
     return ""
+
+
+def current_custom_domain():
+    """The name in the snippet this daemon wrote, or "" when there is none."""
+    text, _error = read_custom_domain_file()
+    if not text or not text.startswith(CUSTOM_DOMAIN_MARK):
+        return ""
+    name = text.split("\n", 1)[0][len(CUSTOM_DOMAIN_MARK):]
+    return name if normalize_custom_domain(name) == name else ""
 
 
 def box_ipv4():
@@ -4878,26 +4896,52 @@ def box_ipv4():
         return ""
 
 
-def dns_points_here(name):
-    """(ok, addresses seen). Only A records count: Let's Encrypt validates
-    over the address the box actually listens on."""
+def private_web_domain():
+    """True when the primary address is one no public CA validates: then the
+    custom name must use caddy's own CA too, as the primary does."""
     try:
-        infos = socket.getaddrinfo(name, 443, socket.AF_INET,
-                                   socket.SOCK_STREAM)
-    except OSError:
-        return False, []
-    seen = sorted({info[4][0] for info in infos})
-    return box_ipv4() in seen, seen
+        ip = ipaddress.ip_address(WEB_DOMAIN)
+    except ValueError:
+        return False
+    if ip.version != 4:
+        return False
+    # Explicit ranges, as the renderers use: `is_private` also covers the
+    # documentation ranges, which are not what a box on a public IP is.
+    return any(ip in ipaddress.ip_network(net) for net in (
+        "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10",
+        "127.0.0.0/8", "169.254.0.0/16"))
+
+
+def dns_points_here(name):
+    """(ok, problem). Every A answer must be this box and no AAAA may exist:
+    a stale record sends some clients (and the CA) to another server."""
+    here = box_ipv4()
+    found = {}
+    for family, label in ((socket.AF_INET, "A"), (socket.AF_INET6, "AAAA")):
+        try:
+            infos = socket.getaddrinfo(name, 443, family, socket.SOCK_STREAM)
+        except OSError:
+            infos = []
+        found[label] = sorted({info[4][0] for info in infos})
+    if found["A"] != [here]:
+        return False, ("DNS answered A: %s." % (", ".join(found["A"])
+                                                or "nothing"))
+    if found["AAAA"]:
+        return False, ("Remove the AAAA record (%s); only the A record may "
+                       "point at this box." % ", ".join(found["AAAA"]))
+    return True, ""
 
 
 def caddy_reload():
     """True when caddy accepted the new configuration. A reload of an invalid
-    Caddyfile is refused and leaves the running configuration in place."""
+    Caddyfile is refused and leaves the running configuration in place. The
+    timeout outlasts systemd's own 90 s limit on the reload job, so the answer
+    is the job's final result and not a guess."""
     systemctl = (shutil.which("systemctl")
                  or "/run/current-system/sw/bin/systemctl")
     try:
         proc = subprocess.run([systemctl, "reload", "caddy.service"],
-                              check=False, capture_output=True, timeout=60)
+                              check=False, capture_output=True, timeout=150)
     except (OSError, subprocess.SubprocessError) as exc:
         sys.stderr.write("custom_domain: reload: %s\n" % exc)
         return False
@@ -4925,14 +4969,24 @@ def _write_custom_domain(text):
 
 
 def custom_domain_snippet(name):
+    tls = "internal_ca" if private_web_domain() else "acme_alpn_only"
     return (
         CUSTOM_DOMAIN_MARK + name + "\n"
         "# Written by Settings -> Maintenance -> Custom domain. Remove it\n"
         "# there, or delete this file and reload caddy.\n"
         + name + " {\n"
-        "  import acme_alpn_only\n"
+        "  import " + tls + "\n"
         "  import agent_box_ui\n"
         "}\n")
+
+
+def _restore_custom_domain(previous):
+    """True when the file is back as it was (or was never there)."""
+    try:
+        _write_custom_domain(previous)
+    except OSError:
+        return False
+    return True
 
 
 def set_custom_domain(raw):
@@ -4944,45 +4998,58 @@ def set_custom_domain(raw):
     name = normalize_custom_domain(raw)
     if name.startswith("!"):
         return name[1:], "error"
-    ok, seen = dns_points_here(name)
+    ok, problem = dns_points_here(name)
     if not ok:
         return ("%s does not point at this box yet. Create the A record "
-                "%s -> %s, wait for DNS, and try again. DNS answered: %s."
-                % (name, name, box_ipv4() or "(unknown)",
-                   ", ".join(seen) or "nothing"), "error")
+                "%s -> %s, wait for DNS, and try again. %s"
+                % (name, name, box_ipv4() or "(unknown)", problem), "error")
     with _domain_lock:
-        try:
-            with open(custom_domain_path(), encoding="utf-8") as handle:
-                previous = handle.read()
-        except OSError:
-            previous = None
+        previous, error = read_custom_domain_file()
+        error = error or custom_domain_conflict(previous)
+        if error:
+            return error, "error"
         try:
             _write_custom_domain(custom_domain_snippet(name))
         except OSError as exc:
             return "Could not write the Caddy snippet: %s." % exc.strerror, "error"
         if caddy_reload():
-            return ("Now serving https://%s/. Its certificate is requested on "
-                    "the first visit, which can take a few seconds." % name,
-                    "ok")
+            if private_web_domain():
+                return ("Caddy accepted %s. This box is on a private address, "
+                        "so its certificate comes from Caddy's own CA and "
+                        "browsers must trust it." % name, "ok")
+            return ("Caddy accepted %s. HTTPS can take a few minutes to "
+                    "become available while the certificate is issued."
+                    % name, "ok")
         # Caddy refused the file (or is not reachable): put things back so a
         # later, unrelated reload cannot trip over it.
-        with contextlib.suppress(OSError):
-            _write_custom_domain(previous)
-        return ("Caddy did not accept the new name, so nothing changed.",
-                "error")
+        if _restore_custom_domain(previous):
+            return ("Caddy did not accept the new name, so nothing changed.",
+                    "error")
+        return ("Caddy did not accept the new name, and the old snippet "
+                "could not be restored: %s is still the rejected one. Fix or "
+                "delete it in ~/sites." % CUSTOM_DOMAIN_FILE, "error")
 
 
 def clear_custom_domain():
     if not SITES_DIR:
         return "Custom domains are not available on this box.", "error"
     with _domain_lock:
+        previous, error = read_custom_domain_file()
+        error = error or custom_domain_conflict(previous)
+        if error:
+            return error, "error"
         try:
             _write_custom_domain(None)
         except OSError as exc:
             return "Could not remove the snippet: %s." % exc.strerror, "error"
         if caddy_reload():
             return "The custom domain is removed.", "ok"
-    return "The snippet is gone, but caddy did not reload.", "error"
+        # Keep Remove available: the live config may still serve the name.
+        if _restore_custom_domain(previous):
+            return ("Caddy did not reload, so the name is still served. "
+                    "Try Remove again.", "error")
+    return ("The snippet is gone but Caddy did not reload; the name may "
+            "still be served until the next reload.", "error")
 
 
 def render_domain_row():
@@ -4996,7 +5063,7 @@ def render_domain_row():
     if name:
         state = ("Serving <a href=\"https://%s/\">%s</a>. " %
                  (html.escape(name), html.escape(name)))
-        clear = ("""<form method="post" action="%s/domain"
+        clear = ("""<form method="post" action="%s/domain" data-native
               onsubmit="return confirm('Stop serving this name?');">
           <input type="hidden" name="action" value="clear">
           <button type="submit" class="btn danger-btn">Remove</button>
@@ -5010,7 +5077,7 @@ def render_domain_row():
         resolves to this box, then asks Caddy to accept it; the
         certificate is issued on the first visit. Sign-in through the portal
         stays on the main address.</span></span>
-        <form method="post" action="{base}/domain">
+        <form method="post" action="{base}/domain" data-native>
           <input type="hidden" name="action" value="set">
           <input type="text" name="name" placeholder="box.example.com"
                  value="{value}" maxlength="253" spellcheck="false"

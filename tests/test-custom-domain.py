@@ -9,7 +9,8 @@ tests pin is the part that must not go wrong quietly:
   serves, which would make the whole reload fail);
 * DNS that does not point at the box is refused BEFORE anything is written, so
   no certificate request is wasted;
-* a reload caddy rejects puts the previous file back.
+* a reload caddy rejects puts the previous file back;
+* a file Settings did not write is never replaced or deleted.
 
 Subject: the golden payload, as in test-profile-panel.py.
 """
@@ -58,7 +59,7 @@ class CustomDomain(unittest.TestCase):
         self.dir = tmp.name
         self.d = load(self.dir)
         self.reload_ok = True
-        self.dns = (True, ["203.0.113.7"])
+        self.dns = (True, "")
         self.d.caddy_reload = lambda: self.reload_ok
         self.d.dns_points_here = lambda name: self.dns
         self.path = os.path.join(self.dir, "agent-box-domain.caddy")
@@ -84,7 +85,7 @@ class CustomDomain(unittest.TestCase):
         self.assertIn("box.example.com", self.d.render_domain_row())
 
     def test_dns_mismatch_writes_nothing(self):
-        self.dns = (False, ["198.51.100.1"])
+        self.dns = (False, "DNS answered A: 198.51.100.1.")
         msg, kind = self.d.set_custom_domain("box.example.com")
         self.assertEqual(kind, "error")
         self.assertIn("198.51.100.1", msg)
@@ -107,6 +108,44 @@ class CustomDomain(unittest.TestCase):
         msg, kind = self.d.clear_custom_domain()
         self.assertEqual(kind, "ok", msg)
         self.assertEqual(self.d.current_custom_domain(), "")
+
+    def test_manual_file_is_never_replaced_or_deleted(self):
+        with open(self.path, "w") as fh:
+            fh.write("manual.example.com { respond 200 }\n")
+        for call in (lambda: self.d.set_custom_domain("box.example.com"),
+                     self.d.clear_custom_domain):
+            msg, kind = call()
+            self.assertEqual(kind, "error")
+            self.assertIn("not written by Settings", msg)
+        with open(self.path) as fh:
+            self.assertIn("manual.example.com", fh.read())
+
+    def test_unreadable_file_does_not_crash_the_page(self):
+        with open(self.path, "wb") as fh:
+            fh.write(b"\xff\xfe\x00")
+        self.assertEqual(self.d.current_custom_domain(), "")
+        self.assertIn("Custom domain", self.d.render_domain_row())
+        msg, kind = self.d.set_custom_domain("box.example.com")
+        self.assertEqual(kind, "error")
+        self.assertIn("cannot be read", msg)
+
+    def test_failed_remove_reload_restores_snippet(self):
+        self.d.set_custom_domain("box.example.com")
+        self.reload_ok = False
+        msg, kind = self.d.clear_custom_domain()
+        self.assertEqual(kind, "error")
+        self.assertEqual(self.d.current_custom_domain(), "box.example.com")
+
+    def test_private_box_uses_the_internal_ca(self):
+        d = load(self.dir)
+        d.WEB_DOMAIN = "192.168.1.10"
+        self.assertIn("import internal_ca", d.custom_domain_snippet("a.example.com"))
+        self.assertIn("import acme_alpn_only",
+                      self.d.custom_domain_snippet("a.example.com"))
+
+    def test_reload_waits_longer_than_systemd(self):
+        import inspect
+        self.assertIn("timeout=150", inspect.getsource(load(self.dir).caddy_reload))
 
     def test_row_hidden_without_sites_dir(self):
         self.assertEqual(load("").render_domain_row(), "")

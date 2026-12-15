@@ -107,7 +107,10 @@ https:// {
 # user adds at runtime (Settings -> Maintenance -> Custom domain, issue #1235)
 # can serve the same terminal, settings and downloads without root:
 #
-#     custom.example.com { import acme_alpn_only; import agent_box_ui }
+#     custom.example.com {
+#       import acme_alpn_only
+#       import agent_box_ui
+#     }
 #
 # The primary block that imports it follows the per-user routes below. TLS is
 # chosen by each importing block, never here.
