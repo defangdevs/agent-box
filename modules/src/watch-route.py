@@ -33,7 +33,6 @@ uses. The receiving session sees it labelled untrusted, like any GitHub event.
 
 import fcntl
 import hashlib
-import importlib.util
 import json
 import os
 import stat

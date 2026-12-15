@@ -13033,7 +13033,6 @@ esac
 
 import fcntl
 import hashlib
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -14299,7 +14298,6 @@ uses. The receiving session sees it labelled untrusted, like any GitHub event.
 
 import fcntl
 import hashlib
-import importlib.util
 import json
 import os
 import stat
