@@ -21,7 +21,7 @@ function rig() {
     startQuote: (id, text) => quoted.push([id, text]),
   };
   vm.createContext(sandbox);
-  vm.runInContext(source.slice(start, end) + '\nthis.tapToReply = tapToReply;', sandbox);
+  vm.runInContext(source.slice(start, end) + '\nthis.tapToReply = tapToReply;', sandbox);  // NOSONAR: runs this repo's own chat.js in a stub
   const body = { closest: () => null };
   const link = { closest: () => ({}) };
   const flush = () => timers.splice(0).forEach((fn) => fn && fn());
