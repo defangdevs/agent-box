@@ -1363,7 +1363,7 @@ let
       bare `GEMINI_API_KEY` does nothing: agy also needs `"modelProvider":
       "gemini"` in `~/.gemini/antigravity-cli/settings.json`. Sign out with
       `/logout` inside agy. It has no Remote Control, WhatsApp or webhook channel,
-      and a respawn starts a new conversation. A profile's MODEL maps to `--model`
+      and a respawn resumes the session's tracked conversation via `--conversation`. A profile's MODEL maps to `--model`
       and EFFORT to `--effort`; SYSTEM_PROMPT is ignored. agy reads
       `AGENTS.md`/`GEMINI.md` from the working directory up to the repository
       root, plus `~/.gemini/GEMINI.md`, which is seeded as a link to the box guide.
@@ -23675,6 +23675,7 @@ esac
     { "name": "AGENT_BOX_WHATSAPP_BIN", "kind": "bin", "program": "agent-box-whatsapp" },
     { "name": "AGENT_BOX_CHAT_BIN", "kind": "bin", "program": "agent-box-chat" },
     { "name": "AGENT_BOX_SLACK_BIN", "kind": "bin", "program": "agent-box-slack" },
+    { "name": "AGENT_BOX_SESSION_HOOK_BIN", "kind": "bin", "program": "agent-box-claude-session-start-hook" },
     { "name": "LOCAL_WEBHOOK_ACK_CMD", "kind": "bin", "program": "agent-box-webhook-ack", "condition": "webhook" }
   ],
   "execStart": [
@@ -24043,6 +24044,7 @@ esac
     "agent-box-secret-broker" = "${secretBrokerBin}/bin/agent-box-secret-broker";
     "agent-box-sk-agent" = "${skAgentBin}/bin/agent-box-sk-agent";
     "agent-box-secret-worker" = "${secretWorkerBin}/bin/agent-box-secret-worker";
+    "agent-box-claude-session-start-hook" = "${claudeSessionStartHook}";
   };
   # Resolve one manifest entry to the value this backend binds it to. An
   # unknown kind or program is a hard error at eval time (the whole point of
@@ -25855,6 +25857,23 @@ esac
         "session: could not seed Codex config for $wd (project trust, secrets MCP); Codex may ask interactively" >&2
     }
 
+    # Seed the global Antigravity hooks file (~/.gemini/config/hooks.json) with
+    # our conversation-id recorder so SessionStart and PreInvocation keep
+    # live-session-id/$AGENT_BOX_SESSION_ID pointed at this pane's conversation.
+    # Preserves all existing user hooks and updates the hook binary path across
+    # box upgrades. Best effort, like seed_claude_state/seed_codex_state.
+    seed_agy_state() {
+      local hook_bin="''${AGENT_BOX_SESSION_HOOK_BIN:-}" agy_hook_cmd
+      [ -n "$hook_bin" ] || return 0
+      mkdir -p "$HOME/.gemini/config"
+      agy_hook_cmd="$(printf '%q agy' "$hook_bin")"
+      seed_json "$HOME/.gemini/config/hooks.json" --arg cmd "$agy_hook_cmd" \
+        '."agent-box-session-id" = {
+           SessionStart: [{type: "command", command: $cmd}],
+           PreInvocation: [{type: "command", command: $cmd}]
+         }'
+    }
+
     # Keep the local-webhook a SESSION loads in step with the one the box PINS
     # (issue #193). Two copies run here: the receiver daemon and the
     # agent-box-webhook CLI run webhook.rev's store path, while a claude session
@@ -27174,6 +27193,66 @@ esac
       printf '%s' "$_thread"
     }
 
+    agy_has_conversation() {
+      # True when agy has a saved conversation database for this UUID so
+      # `agy --conversation` can resume it safely rather than failing on a
+      # missing thread.
+      case "''${1:-}" in
+        (*[!0-9a-fA-F-]*|"") return 1 ;;
+        (????????-????-????-????-????????????) ;;
+        (*) return 1 ;;
+      esac
+      [ -f "$HOME/.gemini/antigravity-cli/conversations/$1.db" ]
+    }
+
+    agy_live_conversation() {
+      # SessionStart / PreInvocation hooks record the live agy conversation id
+      # keyed by the launch id. Follow /resume and /clear switches while
+      # verifying the conversation database is still on disk.
+      local conv=""
+      case "''${1:-}" in
+        (*[!0-9a-fA-F-]*|"") return 0 ;;
+        (????????-????-????-????-????????????) ;;
+        (*) return 0 ;;
+      esac
+      read -r conv 2>/dev/null < "$HOME/.local/state/agent-box/live-session-id/$1" \
+        || conv=""
+      agy_has_conversation "$conv" || return 0
+      printf '%s' "$conv"
+    }
+
+    agy_native_conversation() {
+      # Durable fallback from the session sidecar when the live hook record
+      # has not been refreshed yet; trusted only while the .db exists on disk.
+      local conv=""
+      conv="$(session_native_id "$1")"
+      agy_has_conversation "$conv" || return 0
+      printf '%s' "$conv"
+    }
+
+    agy_resume_target() {
+      # Select the agy conversation to resume on respawn. Distinguish an absent
+      # live hook record from a recorded conversation whose .db is missing: once
+      # a live observation names a valid UUID (e.g. after /clear or /resume),
+      # never fall back to an older sidecar id if that conversation's .db is gone.
+      local bid="''${1:-}" sname="''${2:-}" live=""
+      case "$bid" in
+        (*[!0-9a-fA-F-]*|"") ;;
+        (????????-????-????-????-????????????)
+          read -r live 2>/dev/null < "$HOME/.local/state/agent-box/live-session-id/$bid" \
+            || live=""
+          case "$live" in
+            (*[!0-9a-fA-F-]*|"") ;;
+            (????????-????-????-????-????????????)
+              agy_has_conversation "$live" && printf '%s' "$live"
+              return 0
+              ;;
+          esac
+          ;;
+      esac
+      agy_native_conversation "$sname"
+    }
+
     codex_registered_thread() {
       # The Codex thread a WhatsApp registration binds to session $1
       # (local-whatsapp's codex-threads.json, keyed by session name), if its
@@ -27489,6 +27568,10 @@ esac
             || codex_target="$(codex_registered_thread "$sname" "$cxhome")"
         fi
       fi
+      agy_target=""
+      if [ "$agent" = agy ] && [ "$hasrun" = true ]; then
+        agy_target="$(agy_resume_target "$bid" "$sname")"
+      fi
 
       # Resume on every respawn (hasRun already set); the kickoff prompt fires
       # only on the very first spawn. The default resume steer both continues
@@ -27505,8 +27588,9 @@ esac
           # claude_transcript_has_work. Run the normal kickoff instead of
           # claiming an interruption nothing backs up.
           prompt="$ip"
-        elif { [ "$agent" = claude ] || { [ "$agent" = codex ] \
-               && [ -n "$codex_target" ]; }; } \
+        elif { [ "$agent" = claude ] \
+               || { [ "$agent" = codex ] && [ -n "$codex_target" ]; } \
+               || { [ "$agent" = agy ] && [ -n "$agy_target" ]; }; } \
              && restart_notice_wanted "$sname" "$bid" "$agent"; then
           # An interrupted session is caught up by --resume but starts no turn of
           # its own, so a session with outstanding work waits forever unless this
@@ -27550,6 +27634,33 @@ esac
                             elif ((.[0] // "-") | startswith("-")) then .
                             else .[1:] end)
              else $a end) | .[]' <<<"$sjson")
+      }
+      # Strip any user-supplied resume flags before `--` when the supervisor is
+      # injecting `--conversation <target>` so duplicate/stale flags don't override
+      # or conflict with the tracked conversation.
+      append_extra_sans_agy_resume() {
+        while IFS= read -r -d ''' xarg; do
+          cmd="$cmd $(printf '%q' "$xarg")"
+        done < <($JQ --raw-output0 '(.extraArgs // []) as $a
+          | (reduce $a[] as $x (
+              {skip: false, end: false, out: []};
+              if .end then
+                .out += [$x]
+              elif .skip then
+                .skip = false
+              elif $x == "--" then
+                .end = true | .out += [$x]
+              elif ($x == "-r" or $x == "--resume" or $x == "--conversation") then
+                .skip = true
+              elif (($x | startswith("-r="))
+                    or ($x | startswith("--resume="))
+                    or ($x | startswith("--conversation="))
+                    or $x == "-c" or $x == "--continue") then
+                .
+              else
+                .out += [$x]
+              end
+            ) | .out) | .[]' <<<"$sjson")
       }
       # Both Claude Remote Control forms use the same human-facing name. Derive
       # it once before the interactive/server split so the two surfaces cannot
@@ -27762,12 +27873,21 @@ esac
         agy)
           # Antigravity CLI. Its --dangerously-skip-permissions is claude's
           # flag by another CLI; -i runs the kickoff prompt and stays
-          # interactive (unlike headless -p). No resume: agy's --continue picks
-          # the most recent conversation, which in a shared cwd can be a
-          # sibling session's, so a respawn starts a new one instead.
+          # interactive (unlike headless -p). Resume targets this session's
+          # own recorded conversation via --conversation (never --continue,
+          # which picks the most recent conversation globally and can grab
+          # a sibling session's thread).
           [ "$skip" = true ] && cmd="$cmd --dangerously-skip-permissions"
-          append_extra
+          if [ "$resuming" = true ] && [ -n "$agy_target" ]; then
+            cmd="$cmd --conversation $(printf '%q' "$agy_target")"
+            append_extra_sans_agy_resume
+          else
+            append_extra
+          fi
           [ -n "$prompt" ] && cmd="$cmd -i $(quote_prompt "$prompt")"
+          # env-exec loads the profile before this wrapper sets the actual
+          # agy owner pid. Nested CLIs inherit it and the hook rejects them.
+          cmd="$(printf '%q' "$BASH") -c $(printf '%q' 'export AGENT_BOX_AGY_PID=$$; exec "$@"') agent-box-agy $cmd"
           ;;
         shell)
           append_extra
@@ -27790,6 +27910,8 @@ esac
         seed_claude_state "$wd" "$skip" "$whatsapp_enabled" "$rcdaemon"
       elif [ "$agent" = codex ]; then
         seed_codex_state "$wd" "$sprofile" "$bin"
+      elif [ "$agent" = agy ]; then
+        seed_agy_state
       fi
       # Seed the minimal editable AGENTS.md (points at the read-only canonical
       # guide) IFF absent, so the agent's own edits or a repo checkout there
@@ -28017,6 +28139,8 @@ esac
         elif [ "$agent" = codex ] && [ "$rcdaemon" != true ] \
              && [ -n "$codex_target" ]; then
           record_native_session "$sname" "$codex_target"
+        elif [ "$agent" = agy ] && [ -n "$agy_target" ]; then
+          record_native_session "$sname" "$agy_target"
         fi
         if [ "$launched" != true ] || [ "$rotated" = true ]; then
           mark_started "$sname" "$bid"
@@ -28465,26 +28589,33 @@ esac
   # atomically with the supervisor that consumes the records.
   claudeSessionStartHook = pkgs.writeShellScript "agent-box-claude-session-start-hook" ''
     set -u
-    # SessionStart hook for supervisor-spawned Claude and Codex sessions
-    # (issues #223, #825). Codex's system config also uses this recorder: its
-    # native id cannot be chosen up front, and a prompt-less session has no
-    # launch marker in its conversation. Both hook payloads carry session_id.
-    # A clear, a compact or a resume rotates claude's live session id
-    # mid-process: the running process keeps its Remote Control registration but
-    # opens a NEW transcript under a new uuid, while the supervisor still holds
-    # the id the spawn was launched with. The next respawn would then `--resume`
-    # the segment the user rotated away from — resurrecting a conversation that
-    # was deliberately left behind and orphaning the one that replaced it. So on
-    # every SessionStart (startup, resume, clear, compact — stdin carries the
-    # hook's JSON payload) record the live session id, keyed by the LAUNCH id the
+    # Conversation-id recorder hook for supervisor-spawned Claude, Codex, and
+    # Antigravity (agy) sessions (issues #223, #825).
+    #
+    # - Claude & Codex: fired on SessionStart (`session_id` in stdin JSON). A
+    #   clear, compact, or resume rotates Claude's live session id mid-process;
+    #   Codex's native id cannot be chosen up front and a prompt-less session has
+    #   no launch marker.
+    # - agy: fired on SessionStart and PreInvocation (`conversationId` and, on
+    #   v1.5.22+, `rootConversationId` in stdin JSON), recording conversation
+    #   starts and `/resume` / `/clear` switches while ignoring subagents and
+    #   nested `agy -p` calls.
+    #
+    # Records the live conversation/session id keyed by the LAUNCH id the
     # supervisor put in the pane environment; the supervisor follows that record
     # on the next respawn.
     #
-    # A hook must never break a session, and SessionStart stdout is shown to the
-    # user: any missing/invalid input is a SILENT no-op (also the case outside a
-    # supervised session, where AGENT_BOX_SESSION_ID is absent). Validation is
-    # glob-only — grep is deliberately not on the pane PATH (agentBaseTools) —
-    # and doubles as filename-safety for the launch id, which names the record.
+    # A hook must never break a session, and Claude's SessionStart stdout is shown
+    # to the user (while agy expects `{}` on stdout): any missing/invalid input is
+    # a no-op (also the case outside a supervised session, where
+    # AGENT_BOX_SESSION_ID is absent). Validation is glob-only — grep is
+    # deliberately not on the pane PATH (agentBaseTools) — and doubles as
+    # filename-safety for the launch id, which names the record.
+    mode="''${1:-}"
+    finish() {
+      [ "$mode" != agy ] || printf '{}\n'
+      exit 0
+    }
     valid_uuid() {
       case "$1" in
         (*[!0-9a-fA-F-]*) return 1 ;;
@@ -28521,25 +28652,76 @@ esac
       done
       return 1
     }
+    agy_process_matches() {
+      # Tool shells inherit the launch id. Only the nearest agy owner may
+      # update it; a nested `agy -p` has its own pid and must not replace
+      # the terminal's conversation. The launch wrapper sets the pid just
+      # before exec.
+      local expected="''${AGENT_BOX_AGY_PID:-}" parent=$PPID next key value rest n binary
+      local -a args
+      case "$expected" in (""|*[!0-9]*) return 1 ;; esac
+      for ((n = 0; n < 64; n++)); do
+        [ "$parent" -gt 1 ] || return 1
+        mapfile -d ''' -t args 2>/dev/null < "/proc/$parent/cmdline" || return 1
+        binary="''${args[0]:-}"
+        case "''${binary##*/}" in
+          agy|.agy-wrapped)
+            [ "$parent" = "$expected" ]
+            return
+            ;;
+        esac
+        next=""
+        while read -r key value rest; do
+          if [ "$key" = PPid: ]; then next=$value; break; fi
+        done 2>/dev/null < "/proc/$parent/status"
+        case "$next" in (""|*[!0-9]*) return 1 ;; esac
+        parent=$next
+      done
+      return 1
+    }
     # Drain stdin BEFORE any gate can exit (the #220/#222 lesson): claude is
     # still writing the payload, and an early exit would slam the pipe shut
     # under it. Unreachable-in-practice gates are exactly the ones that bite.
     payload="$(cat 2>/dev/null)" || payload=""
-    if [ "''${1:-}" = codex ]; then
-      codex_process_matches || exit 0
+    if [ "$mode" = codex ]; then
+      codex_process_matches || finish
+    elif [ "$mode" = agy ]; then
+      agy_process_matches || finish
     fi
     box="''${AGENT_BOX_SESSION_ID:-}"
-    valid_uuid "$box" || exit 0
-    sid="$(printf '%s' "$payload" | jq -r '.session_id // empty' 2>/dev/null)" || exit 0
-    valid_uuid "$sid" || exit 0
+    valid_uuid "$box" || finish
+    if [ "$mode" = agy ]; then
+      root_id="$(printf '%s' "$payload" | jq -r '.rootConversationId // empty' 2>/dev/null)" || root_id=""
+      if valid_uuid "$root_id"; then
+        sid="$root_id"
+      else
+        sid="$(printf '%s' "$payload" | jq -r '.conversationId // empty' 2>/dev/null)" || finish
+        # On agy <= 1.5.21 (before rootConversationId was added), subagents
+        # fire SessionStart before their transcript file exists and start their
+        # transcript with a SYSTEM/SYSTEM_MESSAGE step rather than USER_INPUT.
+        # Fail closed until a non-empty transcript exists and its first step is
+        # not SYSTEM; root PreInvocation runs once the user step is logged.
+        tp="$(printf '%s' "$payload" | jq -r '.transcriptPath // empty' 2>/dev/null)" || tp=""
+        case "$tp" in
+          ('~/'*) tp="$HOME/''${tp#\~/}" ;;
+        esac
+        [ -n "$tp" ] && [ -s "$tp" ] || finish
+        IFS= read -r first_line < "$tp" 2>/dev/null || first_line=""
+        first_src="$(printf '%s' "$first_line" | jq -r '.source // empty' 2>/dev/null)" || first_src=""
+        [ -n "$first_src" ] && [ "$first_src" != SYSTEM ] || finish
+      fi
+    else
+      sid="$(printf '%s' "$payload" | jq -r '.session_id // empty' 2>/dev/null)" || finish
+    fi
+    valid_uuid "$sid" || finish
     d="$HOME/.local/state/agent-box/live-session-id"
-    mkdir -p "$d" 2>/dev/null || exit 0
+    mkdir -p "$d" 2>/dev/null || finish
     if printf '%s\n' "$sid" > "$d/$box.tmp" 2>/dev/null; then
       mv -f "$d/$box.tmp" "$d/$box" 2>/dev/null || rm -f "$d/$box.tmp"
     else
       rm -f "$d/$box.tmp"
     fi
-    exit 0
+    finish
   '';
   claudeHookSettings = pkgs.writeText "agent-box-claude-hook-settings.json" (builtins.toJSON {
     hooks.SessionStart = [
@@ -33019,6 +33201,9 @@ def kill_session(name):
 # have no download button — see transcript_of.
 CLAUDE_PROJECTS_DIR = os.path.join(HOME_DIR, ".claude", "projects")
 CODEX_SESSIONS_DIR = os.path.join(HOME_DIR, ".codex", "sessions")
+AGY_BRAIN_DIR = os.path.join(
+    HOME_DIR, ".gemini", "antigravity-cli", "brain"
+)
 LIVE_ID_DIR = os.path.join(
     HOME_DIR, ".local", "state", "agent-box", "live-session-id"
 )
@@ -33108,6 +33293,17 @@ def codex_index():
             index.setdefault(match.group(1).decode("ascii").lower(), path)
     _codex_index = (now, index)
     return index
+
+
+def agy_transcript(box_id):
+    """Path of the transcript agy would resume for this launch id, or None."""
+    live = read_live_id(box_id)
+    if not live:
+        return None
+    path = os.path.join(
+        AGY_BRAIN_DIR, live, ".system_generated", "logs", "transcript.jsonl"
+    )
+    return path if os.path.isfile(path) else None
 
 
 def session_state_path(name):
@@ -33231,6 +33427,8 @@ def transcript_of(name, entry):
             path = claude_transcript(box_id)
         elif agent == "codex":
             path = codex_index().get(box_id.lower())
+        elif agent == "agy":
+            path = agy_transcript(box_id)
         else:
             # shell sessions have no conversation, and an agent whose
             # on-disk layout the box does not know is not worth a guess

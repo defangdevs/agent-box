@@ -18,6 +18,7 @@ Environment="AGENT_BOX_NIXPKGS=https://channels.nixos.org/nixos-unstable/nixexpr
 Environment="AGENT_BOX_NIX_BIN=/nix/store/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-nix-2.34.8/bin/nix"
 Environment="AGENT_BOX_PROFILE_BIN=/nix/store/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-agent-box-profile/bin/agent-box-profile"
 Environment="AGENT_BOX_RESTART_NOTICE=auto"
+Environment="AGENT_BOX_SESSION_HOOK_BIN=/nix/store/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-agent-box-claude-session-start-hook"
 Environment="AGENT_BOX_SLACK_BIN=/nix/store/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-agent-box-slack/bin/agent-box-slack"
 Environment="AGENT_BOX_WEBHOOK_PINNED_SCRIPT=/nix/store/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-webhook.py"
 Environment="AGENT_BOX_WEBHOOK_REPO=defangdevs/local-channels"

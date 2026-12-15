@@ -1321,6 +1321,9 @@ def kill_session(name):
 # have no download button — see transcript_of.
 CLAUDE_PROJECTS_DIR = os.path.join(HOME_DIR, ".claude", "projects")
 CODEX_SESSIONS_DIR = os.path.join(HOME_DIR, ".codex", "sessions")
+AGY_BRAIN_DIR = os.path.join(
+    HOME_DIR, ".gemini", "antigravity-cli", "brain"
+)
 LIVE_ID_DIR = os.path.join(
     HOME_DIR, ".local", "state", "agent-box", "live-session-id"
 )
@@ -1410,6 +1413,17 @@ def codex_index():
             index.setdefault(match.group(1).decode("ascii").lower(), path)
     _codex_index = (now, index)
     return index
+
+
+def agy_transcript(box_id):
+    """Path of the transcript agy would resume for this launch id, or None."""
+    live = read_live_id(box_id)
+    if not live:
+        return None
+    path = os.path.join(
+        AGY_BRAIN_DIR, live, ".system_generated", "logs", "transcript.jsonl"
+    )
+    return path if os.path.isfile(path) else None
 
 
 def session_state_path(name):
@@ -1533,6 +1547,8 @@ def transcript_of(name, entry):
             path = claude_transcript(box_id)
         elif agent == "codex":
             path = codex_index().get(box_id.lower())
+        elif agent == "agy":
+            path = agy_transcript(box_id)
         else:
             # shell sessions have no conversation, and an agent whose
             # on-disk layout the box does not know is not worth a guess

@@ -107,6 +107,8 @@ INTERNAL = {
     "AGENT_BOX_CODEX_UTS": "codex-remote-control.sh re-execs itself",
     "AGENT_BOX_CODEX_PID": "the shared supervisor's exec wrapper passes "
                            "the runtime owner pid to its SessionStart hook",
+    "AGENT_BOX_AGY_PID": "the shared supervisor's exec wrapper passes "
+                         "the runtime owner pid to its agy conversation hook",
     # The message router's switches: the supervisor reads them from the
     # user's env store and hands them to `agent-box-whatsapp serve`
     # (supervise_whatsapp), like LOCAL_WHATSAPP_DEBUG. No backend sets them.

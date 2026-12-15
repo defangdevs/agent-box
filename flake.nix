@@ -3167,7 +3167,7 @@ open(sys.argv[3], "w").write(header + yaml.safe_dump(data, sort_keys=True))' \
                 cat log
                 exit 1
               }
-              bash "$agySupervisorTests" "$supervisor" "$agentsLib" >> log 2>&1 || {
+              bash "$agySupervisorTests" "$supervisor" "$agentsLib" "$sessionStartHook" >> log 2>&1 || {
                 cat log
                 exit 1
               }
