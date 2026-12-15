@@ -14423,7 +14423,11 @@ def run_route(request):
         raise ChatError("the router took longer than %d s" % ROUTE_TIMEOUT)
     if proc.returncode != 0:
         detail = (err or out or "").strip().splitlines()
-        raise ChatError((detail[-1] if detail else "exit %d" % proc.returncode)[-300:])
+        message = detail[-1] if detail else "exit %d" % proc.returncode
+        # The router is the WhatsApp CLI, shared with this chat. Its error
+        # prefix would tell a PWA user about a WhatsApp problem.
+        message = message.replace("agent-box-whatsapp: ", "message router: ", 1)
+        raise ChatError(message[-300:])
     try:
         answer = json.loads(out)
     except ValueError:
