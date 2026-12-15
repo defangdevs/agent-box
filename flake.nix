@@ -3075,9 +3075,11 @@ open(sys.argv[3], "w").write(header + yaml.safe_dump(data, sort_keys=True))' \
               {
                 nativeBuildInputs = [ pkgs.python3 ];
                 cli = ./modules/src/watch-route.py;
+                routerLib = ./modules/src/lib/router-common.py;
                 tests = ./tests/test-watch-route.py;
               } ''
-              install -d repo/modules/src repo/tests
+              install -d repo/modules/src/lib repo/tests
+              cp "$routerLib" repo/modules/src/lib/router-common.py
               cp "$cli" repo/modules/src/watch-route.py
               cp "$tests" repo/tests/test-watch-route.py
               python3 repo/tests/test-watch-route.py > log 2>&1 || {
@@ -3128,6 +3130,7 @@ open(sys.argv[3], "w").write(header + yaml.safe_dump(data, sort_keys=True))' \
               {
                 nativeBuildInputs = [ pkgs.python3 pkgs.bash pkgs.coreutils pkgs.gnugrep pkgs.findutils pkgs.jq ];
                 cli = ./modules/src/whatsapp-cli.py;
+                routerLib = ./modules/src/lib/router-common.py;
                 envstore = ./modules/src/lib/envstore.py;
                 supervisor = ./modules/src/supervisor.sh;
                 agentsLib = ./modules/src/lib/agents.sh;
@@ -3142,6 +3145,7 @@ open(sys.argv[3], "w").write(header + yaml.safe_dump(data, sort_keys=True))' \
               install -d repo/modules/src/lib repo/tests
               cp "$cli" repo/modules/src/whatsapp-cli.py
               cp "$envstore" repo/modules/src/lib/envstore.py
+              cp "$routerLib" repo/modules/src/lib/router-common.py
               cp "$tests" repo/tests/test-whatsapp-cli.py
               python3 repo/tests/test-whatsapp-cli.py > log 2>&1 || {
                 cat log
@@ -3206,11 +3210,13 @@ open(sys.argv[3], "w").write(header + yaml.safe_dump(data, sort_keys=True))' \
                 nativeBuildInputs = [ pkgs.python3 pkgs.bash pkgs.jq pkgs.util-linux ];
                 cli = ./tests/golden/vm/payloads/agent-box-session/bin/agent-box-session;
                 router = ./modules/src/whatsapp-cli.py;
+                routerLib = ./modules/src/lib/router-common.py;
                 envstore = ./modules/src/lib/envstore.py;
                 tests = ./tests/test-whatsapp-session.py;
               } ''
               install -d repo/tests/golden/vm/payloads/agent-box-session/bin repo/tests repo/modules/src/lib
               cp "$cli" repo/tests/golden/vm/payloads/agent-box-session/bin/agent-box-session
+              cp "$routerLib" repo/modules/src/lib/router-common.py
               cp "$router" repo/modules/src/whatsapp-cli.py
               cp "$envstore" repo/modules/src/lib/envstore.py
               cp "$tests" repo/tests/test-whatsapp-session.py

@@ -14,13 +14,14 @@ from unittest import mock
 
 
 ENVSTORE = Path(__file__).resolve().parent.parent / "modules/src/lib/envstore.py"
+ROUTER_LIB = Path(__file__).resolve().parent.parent / "modules/src/lib/router-common.py"
 SOURCE = Path(__file__).resolve().parent.parent / "modules/src/whatsapp-cli.py"
 
 
 def load_cli():
     module = types.ModuleType("whatsapp_cli_under_test")
     module.__file__ = str(SOURCE)
-    code = ENVSTORE.read_text() + "\n\n" + SOURCE.read_text()
+    code = ENVSTORE.read_text() + "\n\n" + ROUTER_LIB.read_text() + "\n\n" + SOURCE.read_text()
     exec(compile(code, str(SOURCE), "exec"), module.__dict__)
     return module
 

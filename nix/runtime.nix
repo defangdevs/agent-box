@@ -377,7 +377,7 @@ let
     } (readSrc "email-cli.py"))
     (pkgs.writers.writePython3Bin "agent-box-whatsapp" {
       flakeIgnore = [ "E402" "F811" "E501" "E302" "E305" "W503" "W504" ];
-    } (envStoreLib + "\n\n" + (readSrc "whatsapp-cli.py")))
+    } (envStoreLib + "\n\n" + (readSrc "lib/router-common.py") + "\n\n" + (readSrc "whatsapp-cli.py")))
     (pkgs.writers.writePython3Bin "agent-box-chat" {
       flakeIgnore = [ "E402" "F811" "E501" "E302" "E305" "W503" "W504" ];
     } ((readSrc "lib/chat-store.py") + "\n\n" + (readSrc "chat-cli.py")))
@@ -385,8 +385,8 @@ let
       flakeIgnore = [ "E501" "E302" "E305" ];
     } (readSrc "slack-cli.py"))
     (pkgs.writers.writePython3Bin "agent-box-watch-route" {
-      flakeIgnore = [ "E501" "E302" "E305" ];
-    } (readSrc "watch-route.py"))
+      flakeIgnore = [ "E402" "F811" "E501" "E302" "E305" ];
+    } ((readSrc "lib/router-common.py") + "\n\n" + (readSrc "watch-route.py")))
     (payload "agent-box-session-bare" "session-cli.sh")
     # Agent profiles (issue #321): the worker `--profile` selects. Bare, so
     # `agentbox apply` can pin the env store and the harness list into the
