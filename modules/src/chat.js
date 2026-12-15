@@ -465,6 +465,15 @@
     if (mine && item.state !== undefined) {
       var st = el("span", "st " + item.state + (item.error ? " err" : ""), ownerStatus(item));
       meta.appendChild(st);
+      if (item.state === "routed" && item.session) {
+        // The session's own terminal tab, one level above /chat/.
+        var open = el("a", "open", "Open terminal");
+        open.href = "../" + encodeURIComponent(item.session) + "/";
+        open.target = "_blank";
+        open.rel = "noopener";
+        open.addEventListener("click", function (event) { event.stopPropagation(); });
+        meta.appendChild(open);
+      }
       if (item.state === "pending" && item.error && !item.claimed) {
         var cancel = el("button", "cancel", "Cancel");
         cancel.type = "button";
