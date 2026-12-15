@@ -16,11 +16,13 @@ from pathlib import Path
 import sys
 import tempfile
 import time
+import types
 import unittest
 from unittest import mock
 
 
 SOURCE = Path(__file__).resolve().parent.parent / "modules/src/watch-route.py"
+ROUTER_LIB = Path(__file__).resolve().parent.parent / "modules/src/lib/router-common.py"
 THREAD = "11111111-2222-3333-4444-555555555555"
 CLAUDE_ID = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
 HOOK_ID = "99999999-8888-7777-6666-555555555555"
@@ -30,9 +32,10 @@ def load(home):
     os.environ["HOME"] = str(home)
     os.environ.pop("CLAUDE_CONFIG_DIR", None)
     os.environ.pop("LOCAL_WEBHOOK_STATE_DIR", None)
-    spec = importlib.util.spec_from_file_location("watch_route_under_test", SOURCE)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    module = types.ModuleType("watch_route_under_test")
+    module.__file__ = str(SOURCE)
+    code = ROUTER_LIB.read_text() + "\n\n" + SOURCE.read_text()
+    exec(compile(code, str(SOURCE), "exec"), module.__dict__)
     return module
 
 

@@ -398,17 +398,13 @@ def router_file():
 
 
 def load_router():
-    spec = importlib.util.spec_from_file_location("local_router", str(router_file()))
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    return rc_import_router(router_file())
 
 
 def router_backend(router):
     """The configured backend, or a lazy factory for auto (only called when a
     model decision is needed)."""
-    name = os.environ.get("AGENT_BOX_ROUTER_BACKEND", "auto").strip().lower() or "auto"
-    model = os.environ.get("AGENT_BOX_ROUTER_MODEL", "").strip()
+    name, model = rc_backend_setting()
     if name == "none":
         return None
     if name != "auto":
@@ -653,28 +649,18 @@ def start_session(name, prompt, before_attempt=None, route_start=None):
 
 def ensure_inbox_source():
     sources = HOME / ".local/state/local-webhook/sources.json"
-    try:
-        entry = json.loads(sources.read_text())["sources"]["inbox"]
-        if entry.get("trust") == "owner" and entry.get("keyPath") == "session":
-            return
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        pass
+    entry = rc_source_entry(sources, "inbox")
+    if entry and entry.get("trust") == "owner" and entry.get("keyPath") == "session":
+        return
     subprocess.run([WEBHOOK_BIN, "setup", "inbox"], capture_output=True, timeout=30, check=True)
     # setup keeps fields an existing entry already has, so check the result.
-    try:
-        entry = json.loads(sources.read_text())["sources"]["inbox"]
-    except (OSError, ValueError, KeyError, TypeError):
-        entry = None
+    entry = rc_source_entry(sources, "inbox")
     if not isinstance(entry, dict) or entry.get("trust") != "owner" or entry.get("keyPath") != "session":
         raise RuntimeError("the inbox source in %s must have keyPath \"session\" and trust \"owner\"" % sources)
 
 
 def codex_thread(name):
-    try:
-        thread = json.loads((STATE / "codex-threads.json").read_text())[name]["thread"]
-    except (OSError, ValueError, KeyError, TypeError):
-        return None
-    return thread if isinstance(thread, str) and re.fullmatch(r"[0-9a-fA-F-]{36}", thread) else None
+    return rc_codex_thread(STATE / "codex-threads.json", name)
 
 
 def require_webhook_bus():
@@ -699,16 +685,13 @@ def deliver(name, harness, request, ack, reply):
     require_webhook_bus()
     run_json([SESSION_BIN, "whatsapp", "wake", name], timeout=180)
     ensure_inbox_source()
-    env = dict(os.environ, LOCAL_WEBHOOK_SESSION="%s-%s" % (os.environ.get("USER") or "", name))
-    env.pop("LOCAL_WEBHOOK_CODEX_THREAD", None)
+    thread = None
     if harness == "codex":
         thread = codex_thread(name)
         if thread is None:
             raise RuntimeError("no registered Codex thread for session %s yet" % name)
-        env["LOCAL_WEBHOOK_CODEX_THREAD"] = thread
-    subprocess.run([WEBHOOK_BIN, "subscribe", "inbox:" + name, "--ttl", INBOX_TTL_HOURS,
-                    "--note", "owner messages the router sends to this session"],
-                   capture_output=True, timeout=60, check=True, env=env)
+    rc_subscribe(WEBHOOK_BIN, "inbox", name, INBOX_TTL_HOURS,
+                 "owner messages the router sends to this session", rc_delivery_env(name, thread))
     message = request["message"]
     payload = {"session": name, "text": message.get("text") or "", "channel": request.get("channel") or "",
                "id": message["id"], "attachments": message.get("attachments") or "",

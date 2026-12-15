@@ -504,6 +504,12 @@ let
   # SINGLE file (the contract at the top of this one), so a real site-packages
   # library would mean building a derivation to hold one 200-line file. When a
   # third library appears, that trade flips.
+  # The mechanism the two message routers share (agent-box-whatsapp and
+  # agent-box-watch-route); each keeps its own policy.
+  routerLib = ''
+@@include:src/lib/router-common.py@@
+  '';
+
   envStoreLib = ''
 @@include:src/lib/envstore.py@@
   '';
@@ -1121,7 +1127,7 @@ let
   # it so profile HARNESS parsing matches agent-box-profile and env-exec.py.
   whatsappCli = pkgs.writers.writePython3Bin "agent-box-whatsapp" {
     flakeIgnore = [ "E402" "F811" "E501" "E302" "E305" "W503" "W504" ];
-  } (envStoreLib + "\n\n" + ''
+  } (envStoreLib + "\n\n" + routerLib + "\n\n" + ''
 @@include:src/whatsapp-cli.py@@
   '');
 
@@ -1138,10 +1144,10 @@ let
   # object (issue #1056). Called by agent-box-webhook-spawn before it starts
   # anything; Python stdlib only, and it fails open to "start a session".
   watchRouteCli = pkgs.writers.writePython3Bin "agent-box-watch-route" {
-    flakeIgnore = [ "E501" "E302" "E305" ];
-  } ''
+    flakeIgnore = [ "E402" "F811" "E501" "E302" "E305" ];
+  } (routerLib + "\n\n" + ''
 @@include:src/watch-route.py@@
-  '';
+  '');
 
   # local-slack (issue #864): the supervisor runs its daemon while both Slack
   # tokens are in the env store. The CLI fetches the one pinned slack.py and

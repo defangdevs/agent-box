@@ -2952,6 +2952,82 @@ if __name__ == "__main__":
   # SINGLE file (the contract at the top of this one), so a real site-packages
   # library would mean building a derivation to hold one 200-line file. When a
   # third library appears, that trade flips.
+  # The mechanism the two message routers share (agent-box-whatsapp and
+  # agent-box-watch-route); each keeps its own policy.
+  routerLib = ''
+# What the two message routers share (agent-box-whatsapp, which also serves the
+# web chat, and agent-box-watch-route for standing-watch GitHub events).
+#
+# Both route a message to a session that already holds the topic, or start a
+# new one. They differ in POLICY: which sessions are candidates, the prompt,
+# and the trust of the bus source (`inbox` is owner-trusted, `routed` is not).
+# That stays in each script. The MECHANISM below used to be written twice and
+# had started to drift: loading the pinned router, reading the backend
+# settings, finding a Codex thread, preparing the subscribe environment and
+# reading a bus source's record. Every function takes what it needs as an
+# argument and reads no module global, so splicing this file above a script
+# cannot collide with its names. Prefix: rc_.
+
+import importlib.util
+import json
+import os
+import re
+import subprocess
+
+
+def rc_import_router(path):
+    """Load local-router's one file from PATH as a module."""
+    spec = importlib.util.spec_from_file_location("local_router", str(path))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def rc_backend_setting():
+    """(backend name, model) from AGENT_BOX_ROUTER_BACKEND / _MODEL.
+    The name is lower-cased and defaults to "auto"; the model may be empty."""
+    name = os.environ.get("AGENT_BOX_ROUTER_BACKEND", "auto").strip().lower() or "auto"
+    return name, os.environ.get("AGENT_BOX_ROUTER_MODEL", "").strip()
+
+
+def rc_codex_thread(threads_file, name):
+    """The Codex thread id registered for session NAME, or None."""
+    try:
+        with open(threads_file) as handle:
+            thread = json.load(handle)[name]["thread"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return thread if isinstance(thread, str) and re.fullmatch(r"[0-9a-fA-F-]{36}", thread) else None
+
+
+def rc_delivery_env(name, thread=None):
+    """The environment `agent-box-webhook subscribe` runs in so the subscription
+    belongs to session NAME (and to its Codex thread, when there is one)."""
+    env = dict(os.environ, LOCAL_WEBHOOK_SESSION="%s-%s" % (os.environ.get("USER") or "", name))
+    env.pop("LOCAL_WEBHOOK_CODEX_THREAD", None)
+    if thread:
+        env["LOCAL_WEBHOOK_CODEX_THREAD"] = thread
+    return env
+
+
+def rc_subscribe(webhook_bin, source, name, ttl_hours, note, env):
+    """Renew SOURCE:NAME for the session. Raises CalledProcessError on failure."""
+    return subprocess.run([webhook_bin, "subscribe", "%s:%s" % (source, name), "--ttl", str(ttl_hours),
+                           "--note", note],
+                          capture_output=True, text=True, timeout=60, check=True, env=env)
+
+
+def rc_source_entry(sources_file, source):
+    """The configured record of bus SOURCE in local-webhook's sources.json, or
+    None. The caller decides what makes the record acceptable (trust, keyPath)."""
+    try:
+        with open(sources_file) as handle:
+            entry = json.load(handle)["sources"][source]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return entry if isinstance(entry, dict) else None
+  '';
+
   envStoreLib = ''
 # The env store: ONE implementation of the KEY=value file format that
 # ~/.config/agent-box/env and ~/.config/agent-box/profiles/<name>.env are
@@ -12952,7 +13028,7 @@ esac
   # it so profile HARNESS parsing matches agent-box-profile and env-exec.py.
   whatsappCli = pkgs.writers.writePython3Bin "agent-box-whatsapp" {
     flakeIgnore = [ "E402" "F811" "E501" "E302" "E305" "W503" "W504" ];
-  } (envStoreLib + "\n\n" + ''
+  } (envStoreLib + "\n\n" + routerLib + "\n\n" + ''
 """Optional per-user WhatsApp linked-device runtime for agent-box."""
 
 import fcntl
@@ -13353,17 +13429,13 @@ def router_file():
 
 
 def load_router():
-    spec = importlib.util.spec_from_file_location("local_router", str(router_file()))
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    return rc_import_router(router_file())
 
 
 def router_backend(router):
     """The configured backend, or a lazy factory for auto (only called when a
     model decision is needed)."""
-    name = os.environ.get("AGENT_BOX_ROUTER_BACKEND", "auto").strip().lower() or "auto"
-    model = os.environ.get("AGENT_BOX_ROUTER_MODEL", "").strip()
+    name, model = rc_backend_setting()
     if name == "none":
         return None
     if name != "auto":
@@ -13608,28 +13680,18 @@ def start_session(name, prompt, before_attempt=None, route_start=None):
 
 def ensure_inbox_source():
     sources = HOME / ".local/state/local-webhook/sources.json"
-    try:
-        entry = json.loads(sources.read_text())["sources"]["inbox"]
-        if entry.get("trust") == "owner" and entry.get("keyPath") == "session":
-            return
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        pass
+    entry = rc_source_entry(sources, "inbox")
+    if entry and entry.get("trust") == "owner" and entry.get("keyPath") == "session":
+        return
     subprocess.run([WEBHOOK_BIN, "setup", "inbox"], capture_output=True, timeout=30, check=True)
     # setup keeps fields an existing entry already has, so check the result.
-    try:
-        entry = json.loads(sources.read_text())["sources"]["inbox"]
-    except (OSError, ValueError, KeyError, TypeError):
-        entry = None
+    entry = rc_source_entry(sources, "inbox")
     if not isinstance(entry, dict) or entry.get("trust") != "owner" or entry.get("keyPath") != "session":
         raise RuntimeError("the inbox source in %s must have keyPath \"session\" and trust \"owner\"" % sources)
 
 
 def codex_thread(name):
-    try:
-        thread = json.loads((STATE / "codex-threads.json").read_text())[name]["thread"]
-    except (OSError, ValueError, KeyError, TypeError):
-        return None
-    return thread if isinstance(thread, str) and re.fullmatch(r"[0-9a-fA-F-]{36}", thread) else None
+    return rc_codex_thread(STATE / "codex-threads.json", name)
 
 
 def require_webhook_bus():
@@ -13654,16 +13716,13 @@ def deliver(name, harness, request, ack, reply):
     require_webhook_bus()
     run_json([SESSION_BIN, "whatsapp", "wake", name], timeout=180)
     ensure_inbox_source()
-    env = dict(os.environ, LOCAL_WEBHOOK_SESSION="%s-%s" % (os.environ.get("USER") or "", name))
-    env.pop("LOCAL_WEBHOOK_CODEX_THREAD", None)
+    thread = None
     if harness == "codex":
         thread = codex_thread(name)
         if thread is None:
             raise RuntimeError("no registered Codex thread for session %s yet" % name)
-        env["LOCAL_WEBHOOK_CODEX_THREAD"] = thread
-    subprocess.run([WEBHOOK_BIN, "subscribe", "inbox:" + name, "--ttl", INBOX_TTL_HOURS,
-                    "--note", "owner messages the router sends to this session"],
-                   capture_output=True, timeout=60, check=True, env=env)
+    rc_subscribe(WEBHOOK_BIN, "inbox", name, INBOX_TTL_HOURS,
+                 "owner messages the router sends to this session", rc_delivery_env(name, thread))
     message = request["message"]
     payload = {"session": name, "text": message.get("text") or "", "channel": request.get("channel") or "",
                "id": message["id"], "attachments": message.get("attachments") or "",
@@ -14203,8 +14262,8 @@ if __name__ == "__main__":
   # object (issue #1056). Called by agent-box-webhook-spawn before it starts
   # anything; Python stdlib only, and it fails open to "start a session".
   watchRouteCli = pkgs.writers.writePython3Bin "agent-box-watch-route" {
-    flakeIgnore = [ "E501" "E302" "E305" ];
-  } ''
+    flakeIgnore = [ "E402" "F811" "E501" "E302" "E305" ];
+  } (routerLib + "\n\n" + ''
 """Route a standing-watch batch to a session that already holds it (issue #1056).
 
 A standing watch starts a fresh hook session for an event NO session has
@@ -14696,11 +14755,7 @@ def deliverable(candidate):
     """Can a message reach this session by name? Claude sessions with the webhook
     channel can; a Codex session needs its thread registered."""
     if candidate["harness"] == "codex":
-        try:
-            thread = json.loads(CODEX_THREADS.read_text())[candidate["id"]]["thread"]
-        except (OSError, ValueError, KeyError, TypeError):
-            return False
-        return isinstance(thread, str) and bool(re.fullmatch(r"[0-9a-fA-F-]{36}", thread))
+        return rc_codex_thread(CODEX_THREADS, candidate["id"]) is not None
     return True
 
 
@@ -14747,17 +14802,13 @@ def load_router():
         pending = target.with_name("router.py.%d.tmp" % os.getpid())
         pending.write_bytes(content)
         pending.replace(target)
-    spec = importlib.util.spec_from_file_location("local_router", str(target))
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    return rc_import_router(target)
 
 
 def backend_for(router):
     """The same backend choice the WhatsApp router makes (AGENT_BOX_ROUTER_BACKEND,
     AGENT_BOX_ROUTER_MODEL, and its cached probe), with the shorter limit used here."""
-    name = os.environ.get("AGENT_BOX_ROUTER_BACKEND", "auto").strip().lower() or "auto"
-    model = os.environ.get("AGENT_BOX_ROUTER_MODEL", "").strip()
+    name, model = rc_backend_setting()
     if name == "none":
         return None
     if name == "auto":
@@ -14806,11 +14857,8 @@ def ensure_routed_source():
     sources = WEBHOOK_STATE / "sources.json"
 
     def good():
-        try:
-            entry = json.loads(sources.read_text())["sources"]["routed"]
-        except (OSError, ValueError, KeyError, TypeError):
-            return False
-        if not isinstance(entry, dict) or entry.get("trust") == "owner":
+        entry = rc_source_entry(sources, "routed")
+        if entry is None or entry.get("trust") == "owner":
             return False
         return (entry.get("keyPath"), entry.get("format"), entry.get("retainPayload")) == ("session", "generic", True)
     if good():
@@ -15031,7 +15079,7 @@ if __name__ == "__main__":
     except Exception as error:      # the caller treats no answer as NEW
         log(str(error)[:300])
         sys.exit(1)
-  '';
+  '');
 
   # local-slack (issue #864): the supervisor runs its daemon while both Slack
   # tokens are in the env store. The CLI fetches the one pinned slack.py and
