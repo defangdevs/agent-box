@@ -45,7 +45,8 @@ extract_fn() {
 }
 
 for fn in session_state_file session_native_id agy_has_conversation \
-          agy_live_conversation agy_native_conversation seed_json seed_agy_state; do
+          agy_live_conversation agy_native_conversation agy_resume_target \
+          seed_json seed_agy_state; do
   extract_fn "$fn" > "$TEST_ROOT/$fn.sh"
   [ -s "$TEST_ROOT/$fn.sh" ] || { echo "FAIL: $fn not found" >&2; exit 1; }
   # shellcheck source=/dev/null
@@ -100,18 +101,18 @@ run_agy_hook() {
     agy "$TEST_ROOT/fake-agy.sh" "$@"
 }
 
-# SessionStart records conversationId and prints {}.
-out="$(run_agy_hook "$launch" "{\"hookEventName\":\"SessionStart\",\"conversationId\":\"$conv1\"}")"
+# v1.5.22+: SessionStart with rootConversationId records immediately and prints {}.
+out="$(run_agy_hook "$launch" "{\"hookEventName\":\"SessionStart\",\"conversationId\":\"$conv1\",\"rootConversationId\":\"$conv1\"}")"
 [ "$out" = "{}" ] || { echo "FAIL: SessionStart stdout was $out" >&2; exit 1; }
 [ "$(agy_live_conversation "$launch")" = "$conv1" ]
 
-# PreInvocation updates live-session-id on conversation switch (/resume or /clear).
-out="$(run_agy_hook "$launch" "{\"hookEventName\":\"PreInvocation\",\"conversationId\":\"$conv2\"}")"
+# v1.5.22+: PreInvocation updates live-session-id on conversation switch (/resume or /clear).
+out="$(run_agy_hook "$launch" "{\"hookEventName\":\"PreInvocation\",\"conversationId\":\"$conv2\",\"rootConversationId\":\"$conv2\"}")"
 [ "$out" = "{}" ]
 [ "$(agy_live_conversation "$launch")" = "$conv2" ]
 
 # Sibling session keeps its own independent conversation.
-run_agy_hook "$sibling" "{\"hookEventName\":\"SessionStart\",\"conversationId\":\"$conv1\"}" >/dev/null
+run_agy_hook "$sibling" "{\"hookEventName\":\"SessionStart\",\"conversationId\":\"$conv1\",\"rootConversationId\":\"$conv1\"}" >/dev/null
 [ "$(agy_live_conversation "$sibling")" = "$conv1" ]
 [ "$(agy_live_conversation "$launch")" = "$conv2" ]
 
@@ -119,27 +120,65 @@ run_agy_hook "$sibling" "{\"hookEventName\":\"SessionStart\",\"conversationId\":
 run_agy_hook "$launch" "{\"hookEventName\":\"SessionStart\",\"conversationId\":\"$subconv\",\"rootConversationId\":\"$conv2\"}" >/dev/null
 [ "$(agy_live_conversation "$launch")" = "$conv2" ]
 
-# v1.5.21 fallback (no rootConversationId): SYSTEM-sourced transcript is a subagent and must not overwrite.
+# v1.5.21 fallback (no rootConversationId): fail closed when transcriptPath is missing, absent, or empty.
 sub_dir="$HOME/.gemini/antigravity-cli/brain/$subconv/.system_generated/logs"
 mkdir -p "$sub_dir"
+out="$(run_agy_hook "$launch" "{\"hookEventName\":\"SessionStart\",\"conversationId\":\"$subconv\"}")"
+[ "$out" = "{}" ]
+[ "$(agy_live_conversation "$launch")" = "$conv2" ] \
+  || { echo "FAIL: missing transcriptPath overwrote parent conversation" >&2; exit 1; }
+out="$(run_agy_hook "$launch" "{\"hookEventName\":\"SessionStart\",\"conversationId\":\"$subconv\",\"transcriptPath\":\"~/.gemini/antigravity-cli/brain/$subconv/.system_generated/logs/missing.jsonl\"}")"
+[ "$out" = "{}" ]
+[ "$(agy_live_conversation "$launch")" = "$conv2" ] \
+  || { echo "FAIL: absent transcript file overwrote parent conversation" >&2; exit 1; }
+: > "$sub_dir/empty.jsonl"
+out="$(run_agy_hook "$launch" "{\"hookEventName\":\"SessionStart\",\"conversationId\":\"$subconv\",\"transcriptPath\":\"~/.gemini/antigravity-cli/brain/$subconv/.system_generated/logs/empty.jsonl\"}")"
+[ "$out" = "{}" ]
+[ "$(agy_live_conversation "$launch")" = "$conv2" ] \
+  || { echo "FAIL: empty transcript file overwrote parent conversation" >&2; exit 1; }
+
+# v1.5.21 fallback (no rootConversationId): SYSTEM-sourced transcript is a subagent and must not overwrite.
 printf '{"step_index":0,"source":"SYSTEM","type":"SYSTEM_MESSAGE"}\n' > "$sub_dir/transcript.jsonl"
 run_agy_hook "$launch" "{\"hookEventName\":\"SessionStart\",\"conversationId\":\"$subconv\",\"transcriptPath\":\"~/.gemini/antigravity-cli/brain/$subconv/.system_generated/logs/transcript.jsonl\"}" >/dev/null
 [ "$(agy_live_conversation "$launch")" = "$conv2" ] \
   || { echo "FAIL: v1.5.21 subagent overwrote parent conversation" >&2; exit 1; }
 
+# v1.5.21 fallback (no rootConversationId): non-SYSTEM root transcript records cleanly.
+root_dir="$HOME/.gemini/antigravity-cli/brain/$conv1/.system_generated/logs"
+mkdir -p "$root_dir"
+printf '{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT"}\n' > "$root_dir/transcript.jsonl"
+out="$(run_agy_hook "$launch" "{\"hookEventName\":\"PreInvocation\",\"conversationId\":\"$conv1\",\"transcriptPath\":\"~/.gemini/antigravity-cli/brain/$conv1/.system_generated/logs/transcript.jsonl\"}")"
+[ "$out" = "{}" ]
+[ "$(agy_live_conversation "$launch")" = "$conv1" ] \
+  || { echo "FAIL: v1.5.21 root transcript failed to record" >&2; exit 1; }
+run_agy_hook "$launch" "{\"hookEventName\":\"PreInvocation\",\"conversationId\":\"$conv2\",\"rootConversationId\":\"$conv2\"}" >/dev/null
+[ "$(agy_live_conversation "$launch")" = "$conv2" ]
+
 # Nested agy invocation (different PID) must not overwrite the parent session.
-out="$(run_agy_hook nested "$launch" "{\"hookEventName\":\"SessionStart\",\"conversationId\":\"$conv1\"}")"
+out="$(run_agy_hook nested "$launch" "{\"hookEventName\":\"SessionStart\",\"conversationId\":\"$conv1\",\"rootConversationId\":\"$conv1\"}")"
 [ "$out" = "{}" ]
 [ "$(agy_live_conversation "$launch")" = "$conv2" ] \
   || { echo "FAIL: nested agy overwrote parent conversation" >&2; exit 1; }
 
 # Missing AGENT_BOX_SESSION_ID is a no-op and prints {}.
-out="$(run_agy_hook "" "{\"hookEventName\":\"SessionStart\",\"conversationId\":\"$conv1\"}")"
+out="$(run_agy_hook "" "{\"hookEventName\":\"SessionStart\",\"conversationId\":\"$conv1\",\"rootConversationId\":\"$conv1\"}")"
 [ "$out" = "{}" ]
 
-# Stale / deleted .db returns empty even when live-session-id points to it.
+# agy_resume_target: uses native sidecar only when no live record exists;
+# when live record points to a deleted .db (e.g. after /clear), do NOT fall
+# back to an older sidecar conversation.
+fresh_launch="33333333-3333-4333-8333-333333333333"
+[ "$(agy_resume_target "$fresh_launch" pseudomail)" = "$conv1" ] \
+  || { echo "FAIL: absent live record did not fall back to sidecar" >&2; exit 1; }
+[ "$(agy_resume_target "$launch" pseudomail)" = "$conv2" ] \
+  || { echo "FAIL: live record did not win over sidecar" >&2; exit 1; }
+
+# Stale / deleted .db returns empty even when live-session-id points to it,
+# and agy_resume_target must not resurrect the older sidecar conversation.
 printf '%s\n' "$gone" > "$HOME/.local/state/agent-box/live-session-id/$launch"
 [ -z "$(agy_live_conversation "$launch")" ]
+[ -z "$(agy_resume_target "$launch" pseudomail)" ] \
+  || { echo "FAIL: deleted live .db fell back to older sidecar conversation" >&2; exit 1; }
 
 # seed_agy_state creates/updates ~/.gemini/config/hooks.json while preserving user hooks.
 mkdir -p "$HOME/.gemini/config"

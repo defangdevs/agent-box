@@ -25041,6 +25041,29 @@ esac
       printf '%s' "$conv"
     }
 
+    agy_resume_target() {
+      # Select the agy conversation to resume on respawn. Distinguish an absent
+      # live hook record from a recorded conversation whose .db is missing: once
+      # a live observation names a valid UUID (e.g. after /clear or /resume),
+      # never fall back to an older sidecar id if that conversation's .db is gone.
+      local bid="''${1:-}" sname="''${2:-}" live=""
+      case "$bid" in
+        (*[!0-9a-fA-F-]*|"") ;;
+        (????????-????-????-????-????????????)
+          read -r live 2>/dev/null < "$HOME/.local/state/agent-box/live-session-id/$bid" \
+            || live=""
+          case "$live" in
+            (*[!0-9a-fA-F-]*|"") ;;
+            (????????-????-????-????-????????????)
+              agy_has_conversation "$live" && printf '%s' "$live"
+              return 0
+              ;;
+          esac
+          ;;
+      esac
+      agy_native_conversation "$sname"
+    }
+
     codex_registered_thread() {
       # The Codex thread a WhatsApp registration binds to session $1
       # (local-whatsapp's codex-threads.json, keyed by session name), if its
@@ -25358,9 +25381,7 @@ esac
       fi
       agy_target=""
       if [ "$agent" = agy ] && [ "$hasrun" = true ]; then
-        agy_target="$(agy_live_conversation "$bid")"
-        [ -n "$agy_target" ] \
-          || agy_target="$(agy_native_conversation "$sname")"
+        agy_target="$(agy_resume_target "$bid" "$sname")"
       fi
 
       # Resume on every respawn (hasRun already set); the kickoff prompt fires
@@ -26446,17 +26467,18 @@ esac
       else
         sid="$(printf '%s' "$payload" | jq -r '.conversationId // empty' 2>/dev/null)" || finish
         # On agy <= 1.5.21 (before rootConversationId was added), subagents
-        # start their transcript with a SYSTEM/SYSTEM_MESSAGE step rather than
-        # USER_INPUT. Never let a subagent overwrite the parent conversation.
+        # fire SessionStart before their transcript file exists and start their
+        # transcript with a SYSTEM/SYSTEM_MESSAGE step rather than USER_INPUT.
+        # Fail closed until a non-empty transcript exists and its first step is
+        # not SYSTEM; root PreInvocation runs once the user step is logged.
         tp="$(printf '%s' "$payload" | jq -r '.transcriptPath // empty' 2>/dev/null)" || tp=""
         case "$tp" in
           ('~/'*) tp="$HOME/''${tp#\~/}" ;;
         esac
-        if [ -n "$tp" ] && [ -s "$tp" ]; then
-          IFS= read -r first_line < "$tp" 2>/dev/null || first_line=""
-          first_src="$(printf '%s' "$first_line" | jq -r '.source // empty' 2>/dev/null)" || first_src=""
-          [ "$first_src" != SYSTEM ] || finish
-        fi
+        [ -n "$tp" ] && [ -s "$tp" ] || finish
+        IFS= read -r first_line < "$tp" 2>/dev/null || first_line=""
+        first_src="$(printf '%s' "$first_line" | jq -r '.source // empty' 2>/dev/null)" || first_src=""
+        [ -n "$first_src" ] && [ "$first_src" != SYSTEM ] || finish
       fi
     else
       sid="$(printf '%s' "$payload" | jq -r '.session_id // empty' 2>/dev/null)" || finish
