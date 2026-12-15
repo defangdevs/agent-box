@@ -99,13 +99,11 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
-      - uses: nixbuild/nix-quick-install-action@2c9db80fb984ceb1bcaa77cdda3fdf8cfba92035 # v34
+      - uses: cachix/install-nix-action@08dcb3a5e62fa31e2da3d490afc4176ef55ecd72 # v30
         with:
-          nix_conf: |
+          extra_nix_config: |
             experimental-features = nix-command flakes
             accept-flake-config = true
-            keep-env-derivations = true
-            keep-outputs = true
       # The store lives in GitHub's Actions cache (10 GB per repository, LRU,
       # 7 days idle). Pull requests restore master's cache and never save:
       # their caches are unreadable from master and would crowd it out. Only
@@ -156,13 +154,11 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
-      - uses: nixbuild/nix-quick-install-action@2c9db80fb984ceb1bcaa77cdda3fdf8cfba92035 # v34
+      - uses: cachix/install-nix-action@08dcb3a5e62fa31e2da3d490afc4176ef55ecd72 # v30
         with:
-          nix_conf: |
+          extra_nix_config: |
             experimental-features = nix-command flakes
             accept-flake-config = true
-            keep-env-derivations = true
-            keep-outputs = true
       # The store lives in GitHub's Actions cache (10 GB per repository, LRU,
       # 7 days idle). Pull requests restore master's cache and never save:
       # their caches are unreadable from master and would crowd it out. Only
