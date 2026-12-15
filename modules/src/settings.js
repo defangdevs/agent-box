@@ -2012,10 +2012,10 @@
       say("Touch your security key...");
       navigator.credentials.create({ publicKey: {
         rp: { id: location.hostname, name: "Agent Box" },
-        user: { id: crypto.getRandomValues(new Uint8Array(16)), name: "ssh", displayName: "ssh" },
+        user: { id: crypto.getRandomValues(new Uint8Array(16)), name: label, displayName: label },
         challenge: crypto.getRandomValues(new Uint8Array(32)),
         pubKeyCredParams: [{ type: "public-key", alg: -7 }],
-        authenticatorSelection: { authenticatorAttachment: "cross-platform", userVerification: "preferred" },
+        authenticatorSelection: { residentKey: "preferred", userVerification: "preferred" },
         attestation: "none"
       } }).then(function (cred) {
         return post("/enroll", {
