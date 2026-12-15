@@ -1047,10 +1047,17 @@
     stage(event.dataTransfer.files);
   });
 
+  // send() blurs the field to end an iOS dictation session. Focusing it again
+  // in the same tick undoes that and the dictation keeps recording, so only a
+  // keyboard (fine pointer) gets the focus back; on a phone the keyboard closes.
+  function refocus() {
+    if (matchMedia("(pointer: fine)").matches) input.focus();
+  }
+
   form.addEventListener("submit", function (event) {
     event.preventDefault();
     send();
-    input.focus();
+    refocus();
   });
   input.addEventListener("keydown", function (event) {
     // Enter sends on a keyboard; Shift+Enter is a new line. On a phone the
@@ -1058,7 +1065,7 @@
     if (event.key === "Enter" && !event.shiftKey && !event.isComposing && matchMedia("(pointer: fine)").matches) {
       event.preventDefault();
       send();
-      input.focus();
+      refocus();
     }
   });
 
