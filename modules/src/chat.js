@@ -218,6 +218,20 @@
     container.appendChild(a);
   }
 
+  // Your own messages stay literal text (no Markdown), but bare URLs are links.
+  function linkify(container, text) {
+    text = String(text);
+    var pattern = /https?:\/\/[^\s<>()]+[^\s<>().,;:!?'"]/g;
+    var last = 0;
+    var match;
+    while ((match = pattern.exec(text))) {
+      if (match.index > last) container.appendChild(document.createTextNode(text.slice(last, match.index)));
+      link(container, match[0], match[0]);
+      last = pattern.lastIndex;
+    }
+    if (last < text.length) container.appendChild(document.createTextNode(text.slice(last)));
+  }
+
   function renderInline(container, text) {
     var pattern = new RegExp([
       "(`[^`\\n]+`)",                                  // 1 code
@@ -443,7 +457,7 @@
     var b = el("div", "bubble");
     if (item.re) b.appendChild(quoteBlock(view, item.re));
     var body = el("div", "body");
-    if (mine) body.textContent = item.text;
+    if (mine) linkify(body, item.text);
     else renderText(body, item.text);
     if (body.childNodes.length || !(item.files || []).length) b.appendChild(body);
     if ((item.files || []).length) b.appendChild(filesBlock(item.files));
