@@ -31,6 +31,18 @@ a.back { color: #8b949e; text-decoration: none; font-size: 13px; }
 a.back:hover { color: #e6edf3; }
 .note { color: #8b949e; font-size: 13px; margin: 6px 0 0; }
 .sub-head { font-size: 13px; font-weight: 600; margin: 14px 0 0; }
+.kv-head { display: flex; align-items: center; justify-content: space-between;
+           gap: 8px; margin-top: 14px; }
+.kv-head .sub-head { margin: 0; }
+.kv-dialog { background: #161b22; color: #e6edf3; border: 1px solid #30363d;
+             border-radius: 8px; padding: 16px; width: min(420px, calc(100vw - 32px)); }
+.kv-dialog::backdrop { background: rgba(1, 4, 9, .7); }
+.kv-dialog [hidden] { display: none; }
+.kv-dialog h3 { margin: 0 0 12px; font-size: 15px; }
+.kv-dialog label { display: block; margin-bottom: 12px; font-size: 13px; }
+.kv-dialog label > input, .kv-dialog label > textarea { display: block; width: 100%;
+             box-sizing: border-box; margin-top: 4px; }
+.kv-actions { justify-content: flex-end; margin: 0; }
 .note a { color: #58a6ff; text-decoration: none; }
 .note a:hover { text-decoration: underline; }
 code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -104,6 +116,12 @@ a.sess:hover { text-decoration: underline; }
                                       color: #8b949e; font-size: 12px; }
 .tbl li.foldrow details[open] summary .nm::before,
 .tbl li.foldrow details[open] summary .conn-head strong::before { content: "▼ "; }
+/* The inactive-sessions fold (issue #1163): the caret goes on the summary
+   itself, since there is no .nm in it, and its rows are inset like .subs. */
+.tbl li.inactive-fold summary { justify-content: flex-start; color: #8b949e; }
+.tbl li.inactive-fold summary::before { content: "▶ "; font-size: 12px; }
+.tbl li.inactive-fold details[open] summary::before { content: "▼ "; }
+.tbl li.inactive-fold ul.tbl.subs li { padding-left: 16px; }
 /* The fold body: an inset table with no border of its own, so its rows
    read as belonging to the session above them. */
 ul.tbl.subs { margin: 0; border: 0; border-radius: 0; background: #0d1117; }
@@ -157,6 +175,8 @@ ul.tbl.subs li { padding-left: 40px; }
              gap: 12px; }
 .tbl li.conn-row > details > .note { margin: 4px 16px 0; }
 .conn-warn { color: #d29922; }
+.conn-qr { margin: 8px 0; line-height: 0; }
+.conn-qr svg { max-width: 100%; height: auto; border-radius: 4px; }
 .conn-code { font-size: 15px; letter-spacing: 1px; color: #e6edf3; }
 .conn-error { color: #f85149; }
 .conn-field { gap: 6px; }

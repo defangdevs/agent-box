@@ -66,6 +66,22 @@
           // Keep creation drafts and visibility, while updating the profile
           // choices that another settings action may have added or removed.
           beforeNodeMorphed: function (from, to) {
+            // A half-typed draft (the WhatsApp number) is the operator's,
+            // not the server's: the profile-star form is posted by fetch and
+            // its response morphs #connect-list (issue #1161).
+            if (from.nodeType === 1 && from.matches("input[data-draft]")) {
+              return false;
+            }
+            // The pairing QR is drawn by the browser from data-qr, so the
+            // server's copy of the box is empty. Redraw only when the payload
+            // moved, and never morph the drawing away (issue #1161).
+            if (from.nodeType === 1 && from.matches(".conn-qr")) {
+              if (to.getAttribute && from.getAttribute("data-qr") !== to.getAttribute("data-qr")) {
+                from.setAttribute("data-qr", to.getAttribute("data-qr") || "");
+                drawQr(from);
+              }
+              return false;
+            }
             if (from.nodeType === 1 && from.matches("#watch-editor, #email-editor")) {
               refreshEditorProfiles(from, to);
               return false;
@@ -93,6 +109,49 @@
       });
     });
     syncEditors();
+    drawQrs();
+  }
+  // Draw the WhatsApp pairing QR into each .conn-qr box from its data-qr
+  // payload with the vendored encoder. Plain SVG attributes, no style, so the
+  // page's content security policy needs nothing extra. Always dark on white
+  // with a four-module quiet zone, whatever the page theme.
+  function drawQr(box) {
+    var payload = box.getAttribute("data-qr");
+    box.textContent = "";
+    if (!payload || typeof window.qrcode !== "function") { return; }
+    var qr;
+    try {
+      qr = window.qrcode(0, "L");
+      qr.addData(payload);
+      qr.make();
+    } catch (e) { return; }
+    var n = qr.getModuleCount(), size = n + 8, d = "";
+    for (var r = 0; r < n; r++) {
+      for (var c = 0; c < n; c++) {
+        if (qr.isDark(r, c)) { d += "M" + (c + 4) + " " + (r + 4) + "h1v1h-1z"; }
+      }
+    }
+    var ns = "http://www.w3.org/2000/svg";
+    var svg = document.createElementNS(ns, "svg");
+    svg.setAttribute("viewBox", "0 0 " + size + " " + size);
+    svg.setAttribute("width", "240");
+    svg.setAttribute("height", "240");
+    svg.setAttribute("shape-rendering", "crispEdges");
+    var bg = document.createElementNS(ns, "rect");
+    bg.setAttribute("width", size);
+    bg.setAttribute("height", size);
+    bg.setAttribute("fill", "#fff");
+    var path = document.createElementNS(ns, "path");
+    path.setAttribute("d", d);
+    path.setAttribute("fill", "#000");
+    svg.appendChild(bg);
+    svg.appendChild(path);
+    box.appendChild(svg);
+  }
+  function drawQrs() {
+    document.querySelectorAll(".conn-qr[data-qr]").forEach(function (box) {
+      if (!box.firstChild) { drawQr(box); }
+    });
   }
   function parseHTML(text) {
     return new DOMParser().parseFromString(text, "text/html");
@@ -1391,29 +1450,122 @@
     }
   });
 
-  // New profiles collect all settings in one save. Keep row indices unique
-  // after removals so the server can pair blank values with the right keys.
-  var profileEnvIndex = 0;
-  document.addEventListener("click", function (e) {
-    var add = e.target.closest("[data-add-profile-env]");
-    if (add) {
-      var rows = add.parentElement.querySelector("[data-profile-env-rows]");
-      var row = rows.querySelector("[data-profile-env-row]").cloneNode(true);
-      profileEnvIndex += 1;
-      row.querySelectorAll("input").forEach(function (input) {
-        input.name = input.name.replace(/_[0-9]+$/, "_" + profileEnvIndex);
-        input.value = "";
+  // Harness settings and secrets are added and edited in one dialog, as in
+  // GitHub's environment-secrets pane. On a saved profile the dialog posts to
+  // the profile's own endpoint. On the Add profile form it stages the row
+  // instead: the row keeps its name and value in hidden fields, so the one
+  // Save of that form still sends everything, paired by index.
+  var kvIndex = 0;
+  function kvOpen(kind, profile, stageList, li) {
+    var d = document.getElementById("kv-dialog");
+    if (!d || !d.showModal) { return; }
+    var f = d.querySelector("form");
+    var secret = kind === "secret";
+    f.reset();
+    d.dataset.kind = kind;
+    d._kvList = stageList || null;
+    d._kvLi = li || null;
+    f.action = d.dataset.base + (secret ? "/profiles/setsecret" : "/profiles/setkey");
+    f.querySelector("[name=name]").value = profile || "";
+    var envIn = f.querySelector("[data-kv-env]");
+    var secIn = f.querySelector("[data-kv-secret]");
+    envIn.hidden = envIn.disabled = secret;
+    secIn.hidden = secIn.disabled = !secret;
+    envIn.required = !secret;
+    secIn.required = secret;
+    var keyIn = f.querySelector("[name=key]");
+    keyIn.readOnly = false;
+    if (li) {
+      keyIn.value = li.dataset.kvKey;
+      keyIn.readOnly = true;
+      (secret ? secIn : envIn).value = li.querySelector("[data-kv-v]").value;
+    }
+    d.querySelector("[data-kv-title]").textContent =
+      (li ? "Edit " : "Add ") + (secret ? "secret" : "harness setting");
+    d.showModal();
+    (keyIn.readOnly ? (secret ? secIn : envIn) : keyIn).focus();
+  }
+  function kvEditSaved(btn) {
+    var d = document.getElementById("kv-dialog");
+    if (!d || !d.showModal) { return; }
+    kvOpen(btn.getAttribute("data-kv-edit"), btn.getAttribute("data-kv-profile"));
+    var f = d.querySelector("form");
+    var keyIn = f.querySelector("[name=key]");
+    keyIn.value = btn.getAttribute("data-kv-key");
+    keyIn.readOnly = true;
+    d.querySelector("[data-kv-title]").textContent =
+      "Replace " + keyIn.value;
+    f.querySelector(d.dataset.kind === "secret" ? "[data-kv-secret]" : "[data-kv-env]").focus();
+  }
+  function kvStageRow(d, kind, key, value) {
+    var list = d._kvList;
+    var li = d._kvLi;
+    if (!li) {
+      li = Array.prototype.find.call(list.children, function (c) { return c.dataset.kvKey === key; });
+    }
+    if (!li) {
+      li = document.getElementById("kv-row-tpl").content.firstElementChild.cloneNode(true);
+      kvIndex += 1;
+      [["key", "k"], ["value", "v"]].forEach(function (p) {
+        var t = document.createElement("textarea");
+        t.hidden = true;
+        t.name = kind + "_" + p[0] + "_" + kvIndex;
+        t.setAttribute("data-kv-" + p[1], "");
+        li.appendChild(t);
       });
-      rows.appendChild(row);
-      row.querySelector("input").focus();
+      li.dataset.kvKind = kind;
+      list.appendChild(li);
+    }
+    li.dataset.kvKey = key;
+    li.querySelector("code").textContent = key;
+    li.querySelector("[data-kv-k]").value = key;
+    li.querySelector("[data-kv-v]").value = value;
+    list.hidden = false;
+  }
+  document.addEventListener("click", function (e) {
+    var add = e.target.closest("[data-kv-add]");
+    if (add) {
+      var kind = add.getAttribute("data-kv-add");
+      if (add.hasAttribute("data-kv-stage")) {
+        kvOpen(kind, "", add.closest("form").querySelector('[data-kv-list="' + kind + '"]'));
+      } else {
+        kvOpen(kind, add.getAttribute("data-kv-profile"));
+      }
       return;
     }
-    var remove = e.target.closest("[data-remove-profile-env]");
-    if (!remove) { return; }
-    var row = remove.closest("[data-profile-env-row]");
-    if (row.parentElement.children.length > 1) { row.remove(); }
-    else { row.querySelectorAll("input").forEach(function (input) { input.value = ""; }); }
+    var edit = e.target.closest("[data-kv-edit]");
+    if (edit) {
+      var staged = edit.closest("[data-kv-staged]");
+      if (staged) { kvOpen(staged.dataset.kvKind, "", staged.parentElement, staged); }
+      else { kvEditSaved(edit); }
+      return;
+    }
+    var del = e.target.closest("[data-kv-del]");
+    if (del) {
+      var li = del.closest("[data-kv-staged]");
+      var ul = li.parentElement;
+      li.remove();
+      ul.hidden = !ul.children.length;
+      return;
+    }
+    if (e.target.closest("[data-kv-cancel]")) {
+      document.getElementById("kv-dialog").close();
+    }
   });
+  // Capture phase, so a staged save never reaches the page's own fetch
+  // handler below, and a posted one closes the dialog as it goes.
+  document.addEventListener("submit", function (e) {
+    if (!e.target || e.target.id !== "kv-form") { return; }
+    var d = document.getElementById("kv-dialog");
+    if (d._kvList) {
+      e.preventDefault();
+      var f = e.target;
+      var kind = d.dataset.kind;
+      var val = f.querySelector(kind === "secret" ? "[data-kv-secret]" : "[data-kv-env]").value;
+      kvStageRow(d, kind, f.querySelector("[name=key]").value.trim(), val);
+    }
+    setTimeout(function () { d.close(); }, 0);
+  }, true);
 
   // Which page regions a form's answer can change, when that is known to be
   // fewer than all of them: the daemon then renders only those. A secret
@@ -1437,7 +1589,8 @@
   // it. The form is often replaced by the answer; undoing a detached form
   // is harmless.
   function markBusy(f, submitter) {
-    var buttons = Array.prototype.slice.call(f.querySelectorAll('[type="submit"]'));
+    var buttons = Array.prototype.slice.call(f.querySelectorAll(
+      '[type="submit"], [data-kv-add]'));
     var label = submitter && submitter.getAttribute("data-busy-label");
     var text = submitter ? submitter.textContent : "";
     f.setAttribute("aria-busy", "true");
@@ -1492,6 +1645,7 @@
       // created here stayed invisible until a full reload — and the picker
       // could not offer the profile the operator had just made.
       var doc = parseHTML(t);
+      settleDrafts(f, doc);
       applyDoc(doc, sections ||
         ["msg-slot", "restart-banner", "secrets-list", "sessions-list", "profiles-list",
          "profile-picker", "webhook-endpoint", "webhooks-list",
@@ -1508,8 +1662,8 @@
            msg.textContent.indexOf("Profile saved, with a warning:") !== -1));
         if ((!creatingAutomation && !creatingProfile) || saved) {
           f.reset();
-          var rows = f.querySelectorAll("[data-profile-env-row]");
-          for (var i = 1; i < rows.length; i++) { rows[i].remove(); }
+          f.querySelectorAll("[data-kv-staged]").forEach(function (li) { li.remove(); });
+          f.querySelectorAll("[data-kv-list]").forEach(function (ul) { ul.hidden = true; });
           ed.hidden = true;
         }
       }
@@ -1861,7 +2015,7 @@
         user: { id: crypto.getRandomValues(new Uint8Array(16)), name: "ssh", displayName: "ssh" },
         challenge: crypto.getRandomValues(new Uint8Array(32)),
         pubKeyCredParams: [{ type: "public-key", alg: -7 }],
-        authenticatorSelection: { authenticatorAttachment: "cross-platform", userVerification: "discouraged" },
+        authenticatorSelection: { authenticatorAttachment: "cross-platform", userVerification: "preferred" },
         attestation: "none"
       } }).then(function (cred) {
         return post("/enroll", {
@@ -2089,4 +2243,37 @@
     document.addEventListener("DOMContentLoaded", init);
     setInterval(poll, 2000);
   })();
+
+  // Keep a half-typed draft across a full page load (issue #1161). Keys carry
+  // the settings base path, so box users sharing an origin do not share drafts.
+  var draftScope = "draft:" + String(location.pathname || "").replace(/\/(connect|profiles)\/.*$/, "") + ":";
+  function draftStore() { try { return window.sessionStorage; } catch (e) { return null; } }
+  function restoreDrafts() {
+    var st = draftStore();
+    if (!st) { return; }
+    document.querySelectorAll("input[data-draft]").forEach(function (input) {
+      var saved = st.getItem(draftScope + input.getAttribute("data-draft"));
+      if (saved !== null) { input.value = saved; }
+    });
+  }
+  // Called once a submitted form's answer has been read: a draft is spent
+  // only when the server did not reject the form.
+  function settleDrafts(f, doc) {
+    var st = draftStore();
+    if (!st || !f.querySelector || !f.querySelector("input[data-draft]")) { return; }
+    var msg = doc.querySelector("#msg-slot .msg");
+    if (msg && msg.dataset.kind === "error") { return; }
+    f.querySelectorAll("input[data-draft]").forEach(function (input) {
+      try { st.removeItem(draftScope + input.getAttribute("data-draft")); } catch (x) { /* private mode */ }
+    });
+  }
+  document.addEventListener("input", function (e) {
+    var input = e.target.closest ? e.target.closest("input[data-draft]") : null;
+    var st = draftStore();
+    if (input && st) {
+      try { st.setItem(draftScope + input.getAttribute("data-draft"), input.value); } catch (x) { /* private mode */ }
+    }
+  });
+  if (document.readyState === "loading") { document.addEventListener("DOMContentLoaded", restoreDrafts); }
+  else { restoreDrafts(); }
 })();

@@ -142,7 +142,7 @@ agent_names() {
   # a list: agent-box-harness needs to ITERATE it (an `upgrade` with no
   # argument means all of them), and a second hand-written list somewhere
   # else is a list that drifts.
-  printf '%s\n' claude codex
+  printf '%s\n' claude codex agy
 }
 
 agent_attr() {
@@ -153,6 +153,7 @@ agent_attr() {
   case "$1" in
     (claude) printf 'claude-code\n' ;;
     (codex)  printf 'codex\n' ;;
+    (agy)    printf 'antigravity-cli\n' ;;
     (*) return 1 ;;
   esac
 }
@@ -179,6 +180,212 @@ agent_nix_bin() {
   fi
   [ -n "$_anb" ] || return 1
   printf '%s' "$_anb"
+}
+
+# True when $1 is exactly the detached shape: [$HOME/].nix-profile-<N>-link
+# with a nonempty decimal N (no slash, no ".nix-profile-custom-link").
+_rp_detached() {
+  _rp_x="${1#"$HOME"/}"
+  case "$_rp_x" in
+    (.nix-profile-*-link) ;;
+    (*) return 1 ;;
+  esac
+  _rp_x="${_rp_x#.nix-profile-}"; _rp_x="${_rp_x%-link}"
+  case "$_rp_x" in (""|*[!0-9]*) return 1 ;; esac
+  return 0
+}
+
+# nix-store (and nix-env) live next to the nix agent_nix_bin found; the
+# tests shim all three in one directory, so no new environment knob is needed.
+_rp_nixtool() {
+  _rp_nb="$(agent_nix_bin)" || return 1
+  _rp_nt="${_rp_nb%/*}/$1"
+  [ -x "$_rp_nt" ] || return 1
+  printf '%s' "$_rp_nt"
+}
+
+# _rp_addroot STOREPATH LINK: make LINK a symlink to STOREPATH AND register
+# it as an indirect GC root with the daemon. Fails (changing nothing the
+# caller relies on) when there is no nix-store to ask.
+_rp_addroot() {
+  _rp_ns="$(_rp_nixtool nix-store)" || return 1
+  "$_rp_ns" --add-root "$2" --indirect --realise "$1" >/dev/null
+}
+
+# _rp_rooted STOREPATH DIR: true when some GC root under DIR/profile-*
+# keeps STOREPATH alive. `nix-store --query --roots` prints "ROOT -> PATH".
+_rp_rooted() {
+  _rp_ns="$(_rp_nixtool nix-store)" || return 1
+  "$_rp_ns" --query --roots "$1" 2>/dev/null \
+    | while IFS= read -r _rp_l; do
+        case "${_rp_l%% -> *}" in ("$2"/profile-*) echo y; break ;; esac
+      done | grep -q y
+}
+
+# Make sure the ACTIVE generation of the state-dir profile is a GC root.
+# Boxes repaired before this check existed hold a profile-N-link made with
+# a bare `ln`; until `nix profile` writes another generation it is rooted
+# only through the old detached chain. Stamped, so the common case costs
+# one file read per session start.
+_rp_ensure_root() {
+  _re_dir="${XDG_STATE_HOME:-$HOME/.local/state}/nix/profiles"
+  [ "$(readlink "$HOME/.nix-profile" 2>/dev/null)" = "$_re_dir/profile" ] || return 0
+  _re_gen="$(readlink "$_re_dir/profile" 2>/dev/null)" || return 0
+  case "$_re_gen" in (profile-[0-9]*-link) ;; (*) return 0 ;; esac
+  _re_cur="$(readlink -f "$_re_dir/profile" 2>/dev/null)" || return 0
+  [ -d "$_re_cur" ] || return 0
+  _re_stamp="$_jit_dir/profile-rooted"
+  _re_seen=""
+  [ -r "$_re_stamp" ] && read -r _re_seen < "$_re_stamp"
+  [ "$_re_seen" = "$_re_cur" ] && return 0
+  if ! _rp_rooted "$_re_cur" "$_re_dir"; then
+    _rp_addroot "$_re_cur" "$_re_dir/$_re_gen" || return 1
+    echo "session: registered $_re_dir/$_re_gen as a GC root (issue #1182)" >&2
+  fi
+  mkdir -p "$_jit_dir" && printf '%s\n' "$_re_cur" > "$_re_stamp"
+  return 0
+}
+
+repair_nix_profile() {
+  # Re-attach a detached ~/.nix-profile to the user's state-dir profile
+  # (issue #1182).
+  #
+  # `nix profile add --profile ~/.nix-profile` (the WhatsApp Node install
+  # used to pass it) makes Nix treat ~/.nix-profile as the profile BASE
+  # NAME: it writes ~/.nix-profile-N-link generations and points
+  # ~/.nix-profile at them. Every later plain `nix profile add` then
+  # resolves the default profile one hop from ~/.nix-profile and nests
+  # again as ~/.nix-profile-1-link-N-link. The state-dir profile is
+  # orphaned and each generation pins an old codex/claude-code build.
+  #
+  # Only the exact detached shape is touched (a relative link named
+  # .nix-profile-N-link); any other layout is the user's own and is left
+  # alone. The current generation's store profile becomes the next
+  # generation of the state-dir profile, so installed packages are kept
+  # without re-adding anything. Old ~/.nix-profile-*-link generations are
+  # not deleted here. Idempotent: a repaired link no longer matches.
+  _rp_link="$HOME/.nix-profile"
+  [ -L "$_rp_link" ] || return 0
+  _rp_t="$(readlink "$_rp_link")" || return 0
+  _rp_detached "$_rp_t" || { _rp_ensure_root || true; return 0; }
+  _rp_dir="${XDG_STATE_HOME:-$HOME/.local/state}/nix/profiles"
+  mkdir -p "$_rp_dir" "$(dirname "$_jit_lock")" || return 1
+  # Same lock as harness installs: a concurrent `nix profile` write must
+  # not race the swap. NOT a waiting lock: this is best-effort and runs
+  # before every session start, so a busy lock (a long install) must not
+  # stall a session whose harness is already there. The next start retries.
+  exec 8>>"$_jit_lock"
+  if ! "${AGENT_BOX_FLOCK_BIN:?}" -n 8; then
+    exec 8>&-
+    return 1
+  fi
+  # Re-check under the lock: another session may have repaired it.
+  _rp_t="$(readlink "$_rp_link")" || { exec 8>&-; return 0; }
+  _rp_detached "$_rp_t" || { exec 8>&-; return 0; }
+  _rp_cur="$(readlink -f "$_rp_link")" || { exec 8>&-; return 1; }
+  [ -d "$_rp_cur" ] || { exec 8>&-; return 1; }
+  _rp_n=0
+  for _rp_g in "$_rp_dir"/profile-*-link; do
+    [ -L "$_rp_g" ] || continue
+    _rp_i="${_rp_g##*/profile-}"; _rp_i="${_rp_i%-link}"
+    case "$_rp_i" in (""|*[!0-9]*) continue ;; esac
+    # Base 10 (09 is not octal) and bounded, so $(( )) cannot overflow.
+    [ "${#_rp_i}" -le 15 ] || { exec 8>&-; return 1; }
+    _rp_i=$((10#$_rp_i))
+    [ "$_rp_i" -gt "$_rp_n" ] && _rp_n=$_rp_i
+  done
+  _rp_n=$((_rp_n + 1))
+  # Never reuse an occupied name (a stray directory is not a generation).
+  while [ -e "$_rp_dir/profile-$_rp_n-link" ] \
+        || [ -L "$_rp_dir/profile-$_rp_n-link" ]; do
+    _rp_n=$((_rp_n + 1))
+  done
+  # `nix-store --add-root --indirect`, not `ln`: a link made by hand is not
+  # a GC root, and the detached .nix-profile-*-link chain this repair leaves
+  # behind is the ONLY thing that pins the profile until something else
+  # writes a generation. Removing that chain (agent_prune) would then let GC
+  # collect the user's whole profile. Nix registers the root itself when it
+  # writes a generation; this does the same for the one made here.
+  if _rp_addroot "$_rp_cur" "$_rp_dir/profile-$_rp_n-link" \
+     && ln -s "profile-$_rp_n-link" "$_rp_dir/profile.new.$$" \
+     && mv -Tf "$_rp_dir/profile.new.$$" "$_rp_dir/profile" \
+     && ln -s "$_rp_dir/profile" "$_rp_link.new.$$" \
+     && mv -Tf "$_rp_link.new.$$" "$_rp_link"; then
+    exec 8>&-
+    echo "session: re-attached ~/.nix-profile to $_rp_dir/profile" \
+         "(generation $_rp_n, issue #1182)" >&2
+    return 0
+  fi
+  rm -f "$_rp_dir/profile.new.$$" "$_rp_link.new.$$"
+  exec 8>&-
+  return 1
+}
+
+agent_prune() {
+  # agent_prune - drop what a profile no longer needs, so the daily GC can
+  # free it (issue #1182). Two things, in this order:
+  #
+  #   1. The detached ~/.nix-profile-*-link chain a pre-#1185 box left
+  #      behind. Each link is a GC root and each pinned an old codex,
+  #      claude-code or chromium (~600 MB apiece). Removed only once the
+  #      state-dir profile is rooted by Nix itself, because until then this
+  #      chain is the only thing keeping the user's current tools alive.
+  #   2. Old generations of the state-dir profile, keeping the newest
+  #      AGENT_BOX_PROFILE_KEEP (default 3), the current one included.
+  #
+  # This user's profile only. The box's own runtime profile (the update
+  # rollback target) is root's and is not touched here. Nothing is
+  # collected here either: the root-owned daily nix-collect-garbage does
+  # that once the roots are gone.
+  _ap_dir="${XDG_STATE_HOME:-$HOME/.local/state}/nix/profiles"
+  if [ "$(readlink "$HOME/.nix-profile" 2>/dev/null)" != "$_ap_dir/profile" ]; then
+    echo "prune: ~/.nix-profile is not the state-dir profile; nothing to do" \
+         "(a detached one is re-attached at the next session start)" >&2
+    return 0
+  fi
+  _ap_keep="${AGENT_BOX_PROFILE_KEEP:-3}"
+  case "$_ap_keep" in (""|*[!0-9]*|0) _ap_keep=3 ;; esac
+  mkdir -p "$_jit_dir" "$(dirname "$_jit_lock")"
+  exec 8>>"$_jit_lock"
+  if ! "${AGENT_BOX_FLOCK_BIN:?}" -w "${AGENT_BOX_JIT_LOCK_WAIT_S:-900}" 8; then
+    exec 8>&-
+    echo "prune: another session holds the harness lock; try again later" >&2
+    return 1
+  fi
+  _rp_ensure_root || true
+  _ap_cur="$(readlink -f "$_ap_dir/profile" 2>/dev/null)" || _ap_cur=""
+  if [ -z "$_ap_cur" ] || ! _rp_rooted "$_ap_cur" "$_ap_dir"; then
+    exec 8>&-
+    echo "prune: the active profile is not a GC root under $_ap_dir," \
+         "so the old links are NOT removed" >&2
+    return 1
+  fi
+  _ap_n=0
+  for _ap_l in "$HOME"/.nix-profile-*; do
+    [ -L "$_ap_l" ] || continue
+    # Only the exact shape: .nix-profile(-<digits>-link)+
+    _ap_x="${_ap_l##*/}"; _ap_x="${_ap_x#.nix-profile}"
+    while :; do
+      case "$_ap_x" in
+        ("") break ;;
+        (-[0-9]*-link*)
+          _ap_d="${_ap_x#-}"; _ap_d="${_ap_d%%-*}"
+          case "$_ap_d" in (""|*[!0-9]*) _ap_x=bad; break ;; esac
+          _ap_x="${_ap_x#-"$_ap_d"-link}" ;;
+        (*) _ap_x=bad; break ;;
+      esac
+    done
+    [ -z "$_ap_x" ] || continue
+    rm -f "$_ap_l" && _ap_n=$((_ap_n + 1))
+  done
+  [ "$_ap_n" -eq 0 ] || echo "prune: removed $_ap_n old ~/.nix-profile-*-link" \
+    "generation link(s)" >&2
+  if _ap_env="$(_rp_nixtool nix-env)"; then
+    "$_ap_env" --profile "$_ap_dir/profile" --delete-generations "+$_ap_keep" >&2 \
+      || echo "prune: could not delete old generations (profile kept)" >&2
+  fi
+  exec 8>&-
+  return 0
 }
 
 agent_install() {
@@ -287,6 +494,54 @@ agent_install() {
   return 1
 }
 
+_au_elements() {
+  # _au_elements NIX ATTR - the profile elements installed from nixpkgs
+  # attribute ATTR, one name per line (empty when none or when `nix profile
+  # list --json` or jq is unavailable, so the caller falls back to ATTR).
+  command -v jq >/dev/null 2>&1 || return 1
+  "$1" profile list --json 2>/dev/null \
+    | jq -r --arg a "$2" '.elements // {} | to_entries[]
+        | select((.value.attrPath // "") | endswith("." + $a))
+        | .key' 2>/dev/null
+}
+
+_au_check_selected() {
+  # _au_check_selected NIX AGENT [OUTPATHS] - say so when the binary a
+  # session will run is not from the pinned build. Reports; never fails the
+  # upgrade, because a deliberate override (a user's own wrapper with a
+  # lower priority number) is theirs to keep, and failing here would make
+  # every update re-run the whole remove/add cycle. OUTPATHS is what this
+  # run just built; without it (the already-at-the-pin path) the harness's
+  # own elements stand in for it.
+  _cs_real="$(readlink -f "$HOME/.nix-profile/bin/$2" 2>/dev/null)" || return 0
+  [ -n "$_cs_real" ] || return 0
+  command -v jq >/dev/null 2>&1 || return 0
+  _cs_json="$("$1" profile list --json 2>/dev/null)" || return 0
+  _cs_want="${3:-}"
+  if [ -z "$_cs_want" ]; then
+    _cs_attr="$(agent_attr "$2")" || return 0
+    _cs_want="$(printf '%s' "$_cs_json" | jq -r --arg a "$_cs_attr" \
+      '.elements // {} | to_entries[]
+       | select((.value.attrPath // "") | endswith("." + $a))
+       | .value.storePaths[]?' 2>/dev/null)"
+    [ -n "$_cs_want" ] || return 0
+  fi
+  for _cs_o in $_cs_want; do
+    case "$_cs_real" in ("$_cs_o"/*) return 0 ;; esac
+  done
+  # Name the element that actually provides it: the one with a store path
+  # the resolved binary sits under.
+  _cs_who="$(printf '%s' "$_cs_json" | jq -r --arg r "$_cs_real" \
+    '.elements // {} | to_entries[]
+     | select(any(.value.storePaths[]?; . as $s | $r | startswith($s + "/")))
+     | "\(.key) (priority \(.value.priority // "?"))"' 2>/dev/null | head -n 1)"
+  echo "upgrade: WARNING: '$2' resolves to $_cs_real, not the pinned build." \
+       "Provided by profile element ${_cs_who:-(unknown)}; the element with" \
+       "the lowest priority number wins the name. Remove it with" \
+       "\`nix profile remove NAME\` if it is not meant to stay." >&2
+  return 0
+}
+
 agent_upgrade() {
   # agent_upgrade NAME - move an installed harness onto the pin this box
   # carries NOW, and write down that it did.
@@ -372,6 +627,9 @@ agent_upgrade() {
   _au_was=""
   [ -r "$_au_pin" ] && read -r _au_was < "$_au_pin"
   if [ "$_au_was" = "$AGENT_BOX_NIXPKGS" ]; then
+    # A matching pin says what was INSTALLED, not what runs: report a
+    # different element that wins the binary name (issue #1183).
+    _au_check_selected "$_au_nix" "$_au_agent" ""
     exec 8>&-
     echo "upgrade: '$_au_agent' is already at this box's pin" >&2
     return 0
@@ -387,10 +645,10 @@ agent_upgrade() {
   # must be a symlink flip and not a multi-minute download that can fail
   # halfway - the same ordering `agentbox update` uses for its own profile
   # swap, for the same reason.
-  if ! NIXPKGS_ALLOW_UNFREE=1 \
+  if ! _au_out="$(NIXPKGS_ALLOW_UNFREE=1 \
        timeout "${AGENT_BOX_JIT_INSTALL_TIMEOUT_S:-1800}" \
-       "$_au_nix" build --no-link --impure \
-       "$AGENT_BOX_NIXPKGS#$_au_attr" >&2; then
+       "$_au_nix" build --no-link --print-out-paths --impure \
+       "$AGENT_BOX_NIXPKGS#$_au_attr")"; then
     exec 8>&-
     echo "upgrade: could not build '$_au_agent' at the new pin - is the" \
          "box offline? Nothing was changed." >&2
@@ -402,18 +660,30 @@ agent_upgrade() {
   # attrPath (measured: two elements, `hello` and `hello-1`, one binary
   # name and no way to say which one wins). A failure here stops the run
   # rather than adding on top of it.
-  if ! "$_au_nix" profile remove "$_au_attr" >&2; then
-    exec 8>&-
-    echo "upgrade: could not remove the old '$_au_agent' element -" \
-         "check \`nix profile list\`. Nothing was changed." >&2
-    return 1
-  fi
+  #
+  # ALL of them, not just the one named after the attribute (issue #1183):
+  # a profile that already holds `codex` AND `codex-1` (the same attribute
+  # from two pins) kept the second one, which could still win the binary
+  # name, while the pin file said the upgrade worked. Elements are matched
+  # on their attrPath, so an unrelated package whose name merely starts
+  # with the harness name (codex-profile, a user's own wrapper) is left alone.
+  _au_names="$(_au_elements "$_au_nix" "$_au_attr")" || _au_names="$_au_attr"
+  [ -n "$_au_names" ] || _au_names="$_au_attr"
+  for _au_el in $_au_names; do
+    if ! "$_au_nix" profile remove "$_au_el" >&2; then
+      exec 8>&-
+      echo "upgrade: could not remove the old '$_au_agent' element" \
+           "'$_au_el' - check \`nix profile list\`. Nothing was changed." >&2
+      return 1
+    fi
+  done
 
   if NIXPKGS_ALLOW_UNFREE=1 \
        timeout "${AGENT_BOX_JIT_INSTALL_TIMEOUT_S:-1800}" \
        "$_au_nix" profile add --impure \
        "$AGENT_BOX_NIXPKGS#$_au_attr" >&2; then
     printf '%s\n' "$AGENT_BOX_NIXPKGS" > "$_au_pin" || true
+    _au_check_selected "$_au_nix" "$_au_agent" "$_au_out"
     exec 8>&-
     # A session that is ALREADY running keeps the binary it started, since
     # its process holds the old store path open. New sessions get this one.
@@ -643,12 +913,16 @@ _hc_usage() {
   cat >&2 <<'USAGE'
 usage: agent-box-harness ls
        agent-box-harness upgrade [NAME...]
+       agent-box-harness prune
 
   ls        what this box installed for you, and the pin it came from
   upgrade   move those onto the pin this box carries now; no NAME means
             every harness this box installed for you
+  prune     remove the old ~/.nix-profile-*-link generations and all but the
+            newest 3 generations of your profile, so the daily garbage
+            collection can free them (the box does this after an upgrade)
 
-A harness is the CLI PROGRAM a session runs (claude, codex) — not an agent
+A harness is the CLI PROGRAM a session runs (claude, codex, agy) — not an agent
 profile, which is a harness plus a model and an effort level. `agent-box-
 profile` is the other one.
 
@@ -687,7 +961,7 @@ _hc_main() {
       shift
       # No NAME means every harness this box installs. Word splitting is
       # the point here: agent_names prints one per line and none of them
-      # can contain a space (agent_attr is a closed set of two literals).
+      # can contain a space (agent_attr is a closed set of literals).
       # shellcheck disable=SC2046
       [ $# -gt 0 ] || set -- $(agent_names)
       _hc_rc=0
@@ -701,8 +975,11 @@ _hc_main() {
       echo "" >&2
       echo "This moved only what agent-box installed. For the rest of" \
            "your own profile: nix profile upgrade --all" >&2
+      # Old generations pin the builds this just replaced (issue #1182).
+      agent_prune || true
       return $_hc_rc
       ;;
+    (prune) shift; [ $# -eq 0 ] || { _hc_usage; return 2; }; agent_prune ;;
     (""|-h|--help|help) _hc_usage; return 0 ;;
     (*) echo "agent-box-harness: unknown command '$1'" >&2; _hc_usage; return 2 ;;
   esac

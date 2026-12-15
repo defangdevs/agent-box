@@ -336,12 +336,12 @@
               };
             # The bundled agent CLIs are unfree, and a flake package has no
             # host configuration.nix to carry an allowUnfreePredicate — so
-            # allow exactly those two here, the same set (and the same
+            # allow exactly those here, the same set (and the same
             # reasoning) as the module's agentPkgs import.
             agentPkgs = import nixpkgs {
               inherit system;
               config.allowUnfreePredicate = pkg:
-                builtins.elem (nixpkgs.lib.getName pkg) [ "claude-code" "codex" ];
+                builtins.elem (nixpkgs.lib.getName pkg) [ "claude-code" "codex" "antigravity-cli" ];
             };
           };
         }
@@ -608,7 +608,7 @@ open(sys.argv[3], "w").write(header + yaml.safe_dump(data, sort_keys=True))' \
             assert config == {
                 "domain": "auto",
                 "domainSuffixes": ["sslip.io"],
-                "agents": ["claude", "codex"],
+                "agents": ["claude", "codex", "agy"],
                 "web": {"enable": True},
                 "users": {"workspace": {"root": True}},
             }
@@ -1710,6 +1710,19 @@ open(sys.argv[3], "w").write(header + yaml.safe_dump(data, sort_keys=True))' \
                 "$profile/bin/agent-box-acp-bare" \
                 || { echo "SYNTAX: bin/agent-box-acp-bare"; fail=1; }
 
+              # agent-box-chat is the chat store spliced above chat-cli.py,
+              # the same pair the module's chatCli writes.
+              { cat "$srcDir/lib/chat-store.py"; printf '\n\n'; cat "$srcDir/chat-cli.py"; } > want_chat.py
+              if ! diff -u want_chat.py \
+                   <(tail -n +2 "$profile/bin/agent-box-chat") >/dev/null; then
+                echo "DRIFT: bin/agent-box-chat is not src/lib/chat-store.py + src/chat-cli.py"
+                diff -u want_chat.py \
+                  <(tail -n +2 "$profile/bin/agent-box-chat") | head -20 || true
+                fail=1
+              else
+                echo "ok: bin/agent-box-chat == src/lib/chat-store.py + src/chat-cli.py"
+              fi
+
               # The settings daemon is the one asset in modules/src that is
               # NOT a finished file: it carries @@include@@ markers for
               # settings.css, settings.js and docs/potato.svg. Shipping it
@@ -1730,6 +1743,8 @@ open(sys.argv[3], "w").write(header + yaml.safe_dump(data, sort_keys=True))' \
                 cat "$srcDir/lib/envstore.py"
                 printf '\n\n'
                 cat "$srcDir/lib/session-capacity.py"
+                printf '\n\n'
+                cat "$srcDir/lib/chat-store.py"
                 printf '\n\n'
                 cat want.py
               } > want-settings.py
@@ -2182,6 +2197,21 @@ open(sys.argv[3], "w").write(header + yaml.safe_dump(data, sort_keys=True))' \
               touch "$out"
             '';
 
+          # Tap-to-reply vs text selection in chat.js, run in a stub browser.
+          chat-tap =
+            pkgs.runCommand "agent-box-chat-tap"
+              {
+                nativeBuildInputs = [ pkgs.nodejs ];
+                test = ./tests/test-chat-tap.cjs;
+                script = ./modules/src/chat.js;
+              } ''
+              mkdir -p repo/tests repo/modules/src
+              cp "$test" repo/tests/test-chat-tap.cjs
+              cp "$script" repo/modules/src/chat.js
+              node repo/tests/test-chat-tap.cjs
+              touch "$out"
+            '';
+
           assemble-module-escaping =
             pkgs.runCommand "agent-box-assemble-module-escaping"
               {
@@ -2330,7 +2360,7 @@ open(sys.argv[3], "w").write(header + yaml.safe_dump(data, sort_keys=True))' \
           jit-agents =
             pkgs.runCommand "agent-box-jit-agents"
               {
-                nativeBuildInputs = [ pkgs.bash pkgs.coreutils ];
+                nativeBuildInputs = [ pkgs.bash pkgs.coreutils pkgs.jq pkgs.gnugrep ];
                 src = ./modules/src;
                 tests = ./tests/test-jit-agents.sh;
               } ''
@@ -2358,6 +2388,7 @@ open(sys.argv[3], "w").write(header + yaml.safe_dump(data, sort_keys=True))' \
                   pkgs.jq
                   pkgs.gawk
                   pkgs.python3
+                  pkgs.util-linux # flock: the dispatch-filter lock (#1169)
                 ];
                 script = ./modules/src/webhook-cli.sh;
                 tests = ./tests/test-webhook-claim.sh;
@@ -2940,6 +2971,29 @@ open(sys.argv[3], "w").write(header + yaml.safe_dump(data, sort_keys=True))' \
               cp log "$out"
             '';
 
+          # The web chat app and API (<base>/chat/): served under the
+          # settings base, nonce CSP, JSON-only idempotent send behind the
+          # CSRF guard, allow-listed incremental history, cancel rules. Same
+          # subject as the two above: the GOLDEN PAYLOAD.
+          chat-api =
+            pkgs.runCommand "agent-box-chat-api"
+              {
+                nativeBuildInputs = [ pkgs.python3 ];
+                daemon = ./tests/golden/web/payloads/agent-box-settings/bin/agent-box-settings;
+                tests = ./tests/test-chat-api.py;
+              } ''
+              install -d repo/tests/golden/web/payloads/agent-box-settings/bin
+              cp "$daemon" \
+                repo/tests/golden/web/payloads/agent-box-settings/bin/agent-box-settings
+              cp "$tests" repo/tests/test-chat-api.py
+              python3 repo/tests/test-chat-api.py > log 2>&1 || {
+                cat log
+                exit 1
+              }
+              cat log
+              cp log "$out"
+            '';
+
           # render_connect_card()'s "checking" window: the status probe
           # never blocks a render, so every card starts "checking" on a
           # cold cache and the Sign-in button must exist there — while a
@@ -3021,9 +3075,11 @@ open(sys.argv[3], "w").write(header + yaml.safe_dump(data, sort_keys=True))' \
               {
                 nativeBuildInputs = [ pkgs.python3 ];
                 cli = ./modules/src/watch-route.py;
+                routerLib = ./modules/src/lib/router-common.py;
                 tests = ./tests/test-watch-route.py;
               } ''
-              install -d repo/modules/src repo/tests
+              install -d repo/modules/src/lib repo/tests
+              cp "$routerLib" repo/modules/src/lib/router-common.py
               cp "$cli" repo/modules/src/watch-route.py
               cp "$tests" repo/tests/test-watch-route.py
               python3 repo/tests/test-watch-route.py > log 2>&1 || {
@@ -3074,16 +3130,22 @@ open(sys.argv[3], "w").write(header + yaml.safe_dump(data, sort_keys=True))' \
               {
                 nativeBuildInputs = [ pkgs.python3 pkgs.bash pkgs.coreutils pkgs.gnugrep pkgs.findutils pkgs.jq ];
                 cli = ./modules/src/whatsapp-cli.py;
+                routerLib = ./modules/src/lib/router-common.py;
+                envstore = ./modules/src/lib/envstore.py;
                 supervisor = ./modules/src/supervisor.sh;
+                agentsLib = ./modules/src/lib/agents.sh;
                 tests = ./tests/test-whatsapp-cli.py;
                 supervisorTests = ./tests/test-whatsapp-supervisor.sh;
                 slackSupervisorTests = ./tests/test-slack-supervisor.sh;
                 sessionTmpTests = ./tests/test-session-tmp.sh;
                 codexResumeTests = ./tests/test-codex-registered-thread.sh;
+                agySupervisorTests = ./tests/test-agy-supervisor.sh;
                 sessionStartHook = ./modules/src/claude-session-start-hook.sh;
               } ''
-              install -d repo/modules/src repo/tests
+              install -d repo/modules/src/lib repo/tests
               cp "$cli" repo/modules/src/whatsapp-cli.py
+              cp "$envstore" repo/modules/src/lib/envstore.py
+              cp "$routerLib" repo/modules/src/lib/router-common.py
               cp "$tests" repo/tests/test-whatsapp-cli.py
               python3 repo/tests/test-whatsapp-cli.py > log 2>&1 || {
                 cat log
@@ -3105,6 +3167,39 @@ open(sys.argv[3], "w").write(header + yaml.safe_dump(data, sort_keys=True))' \
                 cat log
                 exit 1
               }
+              bash "$agySupervisorTests" "$supervisor" "$agentsLib" >> log 2>&1 || {
+                cat log
+                exit 1
+              }
+              cat log
+              cp log "$out"
+            '';
+
+          # The web chat channel (agent-box-chat + its store): durable accept,
+          # ordered routing with retry, cancel, replies and compaction, run
+          # against a fake router.
+          chat-cli =
+            pkgs.runCommand "agent-box-chat-cli"
+              {
+                nativeBuildInputs = [ pkgs.python3 pkgs.bash pkgs.coreutils pkgs.gnused pkgs.jq ];
+                cli = ./modules/src/chat-cli.py;
+                store = ./modules/src/lib/chat-store.py;
+                supervisor = ./modules/src/supervisor.sh;
+                tests = ./tests/test-chat-cli.py;
+                supervisorTests = ./tests/test-chat-supervisor.sh;
+              } ''
+              install -d repo/modules/src/lib repo/tests
+              cp "$cli" repo/modules/src/chat-cli.py
+              cp "$store" repo/modules/src/lib/chat-store.py
+              cp "$tests" repo/tests/test-chat-cli.py
+              python3 repo/tests/test-chat-cli.py > log 2>&1 || {
+                cat log
+                exit 1
+              }
+              bash "$supervisorTests" "$supervisor" >> log 2>&1 || {
+                cat log
+                exit 1
+              }
               cat log
               cp log "$out"
             '';
@@ -3115,11 +3210,15 @@ open(sys.argv[3], "w").write(header + yaml.safe_dump(data, sort_keys=True))' \
                 nativeBuildInputs = [ pkgs.python3 pkgs.bash pkgs.jq pkgs.util-linux ];
                 cli = ./tests/golden/vm/payloads/agent-box-session/bin/agent-box-session;
                 router = ./modules/src/whatsapp-cli.py;
+                routerLib = ./modules/src/lib/router-common.py;
+                envstore = ./modules/src/lib/envstore.py;
                 tests = ./tests/test-whatsapp-session.py;
               } ''
-              install -d repo/tests/golden/vm/payloads/agent-box-session/bin repo/tests repo/modules/src
+              install -d repo/tests/golden/vm/payloads/agent-box-session/bin repo/tests repo/modules/src/lib
               cp "$cli" repo/tests/golden/vm/payloads/agent-box-session/bin/agent-box-session
+              cp "$routerLib" repo/modules/src/lib/router-common.py
               cp "$router" repo/modules/src/whatsapp-cli.py
+              cp "$envstore" repo/modules/src/lib/envstore.py
               cp "$tests" repo/tests/test-whatsapp-session.py
               python3 repo/tests/test-whatsapp-session.py > log 2>&1 || {
                 cat log

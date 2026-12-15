@@ -379,5 +379,327 @@ class StreamTest(unittest.TestCase):
         self.assertEqual(got["resources"], {"ok": True, "cpu": None})
 
 
+class ProbeCacheTest(unittest.TestCase):
+    """The slow probes of the full page: webhook CLI per session, email CLI.
+
+    Opening the settings page cost about 1s warm (3-5s cold) because each
+    probe was a fork, run one after the other. Each is now tied to the files
+    it reads, shared between concurrent callers and run side by side.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        handle, cls.env_file = tempfile.mkstemp(prefix="abx-env.")
+        os.close(handle)
+        cls.daemon = load_daemon(cls.env_file)
+
+    @classmethod
+    def tearDownClass(cls):
+        os.unlink(cls.env_file)
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="abx-probe.")
+        self.cache = self.daemon.ProbeCache(workers=4)
+        self.addCleanup(lambda: self.cache._pool.shutdown(wait=True))
+        self.file = os.path.join(self.dir, "state.json")
+        self.calls = []
+
+    def compute(self, value="v"):
+        def run():
+            self.calls.append(value)
+            return value
+        return run
+
+    def rewrite(self, text):
+        # Publication the way the writers do it: a new inode every time.
+        tmp = self.file + ".tmp"
+        with open(tmp, "w") as out:
+            out.write(text)
+        os.replace(tmp, self.file)
+
+    def test_an_unchanged_signature_is_answered_without_a_fork(self):
+        self.rewrite("1")
+        for _ in range(3):
+            self.assertEqual(
+                self.cache.get("k", [self.file], self.compute()), "v")
+        self.assertEqual(len(self.calls), 1)
+
+    def test_a_changed_file_is_seen_on_the_next_read(self):
+        self.rewrite("1")
+        self.cache.get("k", [self.file], self.compute("old"))
+        self.rewrite("1")        # same bytes, same size: still a change
+        self.assertEqual(
+            self.cache.get("k", [self.file], self.compute("new")), "new")
+
+    def test_a_file_appearing_or_vanishing_is_a_change(self):
+        self.assertEqual(
+            self.cache.get("k", [self.file], self.compute("absent")), "absent")
+        self.rewrite("1")
+        self.assertEqual(
+            self.cache.get("k", [self.file], self.compute("there")), "there")
+        os.unlink(self.file)
+        self.assertEqual(
+            self.cache.get("k", [self.file], self.compute("gone")), "gone")
+
+    def test_a_failed_probe_is_not_kept(self):
+        self.assertIsNone(self.cache.get("k", [self.file], lambda: None))
+        self.assertEqual(
+            self.cache.get("k", [self.file], self.compute("ok")), "ok")
+
+    def test_waiters_reuse_a_failed_probe_that_finished_under_them(self):
+        started = threading.Event()
+        release = threading.Event()
+        runs = []
+
+        def failing():
+            runs.append(1)
+            started.set()
+            release.wait(10)
+            return None
+
+        results = []
+        arrivals = []
+        arrived = threading.Event()
+        real_lock_for = self.cache._lock_for
+
+        def counting_lock_for(name):
+            arrivals.append(name)
+            if len(arrivals) == 4:      # first + three waiters
+                arrived.set()
+            return real_lock_for(name)
+
+        self.cache._lock_for = counting_lock_for
+        first = threading.Thread(target=lambda: results.append(
+            self.cache._compute("k", [self.file], failing)))
+        first.start()
+        self.assertTrue(started.wait(10))
+        waiters = [threading.Thread(target=lambda: results.append(
+            self.cache._compute("k", [self.file], failing)))
+            for _ in range(3)]
+        for thread in waiters:
+            thread.start()
+        # Arrival handshake: each waiter has recorded `entered` once it has
+        # asked for the lock, so release only after all three have.
+        self.assertTrue(arrived.wait(10))
+        release.set()
+        for thread in [first] + waiters:
+            thread.join(10)
+        self.assertEqual(results, [None] * 4)
+        self.assertEqual(len(runs), 1)
+        # Nothing was kept: the next request starts a fresh probe.
+        self.assertEqual(
+            self.cache.get("k", [self.file], self.compute("ok")), "ok")
+
+    def test_names_do_not_share_an_entry(self):
+        self.cache.get("a", [self.file], self.compute("a"))
+        self.assertEqual(
+            self.cache.get("b", [self.file], self.compute("b")), "b")
+
+    def test_an_aged_entry_is_served_while_one_refresh_runs(self):
+        self.cache.FRESH = 0.0
+        self.cache.get("k", [self.file], self.compute("first"))
+        release = threading.Event()
+        refreshed = threading.Event()
+
+        def slow():
+            release.wait(10)
+            refreshed.set()
+            return "second"
+
+        started = time.monotonic()
+        self.assertEqual(self.cache.get("k", [self.file], slow), "first")
+        self.assertEqual(self.cache.get("k", [self.file], slow), "first")
+        self.assertLess(time.monotonic() - started, 5)
+        release.set()
+        self.assertTrue(refreshed.wait(10))
+        deadline = time.monotonic() + 10
+        while "k" in self.cache._refreshing and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.cache.FRESH = 30.0
+        self.assertEqual(
+            self.cache.get("k", [self.file], self.compute("third")), "second")
+
+    def test_an_entry_past_max_stale_is_waited_for(self):
+        self.cache.FRESH = 0.0
+        self.cache.MAX_STALE = 0.0
+        self.cache.get("k", [self.file], self.compute("first"))
+        self.assertEqual(
+            self.cache.get("k", [self.file], self.compute("second")), "second")
+
+    def test_concurrent_readers_share_one_probe(self):
+        gate = threading.Event()
+
+        def slow():
+            self.calls.append("x")
+            gate.wait(10)
+            return "v"
+
+        results = []
+        threads = [threading.Thread(
+            target=lambda: results.append(
+                self.cache.get("k", [self.file], slow))) for _ in range(6)]
+        for thread in threads:
+            thread.start()
+        time.sleep(0.2)
+        gate.set()
+        for thread in threads:
+            thread.join(10)
+        self.assertEqual(results, ["v"] * 6)
+        self.assertEqual(len(self.calls), 1)
+
+    def test_map_runs_side_by_side_and_keeps_order(self):
+        # Three workers must be inside the function at the same time for
+        # any of them to leave it: serial execution would time out.
+        barrier = threading.Barrier(3, timeout=10)
+
+        def meet(item):
+            barrier.wait()
+            return item * 2
+
+        self.assertEqual(self.cache.map(meet, [1, 2, 3]), [2, 4, 6])
+
+    def test_the_cache_is_bounded(self):
+        self.cache.LIMIT = 4
+        for n in range(10):
+            self.cache.get("k%d" % n, [self.file], self.compute(str(n)))
+        self.assertLessEqual(len(self.cache._entries), 4)
+        self.assertIn("k9", self.cache._entries)
+
+    def webhook_fixture(self):
+        d = self.daemon
+        patchers = [
+            mock.patch.object(d, "WEBHOOK_STATE_DIR", self.dir),
+            mock.patch.object(d, "PROBES", self.cache),
+            mock.patch.object(d, "read_sessions",
+                              return_value={"one": {}, "two": {}, "three": {}}),
+        ]
+        for patcher in patchers:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        forks = []
+
+        def fake_cli(key, args):
+            forks.append(key)
+            body = json.dumps({"enabled": True, "topics": [
+                {"topic": "github:o/r", "note": key}],
+                "dispatch": {"topics": [{"topic": "github:o/*"}]}})
+            return mock.Mock(returncode=0, stdout=body)
+
+        cli = mock.patch.object(d, "webhook_cli", side_effect=fake_cli)
+        cli.start()
+        self.addCleanup(cli.stop)
+        return forks
+
+    def test_the_sessions_pass_forks_once_per_session_then_not_at_all(self):
+        forks = self.webhook_fixture()
+        first = self.daemon.webhook_view()
+        # One probe per session, and one under the user key for the
+        # standing watches.
+        self.assertEqual(sorted(forks), ["agent", "agent-one", "agent-three",
+                                         "agent-two"])
+        again = self.daemon.webhook_view()
+        self.assertEqual(len(forks), 4)
+        self.assertEqual(first, again)
+        sessions, watches = again
+        self.assertEqual(sorted(sessions), ["one", "three", "two"])
+        self.assertEqual(sessions["two"]["state"], "listening")
+        self.assertEqual(sessions["two"]["topics"][0]["note"], "agent-two")
+        self.assertEqual(watches, [{"topic": "github:o/*"}])
+
+    def test_one_sessions_change_forks_that_session_only(self):
+        forks = self.webhook_fixture()
+        self.daemon.webhook_view()
+        del forks[:]
+        path = os.path.join(self.dir, "filter.agent-two.json")
+        with open(path, "w") as out:
+            out.write("{}")
+        self.daemon.webhook_view()
+        self.assertEqual(forks, ["agent-two"])
+
+    def test_a_standing_watch_change_forks_once_not_per_session(self):
+        forks = self.webhook_fixture()
+        self.daemon.webhook_view()
+        del forks[:]
+        with open(os.path.join(self.dir, "filter.dispatch.json"), "w") as out:
+            out.write("{}")
+        self.daemon.webhook_view()
+        self.assertEqual(forks, ["agent"])
+
+    def test_the_watches_come_from_the_user_key_never_a_session_entry(self):
+        d = self.daemon
+        self.webhook_fixture()
+        self.assertIn("dispatch", d.webhook_subscriptions("agent"))
+        self.assertNotIn("dispatch", d.webhook_subscriptions("agent-one"))
+        # A session's entry may be older than the dispatch file, so even
+        # one that answers first must not supply the watches.
+        with mock.patch.object(d, "webhook_subscriptions", side_effect=lambda k: (
+                {"dispatch": {"topics": [{"topic": "github:old/*"}]},
+                 "enabled": True, "topics": []} if k != "agent" else
+                {"dispatch": {"topics": [{"topic": "github:new/*"}]}})):
+            _, watches = d.webhook_view()
+        self.assertEqual(watches, [{"topic": "github:new/*"}])
+
+    def test_the_cache_is_warmed_without_raising(self):
+        d = self.daemon
+        forks = self.webhook_fixture()
+        with mock.patch.object(d, "WEBHOOKS", True), \
+                mock.patch.object(d, "webhook_unavailable", return_value=None), \
+                mock.patch.object(d, "EMAIL_CONFIG", "/nonexistent"):
+            d.warm_probes()
+        self.assertEqual(len(forks), 4)
+        with mock.patch.object(d, "WEBHOOKS", True), \
+                mock.patch.object(d, "webhook_unavailable",
+                                  side_effect=RuntimeError("boom")):
+            d.warm_probes()
+
+    def test_a_cli_that_cannot_run_is_asked_again_each_time(self):
+        d = self.daemon
+        self.webhook_fixture()
+        with mock.patch.object(d, "webhook_cli", return_value=None) as cli:
+            self.assertEqual(d.webhook_subscriptions("agent-one"), {})
+            self.assertEqual(d.webhook_subscriptions("agent-one"), {})
+        self.assertEqual(cli.call_count, 2)
+
+    def test_the_email_listing_is_kept_until_the_registry_changes(self):
+        d = self.daemon
+        registry = os.path.join(self.dir, "addresses.json")
+        calls = []
+
+        def fake(args):
+            calls.append(args)
+            return mock.Mock(returncode=0, stdout=json.dumps(
+                {"user": "agent", "domains": ["box.example"], "addresses": {}}))
+
+        with mock.patch.object(d, "PROBES", self.cache), \
+                mock.patch.object(d, "EMAIL_CONFIG", registry), \
+                mock.patch.object(d, "email_list_files",
+                                  return_value=[registry]), \
+                mock.patch.object(d, "email_cli", side_effect=fake):
+            with open(registry, "w") as out:
+                out.write("{}")
+            d.render_email_addresses()
+            d.render_email_addresses()
+            self.assertEqual(calls, [["list"]])
+            self.cache.forget("email")
+            d.render_email_addresses()
+            self.assertEqual(len(calls), 2)
+
+    def test_a_prefetch_is_joined_not_repeated(self):
+        started = threading.Event()
+        gate = threading.Event()
+
+        def slow():
+            self.calls.append("x")
+            started.set()
+            gate.wait(10)
+            return "v"
+
+        self.cache.prefetch("k", [self.file], slow)
+        self.assertTrue(started.wait(10))
+        threading.Timer(0.2, gate.set).start()
+        self.assertEqual(self.cache.get("k", [self.file], slow), "v")
+        self.assertEqual(len(self.calls), 1)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

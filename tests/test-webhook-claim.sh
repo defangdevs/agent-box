@@ -23,6 +23,8 @@ WEBHOOK_PY=${2:-}
 SCRIPT=$(cd "$(dirname "$SCRIPT")" && pwd)/$(basename "$SCRIPT")
 
 BASH_BIN=$(command -v bash)
+CLAIM_TEST_REAL_PY=$(command -v python3)
+export CLAIM_TEST_REAL_PY
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
@@ -36,6 +38,7 @@ export AGENT_BOX_WEBHOOK_SCRIPT="$work/webhook.py"
 mkdir -p "$work/bin"
 cat > "$work/bin/python3" <<EOF
 #!$BASH_BIN
+case "\$1" in -|-c) exec "\$CLAIM_TEST_REAL_PY" "\$@" ;; esac
 shift            # the webhook.py path
 printf '%s\n' "\$@"
 exit "\${CLAIM_TEST_EXIT:-0}"
@@ -73,7 +76,36 @@ bash "$SCRIPT" unsubscribe defangdevs/agent-box >/dev/null 2>"$work/err"
 [ ! -e "$wake_file" ] \
   && ok "the last unsubscribe removes the Codex restart target" \
   || no "the last unsubscribe removes the Codex restart target"
-unset CODEX_THREAD_ID LOCAL_WEBHOOK_SESSION
+unset CODEX_THREAD_ID CODEX_SESSION_ID LOCAL_WEBHOOK_SESSION LOCAL_WEBHOOK_CODEX_THREAD LOCAL_WEBHOOK_CLAUDE_DELIVERY
+# Claims require a live peer. A socket-owning process provides one without a
+# real receiver or network, leaving these tests focused on predicate shapes.
+export LOCAL_WEBHOOK_SESSION=claim-test
+mkdir -p "$LOCAL_WEBHOOK_STATE_DIR/instances"
+if run defangdevs/agent-box --claim 42 --all-events >"$work/out"; then
+  no "a claim with no live peer is refused" "exit 0"
+elif grep -q 'live session peer' "$work/err"; then
+  ok "a claim with no live peer is refused"
+else
+  no "a claim with no live peer is refused" "$(cat "$work/err")"
+fi
+python3 -c 'import os,socket,time
+s=socket.socket(socket.AF_UNIX)
+d=os.open(os.environ["LOCAL_WEBHOOK_STATE_DIR"]+"/instances",os.O_RDONLY)
+s.bind("/proc/self/fd/%d/claim-test.%d.sock" % (d,os.getpid()))
+s.listen(16)
+print("ready",flush=True)
+while True:
+ c,_=s.accept(); c.close()' >"$work/peer-ready" &
+claim_test_peer_pid=$!
+trap 'kill "$claim_test_peer_pid" 2>/dev/null || true; wait "$claim_test_peer_pid" 2>/dev/null || true; rm -rf "$work"' EXIT
+# bind() creates the socket file before listen() makes it connectable: wait
+# for the fixture's own signal, bounded, not for the file.
+for _ in {1..250}; do
+  grep -q ready "$work/peer-ready" 2>/dev/null && break
+  sleep .02
+done
+grep -q ready "$work/peer-ready" || exit 1
+[ -S "$LOCAL_WEBHOOK_STATE_DIR/instances/claim-test.$claim_test_peer_pid.sock" ] || exit 1
 # The --include value the wrapper built, or empty.
 include_of() {
   run "$@" | awk '/^--include$/ { getline; print; exit }'
@@ -361,6 +393,28 @@ if printf '%s\n' "$out" | grep -qx -- '--when'; then
 else
   no "no rules at all still gets the default --when (#562 regression guard)" \
      "argv: $out"
+fi
+
+# #1175: the default --when carries a review_requested clause scoped to the
+# box's own login (requested_reviewer, not any reviewer; sender is not self),
+# and the no-login fallback must not carry one (it cannot name the box).
+when_json=$(LOCAL_WEBHOOK_SELF=boxlogin run defangdevs/agent-box --deliver-to subagent \
+  | awk '/^--when$/{getline; print; exit}')
+if printf '%s' "$when_json" | jq -e --arg s boxlogin '
+     any(.any[]?; (.all // []) as $a
+       | ($a | any(.path == "action" and .in == ["review_requested"]))
+       and ($a | any(.path == "requested_reviewer.login" and .in == [$s]))
+       and ($a | any(.path == "sender.login" and .notIn == [$s])))' >/dev/null 2>&1; then
+  ok "default --when has a review_requested clause scoped to the box (#1175)"
+else
+  no "default --when has a review_requested clause scoped to the box (#1175)" "when: $when_json"
+fi
+when_json=$(LOCAL_WEBHOOK_SELF= run defangdevs/agent-box --deliver-to subagent \
+  | awk '/^--when$/{getline; print; exit}')
+if printf '%s' "$when_json" | grep -q review_requested; then
+  no "no-login default --when has no review_requested clause (#1175)" "when: $when_json"
+else
+  ok "no-login default --when has no review_requested clause (#1175)"
 fi
 
 # =======================================================================
@@ -651,7 +705,7 @@ esac
 # note on a renew, so synthesizing one unconditionally would overwrite the
 # caller's own text every time they re-subscribe.
 mkdir -p "$LOCAL_WEBHOOK_STATE_DIR"
-cat > "$LOCAL_WEBHOOK_STATE_DIR/filter.json" <<'FILTER'
+cat > "$LOCAL_WEBHOOK_STATE_DIR/filter.claim-test.json" <<'FILTER'
 {"enabled": true, "topics": [{"topic": "github:defangdevs/agent-box",
                               "note": "PR 42: the note I wrote myself"}]}
 FILTER
@@ -932,6 +986,27 @@ hint_case "--ignore-sender's value before the topic is not read as the topic" \
 unset LOCAL_WEBHOOK_SELF
 hint_case "an unknown login says @self mutes nobody" \
   '"@self" mutes nobody' defangdevs/agent-box --ignore-sender @self
+
+# --- issue #1169: a watch made before the login was known is upgraded ---
+unset LOCAL_WEBHOOK_SELF
+narrow=$(run 'github:acme/*' --deliver-to subagent --profile github | awk 'f{print; exit} $0=="--when"{f=1}')
+mkdir -p "$LOCAL_WEBHOOK_STATE_DIR"
+custom='{"path":"action","in":["opened"]}'
+jq -n --argjson n "$narrow" --argjson c "$custom" \
+  '{topics:[{topic:"github:acme/*",when:$n,spawnConfig:{profile:"github"}},{topic:"github:other/*",include:$c}]}' \
+  > "$LOCAL_WEBHOOK_STATE_DIR/filter.dispatch.json"
+LOCAL_WEBHOOK_SELF= bash "$SCRIPT" upgrade-default-watches 2>/dev/null
+if jq -e '.topics[0] | has("when") and (has("include") | not)' "$LOCAL_WEBHOOK_STATE_DIR/filter.dispatch.json" >/dev/null; then
+  ok "no login: watch is left alone"
+else no "no login: watch is left alone"; fi
+LOCAL_WEBHOOK_SELF=botlogin bash "$SCRIPT" upgrade-default-watches 2>/dev/null
+if jq -e '(.topics[0] | has("when") | not) and (.topics[0].include | tojson | contains("botlogin") and contains("@")) and .topics[0].spawnConfig.profile == "github"' \
+     "$LOCAL_WEBHOOK_STATE_DIR/filter.dispatch.json" >/dev/null; then
+  ok "login known: the no-login default becomes the full default, profile kept"
+else no "login known: the no-login default becomes the full default, profile kept"; fi
+if jq -e --argjson c "$custom" '.topics[1].include == $c' "$LOCAL_WEBHOOK_STATE_DIR/filter.dispatch.json" >/dev/null; then
+  ok "login known: a watch with its own rules is untouched"
+else no "login known: a watch with its own rules is untouched"; fi
 
 # The wrapper's own help must say where the instructions belong.
 if bash "$SCRIPT" --help 2>&1 | grep -q "put the worker's instructions"; then

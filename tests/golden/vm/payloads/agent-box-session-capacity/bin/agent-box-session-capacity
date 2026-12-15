@@ -693,6 +693,7 @@ def hibernation_candidate(sessions, excludes=(), name=None, token=None,
 # TUI writes one informational warning to its transcript, then keeps running.
 # Nothing else records it, so the supervisor parks such a session the way a
 # clean /exit would. Unknown or reworded evidence leaves the session up.
+ARCHIVED_RESTART_GRACE_S = 900
 ARCHIVED_RC_SIGNS = ("(code 4090)", "archived")
 
 
@@ -736,6 +737,43 @@ def _archived_session_created(name):
     return int(raw) if proc.returncode == 0 and raw.isdecimal() else None
 
 
+def _archived_transcript_quiet(name, entry):
+    """(records, index of the archive warning) when the transcript proves the
+    conversation was archived and nothing has happened since, else None."""
+    target = _hibernate_claude_transcript(name, entry)
+    if target is None:
+        return None
+    records = _hibernate_records(target[1])
+    if not records:
+        return None
+    turns = [(i, r) for i, r in enumerate(records)
+             if r.get("type") in ("assistant", "user")
+             and isinstance(r.get("message"), dict)]
+    warned = [i for i, r in enumerate(records) if _archived_rc_warning(r)]
+    if not warned:
+        return None
+    at = warned[-1]
+    # No user or assistant record may follow the warning: later input means
+    # somebody is using the session, and an open turn is never parked.
+    if any(i > at for i, _ in turns):
+        return None
+    # Queued input is input too: an enqueue after the warning is waiting to be
+    # read, and removing the session would drop it unread.
+    if any(i > at and r.get("type") == "queue-operation"
+           and r.get("operation") == "enqueue"
+           for i, r in enumerate(records)):
+        return None
+    before = [r for i, r in turns if i < at]
+    # No proof of a closed turn (none seen, or the last is open) means no park.
+    if not before:
+        return None
+    last = before[-1]
+    if not (last.get("type") == "assistant"
+            and last["message"].get("stop_reason") == "end_turn"):
+        return None
+    return records, at
+
+
 def archived_probe(name, entry, live, created=_archived_session_created):
     if not isinstance(entry, dict) or name not in live:
         return False
@@ -744,36 +782,77 @@ def archived_probe(name, entry, live, created=_archived_session_created):
             or entry.get("remoteControlDaemon") is True
             or entry.get("remoteControlServer") is True):
         return False
-    target = _hibernate_claude_transcript(name, entry)
-    if target is None:
+    quiet = _archived_transcript_quiet(name, entry)
+    if quiet is None:
         return False
-    records = _hibernate_records(target[1])
-    if not records:
-        return False
-    turns = [(i, r) for i, r in enumerate(records)
-             if r.get("type") in ("assistant", "user")
-             and isinstance(r.get("message"), dict)]
-    warned = [i for i, r in enumerate(records) if _archived_rc_warning(r)]
-    if not warned:
-        return False
-    at = warned[-1]
-    # No user or assistant record may follow the warning: later input means
-    # somebody is using the session, and an open turn is never parked.
-    if any(i > at for i, _ in turns):
-        return False
-    before = [r for i, r in turns if i < at]
-    # No proof of a closed turn (none seen, or the last is open) means no park.
-    if not before:
-        return False
-    last = before[-1]
-    if not (last.get("type") == "assistant"
-            and last["message"].get("stop_reason") == "end_turn"):
-        return False
+    records, at = quiet
     # A resumed session replays the old transcript tail. Only a warning
     # written by THIS tmux session counts, or restart would re-park at once.
     stamp = _archived_parse_time(records[at].get("timestamp"))
+    # `restart` of a parked-by-archive session resumes onto the SAME archived
+    # bridge, and the server closes it with 4090 again (#1170). That echo is
+    # not a new archive: ignore warnings soon after the restart.
+    ack = entry.get("archivedAckAt")
+    if (isinstance(ack, (int, float)) and not isinstance(ack, bool)
+            and (stamp is None or stamp < ack + ARCHIVED_RESTART_GRACE_S)):
+        return False
     started = created(name)
     return stamp is not None and started is not None and stamp > started
+
+
+def archived_delistable(name, entry, live, created=_archived_session_created):
+    """Whether an archived session may be REMOVED rather than parked (#1170).
+
+    Archiving in the app means "I am done with this", so leaving a parked row
+    makes the person close it a second time on the box. But removal is the one
+    disposition `restart` cannot undo, so it needs more than the archive
+    warning: a person must have started the session (`origin: user` - not the
+    sign-in session, a declared one, an agent's fan-out or a webhook worker),
+    and nothing may still be addressed to it. Anything unknown parks instead.
+    """
+    if not archived_probe(name, entry, live, created=created):
+        return False
+    if entry.get("origin") != "user" or entry.get("ephemeral") is True:
+        return False
+    if entry.get("whatsapp") is True:
+        return False
+    try:
+        lease = _hibernate_has_lease(name)[0]
+        watching = _hibernate_has_watch(name)[0]
+        pending = _hibernate_has_whatsapp_delivery(name)[0]
+    except (SessionHibernationError, OSError):
+        return False
+    return not (lease or watching or pending)
+
+
+def archived_removable(name, entry):
+    """Whether a session PARKED by an archive may now be removed (#1170).
+
+    The supervisor parks first and removes second, because parking is atomic
+    under the registry lock and removal is not undoable. This is the second
+    look, taken under that lock: a wake clears `stopped`, `whatsapp select`
+    sets `whatsapp`, and a route or lease leaves a filter, lease or queued
+    message behind, so anything that arrived since the eligibility check
+    keeps the row.
+    """
+    if (not isinstance(entry, dict) or entry.get("stopped") is not True
+            or not isinstance(entry.get("archivedAt"), (int, float))
+            or isinstance(entry.get("archivedAt"), bool)
+            or entry.get("origin") != "user"
+            or entry.get("ephemeral") is True
+            or entry.get("whatsapp") is True):
+        return False
+    try:
+        # The pane is down now, so its transcript writers have stopped: input
+        # that arrived between the eligibility check and the park shows here.
+        if _archived_transcript_quiet(name, entry) is None:
+            return False
+        lease = _hibernate_has_lease(name)[0]
+        watching = _hibernate_has_watch(name)[0]
+        pending = _hibernate_has_whatsapp_delivery(name)[0]
+    except (SessionHibernationError, OSError):
+        return False
+    return not (lease or watching or pending)
 
 
 def archived_sessions(sessions):
@@ -880,6 +959,30 @@ def capacity_main():
             for archived_name in archived_sessions(sessions):
                 print(archived_name)
             return 0
+        if command == "archived-delist":
+            # May this archived session be removed instead of parked? Exit 0
+            # means yes. Re-probes from scratch: the caller acts on the answer
+            # at once, and `rm` is not something `restart` can take back.
+            if len(sys.argv) != 4:
+                print("usage: agent-box-session-capacity archived-delist REGISTRY NAME",
+                      file=sys.stderr)
+                return 2
+            try:
+                archived_live = capacity_live_checked()
+                archived_ok = archived_delistable(
+                    sys.argv[3], sessions.get(sys.argv[3]), archived_live)
+            except (SessionCapacityError, SessionHibernationError, OSError):
+                return 1
+            return 0 if archived_ok else 1
+        if command == "archived-removable":
+            # Second look at a session the supervisor has already parked for
+            # an archive: exit 0 means it may be removed now (#1170).
+            if len(sys.argv) != 4:
+                print("usage: agent-box-session-capacity archived-removable REGISTRY NAME",
+                      file=sys.stderr)
+                return 2
+            return 0 if archived_removable(
+                sys.argv[3], sessions.get(sys.argv[3])) else 1
         if command == "hibernate-candidate":
             result = hibernation_candidate(sessions, excludes=sys.argv[3:])
             if result is None:

@@ -306,6 +306,11 @@ in
         machine.fail("test -e /home/agent/shdir/CLAUDE.md")
         machine.succeed(as_agent("agent-box-session rm sh"))
 
+        # A prompt nothing would read is refused, not stored (issue #1201).
+        machine.fail(as_agent("agent-box-session add shp --harness shell --prompt x"))
+        machine.fail(as_agent("agent-box-session add cdp --harness codex --daemon --prompt x"))
+        machine.fail("jq -e '.sessions.shp' /home/agent/.config/agent-box/sessions.json")
+
     # --- pre-accepted claude first-run dialogs ----------------------------
     with subtest("claude's startup dialogs are seeded, not asked"):
         # The boot "main" session is claude in $HOME, so the flags are already
@@ -2349,14 +2354,14 @@ in
         #
         # shell sessions, not claude: the bookkeeping being raced is
         # agent-independent, and 20 claude starts would only add memory
-        # pressure to a 2 GB VM. --prompt stays because the consumed prompt is
-        # one of the fields the racing write publishes.
+        # pressure to a 2 GB VM. A shell takes no --prompt (issue #1201); the
+        # racing write still publishes hasRun and the box session id.
         race_script = r"""
         set -u
         sfile=/home/agent/.config/agent-box/sessions.json
         export TMUX_TMPDIR=/run/agent-box-agent
         for i in $(seq 1 20); do
-          agent-box-session add racer --harness shell --prompt 'race me' >/dev/null \
+          agent-box-session add racer --harness shell >/dev/null \
             || { echo "iteration $i: add failed (a lost update dropped it?)" >&2; exit 1; }
           # Busy-wait, no sleep: the window opens when the pane appears and is
           # a few milliseconds wide, so the delete has to leave immediately.
@@ -2439,7 +2444,7 @@ in
               done ) &
           done
           for n in $names; do
-            agent-box-session add $n --harness shell --prompt "kickoff $n" >/dev/null \
+            agent-box-session add $n --harness shell >/dev/null \
               || { echo "round $round: add $n failed (a lost update dropped it?)" >&2; exit 1; }
           done
           for n in $names; do

@@ -88,6 +88,7 @@
 #                                 All six empty = no handover route at all.
 
 import base64
+import concurrent.futures
 import contextlib
 import email.utils
 import errno
@@ -110,6 +111,7 @@ import shutil
 import signal
 import socket
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -118,6 +120,7 @@ import time
 import unicodedata
 import urllib.parse
 import urllib.request
+import zlib
 
 # The env store's format lives in ONE place (issue #212): src/lib/envstore.py,
 # which the generated module prepends to this file (see settingsDaemon in
@@ -1887,6 +1890,155 @@ def prune_filter(name):
     return True
 
 
+class ProbeCache:
+    """Results of the slow CLI probes behind the full settings page.
+
+    Opening the page forked the webhook CLI once per session (a 7k-line
+    script: about 0.15s each, one after the other) and the email CLI once
+    (about 0.25s), which made 1s of a 1s render and 3-5s when the box was
+    cold. Each probe only reads a few files, so its answer is reusable for
+    as long as those files have not changed:
+
+      * the entry is tied to a SIGNATURE of the files the probe reads, so a
+        subscribe, an unsubscribe or an address change shows on the very
+        next render. Nothing here waits for a timer to see a change.
+      * what the files do not say is time: the CLI prints "5m ago" and
+        "expires in 40m". An entry younger than FRESH is served as is. An
+        older one with the same signature is served too, up to MAX_STALE,
+        while ONE background refresh replaces it. Past that, or on any
+        signature change, the caller waits for a new answer.
+      * at most one probe per name runs at a time, so a page load and a
+        live-feed refresh that arrive together share one fork.
+
+    A failed probe (None) is never kept. Values are strings: callers parse
+    them again, so none of them can mutate what the next one reads.
+    """
+
+    FRESH = 30.0
+    MAX_STALE = 300.0
+    LIMIT = 256
+
+    def __init__(self, workers=4):
+        self._entries = {}
+        self._failed = {}
+        self._locks = {}
+        self._refreshing = set()
+        self._guard = threading.Lock()
+        self._pool = concurrent.futures.ThreadPoolExecutor(
+            max_workers=workers, thread_name_prefix="probe")
+        # Background refreshes get their own workers: a render that is
+        # served from the cache must never queue behind them.
+        self._refresh_pool = concurrent.futures.ThreadPoolExecutor(
+            max_workers=workers, thread_name_prefix="refresh")
+
+    @staticmethod
+    def signature(paths):
+        out = []
+        for path in paths:
+            try:
+                info = os.stat(path)
+                out.append((info.st_mtime_ns, info.st_size, info.st_ino))
+            except OSError:
+                out.append(None)
+        return tuple(out)
+
+    def _lock_for(self, name):
+        with self._guard:
+            return self._locks.setdefault(name, threading.Lock())
+
+    def _lookup(self, name, sig, now):
+        """(value, age) of a usable entry, or None."""
+        with self._guard:
+            entry = self._entries.get(name)
+        if entry is None or entry[0] != sig:
+            return None
+        return entry[2], now - entry[1]
+
+    def _compute(self, name, paths, compute):
+        entered = time.monotonic()
+        with self._lock_for(name):
+            sig = self.signature(paths)
+            found = self._lookup(name, sig, time.monotonic())
+            if found is not None and found[1] < self.FRESH:
+                return found[0]
+            # A request that waited on this lock reuses a failed probe that
+            # just finished for the same inputs, instead of running its own
+            # (a 10 s CLI timeout would otherwise stack per waiter). Only
+            # the in-flight window: the next request starts a fresh probe.
+            failed = self._failed.get(name)
+            if (failed is not None and failed[0] == sig
+                    and failed[1] >= entered):
+                return None
+            value = compute()
+            if value is None:
+                with self._guard:
+                    self._failed[name] = (sig, time.monotonic())
+                    # Same bound as _entries: short-lived sessions that fail
+                    # must not leave a record behind forever.
+                    while len(self._failed) > self.LIMIT:
+                        del self._failed[min(
+                            self._failed, key=lambda k: self._failed[k][1])]
+            else:
+                with self._guard:
+                    self._failed.pop(name, None)
+                    self._entries[name] = (sig, time.monotonic(), value)
+                    # Hook sessions come and go all day, each with a key.
+                    while len(self._entries) > self.LIMIT:
+                        del self._entries[min(
+                            self._entries, key=lambda k: self._entries[k][1])]
+            return value
+
+    def _refresh(self, name, paths, compute):
+        try:
+            self._compute(name, paths, compute)
+        finally:
+            with self._guard:
+                self._refreshing.discard(name)
+
+    def get(self, name, paths, compute):
+        sig = self.signature(paths)
+        found = self._lookup(name, sig, time.monotonic())
+        if found is not None:
+            value, age = found
+            if age < self.FRESH:
+                return value
+            if age < self.MAX_STALE:
+                with self._guard:
+                    start = name not in self._refreshing
+                    if start:
+                        self._refreshing.add(name)
+                if start:
+                    try:
+                        self._refresh_pool.submit(
+                            self._refresh, name, paths, compute)
+                    except RuntimeError:
+                        with self._guard:
+                            self._refreshing.discard(name)
+                return value
+        return self._compute(name, paths, compute)
+
+    def forget(self, name):
+        with self._guard:
+            self._entries.pop(name, None)
+            self._failed.pop(name, None)
+
+    def prefetch(self, name, paths, compute):
+        """Start a probe without waiting, so it overlaps others. The later
+        get() for the same name joins it instead of forking again."""
+        try:
+            self._pool.submit(self.get, name, paths, compute)
+        except RuntimeError:
+            pass
+
+    def map(self, function, items):
+        """function over items, in order, concurrently."""
+        futures = [self._pool.submit(function, item) for item in items]
+        return [future.result() for future in futures]
+
+
+PROBES = ProbeCache()
+
+
 def webhook_cli(key, args):
     """Run the pinned webhook.py CLI scoped to one session key.
 
@@ -1925,14 +2077,50 @@ def webhook_subscriptions(key):
     entry already rendered with its note and expiry, plus filterState:
     why the topic list looks the way it does (local-webhook 0.13.0).
     """
+    shared = key == webhook_key("")
+    text = PROBES.get("webhook:" + key, webhook_state_files(key, shared),
+                      lambda: webhook_subscriptions_text(key))
+    if text is None:
+        return {}
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    if not shared:
+        # This entry is not tied to the dispatch file, so the list it
+        # carries may be out of date. The user key's entry is the one that
+        # is, and the only one anything reads the standing watches from.
+        data.pop("dispatch", None)
+    return data
+
+
+def webhook_state_files(key, shared=False):
+    """The files a `subscriptions` view is a function of: the session's own
+    filter and the two small files that say which sources and which default
+    branch a topic is read against, plus, for the one probe that reports the
+    standing watches (`shared`), the dispatch list they live in. Keeping that
+    file out of the others means a change to a watch costs one fork, not one
+    per session."""
+    base = webhook_state_dir()
+    names = ["filter.%s.json" % key, "sources.json", "default-branch.json"]
+    if shared:
+        names.append("filter.dispatch.json")
+    return [os.path.join(base, name) for name in names]
+
+
+def webhook_subscriptions_text(key):
+    """The CLI's `subscriptions` JSON for one key, or None when it did not
+    answer with something that parses to an object."""
     proc = webhook_cli(key, ["subscriptions"])
     if proc is None or proc.returncode != 0:
-        return {}
+        return None
     try:
         data = json.loads(proc.stdout)
     except ValueError:
-        return {}
-    return data if isinstance(data, dict) else {}
+        return None
+    return proc.stdout if isinstance(data, dict) else None
 
 
 def webhook_unsubscribe(key, topic, dispatch, watch_name=""):
@@ -2253,13 +2441,16 @@ def webhook_view():
     """
     names = sorted(n for n in read_sessions() if SESSION_RE.match(n))
     sessions = {}
-    watches = []
-    seen_dispatch = False
-    for name in names:
-        data = webhook_subscriptions(webhook_key(name))
-        if not seen_dispatch and data:
-            watches = webhook_entries(data, dispatch=True)
-            seen_dispatch = True
+    # Each probe is a fork of its own, and only a changed or aged one is
+    # actually run: do them side by side rather than one after the other.
+    # The standing watches are shared and outlive every session, so they are
+    # read once, under the user key, whatever the sessions answer.
+    keys = [webhook_key("")] + [webhook_key(n) for n in names]
+    answers = PROBES.map(webhook_subscriptions, keys)
+    # An empty answer is a failed probe, not an empty list: say so, so the
+    # page does not claim there are no watches.
+    watches = webhook_entries(answers[0], dispatch=True) if answers[0] else None
+    for name, data in zip(names, answers[1:]):
         topics = webhook_entries(data, dispatch=False)
         if not data:
             state = "unknown"
@@ -2288,10 +2479,6 @@ def webhook_view():
             # here can be said about it either way.
             "file": state not in ("absent", "unknown"),
         }
-    if not seen_dispatch:
-        # No sessions, or none answered: the standing watches are shared
-        # and outlive every session, so read them under the user key.
-        watches = webhook_entries(webhook_subscriptions(webhook_key("")), dispatch=True)
     return sessions, watches
 
 
@@ -2408,6 +2595,16 @@ CONNECT_NIX_PIN = os.environ.get("AGENT_BOX_NIX_BIN") or ""
 CONNECT_NIX_FALLBACKS = (
     "/nix/var/nix/profiles/default/bin/nix",
     "~/.nix-profile/bin/nix",
+)
+
+# Where connect_flock_bin looks after the pane PATH (issue #1182). The
+# daemon's own PATH carries no util-linux on NixOS, so name the system
+# locations; tests replace the tuple with a stub.
+CONNECT_FLOCK_FALLBACKS = (
+    "/run/current-system/sw/bin/flock",
+    "/usr/bin/flock",
+    "/bin/flock",
+    "/nix/var/nix/profiles/default/bin/flock",
 )
 
 CONNECT_BINS = {}
@@ -2540,6 +2737,21 @@ def parse_defang_status(proc):
     return (True, "%s (%s)" % (who, tier) if tier else who)
 
 
+def parse_agy_status(proc):
+    """`agy models` is the nearest thing Antigravity has to a status
+    command: it has no `auth status`, `login` or `logout` subcommand. Signed
+    out, it prints "Please sign in to view available models" and exits 1;
+    signed in, it lists the models and exits 0. Neither answer names the
+    account, so the pill says only "Signed in".
+    """
+    if proc.returncode != 0:
+        return (False, "")
+    text = ((proc.stdout or "") + (proc.stderr or "")).lower()
+    if "please sign in" in text:
+        return (False, "")
+    return (True, "")
+
+
 def parse_whatsapp_status(proc):
     if proc.returncode != 0:
         return (False, "")
@@ -2561,6 +2773,7 @@ CONNECT_PARSERS = {
     "codex": parse_codex_status,
     "gh": parse_gh_status,
     "defang": parse_defang_status,
+    "agy": parse_agy_status,
     "whatsapp": parse_whatsapp_status,
 }
 
@@ -2677,6 +2890,61 @@ CONNECT_DEFS = [
         "destructive": False,
     },
     {
+        # The flow id is the harness name, as for claude and codex, so the
+        # eager-install table (AGENT_BOX_CONNECT_BINS) and the session that
+        # starts once sign-in lands (connect_signed_in) line up with it.
+        "id": "agy",
+        "binary": "agy",
+        "attr": "antigravity-cli",
+        "label": "Antigravity (agy)",
+        "note": "Google's Antigravity CLI, which runs Gemini models. Sign "
+                "in with your Google account: follow the link, then paste "
+                "the code Google shows you here.",
+        # agy has no sign-in subcommand: signing in is the first screen of
+        # its TUI, so the pane runs the bare CLI and answers that screen.
+        "start": [],
+        # Every agy run writes a fresh log file under
+        # ~/.gemini/antigravity-cli/log, and the page probes every
+        # CONNECT_STATUS_TTL seconds while it is open. --log-file is a
+        # global flag, so it has to come before the subcommand.
+        "status": ["--log-file", "/dev/null", "models"],
+        # agy breaks a long line ITSELF at the pane width, with a leading
+        # space on the next line, so capture-pane -J cannot join it. Its
+        # Google sign-in URL is 704 characters (agy 1.5.21); at the default
+        # 512 columns the card took the first 510, without `scope`, and
+        # Google answered "Error 400: invalid_scope".
+        "cols": 4096,
+        # No native sign-out outside the TUI (`/logout` in a session), so
+        # the card offers none rather than a button that cannot work.
+        "logout": None,
+        "remove": (),
+        "parse": "agy",
+        # The sign-in link is accounts.google.com. Its redirect is
+        # antigravity.google's own page, which shows the code to paste
+        # back, so the flow works from a box nobody's browser runs on.
+        "hosts": ("accounts.google.com",),
+        "needs_code": True,
+        "show_code": False,
+        "unset": (),
+        "shadow": (),
+        # "1. Google OAuth" is preselected; Enter takes it. The match spans
+        # the menu's last lines, not just the key-hint footer it ends with,
+        # because that footer is the same under every menu agy draws.
+        "prompt_re": re.compile(
+            r"Select login method:\s*\n\s*> 1\. Google OAuth"),
+        "prompt_lines": 4,
+        # A rejected code is not an exit either: agy reports "Got an error:
+        # token exchange failed ..." and waits on "Press any key to go back".
+        # Matching it fails the card at once, instead of after CONNECT_TTL,
+        # and lets "Sign in" start over.
+        "error_re": re.compile(r"Got an error: .*\n.*Press any key to go back"),
+        # The TUI does not exit once signed in; it opens a session. So
+        # success is a status probe that started after the pane did, and
+        # the card closes the pane itself (see connect_state).
+        "exits": False,
+        "destructive": False,
+    },
+    {
         "id": "whatsapp",
         "binary": "agent-box-whatsapp",
         "attr": None,
@@ -2708,6 +2976,10 @@ _defang_workspaces_cache = []
 _connect_probe_began = {}
 _connect_invalidated_at = {}
 _connect_probing = set()
+# flow id -> wall-clock time connect_start spawned its sign-in pane. The
+# boundary a non-exiting flow's success probe must start after; tmux's own
+# #{session_created} is whole seconds, too coarse to order against a probe.
+_connect_started = {}
 _connect_lock = threading.Lock()
 _connect_mutation_lock = threading.Lock()
 
@@ -2998,6 +3270,8 @@ def connect_logout_commands(flow):
     local account without exposing a token, so remove each explicitly. Other
     providers have one user-level credential store and one logout command.
     """
+    if flow["logout"] is None:
+        return None
     if flow["id"] != "github":
         return [flow["logout"]]
     proc = connect_run(
@@ -3042,6 +3316,8 @@ def connect_confirmed_disconnected(flow, proc):
         return "not logged into any github hosts" in text
     if flow["id"] == "defang":
         return "missing bearer token" in text
+    if flow["id"] == "agy":
+        return "please sign in" in text
     if flow["id"] == "whatsapp":
         try:
             data = json.loads(proc.stdout or "{}")
@@ -3061,6 +3337,9 @@ def connect_logout(flow):
     overrides are removed only after that point, so a failed native logout
     does not silently turn a partial mutation into a reported success.
     """
+    if flow["logout"] is None:
+        return ("%s has no sign-out command outside its own terminal. Run "
+                "/logout in a session that runs it." % flow["label"])
     with _connect_mutation_lock:
         commands = connect_logout_commands(flow)
         if commands is None:
@@ -3244,6 +3523,41 @@ def connect_age(flow_id):
         return None
 
 
+def connect_stuck(flow, text):
+    """True when a CLI that does not exit on failure is showing its error
+    screen (the flow's `error_re`, matched against the last lines)."""
+    pattern = flow.get("error_re")
+    if pattern is None:
+        return False
+    lines = [x for x in (text or "").splitlines() if x.strip()]
+    return bool(pattern.search("\n".join(lines[-6:])))
+
+
+def connect_signed_in_since_start(flow_id):
+    """True when ONE snapshot of the cached status is fresh, says signed
+    in, and comes from a probe that began after the sign-in pane started.
+
+    The value, its stamp and its probe start are read under one lock, so a
+    refresh landing mid-check cannot pair an old "signed in" with a new
+    probe's timing. The boundary is the time connect_start recorded; a pane
+    this daemon did not start (it restarted mid-flow) falls back to tmux's
+    whole-second creation time, rounded UP so an earlier probe never
+    qualifies.
+    """
+    with _connect_lock:
+        started = _connect_started.get(flow_id)
+        hit = _connect_status_cache.get(flow_id)
+        began = _connect_probe_began.get(flow_id, 0.0)
+    if started is None:
+        age = connect_age(flow_id)
+        if age is None:
+            return False
+        started = int(time.time() - age) + 1
+    if not hit or time.monotonic() - hit[0] >= CONNECT_STATUS_TTL:
+        return False
+    return bool(hit[1][0]) and began >= started
+
+
 def connect_trusted_url(text, hosts):
     """The first https URL on a host this flow is allowed to send the
     user to. Host-anchored on purpose: the page turns this into a link
@@ -3263,6 +3577,19 @@ def connect_trusted_url(text, hosts):
         if any(host == h or host.endswith("." + h) for h in hosts):
             return candidate
     return None
+
+
+# The WhatsApp bridge prints each pairing QR payload on a line of its own and
+# a later line replaces an earlier one (about every 20 s). The payload is
+# base64 groups joined by commas behind a version prefix.
+WHATSAPP_QR_RE = re.compile(r"^WhatsApp pairing QR: ([A-Za-z0-9+/=,@._-]{16,1024})\s*$",
+                            re.MULTILINE)
+
+
+def connect_pairing_qr(text):
+    """The newest WhatsApp pairing QR payload in the pane, or None."""
+    found = WHATSAPP_QR_RE.findall(text or "")
+    return found[-1] if found else None
 
 
 def connect_user_code(text, flow_id=None):
@@ -3477,6 +3804,9 @@ def connect_signed_in(flow):
         return ensure_harness_session(
             "codex", remote_control=codex_session_default() == "daemon",
             remote_control_daemon=codex_session_default() == "daemon")
+    if flow_id == "agy":
+        # agy has no Remote Control wired up: an ordinary TUI session.
+        return ensure_harness_session("agy", remote_control=False)
     return None
 
 
@@ -3996,7 +4326,7 @@ def connect_state(flow, keys=None, tmux_state=None):
     running = connect_pane(flow_id) in live
     status = connect_status(flow)
     connected, detail = status if status is not None else (False, "")
-    url = code = error = None
+    url = code = error = qr = None
     if running:
         # A LIVE pane owns the card; the status answer does not get to
         # overrule it. Reaping a pane because the cached status still says
@@ -4024,14 +4354,33 @@ def connect_state(flow, keys=None, tmux_state=None):
                 connect_expire(flow_id)
                 state = "exchanging"
         elif (connect_age(flow_id) or 0) > CONNECT_TTL:
+            # Before the failure and success checks below: a CLI that does
+            # not exit keeps its pane open on either screen, so only this
+            # reaps an abandoned one.
             connect_cancel(flow_id)
             state = "expired"
+        elif connect_stuck(flow, text):
+            state = "failed"
+            error = connect_error(text)
+        elif (not flow.get("exits", True)
+                and connect_signed_in_since_start(flow_id)):
+            # A CLI that stays open after signing in (agy goes straight
+            # into its TUI) never reaches the exit marker, so the status
+            # probe is the only witness. Only a probe that STARTED after
+            # the pane counts: an older "signed in" is about the login this
+            # pane may be replacing.
+            connect_cancel(flow_id)
+            running = False
+            state = "connected"
+            connected = True
+            error = connect_signed_in(flow)
         else:
             if flow["prompt_re"] is not None:
                 connect_answer_prompt(flow, text)
             url = connect_trusted_url(text, flow["hosts"])
             code = connect_user_code(text, flow_id) if flow["show_code"] else None
-            state = "waiting" if url or code else "starting"
+            qr = connect_pairing_qr(text) if flow_id == "whatsapp" else None
+            state = "waiting" if url or code or qr else "starting"
     elif os.path.exists(connect_done_path(flow_id)):
         # The pane already closed on a sign-in no render saw finish (issue
         # #751): finish it now, on a fresh probe that STARTED after the
@@ -4082,6 +4431,7 @@ def connect_state(flow, keys=None, tmux_state=None):
         "detail": detail,
         "url": url,
         "code": code,
+        "qr": qr,
         "error": error,
         # What the last completed sign-in did to the sessions already
         # running on it (issue #751). The settings page promotes this
@@ -4106,8 +4456,26 @@ def connect_state(flow, keys=None, tmux_state=None):
         # WhatsApp remains removable while its stored device is linked but
         # the bridge is still reconnecting. Other providers expose removal
         # once their own status command reports the connection live.
-        "removable": connected or (flow_id == "whatsapp" and bool(detail)),
+        "removable": flow["logout"] is not None and (
+            connected or (flow_id == "whatsapp" and bool(detail))),
     }
+
+
+def connect_flock_bin(server_path=None):
+    """The flock an install runs under, or None (issue #1182).
+
+    The settings daemon's own PATH is not the pane's and, on NixOS, does not
+    carry util-linux, so look in the pane's PATH and the standard system
+    locations too. None fails the card: an unlocked add could race the
+    supervisor's profile repair, which is the bug the lock exists to stop.
+    """
+    candidates = [os.path.join(d, "flock")
+                  for d in (server_path or "").split(os.pathsep) if d]
+    candidates += list(CONNECT_FLOCK_FALLBACKS)
+    for cand in candidates:
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
 
 
 def connect_nix_bin(server_path=None):
@@ -4196,7 +4564,8 @@ def connect_start(flow):
         # Start a no-op for the whole linger window, with no way to retry
         # (agent-box#400). Reap the corpse and start fresh; a pane with no
         # exit marker yet is still in flight, so leave it be.
-        if not CONNECT_EXIT_RE.search(connect_capture(flow_id) or ""):
+        text = connect_capture(flow_id) or ""
+        if not CONNECT_EXIT_RE.search(text) and not connect_stuck(flow, text):
             return connect_state(flow)      # in flight: idempotent
         connect_cancel(flow_id)
         for _ in range(50):                 # let tmux free the name (~1s max)
@@ -4259,10 +4628,12 @@ def connect_start(flow):
             source = ["%s#%s" % (CONNECT_NIXPKGS, flow["attr"])]
         binary = os.path.join(
             os.path.expanduser("~"), ".nix-profile", "bin", flow["binary"])
-        # --profile names the profile explicitly for the same reason the
-        # path above does: ~/.nix-profile is what a session's PATH already
-        # looks in, so an install landing anywhere else would succeed and
-        # still leave the card saying "not installed".
+        # No --profile: naming ~/.nix-profile makes Nix treat it as a profile
+        # BASE NAME and detach it from the state-dir profile (issue #1182).
+        # A plain add follows ~/.nix-profile to the user's profile, which is
+        # what the binary path above and a session's PATH look in. The add
+        # runs under the harness install lock so the supervisor's profile
+        # repair (lib/agents.sh) cannot swap the profile under it.
         # Chained with && and NOT "|| exit 1", which is what the card was
         # really hiding behind (issue #544): `exit` leaves the whole shell,
         # so a failed install skipped the exit marker AND the linger sleep
@@ -4272,14 +4643,26 @@ def connect_start(flow):
         # cause, looked exactly like the button doing nothing. Falling
         # through to the marker instead lets $? carry the install's own
         # status, so the card reaches "failed" and shows connect_error().
+        home = os.path.expanduser("~")
+        lock = os.path.join(home, ".local", "state", "agent-box", "jit",
+                            "install.lock")
+        flock_bin = connect_flock_bin(server_path)
+        if not flock_bin:
+            state = connect_state(flow)
+            state["state"] = "failed"
+            state["error"] = ("%s is not installed, and flock was not found "
+                              "on this box to serialize the install with."
+                              % flow["label"])
+            return state
+        locked = "%s %s " % (shlex.quote(flock_bin), shlex.quote(lock))
         prelude = (
-            "echo '[agent-box] fetching %s — first use on this box, this "
-            "can take a few minutes'; NIXPKGS_ALLOW_UNFREE=1 %s profile add "
-            "--impure --profile %s %s && " % (
+            "mkdir -p %s; echo '[agent-box] fetching %s — first use on this "
+            "box, this can take a few minutes'; NIXPKGS_ALLOW_UNFREE=1 %s%s "
+            "profile add --impure %s && " % (
+                shlex.quote(os.path.dirname(lock)),
                 flow["label"],
+                locked,
                 shlex.quote(nix_bin),
-                shlex.quote(os.path.join(os.path.expanduser("~"),
-                                         ".nix-profile")),
                 " ".join(shlex.quote(a) for a in source)))
     inner = " ".join(shlex.quote(a) for a in [binary] + flow["start"])
     if flow_id == "whatsapp":
@@ -4313,8 +4696,11 @@ def connect_start(flow):
     # beside it is dropped), and this client is the settings daemon.
     if server_path:
         script = "export PATH=%s; %s" % (shlex.quote(server_path), script)
+    with _connect_lock:
+        _connect_started[flow_id] = time.time()
     tmux("new-session", "-d", "-s", connect_pane(flow_id),
-         "-x", str(CONNECT_COLS), "-y", str(CONNECT_ROWS), script)
+         "-x", str(flow.get("cols", CONNECT_COLS)), "-y", str(CONNECT_ROWS),
+         script)
     return connect_state(flow)
 
 
@@ -4332,9 +4718,12 @@ def connect_answer_prompt(flow, text):
     Only the last non-empty line is matched, so a prompt that has already
     been answered (its line is no longer the tail) is not answered twice,
     and one that is still waiting gets another keypress on the next poll.
+    A flow whose prompt is a menu sets `prompt_lines` to match its last few
+    lines instead; the menu is still gone from the tail once answered.
     """
-    line = next((x for x in reversed((text or "").splitlines()) if x.strip()), "")
-    if not flow["prompt_re"].search(line):
+    lines = [x for x in (text or "").splitlines() if x.strip()]
+    tail = "\n".join(lines[-flow.get("prompt_lines", 1):])
+    if not flow["prompt_re"].search(tail):
         return False
     tmux("send-keys", "-t", connect_target(flow["id"]), "C-m")
     return True
@@ -4353,6 +4742,8 @@ def connect_send_code(flow, code):
 
 
 def connect_cancel(flow_id):
+    with _connect_lock:
+        _connect_started.pop(flow_id, None)
     tmux("kill-session", "-t", "=" + connect_pane(flow_id))
 
 
@@ -4609,7 +5000,7 @@ EVENTS_MAX_STREAMS = 8    # a stream costs a thread; past this, clients poll
 # is in flight, which is when the poll it replaces used to run: a render that
 # shows a busy card opens a CONNECT_ACTIVE window, a sample that still finds
 # one busy extends it, and once every card has settled sampling stops.
-EVENTS_TOPICS = ("sessions", "resources", "connect")
+EVENTS_TOPICS = ("sessions", "resources", "connect", "chat")
 EVENTS_RESOURCES_TICK = 5.0
 EVENTS_CONNECT_TICK = 2.5
 EVENTS_CONNECT_ACTIVE = 15.0
@@ -4825,11 +5216,16 @@ class SessionWatcher:
                     return
                 want_sessions = self.wants["sessions"] > 0
                 want_resources = self.wants["resources"] > 0
+                want_chat = self.wants["chat"] > 0
                 want_connect = (self.wants["connect"] > 0
                                 and time.monotonic() < self.connect_until)
             updates = {}
             if want_sessions:
                 updates["sessions"] = session_fingerprint()
+            # The web chat's log: a stat() per tick, only while an open app
+            # follows it. The app re-fetches what is new when this moves.
+            if want_chat:
+                updates["chat"] = json.dumps({"fp": chat_fingerprint()})
             now = time.monotonic()
             # A failure in either extra topic must not end this thread: it
             # would stay registered as running and no stream would ever
@@ -5018,6 +5414,51 @@ SESSIONS_SECTION_TPL = """<section>
 # own, it is a thing you pick in the row above, and the two panels read in
 # the order the work happens. The note says which way the override runs,
 # because the session row now has two controls that both name a harness.
+# The secrets half of the Add profile form, drawn only when the box has a
+# secret broker. Same split as the edit pane: harness environment above, secrets
+# for tools here. Values reach the broker after the profile file is written.
+NEW_PROFILE_SECRETS = """<div class="kv-head">
+          <p class="sub-head">Secrets for tools</p>
+          <button type="button" class="btn" data-kv-add="secret" data-kv-stage>Add</button>
+        </div>
+        <p class="note">Optional. Values the assistant never sees. It can only
+        ask a tool (<code>exec_with_secrets</code>) to run one command with
+        chosen secrets. A name can be a secret or a harness setting, not both.</p>
+        <ul class="tbl subs" data-kv-list="secret" hidden></ul>"""
+
+# One dialog for every add/edit of a harness setting or secret, the way
+# GitHub's "environment secrets" pane does it: a single Add button in the
+# section header, edit and delete beside each name, and a name/value popup.
+# settings.js points the form at the right endpoint, or stages the row in the
+# Add profile form. The row template there is what a staged row looks like.
+def kv_dialog_html(base):
+    return (
+        f'<dialog id="kv-dialog" class="kv-dialog" data-base="{base}">'
+        f'<form method="post" id="kv-form">'
+        f'<h3 data-kv-title></h3>'
+        f'<input type="hidden" name="name">'
+        f'<label>Name<input type="text" name="key" required '
+        f'pattern="[A-Za-z_][A-Za-z0-9_]*" autocomplete="off" '
+        f'spellcheck="false" placeholder="NAME"></label>'
+        f'<label>Value<input type="password" name="value" data-kv-env '
+        f'autocomplete="off" placeholder="value">'
+        f'<textarea name="value" class="secret-value" rows="3" data-kv-secret '
+        f'spellcheck="false" autocomplete="off" placeholder="value" hidden '
+        f'disabled></textarea></label>'
+        f'<div class="row kv-actions">'
+        f'<button type="button" class="btn" data-kv-cancel>Cancel</button>'
+        f'<button type="submit" class="btn">Save</button></div>'
+        f'</form>'
+        f'<template id="kv-row-tpl"><li data-kv-staged>'
+        f'<span class="nm">{ICON_LOCK}<code></code></span>'
+        f'<span class="acts">'
+        f'<button type="button" class="icon" data-kv-edit aria-label="Edit" '
+        f'title="Edit">{ICON_PENCIL}</button>'
+        f'<button type="button" class="icon idanger" data-kv-del '
+        f'aria-label="Remove" title="Remove">{ICON_TRASH}</button></span>'
+        f'</li></template></dialog>')
+
+
 PROFILES_SECTION_TPL = """<section>
     <div class="sec-head">
       <h2 id="profiles">Profiles<a class="heading-anchor" href="#profiles" aria-label="Copy link to Profiles" title="Copy link to Profiles"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M7.775 3.275a3.25 3.25 0 0 1 4.596 0l.354.354a3.25 3.25 0 0 1 0 4.596l-2.25 2.25a3.25 3.25 0 0 1-4.596 0 .75.75 0 0 1 1.06-1.06 1.75 1.75 0 0 0 2.475 0l2.25-2.25a1.75 1.75 0 0 0 0-2.475l-.354-.354a1.75 1.75 0 0 0-2.475 0L7.7 5.47a.75.75 0 1 1-1.06-1.06Zm.45 9.45a3.25 3.25 0 0 1-4.596 0l-.354-.354a3.25 3.25 0 0 1 0-4.596l2.25-2.25a3.25 3.25 0 0 1 4.596 0 .75.75 0 0 1-1.06 1.06 1.75 1.75 0 0 0-2.475 0l-2.25 2.25a1.75 1.75 0 0 0 0 2.475l.354.354a1.75 1.75 0 0 0 2.475 0L8.3 10.53a.75.75 0 1 1 1.06 1.06Z"/></svg></a></h2>
@@ -5047,17 +5488,15 @@ PROFILES_SECTION_TPL = """<section>
           <textarea name="SYSTEM_PROMPT" rows="2" spellcheck="false"
                     placeholder="instructions (optional) &mdash; used for every session with this profile"></textarea>
         </div>
-        <div data-profile-env-rows>
-          <div class="row env-row" data-profile-env-row>
-            <input type="text" name="env_key_0" placeholder="KEY_NAME (optional)"
-                   pattern="[A-Za-z_][A-Za-z0-9_]*" autocomplete="off"
-                   aria-label="Environment setting name">
-            <input type="password" name="env_value_0" placeholder="value"
-                   autocomplete="off" aria-label="Value for that setting">
-            <button type="button" class="btn" data-remove-profile-env>Remove</button>
-          </div>
+        <div class="kv-head">
+          <p class="sub-head">Harness environment</p>
+          <button type="button" class="btn" data-kv-add="env" data-kv-stage>Add</button>
         </div>
-        <button type="button" class="btn" data-add-profile-env>Add setting</button>
+        <p class="note">Optional variables the assistant itself starts with:
+        API keys, endpoint URLs and other settings that control how it runs.
+        The assistant and every tool it runs can read them.</p>
+        <ul class="tbl subs" data-kv-list="env" hidden></ul>
+        {new_secrets}
         <p class="note">Saving a profile with the same name updates it.
         Leave an optional launch field blank to remove its current value.
         Sessions under the same account can access one another&rsquo;s values;
@@ -5068,6 +5507,7 @@ PROFILES_SECTION_TPL = """<section>
       </form>
     </div>
     <div id="profiles-list">{profiles}{modelhints}</div>
+    {kv_dialog}
   </section>"""
 
 # The webhook panel (issue #227), settings page only: the workspace root
@@ -5227,6 +5667,8 @@ HOME_BODY = """<body class="ws" data-view="{view}">
   <span class="hint" tabindex="0"
         aria-label="Terminal mouse tip. Mouse wheel scrolls the pane's history. Hold Shift (Option on a Mac) while clicking and dragging to select and copy text."
         title="Mouse wheel scrolls the pane's history. Hold Shift (Option on a Mac) while clicking and dragging to select and copy text.">{icon_info}</span>
+  <a class="gear chat" href="{base}/chat/" title="Chat with this workspace (installable app)"
+     aria-label="Chat app">{icon_chat}</a>
   <a class="gear" href="{base}/" title="Settings" aria-label="Settings">{icon_gear}</a>
 </nav>
 <div id="session-editor" class="editor">
@@ -5528,6 +5970,40 @@ ICON_STAR_FILL = (
     '2.97.719 4.192a.751.751 0 0 1-1.088.791L8 12.347l-3.766 1.98a.75.75 0 0 1-1.088-.79l.72'
     '-4.194L.818 6.374a.75.75 0 0 1 .416-1.28l4.21-.611L7.327.668A.75.75 0 0 1 8 .25Z"/></svg>'
 )
+ICON_CHAT = (
+    '<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">'
+    '<path d="M1 2.75C1 1.784 1.784 1 2.75 1h10.5c.966 0 1.75.784 1.75 1.75v7.5A1.75 1.75 0 0 1 '
+    '13.25 12H9.06l-2.573 2.573A1.458 1.458 0 0 1 4 13.543V12H2.75A1.75 1.75 0 0 1 1 10.25Zm1.75'
+    '-.25a.25.25 0 0 0-.25.25v7.5c0 .138.112.25.25.25h2a.75.75 0 0 1 .75.75v2.19l2.72-2.72a.749.749 '
+    '0 0 1 .53-.22h4.5a.25.25 0 0 0 .25-.25v-7.5a.25.25 0 0 0-.25-.25Z"/></svg>'
+)
+ICON_SEND = (
+    '<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">'
+    '<path d="M.989 8 .064 2.68a1.342 1.342 0 0 1 1.85-1.462l13.402 5.744a1.13 1.13 0 0 1 0 '
+    '2.076L1.913 14.782a1.343 1.343 0 0 1-1.85-1.463L.99 8Zm.603-5.288L2.38 7.25h4.87a.75.75 '
+    '0 0 1 0 1.5H2.38l-.788 4.538L13.929 8Z"/></svg>'
+)
+ICON_CLIP = (
+    '<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">'
+    '<path d="M12.212 3.02a1.753 1.753 0 0 0-2.478.003l-5.83 5.83a3.007 3.007 0 0 0-.88 2.127c0 '
+    '.8.317 1.57.88 2.131.56.563 1.322.88 2.126.88.796 0 1.564-.317 2.127-.88l5.83-5.83a.75.75 0 0 1 '
+    '1.061 1.06l-5.83 5.83a4.5 4.5 0 0 1-6.364-6.364l5.83-5.83a3.25 3.25 0 0 1 4.6 4.6L7.67 11.35a2 '
+    '2 0 1 1-2.828-2.83l5.83-5.829a.75.75 0 0 1 1.06 1.061L5.9 9.58a.5.5 0 1 0 .707.707l5.605-5.606'
+    'a1.751 1.751 0 0 0 0-2.478Z" transform="translate(0 1)"/></svg>'
+)
+ICON_MIC = (
+    '<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">'
+    '<path d="M8 1a2.5 2.5 0 0 0-2.5 2.5v4a2.5 2.5 0 0 0 5 0v-4A2.5 2.5 0 0 0 8 1Zm-4 6.5a.75.75 0 '
+    '0 0-1.5 0 5.5 5.5 0 0 0 4.75 5.45V14.5h-1.5a.75.75 0 0 0 0 1.5h4.5a.75.75 0 0 0 0-1.5h-1.5v-1.55'
+    'A5.5 5.5 0 0 0 13.5 7.5a.75.75 0 0 0-1.5 0 4 4 0 0 1-8 0Z" transform="translate(0 -.5)"/></svg>'
+)
+ICON_X = (
+    '<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">'
+    '<path d="M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.749.749 0 0 1 1.275.326.749.749 '
+    '0 0 1-.215.734L9.06 8l3.22 3.22a.749.749 0 0 1-.326 1.275.749.749 0 0 1-.734-.215L8 9.06'
+    'l-3.22 3.22a.751.751 0 0 1-1.042-.018.751.751 0 0 1-.018-1.042L6.94 8 3.72 4.78a.75.75 0 '
+    '0 1 0-1.06Z"/></svg>'
+)
 ICON_TRASH = (
     '<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">'
     '<path d="M11 1.75V3h2.25a.75.75 0 0 1 0 1.5H2.75a.75.75 0 0 1 0-1.5H5V1.75C5 .784 5.784 '
@@ -5556,6 +6032,9 @@ ICON_TRASH = (
 # still lands on window, which is how settings.js reaches it.
 SCRIPT = """<script>
 @@include:vendor/idiomorph.min.js@@
+</script>
+<script>
+@@include:vendor/qrcode.js@@
 </script>
 <script>
 @@include:settings.js@@
@@ -6010,7 +6489,7 @@ def render_model_hints(profiles):
             % (MODEL_HINTS_ID, blob))
 
 
-def render_profiles(profiles, usage=None, secrets=None):
+def render_profiles(profiles, usage=None, secrets=None, usage_unknown=False):
     """The profiles list. Each row folds open onto its launch config and its
     environment KEY NAMES — never a value, the rule `agent-box-profile show`
     and `env ls` already keep, and the one that matters most here because a
@@ -6028,7 +6507,10 @@ def render_profiles(profiles, usage=None, secrets=None):
     A profile folds open onto TWO lists that must not be confused - harness
     environment (the assistant starts with it) and secrets for tools (the
     assistant never sees them). None, or a profile missing from it, means
-    the broker is off or did not answer, and that half is not drawn."""
+    the broker is off or did not answer, and that half is not drawn.
+
+    `usage_unknown` is True when the watch probe failed: no profile is then
+    claimed unused, and the delete confirmation says the check failed."""
     usage = usage or {}
     secrets = secrets or {}
     base = html.escape(BASE)
@@ -6057,7 +6539,14 @@ def render_profiles(profiles, usage=None, secrets=None):
                 len(configured), "" if len(configured) == 1 else "s"))
         topics = usage.get(name) or []
         watch_warn = ""
-        if topics:
+        if usage_unknown:
+            bits.append("standing-watch use unavailable")
+            watch_warn = (
+                " Standing-watch usage could not be checked, so a watch "
+                "may still use it; if one does, it would start the box "
+                "default agent instead."
+            )
+        elif topics:
             plural = "" if len(topics) == 1 else "es"
             bits.append("used by %d standing watch%s" % (len(topics), plural))
             # RAW here, not html.escape()'d: this only ever reaches the
@@ -6090,7 +6579,11 @@ def render_profiles(profiles, usage=None, secrets=None):
             k = html.escape(key)
             chips.append(
                 f'<li><span class="nm">{ICON_LOCK}<code>{k}</code></span>'
-                f'<span class="acts"><form class="inline" method="post" '
+                f'<span class="acts">'
+                f'<button type="button" class="icon" data-kv-edit="env" '
+                f'data-kv-profile="{safe}" data-kv-key="{k}" aria-label="Edit" '
+                f'title="Replace the value of {k}">{ICON_PENCIL}</button>'
+                f'<form class="inline" method="post" '
                 f'action="{base}/profiles/delkey" '
                 f'onsubmit="return confirm(\'Remove {k} from profile {safe}?\');">'
                 f'<input type="hidden" name="name" value="{safe}">'
@@ -6109,7 +6602,11 @@ def render_profiles(profiles, usage=None, secrets=None):
                 if item["configured"]:
                     rows_s.append(
                         f'<li><span class="nm">{ICON_LOCK}<code>{n}</code></span>'
-                        f'<span class="acts"><form class="inline" method="post" '
+                        f'<span class="acts">'
+                        f'<button type="button" class="icon" data-kv-edit="secret" '
+                        f'data-kv-profile="{safe}" data-kv-key="{n}" aria-label="Edit" '
+                        f'title="Replace the value of {n}">{ICON_PENCIL}</button>'
+                        f'<form class="inline" method="post" '
                         f'action="{base}/profiles/delsecret" '
                         f'onsubmit="return confirm(\'Remove secret {n} from profile {safe}?\');">'
                         f'<input type="hidden" name="name" value="{safe}">'
@@ -6124,21 +6621,14 @@ def render_profiles(profiles, usage=None, secrets=None):
             secret_list = ('<ul class="tbl subs">' + "".join(rows_s) + "</ul>") if rows_s else (
                 '<p class="note">No secrets.</p>')
             secret_half = (
-                f'<p class="sub-head">Secrets for tools</p>'
+                f'<div class="kv-head"><p class="sub-head">Secrets for tools</p>'
+                f'<button type="button" class="btn" data-kv-add="secret" '
+                f'data-kv-profile="{safe}">Add</button></div>'
                 f'<p class="note">Values the assistant never sees. It can only '
                 f'ask a tool (<code>exec_with_secrets</code>) to run one command '
                 f'with chosen secrets. Values are hidden after you save them. '
                 f'A name can be a secret or a harness setting, not both.</p>'
-                f'{secret_list}'
-                f'<form class="row" method="post" action="{base}/profiles/setsecret">'
-                f'<input type="hidden" name="name" value="{safe}">'
-                f'<input type="text" name="key" placeholder="SECRET_NAME" required '
-                f'pattern="[A-Za-z_][A-Za-z0-9_]*" autocomplete="off" '
-                f'aria-label="Secret name for {safe}">'
-                f'<textarea name="value" class="secret-value" rows="1" '
-                f'spellcheck="false" placeholder="value" required '
-                f'autocomplete="off" aria-label="Secret value for {safe}"></textarea>'
-                f'<button type="submit" class="btn">Add secret</button></form>')
+                f'{secret_list}')
         # Pre-filled edit form: the launch fields come back as they are
         # stored, so an edit is an edit and not a retype. SYSTEM_PROMPT is a
         # textarea for the same reason it is one above — it can span lines.
@@ -6206,21 +6696,15 @@ def render_profiles(profiles, usage=None, secrets=None):
             f'spellcheck="false" placeholder="instructions" '
             f'aria-label="Instructions for {safe}">{prompt_val}</textarea></div>'
             f'</form>'
-            f'<p class="sub-head">Harness environment</p>'
+            f'<div class="kv-head"><p class="sub-head">Harness environment</p>'
+            f'<button type="button" class="btn" data-kv-add="env" '
+            f'data-kv-profile="{safe}">Add</button></div>'
             f'<p class="note">Variables the assistant itself starts with: API '
             f'keys, endpoint URLs and other settings that control how it runs. '
             f'The assistant and every tool it runs can read them, and so can '
             f'other sessions under the same account. Do not use profiles to '
             f'separate trusted and untrusted work. Values are hidden here.</p>'
             f'{env_list}'
-            f'<form class="row" method="post" action="{base}/profiles/setkey">'
-            f'<input type="hidden" name="name" value="{safe}">'
-            f'<input type="text" name="key" placeholder="KEY_NAME" required '
-            f'pattern="[A-Za-z_][A-Za-z0-9_]*" autocomplete="off" '
-            f'aria-label="Setting name for {safe}">'
-            f'<input type="password" name="value" placeholder="value" required '
-            f'autocomplete="off" aria-label="Value for that key">'
-            f'<button type="submit" class="btn">Add setting</button></form>'
             f'{secret_half}'
             f'</div></details></li>'
         )
@@ -6256,6 +6740,7 @@ def render_sessions(subs=None):
     else:
         live = live_sessions()
         items = []
+        idle_items = []
         for name in sorted(entries):
             safe = html.escape(name)
             agent = html.escape(str(entries[name].get("agent") or "?"))
@@ -6372,6 +6857,14 @@ def render_sessions(subs=None):
                            f'{shown}">{shown}</span>')
             else:
                 subject = ""
+            # A stopped session has no assistant running, so there is
+            # nothing for the prompt to warn about (#1153).
+            if state == "stopped":
+                del_guard = ""
+            else:
+                del_guard = (
+                    f' onsubmit="return confirm(\'Delete session {safe}? '
+                    f'Its running assistant will stop.\');"')
             row = (
                 # The name deep-links into that session's own path. No
                 # userinfo in the href (issue 56).
@@ -6390,27 +6883,36 @@ def render_sessions(subs=None):
                 f'<input type="hidden" name="name" value="{safe}">'
                 f'<input type="hidden" name="back" value="settings">'
                 f'<button type="submit" class="btn small">{verb}</button></form>'
-                f'<form class="inline" method="post" action="{base}/sessions/delete" '
-                f'onsubmit="return confirm(\'Delete session {safe}? Its running '
-                f'assistant will stop.\');">'
+                f'<form class="inline" method="post" action="{base}/sessions/delete"'
+                f'{del_guard}>'
                 f'<input type="hidden" name="name" value="{safe}">'
                 f'<input type="hidden" name="back" value="settings">'
                 f'<button type="submit" class="icon idanger" aria-label="Delete" '
                 f'title="Delete {safe}">{ICON_TRASH}</button></form>'
                 f'</span>'
             )
+            # Stopped sessions stay listed for their transcripts, but go in
+            # a fold of their own, closed by default (issue #1163).
+            target = idle_items if state == "stopped" else items
             if subs is None:
-                items.append(f"<li>{row}</li>")
+                target.append(f"<li>{row}</li>")
             else:
                 # data-fold is the handle the live feed's DOM swap restores
                 # an open row by; without it every session state change
                 # would shut a fold the operator had just opened.
-                items.append(
+                target.append(
                     f'<li class="foldrow"><details data-fold="subs-{safe}">'
                     f'<summary>{row}</summary>'
                     f'{render_session_subs(subs.get(name), name)}'
                     f'</details></li>'
                 )
+        if idle_items:
+            items.append(
+                '<li class="foldrow inactive-fold"><details data-fold="sessions-inactive">'
+                f'<summary>Inactive sessions ({len(idle_items)})</summary>'
+                '<ul class="tbl sessions subs">' + "".join(idle_items) + '</ul>'
+                '</details></li>'
+            )
         body = "".join(items)
     return '<ul class="tbl sessions"><li class="tbl-head">Session</li>' + body + "</ul>"
 
@@ -6713,7 +7215,8 @@ def render_webhooks(watches):
     that explains why that wording exists."""
     rows = []
     stamp = hook_args_stamp()
-    for entry in watches:
+    failed = watches is None   # the shared probe did not answer
+    for entry in watches or []:
         topic = str(entry.get("topic") or "")
         if topic.startswith("email:") and entry.get("name") == "email-address":
             continue  # Managed together with SMTP acceptance in the address editor.
@@ -6736,7 +7239,9 @@ def render_webhooks(watches):
             watch_name=str(entry.get("name") or ""),
             editor=render_watch_editor(entry),
         ))
-    if not rows:
+    if failed:
+        rows.append('<li class="empty">Automatic session rules could not be read.</li>')
+    elif not rows:
         rows.append('<li class="empty">No automatic session rules.</li>')
     return ('<div class="sec-head"><h3>Automatic session rules</h3>'
             '<button type="button" class="btn" data-toggle="watch-editor" aria-controls="watch-editor" aria-expanded="true">Add rule</button></div>'
@@ -6753,14 +7258,40 @@ def email_cli(args):
                           capture_output=True, text=True, timeout=40)
 
 
-def render_email_addresses():
-    if not os.path.isfile("/etc/agent-box/email.json"):
-        return ""
+EMAIL_CONFIG = "/etc/agent-box/email.json"
+EMAIL_REGISTRY_ROOT = "/var/lib/agent-box-email/addresses"
+
+
+def email_list_files():
+    """What `addresses list` is a function of: the configuration and this
+    user's registry."""
+    return [EMAIL_CONFIG,
+            os.path.join(EMAIL_REGISTRY_ROOT, USER, "addresses.json")]
+
+
+def email_list_text():
+    """The registry as the CLI prints it, or None when it would not list."""
     try:
         result = email_cli(["list"])
-        if result.returncode:
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode:
+        return None
+    try:
+        json.loads(result.stdout)
+    except ValueError:
+        return None   # malformed output is not an answer worth keeping
+    return result.stdout
+
+
+def render_email_addresses():
+    if not os.path.isfile(EMAIL_CONFIG):
+        return ""
+    try:
+        text = PROBES.get("email", email_list_files(), email_list_text)
+        if text is None:
             raise ValueError("email registry unavailable")
-        data = json.loads(result.stdout)
+        data = json.loads(text)
     except (OSError, ValueError, subprocess.SubprocessError):
         return '<h3 id="email">Email addresses</h3><p class="note">Email addresses are unavailable.</p>'
     esc = html.escape
@@ -6931,7 +7462,15 @@ def render_connect_card(state):
     elif state["blocked"]:
         label, confirm = None, False
     elif state["state"] == "connected":
-        label, confirm = "Sign in again", state["destructive"]
+        # A CLI that stays open after signing in (agy) with stored
+        # credentials opens its TUI with no sign-in screen, so "Sign in
+        # again" would report success without any new sign-in, and the
+        # card has no sign-out to clear the credential first. Offer
+        # nothing rather than a button that cannot do what it says.
+        if (connect_flow(state["id"]) or {}).get("exits", True):
+            label, confirm = "Sign in again", state["destructive"]
+        else:
+            label, confirm = None, False
     elif not state["installed"]:
         # The CLI is not on this box yet (issue #416). Same button, same
         # pane — it just fetches first, and the label says so rather than
@@ -6996,6 +7535,12 @@ def render_connect_card(state):
         f'{action}{logout}</span></div>'
     )
     note = state["note"]
+    if (state["state"] == "connected"
+            and not (connect_flow(flow_id) or {}).get("exits", True)):
+        # The head offers neither "Sign in again" nor "Sign out" for such
+        # a CLI, so say how to switch accounts.
+        note += (' To use another account, run /logout in a session that '
+                 'runs it, then sign in here again.')
     if not state["installed"] and state["installable"]:
         note += (' The first sign-in also installs this tool and may take a '
                  'few minutes.')
@@ -7043,18 +7588,30 @@ def render_connect_step(state):
         f'<button type="submit" class="btn small">Cancel</button></form>'
     )
     if flow_id == "whatsapp":
-        if state["state"] == "waiting" and state["code"]:
-            code = state["code"]
-            shown = (code[:4] + "-" + code[4:]
-                     if re.fullmatch(r"[A-Z0-9]{8}", code) else code)
-            return (
-                '<div class="conn-step"><p class="note">On your phone, open '
-                'WhatsApp &rarr; Linked devices &rarr; Link a device &rarr; '
-                'Link with phone number instead. Enter this code:</p>'
-                f'<p><code class="conn-code">{html.escape(shown)}</code>'
-                f'{copy_button("the pairing code", value=code)}</p>'
-                f'{cancel}</div>'
-            )
+        if state["state"] == "waiting" and (state["code"] or state.get("qr")):
+            qr = state.get("qr")
+            parts = ['<div class="conn-step">']
+            if qr:
+                parts.append(
+                    '<p class="note">On your phone, open WhatsApp &rarr; Linked '
+                    'devices &rarr; Link a device, then scan this QR code. It '
+                    'refreshes by itself.</p>'
+                    f'<div class="conn-qr" role="img" aria-label="WhatsApp pairing QR code" '
+                    f'data-qr="{html.escape(qr, quote=True)}"></div>')
+            if state["code"]:
+                code = state["code"]
+                shown = (code[:4] + "-" + code[4:]
+                         if re.fullmatch(r"[A-Z0-9]{8}", code) else code)
+                lead = ("Or, if you cannot scan, choose " if qr else
+                        "On your phone, open WhatsApp &rarr; Linked devices "
+                        "&rarr; Link a device, then choose ")
+                parts.append(
+                    f'<p class="note">{lead}Link with phone number instead '
+                    'and enter this code:</p>'
+                    f'<p><code class="conn-code">{html.escape(shown)}</code>'
+                    f'{copy_button("the pairing code", value=code)}</p>')
+            parts.append(cancel + '</div>')
+            return "".join(parts)
         if state["state"] in ("starting", "exchanging", "waiting"):
             return ('<div class="conn-step"><p class="note">Preparing the '
                     'WhatsApp device link&hellip;</p>' + cancel + '</div>')
@@ -7082,11 +7639,11 @@ def render_connect_step(state):
             'class="row conn-form">'
             f'<input type="hidden" name="flow" value="{flow_id}">'
             '<label class="field conn-field conn-country"><span class="note">Country code</span>'
-            '<input type="tel" name="phone_country" autocomplete="tel-country-code" '
+            '<input type="tel" name="phone_country" data-draft="wa-country" autocomplete="tel-country-code" '
             'inputmode="tel" maxlength="4" pattern="\\+[0-9]{1,3}" '
-            f'placeholder="+1" aria-label="WhatsApp country calling code"{required}></label>'
+            f'value="+1" aria-label="WhatsApp country calling code"{required}></label>'
             '<label class="field conn-field conn-national"><span class="note">WhatsApp '
-            'number</span><input type="tel" name="phone" autocomplete="tel-national" '
+            'number</span><input type="tel" name="phone" data-draft="wa-phone" autocomplete="tel-national" '
             'inputmode="tel" enterkeyhint="go" placeholder="(555) 123-2435" '
             f'aria-label="WhatsApp national phone number"{required}></label>'
             f'{render_whatsapp_profile_field()}'
@@ -7593,6 +8150,10 @@ def render_page(message="", kind="ok", prefer_connect_feedback=False,
     # It is also the most expensive thing on the page, so a partial render
     # that keeps none of the panels it feeds skips it entirely.
     unavailable, subs, watches = "", None, []
+    # The email listing is a fork of its own and the webhook panel renders
+    # it last: start it now so it runs beside the per-session probes.
+    if WEBHOOKS and want("webhooks-list") and os.path.isfile(EMAIL_CONFIG):
+        PROBES.prefetch("email", email_list_files(), email_list_text)
     if want("sessions-list", "profiles-list", "webhook-endpoint",
             "webhooks-list"):
         unavailable = webhook_unavailable()
@@ -7608,7 +8169,9 @@ def render_page(message="", kind="ok", prefer_connect_feedback=False,
     # now (#582) - computed once here, from the same `watches` the webhooks
     # panel below already walks, so the profiles panel's delete warning and
     # that panel's per-row badge never disagree about what "in use" means.
-    usage = profile_usage(watches) if want("profiles-list") else {}
+    usage_unknown = watches is None
+    usage = (profile_usage(watches)
+             if want("profiles-list") and not usage_unknown else {})
     if unavailable:
         webhooks_section = WEBHOOK_UNAVAILABLE_TPL.format(text=unavailable)
     elif want("webhook-endpoint", "webhooks-list"):
@@ -7636,8 +8199,11 @@ def render_page(message="", kind="ok", prefer_connect_feedback=False,
                 harnesses=render_harness_options(),
                 effort=render_effort_options(),
                 profiles=render_profiles(profiles, usage,
-                                         read_profile_secrets(profiles)),
+                                         read_profile_secrets(profiles),
+                                         usage_unknown),
                 modelhints=render_model_hints(profiles),
+                new_secrets=NEW_PROFILE_SECRETS if secrets_enabled() else "",
+                kv_dialog=kv_dialog_html(html.escape(BASE)),
             ) if want("profiles-list") else "",
             webhooks_section=webhooks_section,
             connect_section=connect_section,
@@ -7696,10 +8262,14 @@ def render_users():
 def render_home(message="", selected=None, kind="ok", view="tabs"):
     entries = {n: v for n, v in read_sessions().items() if SESSION_RE.match(n)}
     names = list(entries)
+    stopped = {n for n, v in entries.items() if v.get("stopped")}
+    # Stopped sessions are kept for their transcripts (issue #1163), not for
+    # the tab bar or the grid: they appear on the Sessions panel's inactive
+    # fold. One that was asked for by name still gets its tab and pane.
+    names = [n for n in names if n not in stopped or n == selected]
     if selected not in entries:
         selected = "main" if "main" in entries else (names[0] if names else None)
     live = live_sessions()
-    stopped = {n for n, v in entries.items() if v.get("stopped")}
     died = {n for n, v in entries.items() if crashed_status(v) is not None}
     # Dismissing keeps the selected tab and the layout it was dismissed in
     # (SESSION_RE names are URL-safe, so nothing here is escaped away).
@@ -7721,6 +8291,7 @@ def render_home(message="", selected=None, kind="ok", view="tabs"):
             restart_banner=restart_html,
             icon_info=ICON_INFO,
             icon_gear=ICON_GEAR,
+            icon_chat=ICON_CHAT,
         )
         + SCRIPT
     )
@@ -9182,6 +9753,300 @@ def receive_finalize(record, offset):
     return record
 
 
+# --- Web chat app (installable PWA) -------------------------------------
+# A phone-friendly entry point to this workspace: one flat conversation, like
+# the WhatsApp self-chat, whose messages the box's message router delivers to
+# the right session (agent-box-chat; lib/chat-store.py holds the log both
+# share). Everything lives under BASE, so it sits behind exactly the auth the
+# settings page does (portal cookie, login cookie or basic auth, in Caddy)
+# and its POSTs pass the same _same_origin CSRF guard. Nothing here is
+# reachable without the box's own login.
+#
+# This daemon only ACCEPTS a message (appends it to the log, durably, and
+# answers 202) and serves history. Routing can take minutes (a model call and
+# a session start) and runs in agent-box-chat serve, under the supervisor.
+CHAT_BASE = BASE + "/chat"
+CHAT_API = CHAT_BASE + "/api/"
+CHAT_BODY_MAX = 96 * 1024
+CHAT_HISTORY_MESSAGES = 200   # how far back a fresh app load goes
+CHAT_CID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
+CHAT_ICON_RE = re.compile(r"icon-(180|192|512)\.png")
+CHAT_HOST_RE = re.compile(r"[A-Za-z0-9.:-]{1,200}")
+CHAT_COLORS = ("#1f7a5a", "#2563eb", "#7c3aed", "#c2410c", "#0f766e", "#be123c", "#4d7c0f", "#a16207")
+CHAT_ICONS = {}
+
+CHAT_STYLE = """
+@@include:chat.css@@
+"""
+
+CHAT_SCRIPT = """
+@@include:chat.js@@
+"""
+
+CHAT_SERVICE_WORKER = """
+@@include:chat-sw.js@@
+"""
+
+CHAT_PAGE = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="robots" content="noindex">
+<meta name="theme-color" content="@COLOR@">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="@SHORT@">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<link rel="manifest" href="manifest.webmanifest" crossorigin="use-credentials">
+<link rel="apple-touch-icon" href="icon-180.png">
+<link rel="icon" href="icon-192.png">
+<title>@TITLE@</title>
+<style nonce="@NONCE@">@STYLE@</style>
+</head>
+<body>
+<div id="chat" data-api="api/" data-sw="sw.js" data-title="@TITLE@">
+<div id="top">
+<header>
+  <span id="status" title="Connecting"></span>
+  <h1>@USER@<small>@HOST@</small></h1>
+  <button type="button" id="notify" hidden>Notify me</button>
+  <a href="@WORKSPACE@" title="Open the terminal workspace">Terminal</a>
+</header>
+<div id="signin" hidden>Your sign-in to this box expired. <a href="./">Sign in again</a></div>
+</div>
+<main id="messages" aria-live="polite"></main>
+<div id="bottom">
+<div id="quote" hidden><span id="quote-text"></span>
+  <button type="button" id="quote-clear" title="Do not quote" aria-label="Do not quote">@ICON_X@</button></div>
+<div id="chips" hidden></div>
+<form id="composer" autocomplete="off">
+  <button type="button" id="attach" title="Attach files" aria-label="Attach files">@ICON_CLIP@</button>
+  <button type="button" id="mic" title="Record a voice message" aria-label="Record a voice message">@ICON_MIC@</button>
+  <input type="file" id="file" multiple hidden>
+  <textarea id="text" rows="1" placeholder="Message" aria-label="Message" enterkeyhint="enter"></textarea>
+  <button type="submit" id="send" title="Send" aria-label="Send">@ICON_SEND@</button>
+</form>
+</div>
+</div>
+<script nonce="@NONCE@">@SCRIPT@</script>
+</body>
+</html>
+"""
+
+
+def chat_host(handler):
+    host = handler.headers.get("Host", "")
+    return host if CHAT_HOST_RE.fullmatch(host) else "agent-box"
+
+
+def chat_color(host):
+    """One colour per workspace, so two installed apps are told apart at a
+    glance on a home screen."""
+    digest = hashlib.sha256((USER + "@" + host).encode()).digest()
+    return CHAT_COLORS[digest[0] % len(CHAT_COLORS)]
+
+
+def chat_manifest(host):
+    color = chat_color(host)
+    return {
+        # id, start_url and scope are this workspace's own path: two
+        # workspaces on one box (two users) install as two apps.
+        "id": CHAT_BASE + "/",
+        "name": "%s @ %s" % (USER, host),
+        "short_name": USER[:12],
+        "description": "Messages to the %s workspace on %s" % (USER, host),
+        "start_url": CHAT_BASE + "/",
+        "scope": CHAT_BASE + "/",
+        "display": "standalone",
+        "background_color": color,
+        "theme_color": color,
+        "icons": [
+            {"src": "icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any maskable"},
+            {"src": "icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable"},
+        ],
+    }
+
+
+CHAT_ICON_GLYPH = """\
+@@include:chat-icon-glyph.b64@@
+"""
+CHAT_GLYPH_CACHE = []
+
+
+def chat_glyph():
+    """The Agent box potato (docs/potato.svg) as 512x512 8-bit RGBA rows on a
+    transparent ground, shipped as base64 PNG (unfiltered, so decoding needs
+    only zlib). It is drawn inside the maskable safe zone. Decoded once."""
+    if not CHAT_GLYPH_CACHE:
+        raw = base64.b64decode("".join(CHAT_ICON_GLYPH.split()))
+        pos, idat, width = 8, b"", 0
+        while pos < len(raw):
+            length, tag = struct.unpack(">I4s", raw[pos:pos + 8])
+            body = raw[pos + 8:pos + 8 + length]
+            if tag == b"IHDR":
+                width = struct.unpack(">I", body[:4])[0]
+            elif tag == b"IDAT":
+                idat += body
+            pos += 12 + length
+        data = zlib.decompress(idat)
+        stride = width * 4 + 1
+        CHAT_GLYPH_CACHE.append((width, [data[i * stride + 1:(i + 1) * stride] for i in range(width)]))
+    return CHAT_GLYPH_CACHE[0]
+
+
+def chat_icon_png(size, color):
+    """The potato on a full-bleed square in the workspace colour, so two
+    installed apps differ on a home screen. Square and unrounded: iOS and
+    Android mask it themselves. Cached per size and colour."""
+    key = (size, color)
+    if key in CHAT_ICONS:
+        return CHAT_ICONS[key]
+    bg = tuple(int(color[i:i + 2], 16) for i in (1, 3, 5))
+    width, glyph = chat_glyph()
+    ratio = width / size
+    rows = bytearray()
+    for py in range(size):
+        rows.append(0)
+        y0 = int(py * ratio)
+        y1 = max(y0 + 1, int((py + 1) * ratio))
+        for px in range(size):
+            x0 = int(px * ratio)
+            x1 = max(x0 + 1, int((px + 1) * ratio))
+            acc = [0, 0, 0]
+            count = 0
+            for gy in range(y0, y1):
+                row = glyph[gy]
+                for gx in range(x0, x1):
+                    r, g, b, a = row[gx * 4:gx * 4 + 4]
+                    acc[0] += bg[0] + (r - bg[0]) * a // 255
+                    acc[1] += bg[1] + (g - bg[1]) * a // 255
+                    acc[2] += bg[2] + (b - bg[2]) * a // 255
+                    count += 1
+            rows.extend(v // count for v in acc)
+
+    def chunk(tag, data):
+        return (struct.pack(">I", len(data)) + tag + data
+                + struct.pack(">I", zlib.crc32(tag + data) & 0xffffffff))
+    png = (b"\x89PNG\r\n\x1a\n"
+           + chunk(b"IHDR", struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0))
+           + chunk(b"IDAT", zlib.compress(bytes(rows), 9))
+           + chunk(b"IEND", b""))
+    CHAT_ICONS[key] = png
+    return png
+
+
+def chat_public(record):
+    """The fields a record may carry to the browser: an allow-list, so a field
+    added to the log later does not leak by being there."""
+    return {k: record[k] for k in ("t", "id", "text", "re", "at", "session", "action", "error", "cid", "files")
+            if k in record}
+
+
+def chat_history(after, epoch):
+    # One read supplies the epoch AND the records of a delta, so a compaction
+    # between two reads can never pair the old epoch's offset with the new file.
+    # A client on another epoch (or with no cursor) gets a full load instead.
+    if epoch and after > 0:
+        current, end, records = chat_read(after)
+        if current == epoch:
+            fresh = {r.get("id") for _, r in records if r.get("t") == "in"}
+            # The message each record belongs to: an answer's question, or
+            # the message a claim, route, cancel or ack is about.
+            missing = {(r.get("re") if r.get("t") == "out" else r.get("id"))
+                       for _, r in records}
+            missing -= fresh
+            older = []
+            if missing:
+                # An answer whose question the client may not hold (it was
+                # older than the first load's window): send the question and
+                # its records too. The client keeps only the ones it lacks.
+                whole, _, everything = chat_read(0)
+                if whole != epoch:
+                    missing = None   # compacted meanwhile: reload in full
+                else:
+                    older = [r for off, r in everything
+                             if off < after
+                             and (r.get("re") if r.get("t") == "out" else r.get("id")) in missing]
+            if missing is not None:
+                return {"epoch": current, "next": end, "full": False,
+                        "older": [chat_public(r) for r in older],
+                        "records": [chat_public(r) for _, r in records]}
+    current, end, records = chat_read(0)
+    ins = [i for i, (_, r) in enumerate(records) if r.get("t") == "in"]
+    start = ins[-CHAT_HISTORY_MESSAGES] if len(ins) > CHAT_HISTORY_MESSAGES else 0
+    # A message still waiting to route stays visible however old it is:
+    # it blocks every later one, and its error and Cancel are the fix. So does
+    # the message a shown answer belongs to: the app cannot place an answer
+    # whose question it was not given.
+    shown = {r.get("id") for _, r in records[start:] if r.get("t") == "in"}
+    wanted = {m["id"] for m in chat_fold(records)
+              if m["state"] == "pending" and m["id"] not in shown}
+    wanted.update(r.get("re") for _, r in records[start:]
+                  if r.get("t") == "out" and r.get("re") not in shown)
+    older = [r for _, r in records[:start]
+             if (r.get("re") if r.get("t") == "out" else r.get("id")) in wanted]
+    return {"epoch": current, "next": end, "full": True,
+            "records": [chat_public(r) for r in older + [r for _, r in records[start:]]]}
+
+
+def chat_accept(text, quoted, cid, files=()):
+    """Append an owner message; the existing id when this client id was
+    already accepted (a retry after a lost response), or None when it was
+    accepted so long ago that a compaction dropped the message itself."""
+    def accept():
+        records = chat_read(0)[2]
+        if cid:
+            for _, record in reversed(records):
+                if record.get("t") == "in" and record.get("cid") == cid:
+                    # A retry: make sure the first attempt's directory sync
+                    # took before this one is acknowledged too.
+                    _chat_sync_tree()
+                    return record["id"]
+            if cid in chat_receipts():
+                return None
+        if files:
+            # Checked under the writer lock: a compaction sweep cannot delete
+            # an unreferenced upload between this and the append.
+            checked = chat_media_files(files)
+        else:
+            checked = []
+        messages = chat_fold(records)
+        if sum(1 for m in messages if m["state"] == "pending") >= CHAT_MAX_PENDING:
+            raise ChatFull("%d messages are already waiting to route" % CHAT_MAX_PENDING)
+        parent = None
+        if isinstance(quoted, str) and quoted.startswith("o"):
+            # An answer quoted: pin the owner message it belongs to now, while
+            # the answer is still in the log. A compaction before the worker
+            # routes this message must not leave the router without the
+            # session the quote points at.
+            parent = next((m["id"] for m in messages
+                           if any(a["id"] == quoted for a in m.get("answers") or [])), None)
+            if parent is None:
+                raise ChatBadQuote("the answer you quoted is no longer available")
+        mid = chat_new_id("w")
+        record = {"t": "in", "id": mid, "text": text, "re": quoted, "cid": cid, "rp": parent}
+        if checked:
+            record["files"] = checked
+        _chat_append_locked(record)
+        return mid
+    return chat_locked(accept)
+
+
+def chat_cancel(mid):
+    """Withdraw a message still waiting to route. Under the log's lock, so it
+    cannot land while the worker has claimed the message for a route."""
+    def cancel():
+        for message in chat_fold(chat_read(0)[2]):
+            if message["id"] == mid:
+                if message["state"] != "pending" or message["claimed"]:
+                    return False
+                _chat_append_locked({"t": "cancel", "id": mid})
+                return True
+        return False
+    return chat_locked(cancel)
+
+
 class Handler(http.server.BaseHTTPRequestHandler):
     """Serve the authenticated settings UI and its actions."""
 
@@ -9927,6 +10792,231 @@ class Handler(http.server.BaseHTTPRequestHandler):
         finally:
             WATCHER.release(topics)
 
+    # ------------------------------------------------------------ web chat
+
+    def _chat_send(self, data, content_type, cache="no-cache", extra=None):
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", cache)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        for name, value in (extra or {}).items():
+            self.send_header(name, value)
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _chat_get(self, path, params):
+        rest = path[len(CHAT_BASE):]
+        host = chat_host(self)
+        if rest == "":
+            self._redirect(page=CHAT_BASE + "/")
+        elif rest == "/":
+            nonce = secrets.token_urlsafe(18)
+            title = html.escape("%s @ %s" % (USER, host))
+            page = (CHAT_PAGE.replace("@STYLE@", CHAT_STYLE).replace("@SCRIPT@", CHAT_SCRIPT)
+                    .replace("@NONCE@", nonce).replace("@TITLE@", title)
+                    .replace("@USER@", html.escape(USER)).replace("@HOST@", html.escape(host))
+                    .replace("@SHORT@", html.escape(USER[:12])).replace("@COLOR@", chat_color(host))
+                    .replace("@WORKSPACE@", html.escape(TERM_HOME))
+                    .replace("@ICON_X@", ICON_X).replace("@ICON_SEND@", ICON_SEND)
+                    .replace("@ICON_CLIP@", ICON_CLIP).replace("@ICON_MIC@", ICON_MIC))
+            self._chat_send(page.encode("utf-8"), "text/html; charset=utf-8", "no-store", {
+                "Referrer-Policy": "no-referrer",
+                "Content-Security-Policy":
+                    "default-src 'none'; script-src 'nonce-%s'; style-src 'nonce-%s'; "
+                    "connect-src 'self'; img-src 'self' blob:; media-src blob:; manifest-src 'self'; worker-src 'self'; "
+                    "base-uri 'none'; form-action 'none'; frame-ancestors 'none'" % (nonce, nonce),
+            })
+        elif rest == "/manifest.webmanifest":
+            self._chat_send(json.dumps(chat_manifest(host)).encode(), "application/manifest+json")
+        elif rest == "/sw.js":
+            self._chat_send(CHAT_SERVICE_WORKER.encode("utf-8"), "text/javascript; charset=utf-8")
+        elif CHAT_ICON_RE.fullmatch(rest[1:]):
+            size = int(CHAT_ICON_RE.fullmatch(rest[1:]).group(1))
+            self._chat_send(chat_icon_png(size, chat_color(host)), "image/png", "max-age=86400")
+        elif rest == "/api/history":
+            try:
+                after = int(params.get("after", ["0"])[0] or "0")
+            except ValueError:
+                after = 0
+            try:
+                self._send_json(chat_history(after, params.get("epoch", [""])[0]))
+            except (OSError, ChatError) as exc:
+                self._send_json({"ok": False, "reason": str(exc)}, status=503)
+        elif rest == "/api/events":
+            self._send_events(("chat",))
+        elif rest.startswith("/api/media/"):
+            self._chat_media(rest[len("/api/media/"):], params)
+        else:
+            self._send_html("<h1>404</h1>", status=404)
+
+    def _chat_media(self, ident, params):
+        """One attachment. Only a raster image type found in the file's own
+        bytes is ever shown inline; everything else is a download. The type
+        and the file name come from the box (sniffed bytes, the log), never
+        from the client that uploaded it."""
+        opened = chat_media_open(ident) if chat_valid_media(ident) else None
+        if opened is None:
+            self._send_json({"ok": False, "reason": "not found"}, status=404)
+            return
+        fd, info = opened
+        with os.fdopen(fd, "rb") as handle:
+            inline = info["type"] in CHAT_RASTER and params.get("download", [""])[0] != "1"
+            name = info["name"]
+            ascii_name = re.sub(r'[^\x20-\x7e]|["\\]', "_", name)
+            self.send_response(200)
+            self.send_header("Content-Type", info["type"] if info["type"] in CHAT_RASTER
+                             else "application/octet-stream")
+            self.send_header("Content-Length", str(info["size"]))
+            self.send_header("Content-Disposition", "%s; filename=\"%s\"; filename*=UTF-8''%s" % (
+                "inline" if inline else "attachment", ascii_name, urllib.parse.quote(name, safe="")))
+            self.send_header("Cache-Control", "private, no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Content-Security-Policy", "sandbox; default-src 'none'; frame-ancestors 'none'")
+            self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.end_headers()
+            if self.command == "HEAD":
+                return
+            remaining = info["size"]
+            while remaining > 0:
+                block = handle.read(min(1 << 16, remaining))
+                if not block:
+                    break
+                remaining -= len(block)
+                self.wfile.write(block)
+
+    def _chat_upload(self):
+        """Store one attachment sent as the raw request body (the name rides in
+        X-Chat-Name, percent-encoded). The size is checked against
+        Content-Length BEFORE any of the body is read, and again while it is
+        read; the custom header also makes a cross-site request preflight."""
+        try:
+            length = int(self.headers.get("Content-Length", ""))
+        except ValueError:
+            length = -1
+        if length < 0:
+            self.close_connection = True
+            self._send_json({"ok": False, "reason": "Content-Length required"}, status=411)
+            return
+        if length > CHAT_MEDIA_MAX:
+            self.close_connection = True
+            self._send_json({"ok": False, "reason": "file larger than %d MB" % (CHAT_MEDIA_MAX // (1024 * 1024))},
+                            status=413)
+            return
+        raw_name = self.headers.get("X-Chat-Name")
+        if raw_name is None:
+            self.close_connection = True
+            self._send_json({"ok": False, "reason": "X-Chat-Name required"}, status=400)
+            return
+        name = urllib.parse.unquote(raw_name[:2048], errors="replace")
+
+        class Body:
+            left = length
+
+            def read(_, count):
+                data = self.rfile.read(min(count, Body.left))
+                Body.left -= len(data)
+                return data
+
+        try:
+            entry = chat_media_store(Body(), name, length)
+        except ChatError as exc:
+            self.close_connection = True
+            self._send_json({"ok": False, "reason": str(exc)}, status=400)
+            return
+        if Body.left:
+            # The client hung up mid-body: nothing usable was stored.
+            with contextlib.suppress(OSError):
+                os.unlink(os.path.join(chat_media_dir(), entry["id"]))
+            self.close_connection = True
+            return
+        self._send_json({"ok": True, "file": entry}, status=201)
+
+    def _chat_body(self):
+        """The JSON body of a chat API call, or None after answering the
+        error. JSON only: a cross-site form cannot send that content type
+        without a preflight, on top of the _same_origin guard already run."""
+        length = int(self.headers.get("Content-Length", "0") or "0")
+        if length > CHAT_BODY_MAX:
+            self.close_connection = True
+            self._send_json({"ok": False, "reason": "message too large"}, status=413)
+            return None
+        raw = self.rfile.read(length) if length else b""
+        if not self.headers.get("Content-Type", "").lower().startswith("application/json"):
+            self._send_json({"ok": False, "reason": "JSON body required"}, status=415)
+            return None
+        try:
+            body = json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            body = None
+        if not isinstance(body, dict):
+            self._send_json({"ok": False, "reason": "bad request"}, status=400)
+            return None
+        return body
+
+    def _chat_post(self, action):
+        if action == "upload":
+            try:
+                self._chat_upload()
+            except (OSError, ChatError) as exc:
+                self.close_connection = True
+                self._send_json({"ok": False, "reason": str(exc)}, status=503)
+            return
+        body = self._chat_body()
+        if body is None:
+            return
+        try:
+            if action == "send":
+                text = body.get("text")
+                quoted = body.get("re")
+                cid = body.get("cid")
+                # Shape only here; the box's copy of each file is checked under
+                # the writer lock in chat_accept, after the client-id receipt,
+                # so a retry of an accepted send still answers 202.
+                files = body.get("files")
+                if files and (not isinstance(files, list) or len(files) > CHAT_MEDIA_COUNT):
+                    self._send_json({"ok": False, "reason": "at most %d files per message" % CHAT_MEDIA_COUNT},
+                                    status=400)
+                    return
+                if not isinstance(text, str) or (not text.strip() and not files):
+                    self._send_json({"ok": False, "reason": "empty message"}, status=400)
+                elif len(text) > CHAT_TEXT_MAX:
+                    self._send_json({"ok": False, "reason": "message too long"}, status=413)
+                elif quoted is not None and not chat_valid_id(quoted):
+                    self._send_json({"ok": False, "reason": "bad quote"}, status=400)
+                elif cid is not None and not (isinstance(cid, str) and CHAT_CID_RE.fullmatch(cid)):
+                    self._send_json({"ok": False, "reason": "bad client id"}, status=400)
+                else:
+                    try:
+                        chat_check_text(text)
+                    except ChatError as exc:
+                        self._send_json({"ok": False, "reason": str(exc)}, status=400)
+                        return
+                    try:
+                        mid = chat_accept(text.strip(), quoted, cid, files)
+                    except ChatFull as exc:
+                        self._send_json({"ok": False, "reason": str(exc)}, status=429)
+                        return
+                    except (ChatBadQuote, ChatError) as exc:
+                        self._send_json({"ok": False, "reason": str(exc)}, status=400)
+                        return
+                    # id None: accepted long ago, already compacted away.
+                    self._send_json({"ok": True, "id": mid}, status=202)
+            elif action == "cancel":
+                mid = body.get("id")
+                if not chat_valid_id(mid):
+                    self._send_json({"ok": False, "reason": "bad id"}, status=400)
+                elif chat_cancel(mid):
+                    self._send_json({"ok": True})
+                else:
+                    self._send_json({"ok": False, "reason": "only a message still waiting to route, and not"
+                                     " being routed right now, can be cancelled"}, status=409)
+            else:
+                self._send_json({"ok": False, "reason": "not found"}, status=404)
+        except (OSError, ChatError) as exc:
+            self._send_json({"ok": False, "reason": str(exc)}, status=503)
+
     def _wants_json(self):
         """A portal caller (issue #787): it asks for JSON, so a refusal
         carries {"ok": false, "reason": ...} instead of a page to scrape."""
@@ -10409,6 +11499,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             else:
                 self._send_events(parse_topics(params.get("topics", [""])[0]))
             return
+        if parsed.path == CHAT_BASE or parsed.path.startswith(CHAT_BASE + "/"):
+            self._chat_get(parsed.path, params)
+            return
         message = ""
         kind = "ok"
         if "ok" in params:
@@ -10635,7 +11728,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             # and close, so the response still goes out.
             self.close_connection = True
             return urllib.parse.parse_qs("")
-        raw = self.rfile.read(length).decode("utf-8") if length else ""
+        # errors="replace": the refusal of a cross-site POST drains its body
+        # through here, and a chat upload's body is binary, not UTF-8.
+        raw = self.rfile.read(length).decode("utf-8", errors="replace") if length else ""
         return urllib.parse.parse_qs(raw)
 
     def _same_origin(self):
@@ -10750,6 +11845,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 "<h1>403</h1><p>Cross-site request blocked.</p>",
                 status=403,
             )
+            return
+        if path.startswith(CHAT_API):
+            self._chat_post(path[len(CHAT_API):])
             return
         if path in (BASE + "/sk/enroll", BASE + "/sk/delete",
                     BASE + "/sk/answer"):
@@ -10902,6 +12000,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     raw_phone = form.get("phone", [""])[0].strip()
                     raw_country = form.get("phone_country", [""])[0].strip()
                     phone = ""
+                    # The country field is prefilled with +1, so a blank
+                    # number beside it means "use the saved number" when one
+                    # exists (issue #1161).
+                    saved_phone = re.sub(
+                        r"\D", "", as_dict(load(ENV_FILE)).get("LOCAL_WHATSAPP_PHONE", ""))
+                    if not raw_phone and 7 <= len(saved_phone) <= 15:
+                        raw_country = ""
                     if raw_country or raw_phone:
                         # Safari can replace a full +1 contact value with its
                         # national form even though autocomplete="tel" means
@@ -11193,6 +12298,57 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     return
                 seen.add(env_key)
                 assignments.append((env_key, env_value.replace("\r\n", "\n").replace("\r", "\n")))
+            # Secrets for tools, from the Add profile form: validated with the
+            # rest so a bad row saves nothing, written to the broker once the
+            # profile file exists.
+            new_secrets = []
+            secret_indices = set()
+            for field in form:
+                match = re.fullmatch(r"secret_(?:key|value)_([0-9]+)", field)
+                if match:
+                    secret_indices.add(match.group(1))
+            existing_env = (read_profiles().get(name) or {}).get("env", {})
+            secret_seen = set()
+            for index in sorted(secret_indices, key=int):
+                secret_key = form.get("secret_key_" + index, [""])[0].strip()
+                secret_value = form.get("secret_value_" + index, [""])[0]
+                if not secret_key:
+                    if secret_value:
+                        self._send_html(render_page(
+                            "Enter a name for each secret value.",
+                            kind="error"), status=400)
+                        return
+                    continue
+                message = None
+                if not secrets_enabled():
+                    message = ("This box has no secret broker, so there is "
+                               "nowhere to keep a secret.")
+                elif not KEY_RE.match(secret_key):
+                    message = ("Invalid secret name. Use letters, digits and "
+                               "underscores; do not start with a digit.")
+                elif secret_key in secret_seen:
+                    message = "Each secret must have a different name."
+                elif secret_key in seen or secret_key in existing_env:
+                    message = ("%s is also a harness setting of profile %s. A "
+                               "name can be a secret or a harness setting, "
+                               "not both." % (secret_key, name))
+                if message:
+                    self._send_html(render_page(message, kind="error"), status=400)
+                    return
+                secret_value = secret_value.replace("\r\n", "\n").replace("\r", "\n")
+                # The broker's own limits (secret-protocol.py), checked here so
+                # a bad row cannot leave the profile half saved.
+                if len(secret_key) > 64:
+                    message = "A secret name is at most 64 characters."
+                elif (not secret_value or "\0" in secret_value
+                        or len(secret_value.encode("utf-8")) > 32 * 1024):
+                    message = ("The value of secret %s must be text, not "
+                               "empty, at most 32 KiB." % secret_key)
+                if message:
+                    self._send_html(render_page(message, kind="error"), status=400)
+                    return
+                secret_seen.add(secret_key)
+                new_secrets.append((secret_key, secret_value))
             try:
                 profile_write(name, assignments, drop=drop)
             except EnvStoreError as exc:
@@ -11201,6 +12357,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                 kind="error"),
                     status=400)
                 return
+            for secret_key, secret_value in new_secrets:
+                ok, answer = secret_call(name, "set", secret_key, secret_value)
+                if not ok:
+                    self._send_html(render_page(
+                        "Profile saved, but secret %s was not: %s"
+                        % (secret_key, answer), kind="error"), status=400)
+                    return
             # The resolver has the last word on what this profile actually
             # starts, so a key its harness cannot use is reported HERE and not
             # at the next session start (codex has no --append-system-prompt).
@@ -11387,7 +12550,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                         # real Codex profile opens its TUI; a real Claude
                         # profile preserves the older additive RC flag.
                         "remoteControl": (codex_daemon or claude_daemon
-                                          or agent != "codex"),
+                                          or agent not in ("codex", "agy")),
                         "remoteControlDaemon": codex_daemon or claude_daemon,
                         # Compatibility for releases before issue #915.
                         "remoteControlServer": claude_daemon,
@@ -11637,6 +12800,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                          "--batch-seconds", form.get("batch_seconds", ["60"])[0]]
             try:
                 result = email_cli(args)
+                PROBES.forget("email")
                 if result.returncode:
                     raise ValueError("Check the address, purpose, worker profile and batching window. "
                                      "Remove any older automatic rule for the same address first. "
@@ -11785,8 +12949,24 @@ def make_server():
     return SettingsHTTPServer(("127.0.0.1", PORT), Handler)
 
 
+def warm_probes():
+    """Fill the probe cache before anyone opens the page, so the first load
+    after a restart or a box update does not pay for every fork. Best
+    effort: a failure here is only a slower first page."""
+    try:
+        if WEBHOOKS and not webhook_unavailable():
+            webhook_view()
+        if WEBHOOKS and os.path.isfile(EMAIL_CONFIG):
+            PROBES.get("email", email_list_files(), email_list_text)
+    except Exception as exc:  # noqa: BLE001 - never stop the daemon starting
+        sys.stderr.write("settings: probe warm-up failed: %s\n" % exc)
+
+
 def main():
-    make_server().serve_forever()
+    server = make_server()
+    threading.Thread(target=warm_probes, name="probe-warm",
+                     daemon=True).start()
+    server.serve_forever()
 
 
 if __name__ == "__main__":

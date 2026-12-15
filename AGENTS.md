@@ -11,7 +11,7 @@ This file owns repo conventions; the wiki owns design rationale and maintainer n
 
 ### Keep the C4 diagram current
 
-[`docs/architecture/index.html`](docs/architecture/index.html) is the published C4 explorer (context, containers, event trace, WhatsApp trace). Update it in the same PR when you add, remove or rename one of these:
+[`docs/architecture/index.html`](docs/architecture/index.html) is the published C4 explorer (system context, host and privilege boundaries, session lifecycle, message delivery, conversation routing, secret and credential custody). Update it in the same PR when you add, remove or rename one of these:
 - a process, daemon or systemd unit;
 - a data store;
 - an entry point or external system (a new channel, sender or client);
@@ -20,7 +20,7 @@ This file owns repo conventions; the wiki owns design rationale and maintainer n
 
 Also update it when you move an item across a trust boundary. A new flag or a bug fix does not need an update, unless it changes what a node's inspector text says, or it adds, removes or changes a relationship, or it affects a trust boundary.
 
-The page is data, not layout code: edit the `views` (nodes, rels, boundaries), `details` and `sourceLinks` objects. Do not change the renderer for a content change. Put new nodes in the gaps between columns, so that edges do not run behind other nodes. Check each view in headless chromium from `file://`, and attach the screenshots to the PR. It drifted once already: about 90 PRs merged between #870 and #1064 without an update, and that left mail, Slack, the router, ACP, the secret broker and the reboot helper off the map.
+The page is data, not layout code: edit the `views` (nodes, rels, boundaries), `details` and `sourceLinks` objects. Do not change the renderer for a content change. Use the grid in each view and keep edge labels in the gutters. Put longer relationship descriptions in the inspector. Keep links to local-channels in sync with the pins. Check each view in headless chromium from `file://`, and attach the screenshots to the PR. It drifted once already: about 90 PRs merged between #870 and #1064 without an update, and that left mail, Slack, the router, ACP, the secret broker and the reboot helper off the map.
 
 ## Which agent file a note belongs in
 
@@ -546,6 +546,11 @@ run still `IN_PROGRESS`. To land on green, poll the run and merge once it
 passes, or add the check to the ruleset first. Read `rules/branches` before
 assuming any gate exists; the classic branch-protection API does not describe
 this repo. This is also how stale page-copy assertions reach master at all.
+
+**Fix a conflict on somebody else's branch with a merge, never a rebase.**
+Merge `origin/master` into their PR branch and push a normal commit. Do not
+rebase it or force-push it: that rewrites the author's history and can
+overwrite work they pushed meanwhile. Rebase only a branch you created.
 
 **A CONFLICTING PR reports "no checks reported", not a failure.** The workflows
 trigger on `pull_request`, which builds the MERGE commit, and a conflicted PR

@@ -326,7 +326,10 @@ json.dump({"keys": [{"kty": "OKP", "crv": "Ed25519", "use": "sig",
     )
     machine.fail("ss -tln | grep ':7781' >/dev/null")
 
-    sock_curl = "curl -s --max-time 10 --unix-socket /run/agent-box-settings/agent.sock"
+    # The first request renders cold, right after boot: 6 to 9 s on a CI
+    # runner in December 2026, so a 10 s limit failed master twice. 30 s
+    # only sets how long a real hang takes to fail.
+    sock_curl = "curl -s --max-time 30 --unix-socket /run/agent-box-settings/agent.sock"
 
     # The owning user can talk to its own daemon over the socket, and gets
     # the rendered page back (heading plus its icon span; a single-line

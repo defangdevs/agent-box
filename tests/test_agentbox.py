@@ -140,6 +140,9 @@ def build_fake_profile(root):
               "default-agents-host-native.md",
               "default-agents-containers.md"):
         shutil.copy(SRC / g, share / "guides" / g)
+    (share / "guides" / "topics").mkdir()
+    for g in (SRC / "guide-topics").glob("*.md"):
+        shutil.copy(g, share / "guides" / "topics" / g.name)
     (share / "contract").mkdir()
     for j in (SRC / "contract").glob("*.json"):
         shutil.copy(j, share / "contract" / j.name)
@@ -531,6 +534,28 @@ class RenderTest(unittest.TestCase):
                     mod.Spec({"domain": "auto", "domainSuffix": bad,
                               "users": {"agent": {}}}, prof)
 
+    def test_every_supported_harness_whatever_agents_says(self):
+        """Issue #1146: `agents` is ignored. A template wrote it once into a
+        root-owned file, so a new harness never reached an existing box."""
+        mod = load_agentbox()
+        nix = (REPO / "modules/agent-box.nix.in").read_text()
+        match = re.search(r"supportedAgents = \[([^\]]*)\];", nix)
+        self.assertIsNotNone(match)
+        self.assertEqual(tuple(re.findall(r'"([^"]+)"', match.group(1))),
+                         mod.SUPPORTED_AGENTS)
+        with tempfile.TemporaryDirectory() as tmp:
+            prof = build_fake_profile(tmp)
+            for data in ({}, {"agents": ["claude", "codex"]},
+                         {"agents": ["claude"]}):
+                spec = mod.Spec(dict(data, domain="auto",
+                                     users={"agent": {}}), prof)
+                self.assertEqual(list(mod.SUPPORTED_AGENTS), spec.agents)
+                self.assertEqual("claude", spec.default_agent)
+                self.assertTrue(spec.codex_full_access)
+            with self.assertRaises(mod.ConfigError):
+                mod.Spec({"domain": "auto", "users": {"agent": {"sessions": {
+                    "main": {"agent": "gemini"}}}}}, prof)
+
     def test_domain_suffix_accepts_empty_string(self):
         """Empty is not malformed - Spec's own fallback already treats it as
         absent (see test_domain_suffix_defaults_to_sslip_io)."""
@@ -545,8 +570,8 @@ class RenderTest(unittest.TestCase):
     def test_rejects_bad_config(self):
         cases = [
             ({"users": {}}, "at least one user"),
-            ({"agents": ["claude"], "defaultAgent": "codex",
-              "users": {"a": {}}}, "not in agents"),
+            ({"defaultAgent": "opencode",
+              "users": {"a": {}}}, "not a supported harness"),
             ({"users": {"a": {"root": True}, "b": {"root": True}}},
              "at most one user"),
             ({"users": {"Bad Name": {}}}, "invalid user name"),
@@ -727,6 +752,45 @@ class RenderTest(unittest.TestCase):
         leaked = re.findall(r"@[A-Z][A-Z_]*@", guide)
         self.assertEqual([], leaked, f"unbound guide token(s): {leaked}")
 
+    def test_the_always_loaded_guide_fits_every_harness(self):
+        """Issue #1150: agy loads at most 24 KB of ~/.gemini/GEMINI.md and
+        Codex 32 KiB of an AGENTS.md, and both link to this file. At 71 KB
+        agy saw about a third of it. Detail lives in topic files the guide
+        names by path; 20,000 bytes leaves room for a deployment's notes."""
+        guide = (FIXTURE / "etc/agent-box-guides/AGENTS.agent.md").read_bytes()
+        self.assertLessEqual(len(guide), 20000)
+        topics = FIXTURE / "etc/agent-box-guides/topics"
+        shipped = {p.name for p in topics.glob("*.md")}
+        self.assertEqual({p.name for p in (SRC / "guide-topics").glob("*.md")},
+                         shipped)
+        text = guide.decode()
+        named = set(re.findall(r"`(?:/etc/agent-box-guides/)?(?:topics/)?"
+                               r"([a-z-]+\.md)`", text))
+        named -= {"AGENTS.md", "GEMINI.md"}
+        self.assertTrue(named)
+        self.assertEqual(set(), named - shipped,
+                         "the guide names a topic file that is not shipped")
+        self.assertEqual(set(), shipped - named,
+                         "a topic file is shipped but the guide never names it")
+
+    def test_the_deployment_notes_reach_the_guide(self):
+        """A template writes its AgentsMd text to AGENTS.stack.md at first
+        boot. Nothing loaded that file, so no agent ever read it (#1150)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "out"
+            stack = out / "etc/agent-box-guides/AGENTS.stack.md"
+            stack.parent.mkdir(parents=True)
+            stack.write_text("## This Station\n\n- Provisioned as Test.\n")
+            prof = build_fake_profile(tmp)
+            proc = subprocess.run(
+                [sys.executable, str(AGENTBOX), "apply", "--config",
+                 str(CONFIG_JSON), "--profile", str(prof), "--root", str(out)],
+                capture_output=True, text=True)
+            self.assertEqual(0, proc.returncode, proc.stderr)
+            guide = (out / "etc/agent-box-guides/AGENTS.agent.md").read_text()
+            self.assertTrue(guide.endswith("## This Station\n\n"
+                                           "- Provisioned as Test.\n"))
+
     def test_webhooks_need_no_config_at_all(self):
         """A box with no `webhook:` key still gets webhooks (issue #425).
 
@@ -858,7 +922,17 @@ class RenderTest(unittest.TestCase):
         self.assertIn("Persistent=true", timer)
         self.assertIn("WantedBy=timers.target", timer)
         service = (units / "agent-box-nix-gc.service").read_text()
-        self.assertIn("nix-collect-garbage --delete-older-than 7d", service)
+        # The runtime profile is kept by COUNT: an age rule leaves a box
+        # that has not updated in a week with no previous release to roll
+        # back to. nix-collect-garbage must not carry its own age rule, or
+        # it deletes those generations by age again.
+        self.assertIn("--delete-generations +3", service)
+        self.assertRegex(
+            service, r"(?m)^ExecStart=\S*nix-collect-garbage$")
+        self.assertNotIn("--delete-older-than", service)
+        # The prune comes first so the collection sees the freed roots.
+        self.assertLess(service.index("--delete-generations +3"),
+                        service.index("nix-collect-garbage"))
         # nix is NOT in the runtime profile — it comes from the Determinate
         # installer's default profile — and a unit inherits no PATH.
         self.assertIn("/nix/var/nix/profiles/default/bin/nix-collect-garbage",
@@ -1713,6 +1787,9 @@ class RenderTest(unittest.TestCase):
         check it the same way the rest of the render is checked.
         """
         guide = (FIXTURE / "etc/agent-box-guides/AGENTS.agent.md").read_text()
+        for topic in sorted((FIXTURE / "etc/agent-box-guides/topics")
+                            .glob("*.md")):
+            guide += topic.read_text()
         promised = set(re.findall(r"`(agent-box-[a-z-]+)", guide))
         self.assertTrue(promised, "no agent-box-* commands found in the guide")
         wrappers = {p.name for p
@@ -2112,6 +2189,37 @@ class RenderTest(unittest.TestCase):
                 config["users"] = {"agent": {"seedMainSession": bad}}
                 with self.assertRaises(mod.ConfigError):
                     mod.Spec(config, prof)
+
+    def test_user_seed_remote_control_defaults_off_for_codex_and_agy(self):
+        """Native seed defaults mirror modules/agent-box.nix.in: omitted
+        remoteControl defaults false for codex and agy, true for claude,
+        while explicit values are preserved."""
+        mod = load_agentbox()
+        base = json.loads(CONFIG_JSON.read_text())
+        with tempfile.TemporaryDirectory() as tmp:
+            prof = build_fake_profile(tmp)
+            config = json.loads(json.dumps(base))
+            config["agents"] = ["claude", "codex", "agy"]
+            config["users"] = {
+                "agent": {
+                    "sessions": {
+                        "c": {"agent": "claude"},
+                        "x": {"agent": "codex"},
+                        "g": {"agent": "agy"},
+                        "g-explicit": {"agent": "agy", "remoteControl": True},
+                    }
+                }
+            }
+            spec = mod.Spec(config, prof)
+            tree = mod.Renderer(spec, prof, root=Path(tmp) / "rc").render()
+            seed = json.loads([
+                text for path, (text, _) in tree.files.items()
+                if path.endswith("agent-sessions.json")
+            ][0])["sessions"]
+            self.assertTrue(seed["c"]["remoteControl"])
+            self.assertFalse(seed["x"]["remoteControl"])
+            self.assertFalse(seed["g"]["remoteControl"])
+            self.assertTrue(seed["g-explicit"]["remoteControl"])
 
     def test_the_jit_source_is_pinned_and_carries_no_host_store_path(self):
         """Lazy harnesses fetch from the box's OWN pinned nixpkgs, not the
@@ -3297,9 +3405,8 @@ class ConfigSchemaTest(unittest.TestCase):
         self.assertIn(
             "remoteControlDaemon only for Claude or Codex",
             self.refused(lambda c: (
-                c["agents"].append("opencode"),
                 c["users"]["agent"]["sessions"]["main"].update(
-                    agent="opencode", remoteControlDaemon=True))))
+                    agent="agy", remoteControlDaemon=True))))
 
     def test_the_reported_coercions_are_refused_with_the_field_named(self):
         """Every example from issue #525, each with the path in the message.
@@ -4543,6 +4650,94 @@ class ApplyActivationTest(unittest.TestCase):
         rc, out, err = self.apply()
         self.assertFailed(rc, out, err, "caddy.service", "is failed")
 
+    def test_failed_required_unit_logs_recent_journal(self):
+        """Failed required units emit a journal tail into stderr/update log."""
+        self.unit_show["caddy.service"] = (
+            "LoadState=loaded\nActiveState=failed\nSubState=failed\n"
+            "Type=notify\nRemainAfterExit=no\n")
+        orig_run = self.mod.run
+
+        def run_with_journal(cmd, check=True, capture=False):
+            if cmd and str(cmd[0]) == "journalctl":
+                self.calls.append([str(c) for c in cmd])
+                return subprocess.CompletedProcess(
+                    cmd, 0, "2026-12-03T21:03:06Z caddy[1]: bind: address in use\n", "")
+            return orig_run(cmd, check=check, capture=capture)
+
+        self.mod.run = run_with_journal
+        rc, out, err = self.apply()
+        self.assertFailed(rc, out, err, "caddy.service",
+                          "recent journal for caddy.service",
+                          "bind: address in use")
+
+    def test_missing_journalctl_does_not_mask_unit_failure(self):
+        """A box without journalctl still reports the unit failure cleanly."""
+        self.fail_when = ["enable --now caddy.service"]
+        self.raise_when = ["journalctl"]
+        rc, out, err = self.apply()
+        self.assertFailed(rc, out, err, "start caddy.service")
+        self.assertNotIn("Traceback", err)
+
+    def test_unloaded_required_unit_logs_recent_journal(self):
+        """LoadState failures on required units also dump recent journal."""
+        self.unit_show["agent-box-settings@agent.socket"] = (
+            "LoadState=not-found\nActiveState=inactive\nSubState=dead\n")
+        orig_run = self.mod.run
+
+        def run_with_journal(cmd, check=True, capture=False):
+            if cmd and str(cmd[0]) == "journalctl":
+                self.calls.append([str(c) for c in cmd])
+                return subprocess.CompletedProcess(
+                    cmd, 0, "2026-12-03T21:03:06Z systemd[1]: unit not found\n", "")
+            return orig_run(cmd, check=check, capture=capture)
+
+        self.mod.run = run_with_journal
+        rc, out, err = self.apply()
+        self.assertFailed(rc, out, err, "agent-box-settings@agent.socket",
+                          "not loaded",
+                          "recent journal for agent-box-settings@agent.socket",
+                          "unit not found")
+
+    def test_resolve_source_cli_falls_back_to_sibling_for_old_profiles(self):
+        """A pre-#242 profile without agent-box-source falls back to our sibling."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            old_prof = root / "old-profile"
+            (old_prof / "bin").mkdir(parents=True)
+            # Mirror a Nix buildEnv runtime where agentbox and agent-box-source
+            # live in separate store derivations symlinked into runtime/bin/.
+            agentbox_pkg = root / "store" / "agentbox" / "bin"
+            source_pkg = root / "store" / "source" / "bin"
+            agentbox_pkg.mkdir(parents=True)
+            source_pkg.mkdir(parents=True)
+            real_agentbox = agentbox_pkg / "agentbox"
+            real_agentbox.write_text("#!/bin/sh\n")
+            real_source = source_pkg / self.mod.SOURCE_CLI
+            real_source.write_text("#!/bin/sh\n")
+
+            new_bin = root / "new-runtime" / "bin"
+            new_bin.mkdir(parents=True)
+            new_agentbox = new_bin / "agentbox"
+            new_agentbox.symlink_to(real_agentbox)
+            new_source = new_bin / self.mod.SOURCE_CLI
+            new_source.symlink_to(real_source)
+            with mock.patch.object(sys, "argv", [str(new_agentbox)]):
+                self.assertEqual(
+                    self.mod.resolve_source_cli(old_prof), new_source)
+                # Once the profile itself ships agent-box-source, prefer it.
+                prof_source = old_prof / "bin" / self.mod.SOURCE_CLI
+                prof_source.write_text("#!/bin/sh\n")
+                self.assertEqual(
+                    self.mod.resolve_source_cli(old_prof), prof_source)
+
+            # Without a sibling helper anywhere, keep returning the profile path.
+            empty_prof = root / "empty-profile"
+            (empty_prof / "bin").mkdir(parents=True)
+            with mock.patch.object(sys, "argv", [str(real_agentbox)]):
+                self.assertEqual(
+                    self.mod.resolve_source_cli(empty_prof),
+                    empty_prof / "bin" / self.mod.SOURCE_CLI)
+
     def test_a_unit_systemd_never_loaded_fails_apply(self):
         self.unit_show["agent-box-settings@agent.socket"] = (
             "LoadState=not-found\nActiveState=inactive\nSubState=dead\n")
@@ -4701,18 +4896,28 @@ class PostSwitchFailureTest(unittest.TestCase):
         self.mod = load_agentbox()
         self.calls = []
         self.rolled_back = []
+        self.restarted = []
+        self.walls = []
+        self.rollback_works = True
+        self.reapply_rc = 0
         self.mod.run = self._record
-        self.mod.restart_units = lambda restart_sessions=True: []
-        self.mod.wall = lambda message: None
+        self.mod.restart_units = self._restart
+        self.mod.wall = self.walls.append
         self.mod.rollback_to = self._rollback
 
     def _record(self, cmd, check=True, capture=False):
         self.calls.append([str(c) for c in cmd])
-        return subprocess.CompletedProcess(cmd, 0, "", "")
+        rc = (self.reapply_rc
+              if len(cmd) > 1 and str(cmd[1]) == "apply" else 0)
+        return subprocess.CompletedProcess(cmd, rc, "", "")
+
+    def _restart(self, restart_sessions=True):
+        self.restarted.append(restart_sessions)
+        return []
 
     def _rollback(self, profile, generation):
         self.rolled_back.append(generation)
-        return True
+        return self.rollback_works
 
     def _post_switch(self, rc):
         self.mod.cmd_apply = lambda args: rc
@@ -4735,6 +4940,26 @@ class PostSwitchFailureTest(unittest.TestCase):
         self.assertIn([str(Path("bin/agentbox").name)],
                       [[Path(c[0]).name] for c in self.calls],
                       "the rolled-back release has to re-apply")
+        self.assertTrue(any("rolled back to the previous release." in w
+                            for w in self.walls))
+
+    def test_a_failed_rollback_reapply_is_reported(self):
+        self.reapply_rc = 1
+        got, err = self._post_switch(1)
+        self.assertEqual(got, 1)
+        self.assertEqual(self.rolled_back, [7])
+        self.assertIn("rollback re-apply exited 1", err)
+        self.assertTrue(any("re-applying the previous release exited 1" in w
+                            for w in self.walls))
+
+    def test_a_failed_rollback_does_not_reapply_broken_profile(self):
+        self.rollback_works = False
+        got, _ = self._post_switch(1)
+        self.assertEqual(got, 1)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.restarted, [])
+        self.assertTrue(any("COULD NOT be rolled back" in w
+                            for w in self.walls))
 
     def test_a_clean_apply_keeps_the_new_release(self):
         got, _ = self._post_switch(0)
@@ -5285,6 +5510,66 @@ class DoctorTest(unittest.TestCase):
             proc = self._run_doctor(prof, empty_root)
             self.assertEqual(0, proc.returncode, proc.stderr)
             self.assertIn("doctor: ok", proc.stdout)
+
+
+class RollbackDiscardsFailedGenerationTest(unittest.TestCase):
+    """A rollback must not leave the failed release's generation behind.
+
+    `nix-env --delete-generations +N` (the daily GC) counts back from the
+    CURRENT generation and never deletes a newer one, so a generation left
+    by a failed update stays rooted until some later update succeeds.
+    """
+
+    def setUp(self):
+        self.mod = load_agentbox()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.profile = Path(self.tmp.name) / "agent-box"
+        self.deleted = []
+        self.mod.run = self._run
+
+    def _make(self, gens, current):
+        for n in gens:
+            link = Path(f"{self.profile}-{n}-link")
+            link.symlink_to(f"/nix/store/fake-{n}")
+        self.profile.symlink_to(f"agent-box-{current}-link")
+
+    def _run(self, cmd, check=True, capture=False):
+        cmd = [str(c) for c in cmd]
+        if "rollback" in cmd:
+            # What `nix profile rollback` does: move the symlink one back.
+            cur = self.mod.profile_generation(self.profile)
+            self.profile.unlink()
+            self.profile.symlink_to(f"agent-box-{cur - 1}-link")
+        elif "--delete-generations" in cmd:
+            self.deleted.append(cmd[cmd.index("--delete-generations") + 1:])
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    def test_the_failed_generation_is_deleted_after_a_rollback(self):
+        self._make([3, 4, 5], current=5)
+        self.assertTrue(self.mod.rollback_to(self.profile, 4))
+        self.assertEqual([["5"]], self.deleted)
+
+    def test_every_generation_walked_past_is_deleted(self):
+        self._make([3, 4, 5, 6], current=6)
+        self.assertTrue(self.mod.rollback_to(self.profile, 4))
+        self.assertEqual([["5", "6"]], self.deleted)
+
+    def test_a_profile_already_at_the_target_keeps_older_and_newer_alone(self):
+        # Nothing newer: no delete call at all (and never an older one).
+        self._make([3, 4], current=4)
+        self.assertTrue(self.mod.rollback_to(self.profile, 4))
+        self.assertEqual([], self.deleted)
+
+    def test_nothing_is_deleted_when_the_rollback_did_not_get_there(self):
+        self._make([3, 4, 5], current=5)
+        self.mod.run = lambda cmd, check=True, capture=False: (
+            self.deleted.append(["unexpected"]) if "--delete-generations"
+            in [str(c) for c in cmd] else None) or subprocess.CompletedProcess(
+                cmd, 0, "", "")
+        # `nix profile rollback` that does not move: rollback_to gives up.
+        self.assertFalse(self.mod.rollback_to(self.profile, 4))
+        self.assertEqual([], self.deleted)
 
 
 if __name__ == "__main__":

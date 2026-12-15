@@ -79,6 +79,15 @@ def ttyd_socket(user_name):
     return f"{TTYD_SOCKET_DIR}/{user_name}/ttyd.sock"
 
 DEFAULT_CONFIG = "/etc/agent-box/config.yaml"
+# Deployment notes a template writes at first boot, and the topic guides the
+# canonical guide points at (issue #1150).
+STACK_GUIDE = "/etc/agent-box-guides/AGENTS.stack.md"
+GUIDE_TOPICS_DIR = "/etc/agent-box-guides/topics"
+# Every harness this release can run, in default-agent order. A box offers
+# all of them: each one installs lazily on first use, so an unused one costs
+# nothing. Keep in step with supportedAgents in modules/agent-box.nix.in
+# (tests/test_agentbox.py checks).
+SUPPORTED_AGENTS = ("claude", "codex", "agy")
 # Workspaces (Linux users) added after deploy, issue #1088. Root-owned state
 # beside the declared config: `agentbox workspace add` writes it and every
 # apply merges it into `users`, so config.yaml stays the operator's file.
@@ -240,6 +249,11 @@ NIX_GC_TIMER = "agent-box-nix-gc.timer"
 NIXPKGS_CACHE_UNIT = "agent-box-nixpkgs-cache.service"
 NIXPKGS_CACHE_TIMER = "agent-box-nixpkgs-cache.timer"
 NIX_GC_AGE = "7d"
+# Generations of the runtime profile (/nix/var/nix/profiles/agent-box) the
+# daily GC keeps: the running release, the one before it (what
+# `agentbox rollback` and a hand-run `nix profile rollback` go back to) and
+# one spare. A COUNT, not an age: see nix_gc.
+NIX_GC_KEEP_RUNTIME = 3
 NIX_PROFILE_BIN = "/nix/var/nix/profiles/default/bin"
 # Base-OS patching, unattended and reboot-free. `agentbox apply` still never
 # CALLS apt — the distro keeps owning its own packages — but on this box
@@ -772,7 +786,7 @@ BOX_SCHEMA = _Obj({
     "domainSuffix": DOMAIN_SUFFIX,
     "domainSuffixes": STR_LIST,
     "hostLabel": STR,
-    "agents": STR_LIST,
+    "agents": STR_LIST,  # accepted and ignored (issue #1146)
     "defaultAgent": STR,
     "repo": STR,
     "rev": STR,
@@ -891,7 +905,11 @@ class Spec:
         # built, so a derived label has to be carried forward with the
         # resolved domain — otherwise it stays frozen at the placeholder.
         self.host_label_from_domain = not data.get("hostLabel")
-        self.agents = list(data.get("agents") or ["claude"])
+        # `agents` is read and ignored (issue #1146). Every deploy template
+        # wrote it once at first boot into a root-owned file, so a harness
+        # added later never reached an existing box. Installs are lazy, so
+        # there is nothing to save by leaving one out.
+        self.agents = list(SUPPORTED_AGENTS)
         self.default_agent = data.get("defaultAgent") or self.agents[0]
         # Where this box's software came from. The profile's own manifest
         # wins over the config: a `repo:`/`rev:` key can disagree with what
@@ -1094,8 +1112,8 @@ class Spec:
 
         if self.default_agent not in self.agents:
             raise ConfigError(
-                f"defaultAgent {self.default_agent!r} is not in agents "
-                f"{self.agents!r}"
+                f"defaultAgent {self.default_agent!r} is not a supported "
+                f"harness {self.agents!r}"
             )
 
         users = data.get("users") or {}
@@ -1193,7 +1211,7 @@ class User:
             if agent not in spec.agents:
                 raise ConfigError(
                     f"user {name}: session {sname!r} uses agent {agent!r}, "
-                    f"which is not in agents {spec.agents!r}"
+                    f"which is not a supported harness {spec.agents!r}"
                 )
             daemon = bool((s or {}).get("remoteControlDaemon")
                           or (s or {}).get("remoteControlServer")
@@ -2325,10 +2343,20 @@ class Renderer:
 
         Three pieces, matching what the NixOS deployments already do:
 
-          the timer     a daily `nix-collect-garbage --delete-older-than 7d`.
-                        Old generations are what actually accumulate here —
-                        every self-update leaves one behind — and 7d still
-                        leaves `nix profile rollback` a week of them.
+          the timer     a daily run that prunes old profile generations and
+                        then collects. Old generations are what actually
+                        accumulate here — every self-update leaves one
+                        behind. The runtime profile keeps its newest
+                        NIX_GC_KEEP_RUNTIME by COUNT, because the undo for
+                        a botched update is the previous generation and an
+                        AGE rule cannot promise it exists: measured with
+                        `nix-env --delete-generations 7d` on a scratch
+                        profile, a box with no update in 7 days (every
+                        generation older than the cutoff) keeps only the
+                        running one, which is exactly the box that has
+                        just updated and needs the way back. Other root
+                        profiles (the Nix install itself) stay on the 7d
+                        age rule.
           min/max-free  GC *during* a build, when free space dips below
                         1 GiB, freeing up to 5 GiB. That is the case the
                         timer cannot cover: the box fills up mid-update,
@@ -2348,8 +2376,17 @@ class Renderer:
                 "",
                 "[Service]",
                 "Type=oneshot",
-                f"ExecStart={NIX_PROFILE_BIN}/nix-collect-garbage "
-                f"--delete-older-than {NIX_GC_AGE}",
+                # `-` on the prunes: a failure there only means more is
+                # kept, and must not stop the collection below it.
+                f"ExecStart=-{NIX_PROFILE_BIN}/nix-env --profile "
+                f"{self.profile} --delete-generations "
+                f"+{NIX_GC_KEEP_RUNTIME}",
+                f"ExecStart=-{NIX_PROFILE_BIN}/nix-env --profile "
+                f"{NIX_PROFILE_BIN.rsplit('/', 1)[0]} "
+                f"--delete-generations {NIX_GC_AGE}",
+                # No --delete-older-than here: it would delete the runtime
+                # profile's generations by age again, undoing the count.
+                f"ExecStart={NIX_PROFILE_BIN}/nix-collect-garbage",
                 # Housekeeping must never be the reason a box runs out of
                 # CPU for the work it exists to do.
                 "Nice=19",
@@ -3761,9 +3798,10 @@ class Renderer:
         in a restart loop, with the seeded session showing up as one named
         "0" and never starting. Defaults mirror the module's per-session
         options (modules/agent-box.nix.in): skipPermissions defaults true;
-        remoteControl defaults true except for codex, which defaults false
-        since remote control there is a different program, not a TUI flag
-        (issue #623); everything else null/[].
+        remoteControl defaults true except for codex and agy, which
+        default false (codex remote control is a different program, not a
+        TUI flag, issue #623; agy's is not wired up);
+        everything else null/[].
         """
         sessions = {}
         for sname in sorted(u.sessions):
@@ -3777,13 +3815,15 @@ class Renderer:
                 "agent": agent,
                 "skipPermissions": bool(s.get("skipPermissions", True)),
                 # codex's remote control is a different PROGRAM entirely
-                # (the app-server pairing daemon, not a TUI flag), so a
-                # seeded codex session left unset now defaults to the
-                # interactive TUI (issue #623), mirroring
+                # (the app-server pairing daemon, not a TUI flag), and
+                # agy's remote control is not wired up, so seeded codex and
+                # agy sessions left unset default to false (the
+                # interactive TUI, issue #623), mirroring
                 # sessionOpts.remoteControl's default in agent-box.nix.in.
-                # Every other harness keeps the old default.
+                # Claude keeps the old default.
                 "remoteControl": (True if daemon else
-                                  bool(s.get("remoteControl", agent != "codex"))),
+                                  bool(s.get("remoteControl",
+                                             agent not in ("codex", "agy")))),
                 "remoteControlDaemon": daemon,
                 # Explicit because existing Claude remoteControl=true records
                 # are ordinary TUIs mirrored to the apps. An update must not
@@ -3822,8 +3862,24 @@ class Renderer:
         t.file(self.p("/etc/agent-box/guides",
                       f"{u.name}-agents-pointer.md"), pointer)
         if guide.is_file():
-            t.file(self.p(canonical),
-                   self.render_guide(guide.read_text()), 0o444)
+            text = self.render_guide(guide.read_text())
+            # The deployment's own notes (the templates' AgentsMd parameter),
+            # written once at first boot. Appended like the module appends
+            # users.<name>.agentsMd: until now no harness loaded this file,
+            # because nothing linked or included it (issue #1150).
+            stack = self.p(STACK_GUIDE)
+            if stack.is_file():
+                extra = stack.read_text().strip()
+                if extra:
+                    text = text.rstrip("\n") + "\n\n" + extra + "\n"
+            t.file(self.p(canonical), text, 0o444)
+        # Topic guides the canonical guide names by path (issue #1150): the
+        # always-loaded file stays small enough for agy's 24 KB rules cap.
+        topics = self.share / "guides" / "topics"
+        if topics.is_dir():
+            for topic in sorted(topics.glob("*.md")):
+                t.file(self.p(GUIDE_TOPICS_DIR, topic.name),
+                       topic.read_text(), 0o444)
 
     # -- sudoers, tmpfiles, caddy -------------------------------------------
 
@@ -5313,17 +5369,24 @@ def verify_units(units, advisory, act, skip=()):
     finished talking about them.
     """
     for unit in sorted(units):
+        required = unit not in advisory
         if unit in skip:
             # Its start already failed and is already in the report; asking
             # systemd what became of it adds a second line about one fault.
+            # Dump its recent journal tail so /var/log/agent-box-update.log
+            # carries the actual cause instead of only systemctl's generic
+            # "See journalctl -xeu ..." hint.
+            if required:
+                log_unit_journal(unit)
             continue
         props = unit_properties(unit)
         load = props.get("LoadState", "")
         state = props.get("ActiveState", "")
-        required = unit not in advisory
         if load != "loaded":
             act.failed(unit, f"is not loaded by systemd (LoadState="
                              f"{load or 'unknown'})", required)
+            if required:
+                log_unit_journal(unit)
             continue
         if state in UNIT_LIVE_STATES:
             continue
@@ -5336,6 +5399,32 @@ def verify_units(units, advisory, act, skip=()):
         act.failed(unit, f"is {state or 'in an unknown state'}"
                          + (f" ({sub})" if sub else "") + " after apply",
                    required)
+        if required:
+            log_unit_journal(unit)
+
+
+def log_unit_journal(unit, lines=15):
+    """Best-effort tail of a failed unit's journal onto stderr.
+
+    `agent-box-update.service` captures stderr into /var/log/agent-box-update.log
+    so an unprivileged agent or operator can read why an update failed without
+    system-journal access. `systemctl start/restart` itself prints only
+    `See "journalctl -xeu <unit>"`, which leaves that log without the actual
+    error.
+    """
+    try:
+        out = run(["journalctl", "-u", unit, "-n", str(lines),
+                   "--no-pager", "--output=short-iso"],
+                  check=False, capture=True)
+    except OSError:
+        return
+    if out.returncode != 0:
+        return
+    body = (out.stdout or "").strip()
+    if not body:
+        return
+    print(f"--- recent journal for {unit} ---\n{body}\n"
+          f"--- end journal for {unit} ---", file=sys.stderr, flush=True)
 
 
 def unit_properties(unit, names=("LoadState", "ActiveState", "SubState",
@@ -5565,12 +5654,41 @@ def rollback_to(profile, generation):
         if current is None:
             return False
         if current <= generation:
-            return current == generation
+            if current == generation:
+                discard_generations_after(profile, generation)
+                return True
+            return False
         run(nix_cmd("profile", "rollback", "--profile", str(profile)),
             check=False)
         if profile_generation(profile) == current:
             return False
     return False
+
+
+def discard_generations_after(profile, generation):
+    """Delete the generations NEWER than `generation` (the one just restored).
+
+    A rollback only moves the symlink back: the generation of the release
+    that failed stays, newer than the current one. The daily GC's
+    `--delete-generations +N` counts back from the CURRENT generation and
+    never touches newer ones, so without this every failed update leaves one
+    more rooted closure until a later update succeeds - and an update that
+    keeps failing never frees any of them. Best effort: a failure here only
+    keeps more.
+    """
+    profile = Path(profile)
+    newer = []
+    for link in profile.parent.glob(profile.name + "-*-link"):
+        m = re.fullmatch(re.escape(profile.name) + r"-(\d+)-link", link.name)
+        if m and int(m.group(1)) > generation:
+            newer.append(int(m.group(1)))
+    if not newer:
+        return
+    # Never the current one: only after the profile really is at `generation`.
+    if profile_generation(profile) != generation:
+        return
+    run(["nix-env", "--profile", str(profile), "--delete-generations",
+         *[str(n) for n in sorted(newer)]], check=False)
 
 
 def clear_staging(stage):
@@ -5690,6 +5808,28 @@ def apply_args(config, profile):
         first_boot=False, settle_delay=0)
 
 
+def resolve_source_cli(profile):
+    """Return the path to `agent-box-source`.
+
+    Prefer the target profile's copy so normal updates keep using the
+    installed helper. When a newer `agentbox` is invoked manually against an
+    older profile that predates #242 and lacks `agent-box-source`, fall back
+    to the sibling binary beside this `agentbox` (checking the unresolved
+    invocation path first so a Nix buildEnv runtime's symlinked `bin/` keeps
+    pointing at its sibling `agent-box-source`).
+    """
+    candidate = profile / "bin" / SOURCE_CLI
+    if candidate.is_file():
+        return candidate
+    if sys.argv and sys.argv[0]:
+        invoked = Path(os.path.abspath(sys.argv[0]))
+        for base in (invoked.parent, invoked.resolve().parent):
+            sibling = base / SOURCE_CLI
+            if sibling.is_file():
+                return sibling
+    return candidate
+
+
 def source_tree(profile, verb, *rest, src=SRC_DIR, url=None, rev=None,
                 branch=None, ref=None, force=False):
     """Run agent-box-source and return its stdout, stripped.
@@ -5711,7 +5851,7 @@ def source_tree(profile, verb, *rest, src=SRC_DIR, url=None, rev=None,
         env["AGENT_BOX_SRC_REF"] = ref
     if force:
         env["AGENT_BOX_SRC_FORCE"] = "1"
-    cmd = [str(profile / "bin" / SOURCE_CLI), verb, *rest]
+    cmd = [str(resolve_source_cli(profile)), verb, *rest]
     try:
         out = subprocess.run(cmd, capture_output=True, text=True, env=env,
                              timeout=SOURCE_TIMEOUT)
@@ -5847,7 +5987,8 @@ def cmd_update(args):
         child += ["--from-generation", str(generation)]
     if args.no_restart_sessions:
         child.append("--no-restart-sessions")
-    print(f"switched to {target[:12]}; applying with the new agentbox")
+    print(f"switched to {target[:12]}; applying with the new agentbox",
+          flush=True)
     try:
         rc = subprocess.run(child).returncode
     except OSError as e:
@@ -5891,22 +6032,35 @@ def recover_handover(args, profile, generation, target, rc):
     if current is not None and current <= generation:
         return rc                       # phase two already put it back
     rolled = rollback_to(profile, generation)
+    reapply_rc = 0
     if rolled:
         # Re-apply with the rolled-back release, as a fresh process for
         # the same version-skew reason phase one handed over at all. The
         # profile is a symlink, so it now resolves to the OLD agentbox.
-        run([str(profile / "bin" / "agentbox"), "apply",
-             "--config", args.config, "--profile", str(profile)], check=False)
+        reapply_rc = run(
+            [str(profile / "bin" / "agentbox"), "apply",
+             "--config", args.config, "--profile", str(profile)],
+            check=False).returncode
         restart_units(restart_sessions=not args.no_restart_sessions)
+    if not rolled:
+        status = ("COULD NOT be rolled back; see journalctl -u "
+                  f"{UPDATE_UNIT}.")
+    elif reapply_rc:
+        status = (f"rolled back, but re-applying the previous release "
+                  f"exited {reapply_rc}; host config may need attention "
+                  f"(see update output or {UPDATE_LOG}).")
+    else:
+        status = "rolled back to the previous release."
     wall(f"update to {target[:12]} FAILED before the new release could run "
-         "its post-switch phase — profile "
-         + ("rolled back to the previous release."
-            if rolled else "COULD NOT be rolled back; see journalctl -u "
-                           f"{UPDATE_UNIT}."))
+         f"its post-switch phase - profile {status}")
     print("agentbox: the new release could not run its post-switch phase "
           f"(exit {rc}); profile "
           + ("rolled back" if rolled else "NOT rolled back"),
           file=sys.stderr)
+    if rolled and reapply_rc:
+        print(f"agentbox: rollback re-apply exited {reapply_rc}; "
+              "host files may still reflect the failed release",
+              file=sys.stderr)
     return rc
 
 
@@ -6172,15 +6326,31 @@ def post_switch(args, profile):
             retarget_nix_registry(
                 resolved_pin, (previous_pin or "").strip() or CHANNEL_NIXPKGS)
         # Re-apply with the rolled-back code, as a fresh process for the
-        # same version-skew reason phase one handed over to us.
-        run([str(profile / "bin" / "agentbox"), "apply",
-             "--config", args.config, "--profile", str(profile)], check=False)
-        restart_units(restart_sessions=restart_sessions)
-        wall(f"update FAILED ({e}) — profile "
-             + ("rolled back to the previous release."
-                if rolled else "COULD NOT be rolled back; see journalctl "
-                               f"-u {UPDATE_UNIT}."))
+        # same version-skew reason phase one handed over to us. Only when the
+        # rollback actually moved the profile back: re-applying against a
+        # still-switched profile would re-run the broken release.
+        reapply_rc = 0
+        if rolled:
+            reapply_rc = run(
+                [str(profile / "bin" / "agentbox"), "apply",
+                 "--config", args.config, "--profile", str(profile)],
+                check=False).returncode
+            restart_units(restart_sessions=restart_sessions)
+        if not rolled:
+            status = ("COULD NOT be rolled back; see journalctl "
+                      f"-u {UPDATE_UNIT}.")
+        elif reapply_rc:
+            status = (f"rolled back, but re-applying the previous release "
+                      f"exited {reapply_rc}; host config may need attention "
+                      f"(see update output or {UPDATE_LOG}).")
+        else:
+            status = "rolled back to the previous release."
+        wall(f"update FAILED ({e}) - profile {status}")
         print(f"agentbox: update failed: {e}", file=sys.stderr)
+        if rolled and reapply_rc:
+            print(f"agentbox: rollback re-apply exited {reapply_rc}; "
+                  "host files may still reflect the failed release",
+                  file=sys.stderr)
         return 1
     start_harness_upgrades(args.config, profile)
     _, now = profile_origin(profile)

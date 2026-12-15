@@ -1442,7 +1442,7 @@ agent_names() {
   # a list: agent-box-harness needs to ITERATE it (an `upgrade` with no
   # argument means all of them), and a second hand-written list somewhere
   # else is a list that drifts.
-  printf '%s\n' claude codex
+  printf '%s\n' claude codex agy
 }
 
 agent_attr() {
@@ -1453,6 +1453,7 @@ agent_attr() {
   case "$1" in
     (claude) printf 'claude-code\n' ;;
     (codex)  printf 'codex\n' ;;
+    (agy)    printf 'antigravity-cli\n' ;;
     (*) return 1 ;;
   esac
 }
@@ -1479,6 +1480,212 @@ agent_nix_bin() {
   fi
   [ -n "$_anb" ] || return 1
   printf '%s' "$_anb"
+}
+
+# True when $1 is exactly the detached shape: [$HOME/].nix-profile-<N>-link
+# with a nonempty decimal N (no slash, no ".nix-profile-custom-link").
+_rp_detached() {
+  _rp_x="${1#"$HOME"/}"
+  case "$_rp_x" in
+    (.nix-profile-*-link) ;;
+    (*) return 1 ;;
+  esac
+  _rp_x="${_rp_x#.nix-profile-}"; _rp_x="${_rp_x%-link}"
+  case "$_rp_x" in (""|*[!0-9]*) return 1 ;; esac
+  return 0
+}
+
+# nix-store (and nix-env) live next to the nix agent_nix_bin found; the
+# tests shim all three in one directory, so no new environment knob is needed.
+_rp_nixtool() {
+  _rp_nb="$(agent_nix_bin)" || return 1
+  _rp_nt="${_rp_nb%/*}/$1"
+  [ -x "$_rp_nt" ] || return 1
+  printf '%s' "$_rp_nt"
+}
+
+# _rp_addroot STOREPATH LINK: make LINK a symlink to STOREPATH AND register
+# it as an indirect GC root with the daemon. Fails (changing nothing the
+# caller relies on) when there is no nix-store to ask.
+_rp_addroot() {
+  _rp_ns="$(_rp_nixtool nix-store)" || return 1
+  "$_rp_ns" --add-root "$2" --indirect --realise "$1" >/dev/null
+}
+
+# _rp_rooted STOREPATH DIR: true when some GC root under DIR/profile-*
+# keeps STOREPATH alive. `nix-store --query --roots` prints "ROOT -> PATH".
+_rp_rooted() {
+  _rp_ns="$(_rp_nixtool nix-store)" || return 1
+  "$_rp_ns" --query --roots "$1" 2>/dev/null \
+    | while IFS= read -r _rp_l; do
+        case "${_rp_l%% -> *}" in ("$2"/profile-*) echo y; break ;; esac
+      done | grep -q y
+}
+
+# Make sure the ACTIVE generation of the state-dir profile is a GC root.
+# Boxes repaired before this check existed hold a profile-N-link made with
+# a bare `ln`; until `nix profile` writes another generation it is rooted
+# only through the old detached chain. Stamped, so the common case costs
+# one file read per session start.
+_rp_ensure_root() {
+  _re_dir="${XDG_STATE_HOME:-$HOME/.local/state}/nix/profiles"
+  [ "$(readlink "$HOME/.nix-profile" 2>/dev/null)" = "$_re_dir/profile" ] || return 0
+  _re_gen="$(readlink "$_re_dir/profile" 2>/dev/null)" || return 0
+  case "$_re_gen" in (profile-[0-9]*-link) ;; (*) return 0 ;; esac
+  _re_cur="$(readlink -f "$_re_dir/profile" 2>/dev/null)" || return 0
+  [ -d "$_re_cur" ] || return 0
+  _re_stamp="$_jit_dir/profile-rooted"
+  _re_seen=""
+  [ -r "$_re_stamp" ] && read -r _re_seen < "$_re_stamp"
+  [ "$_re_seen" = "$_re_cur" ] && return 0
+  if ! _rp_rooted "$_re_cur" "$_re_dir"; then
+    _rp_addroot "$_re_cur" "$_re_dir/$_re_gen" || return 1
+    echo "session: registered $_re_dir/$_re_gen as a GC root (issue #1182)" >&2
+  fi
+  mkdir -p "$_jit_dir" && printf '%s\n' "$_re_cur" > "$_re_stamp"
+  return 0
+}
+
+repair_nix_profile() {
+  # Re-attach a detached ~/.nix-profile to the user's state-dir profile
+  # (issue #1182).
+  #
+  # `nix profile add --profile ~/.nix-profile` (the WhatsApp Node install
+  # used to pass it) makes Nix treat ~/.nix-profile as the profile BASE
+  # NAME: it writes ~/.nix-profile-N-link generations and points
+  # ~/.nix-profile at them. Every later plain `nix profile add` then
+  # resolves the default profile one hop from ~/.nix-profile and nests
+  # again as ~/.nix-profile-1-link-N-link. The state-dir profile is
+  # orphaned and each generation pins an old codex/claude-code build.
+  #
+  # Only the exact detached shape is touched (a relative link named
+  # .nix-profile-N-link); any other layout is the user's own and is left
+  # alone. The current generation's store profile becomes the next
+  # generation of the state-dir profile, so installed packages are kept
+  # without re-adding anything. Old ~/.nix-profile-*-link generations are
+  # not deleted here. Idempotent: a repaired link no longer matches.
+  _rp_link="$HOME/.nix-profile"
+  [ -L "$_rp_link" ] || return 0
+  _rp_t="$(readlink "$_rp_link")" || return 0
+  _rp_detached "$_rp_t" || { _rp_ensure_root || true; return 0; }
+  _rp_dir="${XDG_STATE_HOME:-$HOME/.local/state}/nix/profiles"
+  mkdir -p "$_rp_dir" "$(dirname "$_jit_lock")" || return 1
+  # Same lock as harness installs: a concurrent `nix profile` write must
+  # not race the swap. NOT a waiting lock: this is best-effort and runs
+  # before every session start, so a busy lock (a long install) must not
+  # stall a session whose harness is already there. The next start retries.
+  exec 8>>"$_jit_lock"
+  if ! "${AGENT_BOX_FLOCK_BIN:?}" -n 8; then
+    exec 8>&-
+    return 1
+  fi
+  # Re-check under the lock: another session may have repaired it.
+  _rp_t="$(readlink "$_rp_link")" || { exec 8>&-; return 0; }
+  _rp_detached "$_rp_t" || { exec 8>&-; return 0; }
+  _rp_cur="$(readlink -f "$_rp_link")" || { exec 8>&-; return 1; }
+  [ -d "$_rp_cur" ] || { exec 8>&-; return 1; }
+  _rp_n=0
+  for _rp_g in "$_rp_dir"/profile-*-link; do
+    [ -L "$_rp_g" ] || continue
+    _rp_i="${_rp_g##*/profile-}"; _rp_i="${_rp_i%-link}"
+    case "$_rp_i" in (""|*[!0-9]*) continue ;; esac
+    # Base 10 (09 is not octal) and bounded, so $(( )) cannot overflow.
+    [ "${#_rp_i}" -le 15 ] || { exec 8>&-; return 1; }
+    _rp_i=$((10#$_rp_i))
+    [ "$_rp_i" -gt "$_rp_n" ] && _rp_n=$_rp_i
+  done
+  _rp_n=$((_rp_n + 1))
+  # Never reuse an occupied name (a stray directory is not a generation).
+  while [ -e "$_rp_dir/profile-$_rp_n-link" ] \
+        || [ -L "$_rp_dir/profile-$_rp_n-link" ]; do
+    _rp_n=$((_rp_n + 1))
+  done
+  # `nix-store --add-root --indirect`, not `ln`: a link made by hand is not
+  # a GC root, and the detached .nix-profile-*-link chain this repair leaves
+  # behind is the ONLY thing that pins the profile until something else
+  # writes a generation. Removing that chain (agent_prune) would then let GC
+  # collect the user's whole profile. Nix registers the root itself when it
+  # writes a generation; this does the same for the one made here.
+  if _rp_addroot "$_rp_cur" "$_rp_dir/profile-$_rp_n-link" \
+     && ln -s "profile-$_rp_n-link" "$_rp_dir/profile.new.$$" \
+     && mv -Tf "$_rp_dir/profile.new.$$" "$_rp_dir/profile" \
+     && ln -s "$_rp_dir/profile" "$_rp_link.new.$$" \
+     && mv -Tf "$_rp_link.new.$$" "$_rp_link"; then
+    exec 8>&-
+    echo "session: re-attached ~/.nix-profile to $_rp_dir/profile" \
+         "(generation $_rp_n, issue #1182)" >&2
+    return 0
+  fi
+  rm -f "$_rp_dir/profile.new.$$" "$_rp_link.new.$$"
+  exec 8>&-
+  return 1
+}
+
+agent_prune() {
+  # agent_prune - drop what a profile no longer needs, so the daily GC can
+  # free it (issue #1182). Two things, in this order:
+  #
+  #   1. The detached ~/.nix-profile-*-link chain a pre-#1185 box left
+  #      behind. Each link is a GC root and each pinned an old codex,
+  #      claude-code or chromium (~600 MB apiece). Removed only once the
+  #      state-dir profile is rooted by Nix itself, because until then this
+  #      chain is the only thing keeping the user's current tools alive.
+  #   2. Old generations of the state-dir profile, keeping the newest
+  #      AGENT_BOX_PROFILE_KEEP (default 3), the current one included.
+  #
+  # This user's profile only. The box's own runtime profile (the update
+  # rollback target) is root's and is not touched here. Nothing is
+  # collected here either: the root-owned daily nix-collect-garbage does
+  # that once the roots are gone.
+  _ap_dir="${XDG_STATE_HOME:-$HOME/.local/state}/nix/profiles"
+  if [ "$(readlink "$HOME/.nix-profile" 2>/dev/null)" != "$_ap_dir/profile" ]; then
+    echo "prune: ~/.nix-profile is not the state-dir profile; nothing to do" \
+         "(a detached one is re-attached at the next session start)" >&2
+    return 0
+  fi
+  _ap_keep="${AGENT_BOX_PROFILE_KEEP:-3}"
+  case "$_ap_keep" in (""|*[!0-9]*|0) _ap_keep=3 ;; esac
+  mkdir -p "$_jit_dir" "$(dirname "$_jit_lock")"
+  exec 8>>"$_jit_lock"
+  if ! "${AGENT_BOX_FLOCK_BIN:?}" -w "${AGENT_BOX_JIT_LOCK_WAIT_S:-900}" 8; then
+    exec 8>&-
+    echo "prune: another session holds the harness lock; try again later" >&2
+    return 1
+  fi
+  _rp_ensure_root || true
+  _ap_cur="$(readlink -f "$_ap_dir/profile" 2>/dev/null)" || _ap_cur=""
+  if [ -z "$_ap_cur" ] || ! _rp_rooted "$_ap_cur" "$_ap_dir"; then
+    exec 8>&-
+    echo "prune: the active profile is not a GC root under $_ap_dir," \
+         "so the old links are NOT removed" >&2
+    return 1
+  fi
+  _ap_n=0
+  for _ap_l in "$HOME"/.nix-profile-*; do
+    [ -L "$_ap_l" ] || continue
+    # Only the exact shape: .nix-profile(-<digits>-link)+
+    _ap_x="${_ap_l##*/}"; _ap_x="${_ap_x#.nix-profile}"
+    while :; do
+      case "$_ap_x" in
+        ("") break ;;
+        (-[0-9]*-link*)
+          _ap_d="${_ap_x#-}"; _ap_d="${_ap_d%%-*}"
+          case "$_ap_d" in (""|*[!0-9]*) _ap_x=bad; break ;; esac
+          _ap_x="${_ap_x#-"$_ap_d"-link}" ;;
+        (*) _ap_x=bad; break ;;
+      esac
+    done
+    [ -z "$_ap_x" ] || continue
+    rm -f "$_ap_l" && _ap_n=$((_ap_n + 1))
+  done
+  [ "$_ap_n" -eq 0 ] || echo "prune: removed $_ap_n old ~/.nix-profile-*-link" \
+    "generation link(s)" >&2
+  if _ap_env="$(_rp_nixtool nix-env)"; then
+    "$_ap_env" --profile "$_ap_dir/profile" --delete-generations "+$_ap_keep" >&2 \
+      || echo "prune: could not delete old generations (profile kept)" >&2
+  fi
+  exec 8>&-
+  return 0
 }
 
 agent_install() {
@@ -1587,6 +1794,54 @@ agent_install() {
   return 1
 }
 
+_au_elements() {
+  # _au_elements NIX ATTR - the profile elements installed from nixpkgs
+  # attribute ATTR, one name per line (empty when none or when `nix profile
+  # list --json` or jq is unavailable, so the caller falls back to ATTR).
+  command -v jq >/dev/null 2>&1 || return 1
+  "$1" profile list --json 2>/dev/null \
+    | jq -r --arg a "$2" '.elements // {} | to_entries[]
+        | select((.value.attrPath // "") | endswith("." + $a))
+        | .key' 2>/dev/null
+}
+
+_au_check_selected() {
+  # _au_check_selected NIX AGENT [OUTPATHS] - say so when the binary a
+  # session will run is not from the pinned build. Reports; never fails the
+  # upgrade, because a deliberate override (a user's own wrapper with a
+  # lower priority number) is theirs to keep, and failing here would make
+  # every update re-run the whole remove/add cycle. OUTPATHS is what this
+  # run just built; without it (the already-at-the-pin path) the harness's
+  # own elements stand in for it.
+  _cs_real="$(readlink -f "$HOME/.nix-profile/bin/$2" 2>/dev/null)" || return 0
+  [ -n "$_cs_real" ] || return 0
+  command -v jq >/dev/null 2>&1 || return 0
+  _cs_json="$("$1" profile list --json 2>/dev/null)" || return 0
+  _cs_want="${3:-}"
+  if [ -z "$_cs_want" ]; then
+    _cs_attr="$(agent_attr "$2")" || return 0
+    _cs_want="$(printf '%s' "$_cs_json" | jq -r --arg a "$_cs_attr" \
+      '.elements // {} | to_entries[]
+       | select((.value.attrPath // "") | endswith("." + $a))
+       | .value.storePaths[]?' 2>/dev/null)"
+    [ -n "$_cs_want" ] || return 0
+  fi
+  for _cs_o in $_cs_want; do
+    case "$_cs_real" in ("$_cs_o"/*) return 0 ;; esac
+  done
+  # Name the element that actually provides it: the one with a store path
+  # the resolved binary sits under.
+  _cs_who="$(printf '%s' "$_cs_json" | jq -r --arg r "$_cs_real" \
+    '.elements // {} | to_entries[]
+     | select(any(.value.storePaths[]?; . as $s | $r | startswith($s + "/")))
+     | "\(.key) (priority \(.value.priority // "?"))"' 2>/dev/null | head -n 1)"
+  echo "upgrade: WARNING: '$2' resolves to $_cs_real, not the pinned build." \
+       "Provided by profile element ${_cs_who:-(unknown)}; the element with" \
+       "the lowest priority number wins the name. Remove it with" \
+       "\`nix profile remove NAME\` if it is not meant to stay." >&2
+  return 0
+}
+
 agent_upgrade() {
   # agent_upgrade NAME - move an installed harness onto the pin this box
   # carries NOW, and write down that it did.
@@ -1672,6 +1927,9 @@ agent_upgrade() {
   _au_was=""
   [ -r "$_au_pin" ] && read -r _au_was < "$_au_pin"
   if [ "$_au_was" = "$AGENT_BOX_NIXPKGS" ]; then
+    # A matching pin says what was INSTALLED, not what runs: report a
+    # different element that wins the binary name (issue #1183).
+    _au_check_selected "$_au_nix" "$_au_agent" ""
     exec 8>&-
     echo "upgrade: '$_au_agent' is already at this box's pin" >&2
     return 0
@@ -1687,10 +1945,10 @@ agent_upgrade() {
   # must be a symlink flip and not a multi-minute download that can fail
   # halfway - the same ordering `agentbox update` uses for its own profile
   # swap, for the same reason.
-  if ! NIXPKGS_ALLOW_UNFREE=1 \
+  if ! _au_out="$(NIXPKGS_ALLOW_UNFREE=1 \
        timeout "${AGENT_BOX_JIT_INSTALL_TIMEOUT_S:-1800}" \
-       "$_au_nix" build --no-link --impure \
-       "$AGENT_BOX_NIXPKGS#$_au_attr" >&2; then
+       "$_au_nix" build --no-link --print-out-paths --impure \
+       "$AGENT_BOX_NIXPKGS#$_au_attr")"; then
     exec 8>&-
     echo "upgrade: could not build '$_au_agent' at the new pin - is the" \
          "box offline? Nothing was changed." >&2
@@ -1702,18 +1960,30 @@ agent_upgrade() {
   # attrPath (measured: two elements, `hello` and `hello-1`, one binary
   # name and no way to say which one wins). A failure here stops the run
   # rather than adding on top of it.
-  if ! "$_au_nix" profile remove "$_au_attr" >&2; then
-    exec 8>&-
-    echo "upgrade: could not remove the old '$_au_agent' element -" \
-         "check \`nix profile list\`. Nothing was changed." >&2
-    return 1
-  fi
+  #
+  # ALL of them, not just the one named after the attribute (issue #1183):
+  # a profile that already holds `codex` AND `codex-1` (the same attribute
+  # from two pins) kept the second one, which could still win the binary
+  # name, while the pin file said the upgrade worked. Elements are matched
+  # on their attrPath, so an unrelated package whose name merely starts
+  # with the harness name (codex-profile, a user's own wrapper) is left alone.
+  _au_names="$(_au_elements "$_au_nix" "$_au_attr")" || _au_names="$_au_attr"
+  [ -n "$_au_names" ] || _au_names="$_au_attr"
+  for _au_el in $_au_names; do
+    if ! "$_au_nix" profile remove "$_au_el" >&2; then
+      exec 8>&-
+      echo "upgrade: could not remove the old '$_au_agent' element" \
+           "'$_au_el' - check \`nix profile list\`. Nothing was changed." >&2
+      return 1
+    fi
+  done
 
   if NIXPKGS_ALLOW_UNFREE=1 \
        timeout "${AGENT_BOX_JIT_INSTALL_TIMEOUT_S:-1800}" \
        "$_au_nix" profile add --impure \
        "$AGENT_BOX_NIXPKGS#$_au_attr" >&2; then
     printf '%s\n' "$AGENT_BOX_NIXPKGS" > "$_au_pin" || true
+    _au_check_selected "$_au_nix" "$_au_agent" "$_au_out"
     exec 8>&-
     # A session that is ALREADY running keeps the binary it started, since
     # its process holds the old store path open. New sessions get this one.
@@ -2439,6 +2709,7 @@ start_session() {
   sjson="$($JQ -c --arg s "$sname" '.sessions[$s] // empty' "$REGISTRY_FILE")" || return 0
   [ -n "$sjson" ] || return 0
   agent="$($JQ -r '.agent // empty' <<<"$sjson")"
+  repair_nix_profile || true
   if ! bin="$(agent_bin "$agent")"; then
     # Not in the closure and not in the profile yet: fetch it now (issue
     # #416). This is the JIT half of the lazy-harness model — the box
@@ -2647,18 +2918,21 @@ start_session() {
   cmd="$(printf '%q' "$bin")"
   # extraArgs are appended by every branch below.
   append_extra() {
-    while IFS= read -r xarg; do
+    # NUL-delimited: an argument may hold newlines (a multi-line profile
+    # SYSTEM_PROMPT, issue #1177), and one-per-line would split it into
+    # several arguments and push the kickoff prompt out of its slot.
+    while IFS= read -r -d '' xarg; do
       cmd="$cmd $(printf '%q' "$xarg")"
-    done < <($JQ -r '.extraArgs // [] | .[]' <<<"$sjson")
+    done < <($JQ --raw-output0 '.extraArgs // [] | .[]' <<<"$sjson")
   }
   # The codex resume arm builds its own `resume <target>`. A persisted
   # `resume THREAD_ID` in extraArgs (agent-box-session add NAME --harness
   # codex -- resume ID) would make a second one and codex would die with
   # "unexpected argument" (issue 845), so drop that leading pair there.
   append_extra_sans_resume() {
-    while IFS= read -r xarg; do
+    while IFS= read -r -d '' xarg; do
       cmd="$cmd $(printf '%q' "$xarg")"
-    done < <($JQ -r '(.extraArgs // []) as $a
+    done < <($JQ --raw-output0 '(.extraArgs // []) as $a
       | (if ($a[0] // "") == "resume"
          then ($a[1:] | if (.[0] // "") == "--" then .[2:]
                         elif ((.[0] // "-") | startswith("-")) then .
@@ -2767,7 +3041,7 @@ start_session() {
         #   automatically restarted (agent-box session <uuid>) ...
         # "--" ends option parsing, so the prompt stays positional whatever
         # extraArgs contain. Harmless when extraArgs are empty.
-        [ -n "$prompt" ] && cmd="$cmd -- $(printf '%q' "$prompt")"
+        [ -n "$prompt" ] && cmd="$cmd -- $(quote_prompt "$prompt")"
       fi
       ;;
     codex)
@@ -2829,7 +3103,7 @@ start_session() {
         # bringing the daemon back. The target is empty until a task in this
         # agent-box session has subscribed successfully.
         cmd="$(printf '%q' "${AGENT_BOX_CODEX_RC:?}") $(printf '%q' "${AGENT_BOX_HOST_LABEL:-}")"
-        cmd="$cmd $(printf '%q' "$codex_target") $(printf '%q' "$prompt")"
+        cmd="$cmd $(printf '%q' "$codex_target") $(quote_prompt "$prompt")"
         cmd="$cmd $(printf '%q' "$bin")"
         if [ "$skip" = true ]; then
           cmd="$cmd -c approval_policy=never -c sandbox_mode=danger-full-access"
@@ -2849,11 +3123,11 @@ start_session() {
           codex_autonomy
           append_extra_sans_resume
           cmd="$cmd -- $(printf '%q' "$codex_target")"
-          [ -n "$prompt" ] && cmd="$cmd $(printf '%q' "$prompt")"
+          [ -n "$prompt" ] && cmd="$cmd $(quote_prompt "$prompt")"
         else
           codex_autonomy
           append_extra
-          [ -n "$prompt" ] && cmd="$cmd -- $(printf '%q' "[agent-box session $bid] $prompt")"
+          [ -n "$prompt" ] && cmd="$cmd -- $(quote_prompt "[agent-box session $bid] $prompt")"
         fi
       else
         codex_autonomy
@@ -2864,7 +3138,7 @@ start_session() {
         # "--" as above: a trailing -i/--image in extraArgs would swallow
         # the prompt and codex would open with no task at all.
         if [ -n "$prompt" ]; then
-          cmd="$cmd -- $(printf '%q' "[agent-box session $bid] $prompt")"
+          cmd="$cmd -- $(quote_prompt "[agent-box session $bid] $prompt")"
         fi
       fi
       if [ "$rcdaemon" != true ]; then
@@ -2873,6 +3147,16 @@ start_session() {
         cmd="$(printf '%q' "$BASH") -c $(printf '%q' 'export AGENT_BOX_CODEX_PID=$$; exec "$@"') agent-box-codex $cmd"
       fi
       ;;
+    agy)
+      # Antigravity CLI. Its --dangerously-skip-permissions is claude's
+      # flag by another CLI; -i runs the kickoff prompt and stays
+      # interactive (unlike headless -p). No resume: agy's --continue picks
+      # the most recent conversation, which in a shared cwd can be a
+      # sibling session's, so a respawn starts a new one instead.
+      [ "$skip" = true ] && cmd="$cmd --dangerously-skip-permissions"
+      append_extra
+      [ -n "$prompt" ] && cmd="$cmd -i $(quote_prompt "$prompt")"
+      ;;
     shell)
       append_extra
       ;;
@@ -2880,7 +3164,7 @@ start_session() {
       # Unknown/future harness: pass the prompt positionally (the common
       # convention) but skip id/resume wiring we can't verify.
       append_extra
-      [ -n "$prompt" ] && cmd="$cmd $(printf '%q' "$prompt")"
+      [ -n "$prompt" ] && cmd="$cmd $(quote_prompt "$prompt")"
       ;;
   esac
   if [ "$agent" = claude ]; then
@@ -2943,6 +3227,17 @@ start_session() {
     if [ ! -e "$cxhome/AGENTS.md" ]; then
       mkdir -p "$cxhome"
       ln -s "$AGENT_BOX_GUIDE_TARGET" "$cxhome/AGENTS.md"
+    fi
+  fi
+  # agy reads AGENTS.md itself, walking up from its cwd to the repository
+  # root, so a checkout below $HOME never reaches the pointer there. Its
+  # user-scope rules file is ~/.gemini/GEMINI.md: link that to the guide,
+  # as claude's ~/.claude/CLAUDE.md is above.
+  if [ "$agent" = agy ]; then
+    if [ -n "${AGENT_BOX_GUIDE_TARGET:-}" ] \
+         && [ ! -e "$HOME/.gemini/GEMINI.md" ]; then
+      mkdir -p "$HOME"/.gemini
+      ln -s "$AGENT_BOX_GUIDE_TARGET" "$HOME/.gemini/GEMINI.md"
     fi
   fi
   # The env-exec wrapper loads ~/.config/agent-box/env NOW — at spawn
@@ -3051,6 +3346,10 @@ start_session() {
     # here: a session that has the channel would get every event twice.
     if [ "$agent" = claude ] && [ "$rcdaemon" = true ]; then
       whargs="$whargs -e LOCAL_WEBHOOK_CLAUDE_DELIVERY=send"
+      # local-webhook >= 0.42.8 refuses an inbox send unless told that an
+      # unconfirmed submit is acceptable (local-channels#163). Delivery has
+      # always been unconfirmed here, so opt in to keep it flowing.
+      whargs="$whargs -e LOCAL_WEBHOOK_CLAUDE_SEND_UNCONFIRMED=1"
     fi
   fi
   # AGENT_BOX_SESSION_ID rides the same session environment: it is the
@@ -3120,8 +3419,30 @@ start_session() {
         'if .sessions | has($s) then del(.sessions[$s].died) else . end' \
         2>/dev/null || true
     fi
+  else
+    echo "supervisor: $sname: tmux new-session failed (command ${#cmd} bytes); will retry" >&2
   fi
   registry_unlock
+}
+
+# Shell-quote a kickoff prompt for the tmux command line. tmux refuses a
+# command over ~16 KB ("command too long"), and a webhook batch can build a
+# prompt larger than that, so a big one goes to a 0600 file in the session
+# tmp dir and the command reads it back with "$(cat FILE)" (issue #1165).
+quote_prompt() {
+  if [ "${#1}" -le 6000 ]; then
+    printf '%q' "$1"
+    return 0
+  fi
+  _qd="$SESSION_TMP_DIR/$sname"
+  if [ ! -L "$SESSION_TMP_DIR" ] && [ ! -L "$_qd" ] \
+     && mkdir -p -m 700 "$SESSION_TMP_DIR" "$_qd" 2>/dev/null \
+     && (umask 077; printf '%s' "$1" >"$_qd/kickoff-prompt.txt") 2>/dev/null; then
+    printf '"$(cat %q)"' "$_qd/kickoff-prompt.txt"
+  else
+    # Cannot spill: truncate rather than build a command tmux will refuse.
+    printf '%q' "${1:0:6000}"
+  fi
 }
 
 # Sweep webhook filter files left by sessions that are no longer listed.
@@ -3221,6 +3542,46 @@ supervise_whatsapp() {
       "$whatsapp" serve &
   fi
   whatsapp_pid=$!
+}
+
+# The web chat's routing worker (`agent-box-chat serve`), in this unit's
+# cgroup like the WhatsApp bridge, and for the same reason: it is the owner's
+# connection, not a session, so it takes no session slot, and it inherits this
+# unit's PATH, which the router's session starts and harness probes need. It
+# starts once the app has accepted a first message (the log exists), so a box
+# whose owner never opens the app runs nothing. The router backend and model
+# come from the env store, as they do for the bridge.
+chat_pid=""
+chat_last_start=0
+supervise_chat() {
+  chat="${AGENT_BOX_CHAT_BIN:-}"
+  [ -x "$chat" ] || return 0
+  chat_dir="${HOME:-/tmp}/.local/state/agent-box/chat"
+  [ -f "$chat_dir/log.jsonl" ] || return 0
+  if [ -n "$chat_pid" ] && kill -0 "$chat_pid" 2>/dev/null; then
+    return 0
+  fi
+  now="$(date +%s)"
+  [ "$((now - chat_last_start))" -ge 10 ] || return 0
+  chat_last_start="$now"
+  chat_backend=""; chat_model=""
+  envstore="${AGENT_BOX_ENVSTORE_BIN:-}"
+  if [ -x "$envstore" ]; then
+    chat_env="$("$envstore" json 2>/dev/null)" || chat_env=""
+    if [ -n "$chat_env" ]; then
+      chat_backend="$("$JQ" -r '.AGENT_BOX_ROUTER_BACKEND // empty' <<<"$chat_env" 2>/dev/null)" || chat_backend=""
+      chat_model="$("$JQ" -r '.AGENT_BOX_ROUTER_MODEL // empty' <<<"$chat_env" 2>/dev/null)" || chat_model=""
+    fi
+  fi
+  # stderr to a file the owner can read (this user is not in the journal
+  # groups); one line per failed route. Restarted fresh past 1 MiB.
+  chat_log="$chat_dir/worker.log"
+  if [ -f "$chat_log" ] && [ "$(stat -c %s "$chat_log" 2>/dev/null || echo 0)" -gt 1048576 ]; then
+    : > "$chat_log"
+  fi
+  AGENT_BOX_ROUTER_BACKEND="$chat_backend" AGENT_BOX_ROUTER_MODEL="$chat_model" \
+    "$chat" serve 2>>"$chat_log" &
+  chat_pid=$!
 }
 
 # local-slack (issue #864) runs in this unit's cgroup like the WhatsApp bridge:
@@ -3414,12 +3775,27 @@ reap_ephemeral() {
 
 # Park Claude sessions whose Remote Control conversation was archived in the
 # app (#940): the TUI keeps running after the server closes the bridge, so
-# nothing else ever frees the pane. Parked, not removed: `restart` resumes it.
+# nothing else ever frees the pane. A session a person started, with nothing
+# still addressed to it, is removed: archiving it already said "done", and a
+# parked row made them close it twice (#1170). Its transcript stays on disk.
+# Every other one is parked, not removed: `restart` resumes it.
 park_archived_rc() {
   _arch="$("${AGENT_BOX_CAPACITY_BIN:-agent-box-session-capacity}" archived "$REGISTRY_FILE" 2>/dev/null)" || return 0
   while IFS= read -r _n; do
     case "$_n" in (*[!A-Za-z0-9_-]*|"") continue ;; esac
-    agent-box-session stop "$_n" >/dev/null 2>&1 || true
+    # What this decision rests on: a restart since then changes it, and the
+    # park below refuses to act on a session that has moved on (#1170).
+    _ack="$($JQ -c --arg n "$_n" '.sessions[$n].archivedAckAt' "$REGISTRY_FILE" 2>/dev/null)" || continue
+    [ -n "$_ack" ] || _ack=null
+    _del=0
+    "${AGENT_BOX_CAPACITY_BIN:-agent-box-session-capacity}" archived-delist "$REGISTRY_FILE" "$_n" >/dev/null 2>&1 && _del=1
+    # Park first: that is atomic under the registry lock. Removal then
+    # re-checks under the same lock, so a wake, a WhatsApp selection or a
+    # route that landed after the check above keeps the row (#1170).
+    agent-box-session stop --archived --expect-ack "$_ack" "$_n" >/dev/null 2>&1 || continue
+    if [ "$_del" = 1 ] && agent-box-session rm --if-archived "$_n" >/dev/null 2>&1; then
+      echo "supervisor: $_n: conversation archived in the app; session removed (transcript kept)" >&2
+    fi
   done < <(printf '%s\n' "$_arch")
 }
 
@@ -3459,6 +3835,7 @@ while true; do
   fi
   sync_codex_threads
   supervise_whatsapp
+  supervise_chat
   supervise_slack
   read -rt 2 -u "$TICK_FD" || :
 done

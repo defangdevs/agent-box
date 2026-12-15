@@ -1172,6 +1172,7 @@ start_session() {
   sjson="$($JQ -c --arg s "$sname" '.sessions[$s] // empty' "$REGISTRY_FILE")" || return 0
   [ -n "$sjson" ] || return 0
   agent="$($JQ -r '.agent // empty' <<<"$sjson")"
+  repair_nix_profile || true
   if ! bin="$(agent_bin "$agent")"; then
     # Not in the closure and not in the profile yet: fetch it now (issue
     # #416). This is the JIT half of the lazy-harness model — the box
@@ -1380,18 +1381,21 @@ start_session() {
   cmd="$(printf '%q' "$bin")"
   # extraArgs are appended by every branch below.
   append_extra() {
-    while IFS= read -r xarg; do
+    # NUL-delimited: an argument may hold newlines (a multi-line profile
+    # SYSTEM_PROMPT, issue #1177), and one-per-line would split it into
+    # several arguments and push the kickoff prompt out of its slot.
+    while IFS= read -r -d '' xarg; do
       cmd="$cmd $(printf '%q' "$xarg")"
-    done < <($JQ -r '.extraArgs // [] | .[]' <<<"$sjson")
+    done < <($JQ --raw-output0 '.extraArgs // [] | .[]' <<<"$sjson")
   }
   # The codex resume arm builds its own `resume <target>`. A persisted
   # `resume THREAD_ID` in extraArgs (agent-box-session add NAME --harness
   # codex -- resume ID) would make a second one and codex would die with
   # "unexpected argument" (issue 845), so drop that leading pair there.
   append_extra_sans_resume() {
-    while IFS= read -r xarg; do
+    while IFS= read -r -d '' xarg; do
       cmd="$cmd $(printf '%q' "$xarg")"
-    done < <($JQ -r '(.extraArgs // []) as $a
+    done < <($JQ --raw-output0 '(.extraArgs // []) as $a
       | (if ($a[0] // "") == "resume"
          then ($a[1:] | if (.[0] // "") == "--" then .[2:]
                         elif ((.[0] // "-") | startswith("-")) then .
@@ -1500,7 +1504,7 @@ start_session() {
         #   automatically restarted (agent-box session <uuid>) ...
         # "--" ends option parsing, so the prompt stays positional whatever
         # extraArgs contain. Harmless when extraArgs are empty.
-        [ -n "$prompt" ] && cmd="$cmd -- $(printf '%q' "$prompt")"
+        [ -n "$prompt" ] && cmd="$cmd -- $(quote_prompt "$prompt")"
       fi
       ;;
     codex)
@@ -1562,7 +1566,7 @@ start_session() {
         # bringing the daemon back. The target is empty until a task in this
         # agent-box session has subscribed successfully.
         cmd="$(printf '%q' "${AGENT_BOX_CODEX_RC:?}") $(printf '%q' "${AGENT_BOX_HOST_LABEL:-}")"
-        cmd="$cmd $(printf '%q' "$codex_target") $(printf '%q' "$prompt")"
+        cmd="$cmd $(printf '%q' "$codex_target") $(quote_prompt "$prompt")"
         cmd="$cmd $(printf '%q' "$bin")"
         if [ "$skip" = true ]; then
           cmd="$cmd -c approval_policy=never -c sandbox_mode=danger-full-access"
@@ -1582,11 +1586,11 @@ start_session() {
           codex_autonomy
           append_extra_sans_resume
           cmd="$cmd -- $(printf '%q' "$codex_target")"
-          [ -n "$prompt" ] && cmd="$cmd $(printf '%q' "$prompt")"
+          [ -n "$prompt" ] && cmd="$cmd $(quote_prompt "$prompt")"
         else
           codex_autonomy
           append_extra
-          [ -n "$prompt" ] && cmd="$cmd -- $(printf '%q' "[agent-box session $bid] $prompt")"
+          [ -n "$prompt" ] && cmd="$cmd -- $(quote_prompt "[agent-box session $bid] $prompt")"
         fi
       else
         codex_autonomy
@@ -1597,7 +1601,7 @@ start_session() {
         # "--" as above: a trailing -i/--image in extraArgs would swallow
         # the prompt and codex would open with no task at all.
         if [ -n "$prompt" ]; then
-          cmd="$cmd -- $(printf '%q' "[agent-box session $bid] $prompt")"
+          cmd="$cmd -- $(quote_prompt "[agent-box session $bid] $prompt")"
         fi
       fi
       if [ "$rcdaemon" != true ]; then
@@ -1606,6 +1610,16 @@ start_session() {
         cmd="$(printf '%q' "$BASH") -c $(printf '%q' 'export AGENT_BOX_CODEX_PID=$$; exec "$@"') agent-box-codex $cmd"
       fi
       ;;
+    agy)
+      # Antigravity CLI. Its --dangerously-skip-permissions is claude's
+      # flag by another CLI; -i runs the kickoff prompt and stays
+      # interactive (unlike headless -p). No resume: agy's --continue picks
+      # the most recent conversation, which in a shared cwd can be a
+      # sibling session's, so a respawn starts a new one instead.
+      [ "$skip" = true ] && cmd="$cmd --dangerously-skip-permissions"
+      append_extra
+      [ -n "$prompt" ] && cmd="$cmd -i $(quote_prompt "$prompt")"
+      ;;
     shell)
       append_extra
       ;;
@@ -1613,7 +1627,7 @@ start_session() {
       # Unknown/future harness: pass the prompt positionally (the common
       # convention) but skip id/resume wiring we can't verify.
       append_extra
-      [ -n "$prompt" ] && cmd="$cmd $(printf '%q' "$prompt")"
+      [ -n "$prompt" ] && cmd="$cmd $(quote_prompt "$prompt")"
       ;;
   esac
   if [ "$agent" = claude ]; then
@@ -1676,6 +1690,17 @@ start_session() {
     if [ ! -e "$cxhome/AGENTS.md" ]; then
       mkdir -p "$cxhome"
       ln -s "$AGENT_BOX_GUIDE_TARGET" "$cxhome/AGENTS.md"
+    fi
+  fi
+  # agy reads AGENTS.md itself, walking up from its cwd to the repository
+  # root, so a checkout below $HOME never reaches the pointer there. Its
+  # user-scope rules file is ~/.gemini/GEMINI.md: link that to the guide,
+  # as claude's ~/.claude/CLAUDE.md is above.
+  if [ "$agent" = agy ]; then
+    if [ -n "${AGENT_BOX_GUIDE_TARGET:-}" ] \
+         && [ ! -e "$HOME/.gemini/GEMINI.md" ]; then
+      mkdir -p "$HOME"/.gemini
+      ln -s "$AGENT_BOX_GUIDE_TARGET" "$HOME/.gemini/GEMINI.md"
     fi
   fi
   # The env-exec wrapper loads ~/.config/agent-box/env NOW — at spawn
@@ -1784,6 +1809,10 @@ start_session() {
     # here: a session that has the channel would get every event twice.
     if [ "$agent" = claude ] && [ "$rcdaemon" = true ]; then
       whargs="$whargs -e LOCAL_WEBHOOK_CLAUDE_DELIVERY=send"
+      # local-webhook >= 0.42.8 refuses an inbox send unless told that an
+      # unconfirmed submit is acceptable (local-channels#163). Delivery has
+      # always been unconfirmed here, so opt in to keep it flowing.
+      whargs="$whargs -e LOCAL_WEBHOOK_CLAUDE_SEND_UNCONFIRMED=1"
     fi
   fi
   # AGENT_BOX_SESSION_ID rides the same session environment: it is the
@@ -1853,8 +1882,30 @@ start_session() {
         'if .sessions | has($s) then del(.sessions[$s].died) else . end' \
         2>/dev/null || true
     fi
+  else
+    echo "supervisor: $sname: tmux new-session failed (command ${#cmd} bytes); will retry" >&2
   fi
   registry_unlock
+}
+
+# Shell-quote a kickoff prompt for the tmux command line. tmux refuses a
+# command over ~16 KB ("command too long"), and a webhook batch can build a
+# prompt larger than that, so a big one goes to a 0600 file in the session
+# tmp dir and the command reads it back with "$(cat FILE)" (issue #1165).
+quote_prompt() {
+  if [ "${#1}" -le 6000 ]; then
+    printf '%q' "$1"
+    return 0
+  fi
+  _qd="$SESSION_TMP_DIR/$sname"
+  if [ ! -L "$SESSION_TMP_DIR" ] && [ ! -L "$_qd" ] \
+     && mkdir -p -m 700 "$SESSION_TMP_DIR" "$_qd" 2>/dev/null \
+     && (umask 077; printf '%s' "$1" >"$_qd/kickoff-prompt.txt") 2>/dev/null; then
+    printf '"$(cat %q)"' "$_qd/kickoff-prompt.txt"
+  else
+    # Cannot spill: truncate rather than build a command tmux will refuse.
+    printf '%q' "${1:0:6000}"
+  fi
 }
 
 # Sweep webhook filter files left by sessions that are no longer listed.
@@ -1954,6 +2005,46 @@ supervise_whatsapp() {
       "$whatsapp" serve &
   fi
   whatsapp_pid=$!
+}
+
+# The web chat's routing worker (`agent-box-chat serve`), in this unit's
+# cgroup like the WhatsApp bridge, and for the same reason: it is the owner's
+# connection, not a session, so it takes no session slot, and it inherits this
+# unit's PATH, which the router's session starts and harness probes need. It
+# starts once the app has accepted a first message (the log exists), so a box
+# whose owner never opens the app runs nothing. The router backend and model
+# come from the env store, as they do for the bridge.
+chat_pid=""
+chat_last_start=0
+supervise_chat() {
+  chat="${AGENT_BOX_CHAT_BIN:-}"
+  [ -x "$chat" ] || return 0
+  chat_dir="${HOME:-/tmp}/.local/state/agent-box/chat"
+  [ -f "$chat_dir/log.jsonl" ] || return 0
+  if [ -n "$chat_pid" ] && kill -0 "$chat_pid" 2>/dev/null; then
+    return 0
+  fi
+  now="$(date +%s)"
+  [ "$((now - chat_last_start))" -ge 10 ] || return 0
+  chat_last_start="$now"
+  chat_backend=""; chat_model=""
+  envstore="${AGENT_BOX_ENVSTORE_BIN:-}"
+  if [ -x "$envstore" ]; then
+    chat_env="$("$envstore" json 2>/dev/null)" || chat_env=""
+    if [ -n "$chat_env" ]; then
+      chat_backend="$("$JQ" -r '.AGENT_BOX_ROUTER_BACKEND // empty' <<<"$chat_env" 2>/dev/null)" || chat_backend=""
+      chat_model="$("$JQ" -r '.AGENT_BOX_ROUTER_MODEL // empty' <<<"$chat_env" 2>/dev/null)" || chat_model=""
+    fi
+  fi
+  # stderr to a file the owner can read (this user is not in the journal
+  # groups); one line per failed route. Restarted fresh past 1 MiB.
+  chat_log="$chat_dir/worker.log"
+  if [ -f "$chat_log" ] && [ "$(stat -c %s "$chat_log" 2>/dev/null || echo 0)" -gt 1048576 ]; then
+    : > "$chat_log"
+  fi
+  AGENT_BOX_ROUTER_BACKEND="$chat_backend" AGENT_BOX_ROUTER_MODEL="$chat_model" \
+    "$chat" serve 2>>"$chat_log" &
+  chat_pid=$!
 }
 
 # local-slack (issue #864) runs in this unit's cgroup like the WhatsApp bridge:
@@ -2147,12 +2238,27 @@ reap_ephemeral() {
 
 # Park Claude sessions whose Remote Control conversation was archived in the
 # app (#940): the TUI keeps running after the server closes the bridge, so
-# nothing else ever frees the pane. Parked, not removed: `restart` resumes it.
+# nothing else ever frees the pane. A session a person started, with nothing
+# still addressed to it, is removed: archiving it already said "done", and a
+# parked row made them close it twice (#1170). Its transcript stays on disk.
+# Every other one is parked, not removed: `restart` resumes it.
 park_archived_rc() {
   _arch="$("${AGENT_BOX_CAPACITY_BIN:-agent-box-session-capacity}" archived "$REGISTRY_FILE" 2>/dev/null)" || return 0
   while IFS= read -r _n; do
     case "$_n" in (*[!A-Za-z0-9_-]*|"") continue ;; esac
-    agent-box-session stop "$_n" >/dev/null 2>&1 || true
+    # What this decision rests on: a restart since then changes it, and the
+    # park below refuses to act on a session that has moved on (#1170).
+    _ack="$($JQ -c --arg n "$_n" '.sessions[$n].archivedAckAt' "$REGISTRY_FILE" 2>/dev/null)" || continue
+    [ -n "$_ack" ] || _ack=null
+    _del=0
+    "${AGENT_BOX_CAPACITY_BIN:-agent-box-session-capacity}" archived-delist "$REGISTRY_FILE" "$_n" >/dev/null 2>&1 && _del=1
+    # Park first: that is atomic under the registry lock. Removal then
+    # re-checks under the same lock, so a wake, a WhatsApp selection or a
+    # route that landed after the check above keeps the row (#1170).
+    agent-box-session stop --archived --expect-ack "$_ack" "$_n" >/dev/null 2>&1 || continue
+    if [ "$_del" = 1 ] && agent-box-session rm --if-archived "$_n" >/dev/null 2>&1; then
+      echo "supervisor: $_n: conversation archived in the app; session removed (transcript kept)" >&2
+    fi
   done < <(printf '%s\n' "$_arch")
 }
 
@@ -2192,6 +2298,7 @@ while true; do
   fi
   sync_codex_threads
   supervise_whatsapp
+  supervise_chat
   supervise_slack
   read -rt 2 -u "$TICK_FD" || :
 done

@@ -72,6 +72,32 @@ setup() {
 }
 
 mkdir -p "$work/bin"
+# `nix-store` shim: --add-root LINK --indirect --realise PATH makes the link
+# and records the root; --query --roots PATH lists the roots naming PATH.
+cat > "$work/bin/nix-store" <<EOF
+#!$BASH_BIN
+printf 'nix-store %s\\n' "\$*" >> "\$HOME/store-calls"
+case "\$1" in
+  (--add-root)
+    ln -sfn "\$5" "\$2" || exit 1
+    printf '%s %s\\n' "\$2" "\$5" >> "\$HOME/roots"
+    exit 0 ;;
+  (--query)
+    [ -r "\$HOME/roots" ] || exit 0
+    while read -r _l _p; do
+      [ "\$_p" = "\$3" ] && [ -L "\$_l" ] && printf '%s -> %s\\n' "\$_l" "\$_p"
+    done < "\$HOME/roots"
+    exit 0 ;;
+esac
+exit 1
+EOF
+chmod +x "$work/bin/nix-store"
+cat > "$work/bin/nix-env" <<EOF
+#!$BASH_BIN
+printf '%s\\n' "\$*" >> "\$HOME/env-calls"
+exit 0
+EOF
+chmod +x "$work/bin/nix-env"
 # `nix` shim: records its argv, and installs a fake binary unless the case
 # asked it to fail (NIX_FAIL).
 cat > "$work/bin/nix" <<EOF
@@ -87,9 +113,20 @@ _bin() {
     (*) return 1 ;;
   esac
 }
+_attr() {
+  case "\$1" in
+    (claude) printf claude-code ;;
+    (*) printf '%s' "\$1" ;;
+  esac
+}
+# The binary lives in a fake store path and the profile links to it, as in
+# a real profile, so the "is the pinned build the one that runs" check has
+# something true to read.
 _make() {
-  printf '#!$BASH_BIN\n' > "\$HOME/.nix-profile/bin/\$1"
-  chmod +x "\$HOME/.nix-profile/bin/\$1"
+  mkdir -p "\$HOME/outs/\$(_attr "\$1")/bin"
+  printf '#!$BASH_BIN\n' > "\$HOME/outs/\$(_attr "\$1")/bin/\$1"
+  chmod +x "\$HOME/outs/\$(_attr "\$1")/bin/\$1"
+  ln -sf "\$HOME/outs/\$(_attr "\$1")/bin/\$1" "\$HOME/.nix-profile/bin/\$1"
 }
 # The upgrade path drives three verbs beyond \`profile add\`, and each has to
 # move the fake binary the way the real one moves the real one - a remove
@@ -97,7 +134,16 @@ _make() {
 # the attribute mapping below, because \`profile rollback\` takes no
 # attribute at all and would fail that mapping.
 case "\$1 \${2:-}" in
-  ("build "*) exit 0 ;;
+  ("build "*)
+    # --print-out-paths: the path the pinned build would have.
+    attr=\${@: -1}; attr=\${attr##*#}
+    printf '%s\n' "\$HOME/outs/\$attr"
+    exit 0 ;;
+  ("profile list")
+    # A case may write \$HOME/profile.json; the default is an empty profile.
+    if [ -r "\$HOME/profile.json" ]; then cat "\$HOME/profile.json"
+    else printf '{"elements":{}}\n'; fi
+    exit 0 ;;
   ("profile remove")
     _n=\$(_bin "\$3") || exit 1
     rm -f "\$HOME/.nix-profile/bin/\$_n"
@@ -158,6 +204,8 @@ setup attr
 is "agent_attr maps claude to the claude-code attribute" \
    "claude-code" "$(agent_attr claude)"
 is "agent_attr maps codex to itself" "codex" "$(agent_attr codex)"
+is "agent_attr maps agy to the antigravity-cli attribute" \
+   "antigravity-cli" "$(agent_attr agy)"
 if agent_attr shell >/dev/null 2>&1; then
   no "agent_attr refuses 'shell'" "it returned success"
 else
@@ -565,8 +613,10 @@ setup upgradenoop
 agent_install claude >/dev/null 2>&1
 : > "$NIX_CALLS"
 agent_upgrade claude >/dev/null 2>&1
-is "an upgrade at the same pin runs no nix at all" \
-   "" "$(cat "$NIX_CALLS")"
+# One read-only call: whether a DIFFERENT element wins the binary name is
+# worth knowing even when the pin matches. Nothing is built or changed.
+is "an upgrade at the same pin only reads the profile" \
+   "profile list --json" "$(cat "$NIX_CALLS")"
 
 # --- an upgrade to a moved pin: build, remove, add, in that order -------
 #
@@ -582,11 +632,13 @@ export AGENT_BOX_NIXPKGS="https://example.invalid/moved.tar.xz"
 agent_upgrade claude >/dev/null 2>&1
 is "an upgrade realizes the new closure first" \
    "build" "$(sed -n 1p "$NIX_CALLS" | cut -d' ' -f1)"
+is "an upgrade lists the profile before it removes" \
+   "profile list --json" "$(sed -n 2p "$NIX_CALLS")"
 is "an upgrade removes before it adds" \
-   "profile remove claude-code" "$(sed -n 2p "$NIX_CALLS")"
+   "profile remove claude-code" "$(sed -n 3p "$NIX_CALLS")"
 is "an upgrade then adds at the new pin" \
    "profile add --impure https://example.invalid/moved.tar.xz#claude-code" \
-   "$(sed -n 3p "$NIX_CALLS")"
+   "$(sed -n 4p "$NIX_CALLS")"
 is "an upgrade records the new pin" \
    "https://example.invalid/moved.tar.xz" "$(cat "$JIT_DIR/claude.pin")"
 if [ -x "$HOME/.nix-profile/bin/claude" ]; then
@@ -622,7 +674,7 @@ export AGENT_BOX_NIXPKGS="https://example.invalid/moved.tar.xz"
 export NIX_ADD_FAIL=moved.tar.xz
 agent_upgrade claude >/dev/null 2>&1
 is "a failed add re-adds from the pin the harness came from" \
-   "profile add --impure $was#claude-code" "$(sed -n 4p "$NIX_CALLS")"
+   "profile add --impure $was#claude-code" "$(sed -n 5p "$NIX_CALLS")"
 is "a failed add leaves the recorded pin at the version installed" \
    "$was" "$(cat "$JIT_DIR/claude.pin")"
 unset NIX_ADD_FAIL
@@ -639,13 +691,168 @@ chmod +x "$HOME/.nix-profile/bin/claude"
 export NIX_ADD_FAIL=nixpkgs.tar.xz
 agent_upgrade claude >/dev/null 2>&1
 is "an unrecorded harness whose add fails is rolled back, not lost" \
-   "profile rollback" "$(sed -n 4p "$NIX_CALLS")"
+   "profile rollback" "$(sed -n 5p "$NIX_CALLS")"
 if [ -x "$HOME/.nix-profile/bin/claude" ]; then
   ok "the rollback leaves the harness installed"
 else
   no "the rollback leaves the harness installed" "no binary in the profile"
 fi
 unset NIX_ADD_FAIL
+
+# --- a detached ~/.nix-profile is re-attached (issue #1182) --------------
+setup repair
+unset XDG_STATE_HOME
+unset XDG_STATE_HOME   # the fixture asserts on the scratch $HOME path
+rm -rf "$HOME/.nix-profile"
+mkdir -p "$HOME/.local/state/nix/profiles"
+fakestore=$work/nix/store/abc-profile; mkdir -p "$fakestore"
+ln -s "$fakestore" "$HOME/.nix-profile-2-link"
+ln -s .nix-profile-2-link "$HOME/.nix-profile"
+ln -s /nix/store/old-profile "$HOME/.local/state/nix/profiles/profile-13-link"
+repair_nix_profile 2>/dev/null
+is "repair: ~/.nix-profile points at the state-dir profile" \
+   "$HOME/.local/state/nix/profiles/profile" "$(readlink "$HOME/.nix-profile")"
+is "repair: a new generation follows the highest existing one" \
+   "profile-14-link" "$(readlink "$HOME/.local/state/nix/profiles/profile")"
+is "repair: the generation keeps the old profile's contents" \
+   "$fakestore" "$(readlink "$HOME/.local/state/nix/profiles/profile-14-link")"
+before=$(readlink "$HOME/.local/state/nix/profiles/profile")
+repair_nix_profile 2>/dev/null
+is "repair is idempotent" "$before" "$(readlink "$HOME/.local/state/nix/profiles/profile")"
+setup repairother
+rm -rf "$HOME/.nix-profile"; mkdir -p "$work/elsewhere"
+ln -s "$work/elsewhere" "$HOME/.nix-profile"
+repair_nix_profile 2>/dev/null
+is "repair leaves a custom ~/.nix-profile link alone" \
+   "$work/elsewhere" "$(readlink "$HOME/.nix-profile")"
+
+# 09 is decimal, a directory name is skipped, a custom-link name is not ours.
+setup repairdec
+unset XDG_STATE_HOME
+rm -rf "$HOME/.nix-profile"
+mkdir -p "$HOME/.local/state/nix/profiles/profile-10-link"
+ln -s /nix/store/old "$HOME/.local/state/nix/profiles/profile-09-link"
+ln -s "$fakestore" "$HOME/.nix-profile-3-link"
+ln -s .nix-profile-3-link "$HOME/.nix-profile"
+repair_nix_profile 2>/dev/null
+is "repair: 09 is decimal and an occupied directory name is skipped" \
+   "profile-11-link" "$(readlink "$HOME/.local/state/nix/profiles/profile")"
+setup repaircustom
+unset XDG_STATE_HOME
+rm -rf "$HOME/.nix-profile"; mkdir -p "$work/elsewhere2"
+ln -s "$work/elsewhere2" "$HOME/.nix-profile-custom-link"
+ln -s .nix-profile-custom-link "$HOME/.nix-profile"
+repair_nix_profile 2>/dev/null
+is "repair leaves .nix-profile-custom-link alone" \
+   ".nix-profile-custom-link" "$(readlink "$HOME/.nix-profile")"
+
+# --- the repaired generation is a real GC root (issue #1182) --------------
+#
+# A link made with a bare `ln` is not a root: the detached chain was the
+# only thing pinning the profile, so pruning it would let GC take the
+# user's tools. The shim records add-root calls; the generation must be one.
+setup rooted
+unset XDG_STATE_HOME
+rm -rf "$HOME/.nix-profile"
+mkdir -p "$HOME/.local/state/nix/profiles"
+ln -s "$fakestore" "$HOME/.nix-profile-2-link"
+ln -s .nix-profile-2-link "$HOME/.nix-profile"
+repair_nix_profile 2>/dev/null
+is "repair registers the new generation as a GC root" \
+   "$HOME/.local/state/nix/profiles/profile-1-link $fakestore" "$(cat "$HOME/roots" 2>/dev/null)"
+
+# A box repaired by the older, bare-ln version has an unrooted generation.
+# It is rooted at the next session start, once, and then left alone.
+setup unrooted
+unset XDG_STATE_HOME
+rm -rf "$HOME/.nix-profile"
+D=$HOME/.local/state/nix/profiles; mkdir -p "$D"
+ln -s "$fakestore" "$D/profile-1-link"; ln -s profile-1-link "$D/profile"
+ln -s "$D/profile" "$HOME/.nix-profile"
+repair_nix_profile 2>/dev/null
+is "an already-repaired profile gets its root" \
+   "$D/profile-1-link $fakestore" "$(cat "$HOME/roots" 2>/dev/null)"
+repair_nix_profile 2>/dev/null
+is "...and only once" "1" "$(wc -l < "$HOME/roots")"
+
+# --- agent_prune ---------------------------------------------------------
+setup prune
+unset XDG_STATE_HOME
+rm -rf "$HOME/.nix-profile"
+D=$HOME/.local/state/nix/profiles; mkdir -p "$D"
+ln -s "$fakestore" "$HOME/.nix-profile-1-link-1-link"
+ln -s .nix-profile-1-link-1-link "$HOME/.nix-profile-1-link"
+ln -s "$fakestore" "$HOME/.nix-profile-2-link"
+ln -s "$work/elsewhere" "$HOME/.nix-profile-custom-link"
+ln -s "$work/elsewhere" "$HOME/.nix-profile-12x-link"
+ln -s "$fakestore" "$D/profile-1-link"; ln -s profile-1-link "$D/profile"
+ln -s "$D/profile" "$HOME/.nix-profile"
+agent_prune >/dev/null 2>&1
+is "prune drops the detached chain" "" \
+   "$(ls -d "$HOME"/.nix-profile-1-link* "$HOME"/.nix-profile-2-link 2>/dev/null)"
+if [ -L "$HOME/.nix-profile-custom-link" ] && [ -L "$HOME/.nix-profile-12x-link" ]; then
+  ok "prune leaves links that are not the exact generation shape"
+else
+  no "prune leaves links that are not the exact generation shape" "removed"
+fi
+is "prune keeps the newest 3 generations by default" \
+   "--profile $D/profile --delete-generations +3" "$(cat "$HOME/env-calls")"
+if grep -q "profile-1-link" "$HOME/roots"; then ok "prune roots the active generation before removing the chain"
+else no "prune roots the active generation before removing the chain" "no root"; fi
+
+setup prunekeep
+unset XDG_STATE_HOME
+rm -rf "$HOME/.nix-profile"
+D=$HOME/.local/state/nix/profiles; mkdir -p "$D"
+ln -s "$fakestore" "$HOME/.nix-profile-1-link"
+ln -s "$fakestore" "$D/profile-1-link"; ln -s profile-1-link "$D/profile"
+ln -s "$D/profile" "$HOME/.nix-profile"
+AGENT_BOX_PROFILE_KEEP=5 agent_prune >/dev/null 2>&1
+is "AGENT_BOX_PROFILE_KEEP sets how many generations stay" \
+   "--profile $D/profile --delete-generations +5" "$(cat "$HOME/env-calls")"
+
+# The chain is the only root while the profile is detached: leave it.
+setup prunedetached
+unset XDG_STATE_HOME
+rm -rf "$HOME/.nix-profile"
+ln -s "$fakestore" "$HOME/.nix-profile-2-link"
+ln -s .nix-profile-2-link "$HOME/.nix-profile"
+agent_prune >/dev/null 2>&1
+if [ -L "$HOME/.nix-profile-2-link" ]; then ok "prune does nothing while ~/.nix-profile is detached"
+else no "prune does nothing while ~/.nix-profile is detached" "removed the chain"; fi
+
+# --- duplicate elements of one attribute (issue #1183) -------------------
+setup dupes
+mkdir -p "$HOME/.nix-profile/bin"
+agent_install codex >/dev/null 2>&1
+cat > "$HOME/profile.json" <<JSON
+{"elements":{
+ "codex":{"attrPath":"legacyPackages.x86_64-linux.codex","storePaths":["/nix/store/a-codex"],"priority":5},
+ "codex-1":{"attrPath":"legacyPackages.x86_64-linux.codex","storePaths":["/nix/store/b-codex"],"priority":5},
+ "codex-profile":{"storePaths":["/nix/store/c-codex-profile"],"priority":0}}}
+JSON
+: > "$NIX_CALLS"
+export AGENT_BOX_NIXPKGS="https://example.invalid/moved.tar.xz"
+agent_upgrade codex >/dev/null 2>&1
+is "an upgrade removes every element of the attribute" \
+   "profile remove codex
+profile remove codex-1" "$(grep '^profile remove' "$NIX_CALLS")"
+
+# The pin matching proves what was installed, not what runs.
+setup override
+agent_install codex >/dev/null 2>&1
+mkdir -p "$HOME/wrap/bin"; printf '#!%s\n' "$BASH_BIN" > "$HOME/wrap/bin/codex"; chmod +x "$HOME/wrap/bin/codex"
+ln -sf "$HOME/wrap/bin/codex" "$HOME/.nix-profile/bin/codex"
+cat > "$HOME/profile.json" <<JSON
+{"elements":{
+ "codex":{"attrPath":"legacyPackages.x86_64-linux.codex","storePaths":["$HOME/outs/codex"],"priority":5},
+ "codex-profile":{"storePaths":["$HOME/wrap"],"priority":0}}}
+JSON
+msg=$(agent_upgrade codex 2>&1 >/dev/null)
+case "$msg" in
+  (*WARNING*codex-profile*priority\ 0*) ok "an override that wins the binary name is reported" ;;
+  (*) no "an override that wins the binary name is reported" "$msg" ;;
+esac
 
 # --- the closed set is named in exactly one place -----------------------
 setup names
