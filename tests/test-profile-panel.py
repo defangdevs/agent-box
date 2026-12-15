@@ -862,6 +862,7 @@ class ProfilePanel(ProfileFixture):
                 "claude", CLAUDE_HELP))
         pane = module.PROFILES_SECTION_TPL.format(
             base="/x", harnesses="", effort="", profiles="", new_secrets="",
+            kv_dialog="",
             modelhints=self.in_fixture(module.render_model_hints,
                                        module.read_profiles()))
         tag = re.search(r'<input[^>]*name="MODEL"[^>]*>', pane).group(0)
@@ -1620,9 +1621,22 @@ class ProfileSecrets(ProfileFixture):
     def test_the_add_form_offers_secrets_only_with_a_broker(self):
         module, _ = self.secret_daemon()
         page = module.render_page()
-        self.assertIn("data-profile-secret-rows", page)
+        self.assertIn('data-kv-add="secret" data-kv-stage', page)
         bare = self.daemon(AGENT_BOX_SECRET_BIN="", AGENT_BOX_SECRET_SOCKET="")
-        self.assertNotIn("data-profile-secret-rows", bare.render_page())
+        self.assertNotIn('data-kv-add="secret" data-kv-stage', bare.render_page())
+
+    def test_values_are_added_and_edited_in_one_dialog(self):
+        """GitHub's environment-secrets pattern: one Add button per section
+        header, edit and delete beside each name, a popup for name and value."""
+        self.write_profile("triage", "HARNESS=claude\nTOKEN=x\n")
+        module, _ = self.secret_daemon()
+        page = module.render_page()
+        self.assertEqual(page.count('id="kv-dialog"'), 1)
+        for kind in ("env", "secret"):
+            self.assertIn('data-kv-add="%s" data-kv-profile="triage"' % kind, page)
+        self.assertIn('data-kv-edit="env" data-kv-profile="triage" data-kv-key="TOKEN"', page)
+        # No inline add forms are left beside the lists.
+        self.assertNotIn(">Add setting<", page)
 
     def test_an_unknown_watch_status_is_not_shown_as_unused(self):
         self.write_profile("triage", "HARNESS=claude\n")

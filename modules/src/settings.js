@@ -1450,30 +1450,122 @@
     }
   });
 
-  // New profiles collect all settings in one save. Keep row indices unique
-  // after removals so the server can pair blank values with the right keys.
-  var profileEnvIndex = 0;
-  document.addEventListener("click", function (e) {
-    var add = e.target.closest("[data-add-profile-env], [data-add-profile-secret]");
-    if (add) {
-      var kind = add.hasAttribute("data-add-profile-secret") ? "secret" : "env";
-      var rows = add.parentElement.querySelector("[data-profile-" + kind + "-rows]");
-      var row = rows.querySelector("[data-profile-" + kind + "-row]").cloneNode(true);
-      profileEnvIndex += 1;
-      row.querySelectorAll("input, textarea").forEach(function (input) {
-        input.name = input.name.replace(/_[0-9]+$/, "_" + profileEnvIndex);
-        input.value = "";
+  // Harness settings and secrets are added and edited in one dialog, as in
+  // GitHub's environment-secrets pane. On a saved profile the dialog posts to
+  // the profile's own endpoint. On the Add profile form it stages the row
+  // instead: the row keeps its name and value in hidden fields, so the one
+  // Save of that form still sends everything, paired by index.
+  var kvIndex = 0;
+  function kvOpen(kind, profile, stageList, li) {
+    var d = document.getElementById("kv-dialog");
+    if (!d || !d.showModal) { return; }
+    var f = d.querySelector("form");
+    var secret = kind === "secret";
+    f.reset();
+    d.dataset.kind = kind;
+    d._kvList = stageList || null;
+    d._kvLi = li || null;
+    f.action = d.dataset.base + (secret ? "/profiles/setsecret" : "/profiles/setkey");
+    f.querySelector("[name=name]").value = profile || "";
+    var envIn = f.querySelector("[data-kv-env]");
+    var secIn = f.querySelector("[data-kv-secret]");
+    envIn.hidden = envIn.disabled = secret;
+    secIn.hidden = secIn.disabled = !secret;
+    envIn.required = !secret;
+    secIn.required = secret;
+    var keyIn = f.querySelector("[name=key]");
+    keyIn.readOnly = false;
+    if (li) {
+      keyIn.value = li.dataset.kvKey;
+      keyIn.readOnly = true;
+      (secret ? secIn : envIn).value = li.querySelector("[data-kv-v]").value;
+    }
+    d.querySelector("[data-kv-title]").textContent =
+      (li ? "Edit " : "Add ") + (secret ? "secret" : "harness setting");
+    d.showModal();
+    (keyIn.readOnly ? (secret ? secIn : envIn) : keyIn).focus();
+  }
+  function kvEditSaved(btn) {
+    var d = document.getElementById("kv-dialog");
+    if (!d || !d.showModal) { return; }
+    kvOpen(btn.getAttribute("data-kv-edit"), btn.getAttribute("data-kv-profile"));
+    var f = d.querySelector("form");
+    var keyIn = f.querySelector("[name=key]");
+    keyIn.value = btn.getAttribute("data-kv-key");
+    keyIn.readOnly = true;
+    d.querySelector("[data-kv-title]").textContent =
+      "Replace " + keyIn.value;
+    f.querySelector(d.dataset.kind === "secret" ? "[data-kv-secret]" : "[data-kv-env]").focus();
+  }
+  function kvStageRow(d, kind, key, value) {
+    var list = d._kvList;
+    var li = d._kvLi;
+    if (!li) {
+      li = Array.prototype.find.call(list.children, function (c) { return c.dataset.kvKey === key; });
+    }
+    if (!li) {
+      li = document.getElementById("kv-row-tpl").content.firstElementChild.cloneNode(true);
+      kvIndex += 1;
+      [["key", "k"], ["value", "v"]].forEach(function (p) {
+        var t = document.createElement("textarea");
+        t.hidden = true;
+        t.name = kind + "_" + p[0] + "_" + kvIndex;
+        t.setAttribute("data-kv-" + p[1], "");
+        li.appendChild(t);
       });
-      rows.appendChild(row);
-      row.querySelector("input").focus();
+      li.dataset.kvKind = kind;
+      list.appendChild(li);
+    }
+    li.dataset.kvKey = key;
+    li.querySelector("code").textContent = key;
+    li.querySelector("[data-kv-k]").value = key;
+    li.querySelector("[data-kv-v]").value = value;
+    list.hidden = false;
+  }
+  document.addEventListener("click", function (e) {
+    var add = e.target.closest("[data-kv-add]");
+    if (add) {
+      var kind = add.getAttribute("data-kv-add");
+      if (add.hasAttribute("data-kv-stage")) {
+        kvOpen(kind, "", add.closest("form").querySelector('[data-kv-list="' + kind + '"]'));
+      } else {
+        kvOpen(kind, add.getAttribute("data-kv-profile"));
+      }
       return;
     }
-    var remove = e.target.closest("[data-remove-profile-env], [data-remove-profile-secret]");
-    if (!remove) { return; }
-    var row = remove.closest("[data-profile-env-row], [data-profile-secret-row]");
-    if (row.parentElement.children.length > 1) { row.remove(); }
-    else { row.querySelectorAll("input, textarea").forEach(function (input) { input.value = ""; }); }
+    var edit = e.target.closest("[data-kv-edit]");
+    if (edit) {
+      var staged = edit.closest("[data-kv-staged]");
+      if (staged) { kvOpen(staged.dataset.kvKind, "", staged.parentElement, staged); }
+      else { kvEditSaved(edit); }
+      return;
+    }
+    var del = e.target.closest("[data-kv-del]");
+    if (del) {
+      var li = del.closest("[data-kv-staged]");
+      var ul = li.parentElement;
+      li.remove();
+      ul.hidden = !ul.children.length;
+      return;
+    }
+    if (e.target.closest("[data-kv-cancel]")) {
+      document.getElementById("kv-dialog").close();
+    }
   });
+  // Capture phase, so a staged save never reaches the page's own fetch
+  // handler below, and a posted one closes the dialog as it goes.
+  document.addEventListener("submit", function (e) {
+    if (!e.target || e.target.id !== "kv-form") { return; }
+    var d = document.getElementById("kv-dialog");
+    if (d._kvList) {
+      e.preventDefault();
+      var f = e.target;
+      var kind = d.dataset.kind;
+      var val = f.querySelector(kind === "secret" ? "[data-kv-secret]" : "[data-kv-env]").value;
+      kvStageRow(d, kind, f.querySelector("[name=key]").value.trim(), val);
+    }
+    setTimeout(function () { d.close(); }, 0);
+  }, true);
 
   // Which page regions a form's answer can change, when that is known to be
   // fewer than all of them: the daemon then renders only those. A secret
@@ -1498,7 +1590,7 @@
   // is harmless.
   function markBusy(f, submitter) {
     var buttons = Array.prototype.slice.call(f.querySelectorAll(
-      '[type="submit"], [data-add-profile-env], [data-add-profile-secret]'));
+      '[type="submit"], [data-kv-add]'));
     var label = submitter && submitter.getAttribute("data-busy-label");
     var text = submitter ? submitter.textContent : "";
     f.setAttribute("aria-busy", "true");
@@ -1570,10 +1662,8 @@
            msg.textContent.indexOf("Profile saved, with a warning:") !== -1));
         if ((!creatingAutomation && !creatingProfile) || saved) {
           f.reset();
-          ["env", "secret"].forEach(function (kind) {
-            var rows = f.querySelectorAll("[data-profile-" + kind + "-row]");
-            for (var i = 1; i < rows.length; i++) { rows[i].remove(); }
-          });
+          f.querySelectorAll("[data-kv-staged]").forEach(function (li) { li.remove(); });
+          f.querySelectorAll("[data-kv-list]").forEach(function (ul) { ul.hidden = true; });
           ed.hidden = true;
         }
       }
