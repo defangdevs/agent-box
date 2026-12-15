@@ -10109,7 +10109,7 @@ CHAT_PAGE = """<!doctype html>
   <span id="status" title="Connecting"></span>
   <h1>@USER@<small>@HOST@</small></h1>
   <button type="button" id="notify" hidden>Notify me</button>
-  <a href="@WORKSPACE@" title="Open the terminal workspace">Terminal</a>
+  <a id="workspace" href="@WORKSPACE@" title="Open the terminal workspace">Terminal</a>
 </header>
 <div id="signin" hidden>Your sign-in to this box expired. <a href="./">Sign in again</a></div>
 </div>

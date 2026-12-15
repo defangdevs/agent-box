@@ -177,7 +177,81 @@ async function runReplies() {
   await tick();
   assert.deepEqual(stub.delays, []);
 }
-runRecovery().then(runReplies).then(
-  () => console.log('sk-ui recovery ok'),
+async function runEnroll() {
+  let createdOpts = null;
+  let enrolledBody = null;
+  let clickHandler = null;
+  const status = { textContent: '' };
+  const addButton = {
+    hidden: false,
+    hasAttribute: (attr) => attr === 'data-sk-enroll',
+    closest: (sel) => (sel.includes('data-sk-enroll') ? addButton : null),
+  };
+  const section = {
+    getAttribute: () => '/alice/settings/sk',
+    querySelector: (sel) => (sel === '[data-sk-enroll]' ? addButton : null),
+  };
+  const sandbox = {
+    window: {
+      PublicKeyCredential: function () {},
+      addEventListener() {},
+      prompt: () => '  MacBook Touch ID  ',
+    },
+    navigator: {
+      credentials: {
+        create: (opts) => {
+          createdOpts = opts;
+          return Promise.resolve({
+            rawId: new Uint8Array([1, 2, 3]).buffer,
+            response: { getPublicKey: () => new Uint8Array([4, 5, 6]).buffer },
+          });
+        },
+      },
+    },
+    location: { hostname: 'box.example.test' },
+    document: {
+      visibilityState: 'visible',
+      getElementById: (id) => (id === 'sk-section' ? section : id === 'sk-status' ? status : null),
+      addEventListener: (name, fn) => { if (name === 'click') clickHandler = fn; },
+      querySelector: (sel) => (sel === 'meta[name="agent-box-sk"]'
+        ? { getAttribute: () => '/alice/settings/sk' } : null),
+    },
+    setInterval() {}, setTimeout() {},
+    fetch: (url, init) => {
+      if (url === '/alice/settings/sk/enroll') {
+        enrolledBody = JSON.parse(init.body);
+        return Promise.resolve({ json: () => Promise.resolve({ ok: true }) });
+      }
+      return Promise.resolve({ json: () => Promise.resolve({ ok: true, keys: [] }) });
+    },
+    crypto: { getRandomValues: (arr) => arr.fill(7) },
+    Uint8Array,
+    btoa: (s) => Buffer.from(s, 'binary').toString('base64'),
+    atob: (s) => Buffer.from(s, 'base64').toString('binary'),
+  };
+  vm.runInNewContext(block, sandbox); // NOSONAR
+  assert.ok(clickHandler, 'click listener registered');
+  clickHandler({ target: addButton });
+  await tick();
+  await tick();
+  assert.ok(createdOpts && createdOpts.publicKey, 'credentials.create called');
+  const sel = createdOpts.publicKey.authenticatorSelection;
+  // Issue #1231: allow both platform (Touch ID/Windows Hello) and cross-platform
+  // (USB/QR passkeys), and request residentKey: preferred for Android/iOS passkeys.
+  assert.equal(sel.authenticatorAttachment, undefined);
+  assert.equal(sel.residentKey, 'preferred');
+  assert.equal(sel.userVerification, 'preferred');
+  assert.deepEqual(
+    JSON.parse(JSON.stringify(createdOpts.publicKey.pubKeyCredParams)),
+    [{ type: 'public-key', alg: -7 }],
+  );
+  assert.equal(createdOpts.publicKey.user.name, 'MacBook Touch ID');
+  assert.equal(createdOpts.publicKey.user.displayName, 'MacBook Touch ID');
+  assert.equal(enrolledBody.label, 'MacBook Touch ID');
+  assert.equal(status.textContent, 'Security key added.');
+}
+
+runRecovery().then(runReplies).then(runEnroll).then(
+  () => console.log('sk-ui recovery and enroll ok'),
   (error) => { console.error(error); process.exitCode = 1; },
 );
