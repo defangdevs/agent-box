@@ -138,6 +138,20 @@ class WatchRouteTest(unittest.TestCase):
             self.assertEqual(Path(made).parent, self.wr.STATE / "tmp")
         self.assertEqual((self.wr.STATE / "tmp").stat().st_mode & 0o777, 0o700)
 
+    def test_private_tmp_keeps_state_private_and_falls_back_when_unusable(self):
+        self.addCleanup(setattr, tempfile, "tempdir", tempfile.tempdir)
+        old = os.umask(0o022)
+        self.addCleanup(os.umask, old)
+        tempfile.tempdir = None
+        self.wr.use_private_tmp()
+        self.assertEqual(self.wr.STATE.stat().st_mode & 0o777, 0o700)
+        (self.wr.STATE / "tmp").chmod(0o500)
+        self.addCleanup((self.wr.STATE / "tmp").chmod, 0o700)
+        tempfile.tempdir = None
+        self.wr.use_private_tmp()
+        if os.geteuid() != 0:
+            self.assertIsNone(tempfile.tempdir)
+
     def test_routed_source_uses_configured_webhook_state(self):
         state = self.home / "custom-webhook"
         state.mkdir()

@@ -782,7 +782,14 @@ def use_private_tmp():
     back "no-answer" and started a worker: the router never once chose a session.
     Keep temp files under our own state directory, which the unit can write."""
     directory = STATE / "tmp"
-    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        # STATE first and private, so umask 022 cannot leave it 0755.
+        STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+        directory.mkdir(mode=0o700, exist_ok=True)
+        if not os.access(directory, os.W_OK | os.X_OK):
+            return  # unusable: keep the default temp-dir fallback
+    except OSError:
+        return
     tempfile.tempdir = str(directory)
 
 
