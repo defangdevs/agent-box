@@ -159,6 +159,11 @@ def route_request(messages, message):
         # The parent was pinned when the message was accepted; the lookup is
         # only for messages accepted before that was recorded.
         quoted = message.get("rp") or answer_parent(messages, quoted)
+    # The chat log records which session each routed message went to, and it
+    # outlives the router's own state. Pass that session along, so a quote
+    # still reaches its session when the router has forgotten the decision.
+    parent = find(messages, quoted) if isinstance(quoted, str) else None
+    quoted_session = parent.get("session") if parent and parent.get("state") == "routed" else None
     recent = []
     for earlier in messages:
         if earlier["id"] == message["id"]:
@@ -170,7 +175,8 @@ def route_request(messages, message):
         "channel": "web",
         "message": {"id": message["id"], "text": spoken_text(message), "ts": message.get("at"),
                     "attachments": describe_files(message.get("files")),
-                    "reply_to_message": quoted if isinstance(quoted, str) and quoted.startswith("w") else None},
+                    "reply_to_message": quoted if isinstance(quoted, str) and quoted.startswith("w") else None,
+                    "reply_to_session": quoted_session if isinstance(quoted_session, str) else None},
         "reply": "%s reply %s" % (CHAT_BIN, message["id"]),
         "ack": "%s ack %s" % (CHAT_BIN, message["id"]),
         "recent": recent[-RECENT:],

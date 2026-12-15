@@ -265,6 +265,7 @@ class ChatTest(unittest.TestCase):
         self.drain()
         last = self.requests()[-1]
         self.assertEqual(last["message"]["reply_to_message"], first)
+        self.assertEqual(last["message"]["reply_to_session"], "web-alpha")
         self.assertEqual(last["recent"], [{"id": first, "session": "web-alpha", "reply": "the answer"}])
 
     def test_compaction_keeps_recent_and_pending_messages_under_a_new_epoch(self):

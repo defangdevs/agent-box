@@ -14015,6 +14015,16 @@ def route_request(request, router=None):
             # router a bare entry for the call only, never saved as history.
             if name not in known:
                 sessions.append({"id": name, "messages": []})
+    # The router state can be lost (a deleted or unreadable state.json), and
+    # then the quote above finds no decision. A channel that keeps its own log
+    # (the chat app) names the quoted message's session. It is only a hint:
+    # the session must still be a live router candidate. A decision that exists
+    # but names a replaced session is not overridden.
+    named = message.get("reply_to_session")
+    if not isinstance(previous, dict) and isinstance(named, str) and named in live:
+        route_message["reply_to"] = named
+        if named not in known:
+            sessions.append({"id": named, "messages": []})
     decision = router.route(route_message, sessions, current, backend=router_backend(router))
     if decision.get("reason") == "fallback" and decision.get("error"):
         try:
@@ -14310,6 +14320,11 @@ def route_request(messages, message):
         # The parent was pinned when the message was accepted; the lookup is
         # only for messages accepted before that was recorded.
         quoted = message.get("rp") or answer_parent(messages, quoted)
+    # The chat log records which session each routed message went to, and it
+    # outlives the router's own state. Pass that session along, so a quote
+    # still reaches its session when the router has forgotten the decision.
+    parent = find(messages, quoted) if isinstance(quoted, str) else None
+    quoted_session = parent.get("session") if parent and parent.get("state") == "routed" else None
     recent = []
     for earlier in messages:
         if earlier["id"] == message["id"]:
@@ -14321,7 +14336,8 @@ def route_request(messages, message):
         "channel": "web",
         "message": {"id": message["id"], "text": spoken_text(message), "ts": message.get("at"),
                     "attachments": describe_files(message.get("files")),
-                    "reply_to_message": quoted if isinstance(quoted, str) and quoted.startswith("w") else None},
+                    "reply_to_message": quoted if isinstance(quoted, str) and quoted.startswith("w") else None,
+                    "reply_to_session": quoted_session if isinstance(quoted_session, str) else None},
         "reply": "%s reply %s" % (CHAT_BIN, message["id"]),
         "ack": "%s ack %s" % (CHAT_BIN, message["id"]),
         "recent": recent[-RECENT:],
@@ -37110,6 +37126,18 @@ STYLE = """<style>
   a.back:hover { color: #e6edf3; }
   .note { color: #8b949e; font-size: 13px; margin: 6px 0 0; }
   .sub-head { font-size: 13px; font-weight: 600; margin: 14px 0 0; }
+  .kv-head { display: flex; align-items: center; justify-content: space-between;
+             gap: 8px; margin-top: 14px; }
+  .kv-head .sub-head { margin: 0; }
+  .kv-dialog { background: #161b22; color: #e6edf3; border: 1px solid #30363d;
+               border-radius: 8px; padding: 16px; width: min(420px, calc(100vw - 32px)); }
+  .kv-dialog::backdrop { background: rgba(1, 4, 9, .7); }
+  .kv-dialog [hidden] { display: none; }
+  .kv-dialog h3 { margin: 0 0 12px; font-size: 15px; }
+  .kv-dialog label { display: block; margin-bottom: 12px; font-size: 13px; }
+  .kv-dialog label > input, .kv-dialog label > textarea { display: block; width: 100%;
+               box-sizing: border-box; margin-top: 4px; }
+  .kv-actions { justify-content: flex-end; margin: 0; }
   .note a { color: #58a6ff; text-decoration: none; }
   .note a:hover { text-decoration: underline; }
   code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -37693,6 +37721,51 @@ SESSIONS_SECTION_TPL = """<section>
 # own, it is a thing you pick in the row above, and the two panels read in
 # the order the work happens. The note says which way the override runs,
 # because the session row now has two controls that both name a harness.
+# The secrets half of the Add profile form, drawn only when the box has a
+# secret broker. Same split as the edit pane: harness environment above, secrets
+# for tools here. Values reach the broker after the profile file is written.
+NEW_PROFILE_SECRETS = """<div class="kv-head">
+          <p class="sub-head">Secrets for tools</p>
+          <button type="button" class="btn" data-kv-add="secret" data-kv-stage>Add</button>
+        </div>
+        <p class="note">Optional. Values the assistant never sees. It can only
+        ask a tool (<code>exec_with_secrets</code>) to run one command with
+        chosen secrets. A name can be a secret or a harness setting, not both.</p>
+        <ul class="tbl subs" data-kv-list="secret" hidden></ul>"""
+
+# One dialog for every add/edit of a harness setting or secret, the way
+# GitHub's "environment secrets" pane does it: a single Add button in the
+# section header, edit and delete beside each name, and a name/value popup.
+# settings.js points the form at the right endpoint, or stages the row in the
+# Add profile form. The row template there is what a staged row looks like.
+def kv_dialog_html(base):
+    return (
+        f'<dialog id="kv-dialog" class="kv-dialog" data-base="{base}">'
+        f'<form method="post" id="kv-form">'
+        f'<h3 data-kv-title></h3>'
+        f'<input type="hidden" name="name">'
+        f'<label>Name<input type="text" name="key" required '
+        f'pattern="[A-Za-z_][A-Za-z0-9_]*" autocomplete="off" '
+        f'spellcheck="false" placeholder="NAME"></label>'
+        f'<label>Value<input type="password" name="value" data-kv-env '
+        f'autocomplete="off" placeholder="value">'
+        f'<textarea name="value" class="secret-value" rows="3" data-kv-secret '
+        f'spellcheck="false" autocomplete="off" placeholder="value" hidden '
+        f'disabled></textarea></label>'
+        f'<div class="row kv-actions">'
+        f'<button type="button" class="btn" data-kv-cancel>Cancel</button>'
+        f'<button type="submit" class="btn">Save</button></div>'
+        f'</form>'
+        f'<template id="kv-row-tpl"><li data-kv-staged>'
+        f'<span class="nm">{ICON_LOCK}<code></code></span>'
+        f'<span class="acts">'
+        f'<button type="button" class="icon" data-kv-edit aria-label="Edit" '
+        f'title="Edit">{ICON_PENCIL}</button>'
+        f'<button type="button" class="icon idanger" data-kv-del '
+        f'aria-label="Remove" title="Remove">{ICON_TRASH}</button></span>'
+        f'</li></template></dialog>')
+
+
 PROFILES_SECTION_TPL = """<section>
     <div class="sec-head">
       <h2 id="profiles">Profiles<a class="heading-anchor" href="#profiles" aria-label="Copy link to Profiles" title="Copy link to Profiles"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M7.775 3.275a3.25 3.25 0 0 1 4.596 0l.354.354a3.25 3.25 0 0 1 0 4.596l-2.25 2.25a3.25 3.25 0 0 1-4.596 0 .75.75 0 0 1 1.06-1.06 1.75 1.75 0 0 0 2.475 0l2.25-2.25a1.75 1.75 0 0 0 0-2.475l-.354-.354a1.75 1.75 0 0 0-2.475 0L7.7 5.47a.75.75 0 1 1-1.06-1.06Zm.45 9.45a3.25 3.25 0 0 1-4.596 0l-.354-.354a3.25 3.25 0 0 1 0-4.596l2.25-2.25a3.25 3.25 0 0 1 4.596 0 .75.75 0 0 1-1.06 1.06 1.75 1.75 0 0 0-2.475 0l-2.25 2.25a1.75 1.75 0 0 0 0 2.475l.354.354a1.75 1.75 0 0 0 2.475 0L8.3 10.53a.75.75 0 1 1 1.06 1.06Z"/></svg></a></h2>
@@ -37722,17 +37795,15 @@ PROFILES_SECTION_TPL = """<section>
           <textarea name="SYSTEM_PROMPT" rows="2" spellcheck="false"
                     placeholder="instructions (optional) &mdash; used for every session with this profile"></textarea>
         </div>
-        <div data-profile-env-rows>
-          <div class="row env-row" data-profile-env-row>
-            <input type="text" name="env_key_0" placeholder="KEY_NAME (optional)"
-                   pattern="[A-Za-z_][A-Za-z0-9_]*" autocomplete="off"
-                   aria-label="Environment setting name">
-            <input type="password" name="env_value_0" placeholder="value"
-                   autocomplete="off" aria-label="Value for that setting">
-            <button type="button" class="btn" data-remove-profile-env>Remove</button>
-          </div>
+        <div class="kv-head">
+          <p class="sub-head">Harness environment</p>
+          <button type="button" class="btn" data-kv-add="env" data-kv-stage>Add</button>
         </div>
-        <button type="button" class="btn" data-add-profile-env>Add setting</button>
+        <p class="note">Optional variables the assistant itself starts with:
+        API keys, endpoint URLs and other settings that control how it runs.
+        The assistant and every tool it runs can read them.</p>
+        <ul class="tbl subs" data-kv-list="env" hidden></ul>
+        {new_secrets}
         <p class="note">Saving a profile with the same name updates it.
         Leave an optional launch field blank to remove its current value.
         Sessions under the same account can access one another&rsquo;s values;
@@ -37743,6 +37814,7 @@ PROFILES_SECTION_TPL = """<section>
       </form>
     </div>
     <div id="profiles-list">{profiles}{modelhints}</div>
+    {kv_dialog}
   </section>"""
 
 # The webhook panel (issue #227), settings page only: the workspace root
@@ -42020,29 +42092,122 @@ var qrcode = function() {
     }
   });
 
-  // New profiles collect all settings in one save. Keep row indices unique
-  // after removals so the server can pair blank values with the right keys.
-  var profileEnvIndex = 0;
-  document.addEventListener("click", function (e) {
-    var add = e.target.closest("[data-add-profile-env]");
-    if (add) {
-      var rows = add.parentElement.querySelector("[data-profile-env-rows]");
-      var row = rows.querySelector("[data-profile-env-row]").cloneNode(true);
-      profileEnvIndex += 1;
-      row.querySelectorAll("input").forEach(function (input) {
-        input.name = input.name.replace(/_[0-9]+$/, "_" + profileEnvIndex);
-        input.value = "";
+  // Harness settings and secrets are added and edited in one dialog, as in
+  // GitHub's environment-secrets pane. On a saved profile the dialog posts to
+  // the profile's own endpoint. On the Add profile form it stages the row
+  // instead: the row keeps its name and value in hidden fields, so the one
+  // Save of that form still sends everything, paired by index.
+  var kvIndex = 0;
+  function kvOpen(kind, profile, stageList, li) {
+    var d = document.getElementById("kv-dialog");
+    if (!d || !d.showModal) { return; }
+    var f = d.querySelector("form");
+    var secret = kind === "secret";
+    f.reset();
+    d.dataset.kind = kind;
+    d._kvList = stageList || null;
+    d._kvLi = li || null;
+    f.action = d.dataset.base + (secret ? "/profiles/setsecret" : "/profiles/setkey");
+    f.querySelector("[name=name]").value = profile || "";
+    var envIn = f.querySelector("[data-kv-env]");
+    var secIn = f.querySelector("[data-kv-secret]");
+    envIn.hidden = envIn.disabled = secret;
+    secIn.hidden = secIn.disabled = !secret;
+    envIn.required = !secret;
+    secIn.required = secret;
+    var keyIn = f.querySelector("[name=key]");
+    keyIn.readOnly = false;
+    if (li) {
+      keyIn.value = li.dataset.kvKey;
+      keyIn.readOnly = true;
+      (secret ? secIn : envIn).value = li.querySelector("[data-kv-v]").value;
+    }
+    d.querySelector("[data-kv-title]").textContent =
+      (li ? "Edit " : "Add ") + (secret ? "secret" : "harness setting");
+    d.showModal();
+    (keyIn.readOnly ? (secret ? secIn : envIn) : keyIn).focus();
+  }
+  function kvEditSaved(btn) {
+    var d = document.getElementById("kv-dialog");
+    if (!d || !d.showModal) { return; }
+    kvOpen(btn.getAttribute("data-kv-edit"), btn.getAttribute("data-kv-profile"));
+    var f = d.querySelector("form");
+    var keyIn = f.querySelector("[name=key]");
+    keyIn.value = btn.getAttribute("data-kv-key");
+    keyIn.readOnly = true;
+    d.querySelector("[data-kv-title]").textContent =
+      "Replace " + keyIn.value;
+    f.querySelector(d.dataset.kind === "secret" ? "[data-kv-secret]" : "[data-kv-env]").focus();
+  }
+  function kvStageRow(d, kind, key, value) {
+    var list = d._kvList;
+    var li = d._kvLi;
+    if (!li) {
+      li = Array.prototype.find.call(list.children, function (c) { return c.dataset.kvKey === key; });
+    }
+    if (!li) {
+      li = document.getElementById("kv-row-tpl").content.firstElementChild.cloneNode(true);
+      kvIndex += 1;
+      [["key", "k"], ["value", "v"]].forEach(function (p) {
+        var t = document.createElement("textarea");
+        t.hidden = true;
+        t.name = kind + "_" + p[0] + "_" + kvIndex;
+        t.setAttribute("data-kv-" + p[1], "");
+        li.appendChild(t);
       });
-      rows.appendChild(row);
-      row.querySelector("input").focus();
+      li.dataset.kvKind = kind;
+      list.appendChild(li);
+    }
+    li.dataset.kvKey = key;
+    li.querySelector("code").textContent = key;
+    li.querySelector("[data-kv-k]").value = key;
+    li.querySelector("[data-kv-v]").value = value;
+    list.hidden = false;
+  }
+  document.addEventListener("click", function (e) {
+    var add = e.target.closest("[data-kv-add]");
+    if (add) {
+      var kind = add.getAttribute("data-kv-add");
+      if (add.hasAttribute("data-kv-stage")) {
+        kvOpen(kind, "", add.closest("form").querySelector('[data-kv-list="' + kind + '"]'));
+      } else {
+        kvOpen(kind, add.getAttribute("data-kv-profile"));
+      }
       return;
     }
-    var remove = e.target.closest("[data-remove-profile-env]");
-    if (!remove) { return; }
-    var row = remove.closest("[data-profile-env-row]");
-    if (row.parentElement.children.length > 1) { row.remove(); }
-    else { row.querySelectorAll("input").forEach(function (input) { input.value = ""; }); }
+    var edit = e.target.closest("[data-kv-edit]");
+    if (edit) {
+      var staged = edit.closest("[data-kv-staged]");
+      if (staged) { kvOpen(staged.dataset.kvKind, "", staged.parentElement, staged); }
+      else { kvEditSaved(edit); }
+      return;
+    }
+    var del = e.target.closest("[data-kv-del]");
+    if (del) {
+      var li = del.closest("[data-kv-staged]");
+      var ul = li.parentElement;
+      li.remove();
+      ul.hidden = !ul.children.length;
+      return;
+    }
+    if (e.target.closest("[data-kv-cancel]")) {
+      document.getElementById("kv-dialog").close();
+    }
   });
+  // Capture phase, so a staged save never reaches the page's own fetch
+  // handler below, and a posted one closes the dialog as it goes.
+  document.addEventListener("submit", function (e) {
+    if (!e.target || e.target.id !== "kv-form") { return; }
+    var d = document.getElementById("kv-dialog");
+    if (d._kvList) {
+      e.preventDefault();
+      var f = e.target;
+      var kind = d.dataset.kind;
+      var val = f.querySelector(kind === "secret" ? "[data-kv-secret]" : "[data-kv-env]").value;
+      kvStageRow(d, kind, f.querySelector("[name=key]").value.trim(), val);
+    }
+    setTimeout(function () { d.close(); }, 0);
+  }, true);
 
   // Which page regions a form's answer can change, when that is known to be
   // fewer than all of them: the daemon then renders only those. A secret
@@ -42066,7 +42231,8 @@ var qrcode = function() {
   // it. The form is often replaced by the answer; undoing a detached form
   // is harmless.
   function markBusy(f, submitter) {
-    var buttons = Array.prototype.slice.call(f.querySelectorAll('[type="submit"]'));
+    var buttons = Array.prototype.slice.call(f.querySelectorAll(
+      '[type="submit"], [data-kv-add]'));
     var label = submitter && submitter.getAttribute("data-busy-label");
     var text = submitter ? submitter.textContent : "";
     f.setAttribute("aria-busy", "true");
@@ -42138,8 +42304,8 @@ var qrcode = function() {
            msg.textContent.indexOf("Profile saved, with a warning:") !== -1));
         if ((!creatingAutomation && !creatingProfile) || saved) {
           f.reset();
-          var rows = f.querySelectorAll("[data-profile-env-row]");
-          for (var i = 1; i < rows.length; i++) { rows[i].remove(); }
+          f.querySelectorAll("[data-kv-staged]").forEach(function (li) { li.remove(); });
+          f.querySelectorAll("[data-kv-list]").forEach(function (ul) { ul.hidden = true; });
           ed.hidden = true;
         }
       }
@@ -43294,7 +43460,11 @@ def render_profiles(profiles, usage=None, secrets=None, usage_unknown=False):
             k = html.escape(key)
             chips.append(
                 f'<li><span class="nm">{ICON_LOCK}<code>{k}</code></span>'
-                f'<span class="acts"><form class="inline" method="post" '
+                f'<span class="acts">'
+                f'<button type="button" class="icon" data-kv-edit="env" '
+                f'data-kv-profile="{safe}" data-kv-key="{k}" aria-label="Edit" '
+                f'title="Replace the value of {k}">{ICON_PENCIL}</button>'
+                f'<form class="inline" method="post" '
                 f'action="{base}/profiles/delkey" '
                 f'onsubmit="return confirm(\'Remove {k} from profile {safe}?\');">'
                 f'<input type="hidden" name="name" value="{safe}">'
@@ -43313,7 +43483,11 @@ def render_profiles(profiles, usage=None, secrets=None, usage_unknown=False):
                 if item["configured"]:
                     rows_s.append(
                         f'<li><span class="nm">{ICON_LOCK}<code>{n}</code></span>'
-                        f'<span class="acts"><form class="inline" method="post" '
+                        f'<span class="acts">'
+                        f'<button type="button" class="icon" data-kv-edit="secret" '
+                        f'data-kv-profile="{safe}" data-kv-key="{n}" aria-label="Edit" '
+                        f'title="Replace the value of {n}">{ICON_PENCIL}</button>'
+                        f'<form class="inline" method="post" '
                         f'action="{base}/profiles/delsecret" '
                         f'onsubmit="return confirm(\'Remove secret {n} from profile {safe}?\');">'
                         f'<input type="hidden" name="name" value="{safe}">'
@@ -43328,21 +43502,14 @@ def render_profiles(profiles, usage=None, secrets=None, usage_unknown=False):
             secret_list = ('<ul class="tbl subs">' + "".join(rows_s) + "</ul>") if rows_s else (
                 '<p class="note">No secrets.</p>')
             secret_half = (
-                f'<p class="sub-head">Secrets for tools</p>'
+                f'<div class="kv-head"><p class="sub-head">Secrets for tools</p>'
+                f'<button type="button" class="btn" data-kv-add="secret" '
+                f'data-kv-profile="{safe}">Add</button></div>'
                 f'<p class="note">Values the assistant never sees. It can only '
                 f'ask a tool (<code>exec_with_secrets</code>) to run one command '
                 f'with chosen secrets. Values are hidden after you save them. '
                 f'A name can be a secret or a harness setting, not both.</p>'
-                f'{secret_list}'
-                f'<form class="row" method="post" action="{base}/profiles/setsecret">'
-                f'<input type="hidden" name="name" value="{safe}">'
-                f'<input type="text" name="key" placeholder="SECRET_NAME" required '
-                f'pattern="[A-Za-z_][A-Za-z0-9_]*" autocomplete="off" '
-                f'aria-label="Secret name for {safe}">'
-                f'<textarea name="value" class="secret-value" rows="1" '
-                f'spellcheck="false" placeholder="value" required '
-                f'autocomplete="off" aria-label="Secret value for {safe}"></textarea>'
-                f'<button type="submit" class="btn">Add secret</button></form>')
+                f'{secret_list}')
         # Pre-filled edit form: the launch fields come back as they are
         # stored, so an edit is an edit and not a retype. SYSTEM_PROMPT is a
         # textarea for the same reason it is one above — it can span lines.
@@ -43410,21 +43577,15 @@ def render_profiles(profiles, usage=None, secrets=None, usage_unknown=False):
             f'spellcheck="false" placeholder="instructions" '
             f'aria-label="Instructions for {safe}">{prompt_val}</textarea></div>'
             f'</form>'
-            f'<p class="sub-head">Harness environment</p>'
+            f'<div class="kv-head"><p class="sub-head">Harness environment</p>'
+            f'<button type="button" class="btn" data-kv-add="env" '
+            f'data-kv-profile="{safe}">Add</button></div>'
             f'<p class="note">Variables the assistant itself starts with: API '
             f'keys, endpoint URLs and other settings that control how it runs. '
             f'The assistant and every tool it runs can read them, and so can '
             f'other sessions under the same account. Do not use profiles to '
             f'separate trusted and untrusted work. Values are hidden here.</p>'
             f'{env_list}'
-            f'<form class="row" method="post" action="{base}/profiles/setkey">'
-            f'<input type="hidden" name="name" value="{safe}">'
-            f'<input type="text" name="key" placeholder="KEY_NAME" required '
-            f'pattern="[A-Za-z_][A-Za-z0-9_]*" autocomplete="off" '
-            f'aria-label="Setting name for {safe}">'
-            f'<input type="password" name="value" placeholder="value" required '
-            f'autocomplete="off" aria-label="Value for that key">'
-            f'<button type="submit" class="btn">Add setting</button></form>'
             f'{secret_half}'
             f'</div></details></li>'
         )
@@ -44922,6 +45083,8 @@ def render_page(message="", kind="ok", prefer_connect_feedback=False,
                                          read_profile_secrets(profiles),
                                          usage_unknown),
                 modelhints=render_model_hints(profiles),
+                new_secrets=NEW_PROFILE_SECRETS if secrets_enabled() else "",
+                kv_dialog=kv_dialog_html(html.escape(BASE)),
             ) if want("profiles-list") else "",
             webhooks_section=webhooks_section,
             connect_section=connect_section,
@@ -50766,6 +50929,57 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     return
                 seen.add(env_key)
                 assignments.append((env_key, env_value.replace("\r\n", "\n").replace("\r", "\n")))
+            # Secrets for tools, from the Add profile form: validated with the
+            # rest so a bad row saves nothing, written to the broker once the
+            # profile file exists.
+            new_secrets = []
+            secret_indices = set()
+            for field in form:
+                match = re.fullmatch(r"secret_(?:key|value)_([0-9]+)", field)
+                if match:
+                    secret_indices.add(match.group(1))
+            existing_env = (read_profiles().get(name) or {}).get("env", {})
+            secret_seen = set()
+            for index in sorted(secret_indices, key=int):
+                secret_key = form.get("secret_key_" + index, [""])[0].strip()
+                secret_value = form.get("secret_value_" + index, [""])[0]
+                if not secret_key:
+                    if secret_value:
+                        self._send_html(render_page(
+                            "Enter a name for each secret value.",
+                            kind="error"), status=400)
+                        return
+                    continue
+                message = None
+                if not secrets_enabled():
+                    message = ("This box has no secret broker, so there is "
+                               "nowhere to keep a secret.")
+                elif not KEY_RE.match(secret_key):
+                    message = ("Invalid secret name. Use letters, digits and "
+                               "underscores; do not start with a digit.")
+                elif secret_key in secret_seen:
+                    message = "Each secret must have a different name."
+                elif secret_key in seen or secret_key in existing_env:
+                    message = ("%s is also a harness setting of profile %s. A "
+                               "name can be a secret or a harness setting, "
+                               "not both." % (secret_key, name))
+                if message:
+                    self._send_html(render_page(message, kind="error"), status=400)
+                    return
+                secret_value = secret_value.replace("\r\n", "\n").replace("\r", "\n")
+                # The broker's own limits (secret-protocol.py), checked here so
+                # a bad row cannot leave the profile half saved.
+                if len(secret_key) > 64:
+                    message = "A secret name is at most 64 characters."
+                elif (not secret_value or "\0" in secret_value
+                        or len(secret_value.encode("utf-8")) > 32 * 1024):
+                    message = ("The value of secret %s must be text, not "
+                               "empty, at most 32 KiB." % secret_key)
+                if message:
+                    self._send_html(render_page(message, kind="error"), status=400)
+                    return
+                secret_seen.add(secret_key)
+                new_secrets.append((secret_key, secret_value))
             try:
                 profile_write(name, assignments, drop=drop)
             except EnvStoreError as exc:
@@ -50774,6 +50988,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                 kind="error"),
                     status=400)
                 return
+            for secret_key, secret_value in new_secrets:
+                ok, answer = secret_call(name, "set", secret_key, secret_value)
+                if not ok:
+                    self._send_html(render_page(
+                        "Profile saved, but secret %s was not: %s"
+                        % (secret_key, answer), kind="error"), status=400)
+                    return
             # The resolver has the last word on what this profile actually
             # starts, so a key its harness cannot use is reported HERE and not
             # at the next session start (codex has no --append-system-prompt).
