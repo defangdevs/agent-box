@@ -47451,6 +47451,7 @@ header button, header a {
   padding: 8px 10px;
   padding-bottom: calc(8px + env(safe-area-inset-bottom));
 }
+#composer.kbd { padding-bottom: 8px; }
 #text {
   flex: 1;
   min-height: 42px;
@@ -47545,6 +47546,10 @@ CHAT_SCRIPT = """
   var workspace = document.getElementById("workspace");
   var form = document.getElementById("composer");
   var input = document.getElementById("text");
+  // With the keyboard up the home indicator is covered, so the composer must
+  // not keep its bottom safe-area padding (it shows as a large empty margin).
+  input.addEventListener("focus", function () { form.classList.add("kbd"); });
+  input.addEventListener("blur", function () { form.classList.remove("kbd"); });
   var quoteBar = document.getElementById("quote");
   var quoteText = document.getElementById("quote-text");
   var statusDot = document.getElementById("status");
