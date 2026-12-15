@@ -275,6 +275,9 @@
     b.appendChild(meta);
     b.addEventListener("click", function (event) {
       if (event.target.closest("a, button")) return;
+      // A selection (drag or long-press) is not a tap: keep it, do not reply.
+      var sel = window.getSelection && window.getSelection();
+      if (sel && !sel.isCollapsed && sel.toString().length > 0) return;
       startQuote(item.id, item.text);
     });
     row.appendChild(b);
