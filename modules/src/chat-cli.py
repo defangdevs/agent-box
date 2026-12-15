@@ -48,6 +48,9 @@ CHAT_BIN = "agent-box-chat"
 TRANSCRIBE_TIMEOUT = 600
 TRANSCRIBE_MODEL = os.environ.get("AGENT_BOX_CHAT_TRANSCRIBE_MODEL", "").strip() or "base"
 NO_SPEECH = "(no speech was recognised in this voice message)"
+TRANSCRIPT_MAX = 20_000    # characters kept per message: the router request must stay under its limit
+CUT_SHORT = "(the recording is longer than 15 minutes: only the start was transcribed)"
+NOT_AUDIO = "(this file could not be read as audio, so it was not transcribed)"
 
 
 def route_bin():
@@ -96,8 +99,10 @@ def audio_files(message):
 
 def transcribe(path):
     """The words in one audio file, from agent-box-transcribe in its own process
-    group; raises ChatError when it fails. A recording it had to cut short is a
-    failure too, so a long note is never routed as if it were whole."""
+    group; raises ChatError when it fails for a reason that may pass (a busy
+    box, a missing model). A recording it had to cut short keeps what was
+    transcribed, marked so; a file that is not audio at all gives a marker, since
+    waiting would never change that and later messages must not wait for it."""
     binary = os.environ.get("AGENT_BOX_TRANSCRIBE_BIN", "").strip() or shutil.which("agent-box-transcribe")
     if not binary:
         raise ChatError("agent-box-transcribe is not on PATH")
@@ -113,12 +118,15 @@ def transcribe(path):
             pass
         proc.communicate()
         raise ChatError("transcription took longer than %d s" % TRANSCRIBE_TIMEOUT)
-    if "WARNING: the audio is longer than" in (err or ""):
-        raise ChatError("the voice message is too long to transcribe completely; send a shorter one")
     if proc.returncode != 0:
         detail = (err or out or "").strip().splitlines()
+        if "could not decode" in (err or ""):
+            return NOT_AUDIO
         raise ChatError((detail[-1] if detail else "transcriber exit %d" % proc.returncode)[-300:])
-    return " ".join((out or "").split())
+    text = " ".join((out or "").split())
+    if "WARNING: the audio is longer than" in (err or ""):
+        text = (text + " " + CUT_SHORT).strip()
+    return text
 
 
 def transcribe_message(message):
@@ -129,6 +137,8 @@ def transcribe_message(message):
         return message
     texts = [transcribe(os.path.join(chat_media_dir(), entry["id"])) for entry in audio_files(message)]
     text = "\n".join(t for t in texts if t)
+    if len(text) > TRANSCRIPT_MAX:
+        text = text[:TRANSCRIPT_MAX] + " (transcript cut here: too long)"
     chat_append({"t": "transcript", "id": message["id"], "text": text})
     return dict(message, transcript=text)
 
@@ -278,11 +288,18 @@ def worker_lock():
     return fd
 
 
+SWEEP_EVERY = 3600
+
+
 def serve():
     lock = worker_lock()   # noqa: F841 - kept open on purpose
     state = {}
+    next_sweep = 0
     while True:
         try:
+            if time.monotonic() >= next_sweep:
+                next_sweep = time.monotonic() + SWEEP_EVERY
+                chat_sweep_media()
             delay = serve_once(state)
         except (ChatError, OSError) as error:
             print("agent-box-chat: %s" % error, file=sys.stderr, flush=True)
@@ -332,9 +349,15 @@ def reply(mid, words, paths=()):
     if len(text) > CHAT_REPLY_MAX:
         raise ChatError("reply longer than %d characters" % CHAT_REPLY_MAX)
     record = {"t": "out", "id": chat_new_id("o"), "re": mid, "text": text}
-    if paths:
-        record["files"] = [store_file(path) for path in paths]
-    chat_append(record)
+    stored = [store_file(path) for path in paths]
+
+    def append():
+        # The copies were made outside the lock; a file swept meanwhile (a pause
+        # of more than the grace period) must not be named by an answer.
+        if stored:
+            record["files"] = chat_media_files([{"id": f["id"], "name": f["name"]} for f in stored])
+        _chat_append_locked(record)
+    chat_locked(append)
     print("replied to %s" % mid)
 
 

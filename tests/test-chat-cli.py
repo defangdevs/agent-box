@@ -12,6 +12,7 @@ from pathlib import Path
 import stat
 import sys
 import tempfile
+import time
 import types
 import unittest
 from unittest import mock
@@ -600,12 +601,45 @@ class ChatTest(unittest.TestCase):
         self.assertEqual(self.requests()[0]["message"]["text"],
                          "[voice message, transcribed on this box] " + self.cli.NO_SPEECH)
 
-    def test_a_clip_cut_short_is_not_routed_as_if_whole(self):
+    def test_a_clip_cut_short_keeps_what_was_heard_and_says_so(self):
         self.fake_transcriber("print('WARNING: the audio is longer than 15 minutes', file=sys.stderr); print('part')")
         self.voice()
         self.drain(rounds=1)
-        self.assertEqual(self.requests(), [])
-        self.assertIn("too long", self.messages()[0]["error"])
+        self.assertIn("part " + self.cli.CUT_SHORT, self.requests()[0]["message"]["text"])
+
+    def test_a_file_that_is_not_audio_does_not_block_later_messages(self):
+        self.fake_transcriber("print('could not decode x as audio: bad', file=sys.stderr); sys.exit(1)")
+        self.voice()
+        later = self.accept("second")
+        self.drain()
+        self.assertEqual([m["state"] for m in self.messages()], ["routed", "routed"])
+        self.assertIn(self.cli.NOT_AUDIO, self.requests()[0]["message"]["text"])
+        self.assertEqual(self.messages()[1]["id"], later)
+
+    def test_a_very_long_transcript_is_cut_to_fit_the_router(self):
+        self.fake_transcriber("print('x' * 50000)")
+        self.voice()
+        self.drain()
+        self.assertLess(len(self.requests()[0]["message"]["text"]), self.cli.TRANSCRIPT_MAX + 200)
+
+    def test_a_symlinked_media_directory_is_refused(self):
+        real = self.home / "elsewhere"
+        real.mkdir()
+        self.cli.chat_ensure_dir()
+        os.symlink(real, self.cli.chat_media_dir())
+        with self.assertRaises(self.cli.ChatError):
+            self.cli.chat_media_store(io.BytesIO(self.WEBM), "v.webm")
+        self.assertEqual(list(real.iterdir()), [])
+
+    def test_an_abandoned_upload_is_swept_without_the_log_growing(self):
+        old = self.cli.chat_media_store(io.BytesIO(self.WEBM), "v.webm")
+        fresh = self.cli.chat_media_store(io.BytesIO(self.WEBM), "w.webm")
+        path = os.path.join(self.cli.chat_media_dir(), old["id"])
+        past = time.time() - self.cli.CHAT_MEDIA_GRACE - 60
+        os.utime(path, (past, past))
+        self.cli.chat_sweep_media()
+        self.assertFalse(os.path.exists(path))
+        self.assertTrue(os.path.exists(os.path.join(self.cli.chat_media_dir(), fresh["id"])))
 
     def test_a_message_without_audio_never_starts_the_transcriber(self):
         self.fake_transcriber("print('x')")

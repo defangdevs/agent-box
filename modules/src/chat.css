@@ -231,6 +231,7 @@ header button, header a {
   resize: none;
   outline: none;
 }
+#mic[hidden] { display: none; }
 #attach, #mic { width: 42px; height: 42px; background: none; color: var(--muted); }
 #mic.on { color: #c0392b; animation: rec 1s ease-in-out infinite; }
 @keyframes rec { 50% { opacity: .35; } }

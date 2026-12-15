@@ -104,6 +104,18 @@ def chat_media_dir():
     return chat_os.path.join(CHAT_DIR, "media")
 
 
+def chat_media_dir_checked():
+    """The media directory, refused when it is a symlink (as the chat directory
+    is), so stored media can never resolve outside the store."""
+    directory = chat_media_dir()
+    try:
+        if chat_stat.S_ISLNK(chat_os.lstat(directory).st_mode):
+            raise ChatError("the chat media directory is a symlink")
+    except FileNotFoundError:
+        pass
+    return directory
+
+
 def chat_valid_media(value):
     return isinstance(value, str) and CHAT_MEDIA_RE.fullmatch(value) is not None
 
@@ -153,7 +165,7 @@ def chat_media_store(source, name, size_hint=None):
     extension of the name and is only ever served as a download."""
     if size_hint is not None and size_hint > CHAT_MEDIA_MAX:
         raise ChatError("file larger than %d MB" % (CHAT_MEDIA_MAX // (1024 * 1024)))
-    directory = chat_media_dir()
+    directory = chat_media_dir_checked()
     chat_os.makedirs(directory, mode=0o700, exist_ok=True)
     chat_ensure_dir()
     chat_os.chmod(directory, 0o700)
@@ -196,10 +208,10 @@ def chat_media_describe(entry):
     if not chat_valid_media(ident):
         return None
     try:
-        fd = chat_os.open(chat_os.path.join(chat_media_dir(), ident),
+        fd = chat_os.open(chat_os.path.join(chat_media_dir_checked(), ident),
                           chat_os.O_RDONLY | chat_os.O_NOFOLLOW | chat_os.O_NONBLOCK
                           | getattr(chat_os, "O_CLOEXEC", 0))
-    except OSError:
+    except (OSError, ChatError):
         return None
     try:
         info = chat_os.fstat(fd)
@@ -245,10 +257,10 @@ def chat_media_open(ident):
             continue
         break
     try:
-        fd = chat_os.open(chat_os.path.join(chat_media_dir(), ident),
+        fd = chat_os.open(chat_os.path.join(chat_media_dir_checked(), ident),
                           chat_os.O_RDONLY | chat_os.O_NOFOLLOW | chat_os.O_NONBLOCK
                           | getattr(chat_os, "O_CLOEXEC", 0))
-    except OSError:
+    except (OSError, ChatError):
         return None
     return fd, described
 
@@ -257,10 +269,10 @@ def chat_media_sweep(keep):
     """Remove media files no kept record names, once past the grace period (a
     freshly uploaded file has no record until its message is sent). Called
     with the writer lock held."""
-    directory = chat_media_dir()
     try:
+        directory = chat_media_dir_checked()
         names = chat_os.listdir(directory)
-    except OSError:
+    except (OSError, ChatError):
         return
     now = chat_time.time()
     for name in names:
@@ -272,6 +284,17 @@ def chat_media_sweep(keep):
                 chat_os.unlink(path)
         except OSError:
             pass
+
+
+def chat_sweep_media():
+    """Expire abandoned uploads on their own clock: compaction only runs when
+    the log grows, and an upload that is never sent adds no record. Keeps every
+    file a record of the log still names. Takes the writer lock."""
+    def run():
+        keep = {entry.get("id") for _, record in chat_read(0)[2]
+                for entry in record.get("files") or [] if isinstance(entry, dict)}
+        chat_media_sweep(keep)
+    chat_locked(run)
 
 
 def chat_valid_id(value):

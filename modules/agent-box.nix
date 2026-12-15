@@ -7509,6 +7509,18 @@ def chat_media_dir():
     return chat_os.path.join(CHAT_DIR, "media")
 
 
+def chat_media_dir_checked():
+    """The media directory, refused when it is a symlink (as the chat directory
+    is), so stored media can never resolve outside the store."""
+    directory = chat_media_dir()
+    try:
+        if chat_stat.S_ISLNK(chat_os.lstat(directory).st_mode):
+            raise ChatError("the chat media directory is a symlink")
+    except FileNotFoundError:
+        pass
+    return directory
+
+
 def chat_valid_media(value):
     return isinstance(value, str) and CHAT_MEDIA_RE.fullmatch(value) is not None
 
@@ -7558,7 +7570,7 @@ def chat_media_store(source, name, size_hint=None):
     extension of the name and is only ever served as a download."""
     if size_hint is not None and size_hint > CHAT_MEDIA_MAX:
         raise ChatError("file larger than %d MB" % (CHAT_MEDIA_MAX // (1024 * 1024)))
-    directory = chat_media_dir()
+    directory = chat_media_dir_checked()
     chat_os.makedirs(directory, mode=0o700, exist_ok=True)
     chat_ensure_dir()
     chat_os.chmod(directory, 0o700)
@@ -7601,10 +7613,10 @@ def chat_media_describe(entry):
     if not chat_valid_media(ident):
         return None
     try:
-        fd = chat_os.open(chat_os.path.join(chat_media_dir(), ident),
+        fd = chat_os.open(chat_os.path.join(chat_media_dir_checked(), ident),
                           chat_os.O_RDONLY | chat_os.O_NOFOLLOW | chat_os.O_NONBLOCK
                           | getattr(chat_os, "O_CLOEXEC", 0))
-    except OSError:
+    except (OSError, ChatError):
         return None
     try:
         info = chat_os.fstat(fd)
@@ -7650,10 +7662,10 @@ def chat_media_open(ident):
             continue
         break
     try:
-        fd = chat_os.open(chat_os.path.join(chat_media_dir(), ident),
+        fd = chat_os.open(chat_os.path.join(chat_media_dir_checked(), ident),
                           chat_os.O_RDONLY | chat_os.O_NOFOLLOW | chat_os.O_NONBLOCK
                           | getattr(chat_os, "O_CLOEXEC", 0))
-    except OSError:
+    except (OSError, ChatError):
         return None
     return fd, described
 
@@ -7662,10 +7674,10 @@ def chat_media_sweep(keep):
     """Remove media files no kept record names, once past the grace period (a
     freshly uploaded file has no record until its message is sent). Called
     with the writer lock held."""
-    directory = chat_media_dir()
     try:
+        directory = chat_media_dir_checked()
         names = chat_os.listdir(directory)
-    except OSError:
+    except (OSError, ChatError):
         return
     now = chat_time.time()
     for name in names:
@@ -7677,6 +7689,17 @@ def chat_media_sweep(keep):
                 chat_os.unlink(path)
         except OSError:
             pass
+
+
+def chat_sweep_media():
+    """Expire abandoned uploads on their own clock: compaction only runs when
+    the log grows, and an upload that is never sent adds no record. Keeps every
+    file a record of the log still names. Takes the writer lock."""
+    def run():
+        keep = {entry.get("id") for _, record in chat_read(0)[2]
+                for entry in record.get("files") or [] if isinstance(entry, dict)}
+        chat_media_sweep(keep)
+    chat_locked(run)
 
 
 def chat_valid_id(value):
@@ -14176,6 +14199,9 @@ CHAT_BIN = "agent-box-chat"
 TRANSCRIBE_TIMEOUT = 600
 TRANSCRIBE_MODEL = os.environ.get("AGENT_BOX_CHAT_TRANSCRIBE_MODEL", "").strip() or "base"
 NO_SPEECH = "(no speech was recognised in this voice message)"
+TRANSCRIPT_MAX = 20_000    # characters kept per message: the router request must stay under its limit
+CUT_SHORT = "(the recording is longer than 15 minutes: only the start was transcribed)"
+NOT_AUDIO = "(this file could not be read as audio, so it was not transcribed)"
 
 
 def route_bin():
@@ -14224,8 +14250,10 @@ def audio_files(message):
 
 def transcribe(path):
     """The words in one audio file, from agent-box-transcribe in its own process
-    group; raises ChatError when it fails. A recording it had to cut short is a
-    failure too, so a long note is never routed as if it were whole."""
+    group; raises ChatError when it fails for a reason that may pass (a busy
+    box, a missing model). A recording it had to cut short keeps what was
+    transcribed, marked so; a file that is not audio at all gives a marker, since
+    waiting would never change that and later messages must not wait for it."""
     binary = os.environ.get("AGENT_BOX_TRANSCRIBE_BIN", "").strip() or shutil.which("agent-box-transcribe")
     if not binary:
         raise ChatError("agent-box-transcribe is not on PATH")
@@ -14241,12 +14269,15 @@ def transcribe(path):
             pass
         proc.communicate()
         raise ChatError("transcription took longer than %d s" % TRANSCRIBE_TIMEOUT)
-    if "WARNING: the audio is longer than" in (err or ""):
-        raise ChatError("the voice message is too long to transcribe completely; send a shorter one")
     if proc.returncode != 0:
         detail = (err or out or "").strip().splitlines()
+        if "could not decode" in (err or ""):
+            return NOT_AUDIO
         raise ChatError((detail[-1] if detail else "transcriber exit %d" % proc.returncode)[-300:])
-    return " ".join((out or "").split())
+    text = " ".join((out or "").split())
+    if "WARNING: the audio is longer than" in (err or ""):
+        text = (text + " " + CUT_SHORT).strip()
+    return text
 
 
 def transcribe_message(message):
@@ -14257,6 +14288,8 @@ def transcribe_message(message):
         return message
     texts = [transcribe(os.path.join(chat_media_dir(), entry["id"])) for entry in audio_files(message)]
     text = "\n".join(t for t in texts if t)
+    if len(text) > TRANSCRIPT_MAX:
+        text = text[:TRANSCRIPT_MAX] + " (transcript cut here: too long)"
     chat_append({"t": "transcript", "id": message["id"], "text": text})
     return dict(message, transcript=text)
 
@@ -14406,11 +14439,18 @@ def worker_lock():
     return fd
 
 
+SWEEP_EVERY = 3600
+
+
 def serve():
     lock = worker_lock()   # noqa: F841 - kept open on purpose
     state = {}
+    next_sweep = 0
     while True:
         try:
+            if time.monotonic() >= next_sweep:
+                next_sweep = time.monotonic() + SWEEP_EVERY
+                chat_sweep_media()
             delay = serve_once(state)
         except (ChatError, OSError) as error:
             print("agent-box-chat: %s" % error, file=sys.stderr, flush=True)
@@ -14460,9 +14500,15 @@ def reply(mid, words, paths=()):
     if len(text) > CHAT_REPLY_MAX:
         raise ChatError("reply longer than %d characters" % CHAT_REPLY_MAX)
     record = {"t": "out", "id": chat_new_id("o"), "re": mid, "text": text}
-    if paths:
-        record["files"] = [store_file(path) for path in paths]
-    chat_append(record)
+    stored = [store_file(path) for path in paths]
+
+    def append():
+        # The copies were made outside the lock; a file swept meanwhile (a pause
+        # of more than the grace period) must not be named by an answer.
+        if stored:
+            record["files"] = chat_media_files([{"id": f["id"], "name": f["name"]} for f in stored])
+        _chat_append_locked(record)
+    chat_locked(append)
     print("replied to %s" % mid)
 
 
@@ -46681,6 +46727,7 @@ header button, header a {
   resize: none;
   outline: none;
 }
+#mic[hidden] { display: none; }
 #attach, #mic { width: 42px; height: 42px; background: none; color: var(--muted); }
 #mic.on { color: #c0392b; animation: rec 1s ease-in-out infinite; }
 @keyframes rec { 50% { opacity: .35; } }
@@ -47078,11 +47125,20 @@ CHAT_SCRIPT = """
   // A voice message plays from a blob: the page fetches the bytes with its own
   // sign-in and gives the player a blob URL, so the box serves audio as a plain
   // download like every other file and no range requests are needed.
+  var audioCache = {};   // attachment url -> {audio, objectUrl}: one blob per clip, however often the rows are rebuilt
   function audioPlayer(f, url) {
     var row = el("div", "voice");
     var play = el("button", "play", "\\u25b6 " + (f.name || "voice message"));
     play.type = "button";
     var audio = null;
+    function bind(a) {
+      audio = a;
+      a.addEventListener("play", function () { play.textContent = "\\u275a\\u275a " + (f.name || "voice message"); });
+      a.addEventListener("pause", function () { play.textContent = "\\u25b6 " + (f.name || "voice message"); });
+      a.addEventListener("ended", function () { play.textContent = "\\u25b6 " + (f.name || "voice message"); });
+      if (!a.paused) play.textContent = "\\u275a\\u275a " + (f.name || "voice message");
+    }
+    if (audioCache[url]) bind(audioCache[url]);
     play.addEventListener("click", function (event) {
       event.stopPropagation();
       if (audio) { if (audio.paused) audio.play(); else audio.pause(); return; }
@@ -47091,10 +47147,8 @@ CHAT_SCRIPT = """
         if (!r.ok) throw new Error("http " + r.status);
         return r.arrayBuffer();
       }).then(function (bytes) {
-        audio = new Audio(URL.createObjectURL(new Blob([bytes], {type: f.type})));
-        audio.addEventListener("play", function () { play.textContent = "\\u275a\\u275a " + (f.name || "voice message"); });
-        audio.addEventListener("pause", function () { play.textContent = "\\u25b6 " + (f.name || "voice message"); });
-        audio.addEventListener("ended", function () { play.textContent = "\\u25b6 " + (f.name || "voice message"); });
+        audioCache[url] = new Audio(URL.createObjectURL(new Blob([bytes], {type: f.type})));
+        bind(audioCache[url]);
         play.disabled = false;
         return audio.play();
       }).catch(function () {
@@ -47236,8 +47290,10 @@ CHAT_SCRIPT = """
           }
           input.value = o.text;
           // Files the box already holds go back as chips that need no upload.
+          var gone = /no longer on the box/.test(o.failed || "");
           back.forEach(function (f) {
-            staged.push({file: {name: f.name, size: f.size, type: f.type}, error: null, url: null, uploaded: f});
+            staged.push({file: {name: f.name, size: f.size, type: f.type}, url: null,
+                         error: gone ? "expired: remove it and attach it again" : null, uploaded: gone ? null : f});
           });
           renderChips();
           grow();
@@ -47512,7 +47568,7 @@ CHAT_SCRIPT = """
     if (staged.some(function (s) { return s.error; })) return;
     var quoteAtSend = quoteVersion;
     var item = {cid: newCid(), text: text, re: quoting, at: Math.floor(Date.now() / 1000)};
-    function queue() {
+    function clearDraft() {
       // Text or a quote changed while the files were uploading is the next
       // draft: only what was submitted is cleared.
       if (input.value.trim() === text) {
@@ -47527,41 +47583,62 @@ CHAT_SCRIPT = """
         quoting = null;
         quoteBar.hidden = true;
       }
+    }
+    function queue() {
+      clearDraft();
       changeOutbox(function (items) { items.push(item); }).then(function () {
         list.scrollTop = list.scrollHeight;
         outboxChanged();
       }, outboxChanged);
     }
     if (!staged.length) { queue(); return; }
-    // Files go up first, one by one; the message is queued once the box holds
-    // them all. If the box cannot be reached the chips stay, with the reason,
-    // and nothing is lost: send again when it is back.
+    // A message with files is never queued offline (the files live only in
+    // this page until the box holds them): it is sent now, in order, and if
+    // the box cannot be reached the draft and its chips stay, with the reason.
+    if (outbox.some(function (o) { return !o.failed; })) {
+      note("Earlier messages are still sending. Send this one when they are through.");
+      return;
+    }
     sending = true;
     renderChips();
-    var uploaded = [];
     var batch = staged.slice();   // a file picked during the upload is the next draft
     batch.reduce(function (chain, s) {
       return chain.then(function () {
-        if (s.uploaded) { uploaded.push(s.uploaded); return null; }
-        // Not cached on the chip: after a failed batch the original file is
-        // uploaded again, so an upload the box has since swept cannot be reused.
-        return upload(s.file).then(function (file) { uploaded.push(file); });
+        if (s.uploaded) return null;
+        return upload(s.file).then(function (file) { s.uploaded = file; });
       });
     }, Promise.resolve()).then(function () {
-      item.files = uploaded;
+      item.files = batch.map(function (s) { return s.uploaded; });
+      // The same attempt keeps its id, so a send whose answer was lost is not
+      // sent twice; an edited draft is a new message.
+      var key = JSON.stringify([text, item.re, item.files.map(function (f) { return f.id; })]);
+      if (!attempt || attempt.key !== key) attempt = {key: key, cid: item.cid};
+      return post("send", {text: text, files: item.files, re: resolveQuote(item.re), cid: attempt.cid});
+    }).then(function () {
+      attempt = null;
       batch.forEach(function (s) { if (s.url) URL.revokeObjectURL(s.url); });
       staged = staged.filter(function (s) { return batch.indexOf(s) < 0; });
       sending = false;
       chipNote = "";
+      clearDraft();
       renderChips();
-      queue();
+      sync();
     }, function (error) {
       sending = false;
       if (error && error.message === "auth") { authLost(); }
-      note((error && error.reason) || "Could not upload: is the box reachable? Your message and files are still here.");
+      if (error && /no longer on the box/.test(error.reason || "")) {
+        // The box swept an upload before the send: a chip with its file goes up
+        // again next time; one restored from the box has nothing to send.
+        batch.forEach(function (s) {
+          if (s.file instanceof Blob) delete s.uploaded;
+          else { s.error = "expired: remove it and attach it again"; delete s.uploaded; }
+        });
+      }
+      note("Not sent: " + ((error && error.reason) || "is the box reachable? Your message and files are still here. Send again."));
       renderChips();
     });
   }
+  var attempt = null;
 
   function upload(file) {
     return fetch(api + "upload", {
@@ -47589,7 +47666,8 @@ CHAT_SCRIPT = """
   function stage(files) {
     chipNote = "";
     Array.prototype.forEach.call(files, function (file) {
-      if (staged.length >= FILE_COUNT) { chipNote = "At most " + FILE_COUNT + " files per message."; return; }
+      // A live or starting recording holds the last slot for its clip.
+      if (staged.length >= FILE_COUNT - (recording || starting ? 1 : 0)) { chipNote = "At most " + FILE_COUNT + " files per message."; return; }
       var entry = {file: file, error: null, url: null};
       if (file.size > FILE_MAX) entry.error = "larger than " + (FILE_MAX / (1024 * 1024)) + " MB";
       else if (!file.size) entry.error = "empty";
@@ -47654,11 +47732,22 @@ CHAT_SCRIPT = """
     if (recording.recorder.state !== "inactive") recording.recorder.stop();
   }
 
+  var starting = false;   // getUserMedia is pending: a second tap must not start a second recorder
   function startRecording() {
     chipNote = "";
+    if (starting) return;
+    if (staged.length >= FILE_COUNT) { note("At most " + FILE_COUNT + " files per message. Remove one first."); return; }
+    starting = true;
     navigator.mediaDevices.getUserMedia({audio: true}).then(function (stream) {
-      var type = recorderType();
-      var recorder = type ? new MediaRecorder(stream, {mimeType: type}) : new MediaRecorder(stream);
+      var recorder, type = recorderType();
+      try {
+        recorder = type ? new MediaRecorder(stream, {mimeType: type}) : new MediaRecorder(stream);
+        recorder.start();
+      } catch (e) {
+        stream.getTracks().forEach(function (t) { t.stop(); });
+        throw e;
+      }
+      starting = false;
       var state = {recorder: recorder, stream: stream, chunks: [], started: Date.now(), cancelled: false, timer: 0};
       recording = state;
       recorder.addEventListener("dataavailable", function (event) { if (event.data && event.data.size) state.chunks.push(event.data); });
@@ -47673,7 +47762,6 @@ CHAT_SCRIPT = """
         micState("");
         stage([new File([blob], "voice-" + stamp + "." + ext, {type: blob.type})]);
       });
-      recorder.start();
       state.timer = setInterval(function () {
         var seconds = Math.floor((Date.now() - state.started) / 1000);
         note("Recording " + Math.floor(seconds / 60) + ":" + ("0" + (seconds % 60)).slice(-2) + " - tap the mic to stop");
@@ -47681,6 +47769,7 @@ CHAT_SCRIPT = """
       }, 500);
       micState("Recording 0:00 - tap the mic to stop");
     }).catch(function (error) {
+      starting = false;
       recording = null;
       micState(error && error.name === "NotAllowedError"
         ? "The microphone is blocked. Allow it for this site in the browser settings."
@@ -47688,13 +47777,14 @@ CHAT_SCRIPT = """
     });
   }
 
-  if (!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia && window.MediaRecorder)) {
+  if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia && window.MediaRecorder) {
+    micButton.addEventListener("click", function () {
+      if (recording) stopRecording(false);
+      else if (!sending) startRecording();
+    });
+  } else {
     micButton.hidden = true;
   }
-  micButton.addEventListener("click", function () {
-    if (recording) stopRecording(false);
-    else if (!sending) startRecording();
-  });
 
   attachButton.addEventListener("click", function () { fileInput.click(); });
   fileInput.addEventListener("change", function () {

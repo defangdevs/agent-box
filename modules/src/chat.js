@@ -340,11 +340,20 @@
   // A voice message plays from a blob: the page fetches the bytes with its own
   // sign-in and gives the player a blob URL, so the box serves audio as a plain
   // download like every other file and no range requests are needed.
+  var audioCache = {};   // attachment url -> {audio, objectUrl}: one blob per clip, however often the rows are rebuilt
   function audioPlayer(f, url) {
     var row = el("div", "voice");
     var play = el("button", "play", "\u25b6 " + (f.name || "voice message"));
     play.type = "button";
     var audio = null;
+    function bind(a) {
+      audio = a;
+      a.addEventListener("play", function () { play.textContent = "\u275a\u275a " + (f.name || "voice message"); });
+      a.addEventListener("pause", function () { play.textContent = "\u25b6 " + (f.name || "voice message"); });
+      a.addEventListener("ended", function () { play.textContent = "\u25b6 " + (f.name || "voice message"); });
+      if (!a.paused) play.textContent = "\u275a\u275a " + (f.name || "voice message");
+    }
+    if (audioCache[url]) bind(audioCache[url]);
     play.addEventListener("click", function (event) {
       event.stopPropagation();
       if (audio) { if (audio.paused) audio.play(); else audio.pause(); return; }
@@ -353,10 +362,8 @@
         if (!r.ok) throw new Error("http " + r.status);
         return r.arrayBuffer();
       }).then(function (bytes) {
-        audio = new Audio(URL.createObjectURL(new Blob([bytes], {type: f.type})));
-        audio.addEventListener("play", function () { play.textContent = "\u275a\u275a " + (f.name || "voice message"); });
-        audio.addEventListener("pause", function () { play.textContent = "\u25b6 " + (f.name || "voice message"); });
-        audio.addEventListener("ended", function () { play.textContent = "\u25b6 " + (f.name || "voice message"); });
+        audioCache[url] = new Audio(URL.createObjectURL(new Blob([bytes], {type: f.type})));
+        bind(audioCache[url]);
         play.disabled = false;
         return audio.play();
       }).catch(function () {
@@ -498,8 +505,10 @@
           }
           input.value = o.text;
           // Files the box already holds go back as chips that need no upload.
+          var gone = /no longer on the box/.test(o.failed || "");
           back.forEach(function (f) {
-            staged.push({file: {name: f.name, size: f.size, type: f.type}, error: null, url: null, uploaded: f});
+            staged.push({file: {name: f.name, size: f.size, type: f.type}, url: null,
+                         error: gone ? "expired: remove it and attach it again" : null, uploaded: gone ? null : f});
           });
           renderChips();
           grow();
@@ -774,7 +783,7 @@
     if (staged.some(function (s) { return s.error; })) return;
     var quoteAtSend = quoteVersion;
     var item = {cid: newCid(), text: text, re: quoting, at: Math.floor(Date.now() / 1000)};
-    function queue() {
+    function clearDraft() {
       // Text or a quote changed while the files were uploading is the next
       // draft: only what was submitted is cleared.
       if (input.value.trim() === text) {
@@ -789,41 +798,62 @@
         quoting = null;
         quoteBar.hidden = true;
       }
+    }
+    function queue() {
+      clearDraft();
       changeOutbox(function (items) { items.push(item); }).then(function () {
         list.scrollTop = list.scrollHeight;
         outboxChanged();
       }, outboxChanged);
     }
     if (!staged.length) { queue(); return; }
-    // Files go up first, one by one; the message is queued once the box holds
-    // them all. If the box cannot be reached the chips stay, with the reason,
-    // and nothing is lost: send again when it is back.
+    // A message with files is never queued offline (the files live only in
+    // this page until the box holds them): it is sent now, in order, and if
+    // the box cannot be reached the draft and its chips stay, with the reason.
+    if (outbox.some(function (o) { return !o.failed; })) {
+      note("Earlier messages are still sending. Send this one when they are through.");
+      return;
+    }
     sending = true;
     renderChips();
-    var uploaded = [];
     var batch = staged.slice();   // a file picked during the upload is the next draft
     batch.reduce(function (chain, s) {
       return chain.then(function () {
-        if (s.uploaded) { uploaded.push(s.uploaded); return null; }
-        // Not cached on the chip: after a failed batch the original file is
-        // uploaded again, so an upload the box has since swept cannot be reused.
-        return upload(s.file).then(function (file) { uploaded.push(file); });
+        if (s.uploaded) return null;
+        return upload(s.file).then(function (file) { s.uploaded = file; });
       });
     }, Promise.resolve()).then(function () {
-      item.files = uploaded;
+      item.files = batch.map(function (s) { return s.uploaded; });
+      // The same attempt keeps its id, so a send whose answer was lost is not
+      // sent twice; an edited draft is a new message.
+      var key = JSON.stringify([text, item.re, item.files.map(function (f) { return f.id; })]);
+      if (!attempt || attempt.key !== key) attempt = {key: key, cid: item.cid};
+      return post("send", {text: text, files: item.files, re: resolveQuote(item.re), cid: attempt.cid});
+    }).then(function () {
+      attempt = null;
       batch.forEach(function (s) { if (s.url) URL.revokeObjectURL(s.url); });
       staged = staged.filter(function (s) { return batch.indexOf(s) < 0; });
       sending = false;
       chipNote = "";
+      clearDraft();
       renderChips();
-      queue();
+      sync();
     }, function (error) {
       sending = false;
       if (error && error.message === "auth") { authLost(); }
-      note((error && error.reason) || "Could not upload: is the box reachable? Your message and files are still here.");
+      if (error && /no longer on the box/.test(error.reason || "")) {
+        // The box swept an upload before the send: a chip with its file goes up
+        // again next time; one restored from the box has nothing to send.
+        batch.forEach(function (s) {
+          if (s.file instanceof Blob) delete s.uploaded;
+          else { s.error = "expired: remove it and attach it again"; delete s.uploaded; }
+        });
+      }
+      note("Not sent: " + ((error && error.reason) || "is the box reachable? Your message and files are still here. Send again."));
       renderChips();
     });
   }
+  var attempt = null;
 
   function upload(file) {
     return fetch(api + "upload", {
@@ -851,7 +881,8 @@
   function stage(files) {
     chipNote = "";
     Array.prototype.forEach.call(files, function (file) {
-      if (staged.length >= FILE_COUNT) { chipNote = "At most " + FILE_COUNT + " files per message."; return; }
+      // A live or starting recording holds the last slot for its clip.
+      if (staged.length >= FILE_COUNT - (recording || starting ? 1 : 0)) { chipNote = "At most " + FILE_COUNT + " files per message."; return; }
       var entry = {file: file, error: null, url: null};
       if (file.size > FILE_MAX) entry.error = "larger than " + (FILE_MAX / (1024 * 1024)) + " MB";
       else if (!file.size) entry.error = "empty";
@@ -916,11 +947,22 @@
     if (recording.recorder.state !== "inactive") recording.recorder.stop();
   }
 
+  var starting = false;   // getUserMedia is pending: a second tap must not start a second recorder
   function startRecording() {
     chipNote = "";
+    if (starting) return;
+    if (staged.length >= FILE_COUNT) { note("At most " + FILE_COUNT + " files per message. Remove one first."); return; }
+    starting = true;
     navigator.mediaDevices.getUserMedia({audio: true}).then(function (stream) {
-      var type = recorderType();
-      var recorder = type ? new MediaRecorder(stream, {mimeType: type}) : new MediaRecorder(stream);
+      var recorder, type = recorderType();
+      try {
+        recorder = type ? new MediaRecorder(stream, {mimeType: type}) : new MediaRecorder(stream);
+        recorder.start();
+      } catch (e) {
+        stream.getTracks().forEach(function (t) { t.stop(); });
+        throw e;
+      }
+      starting = false;
       var state = {recorder: recorder, stream: stream, chunks: [], started: Date.now(), cancelled: false, timer: 0};
       recording = state;
       recorder.addEventListener("dataavailable", function (event) { if (event.data && event.data.size) state.chunks.push(event.data); });
@@ -935,7 +977,6 @@
         micState("");
         stage([new File([blob], "voice-" + stamp + "." + ext, {type: blob.type})]);
       });
-      recorder.start();
       state.timer = setInterval(function () {
         var seconds = Math.floor((Date.now() - state.started) / 1000);
         note("Recording " + Math.floor(seconds / 60) + ":" + ("0" + (seconds % 60)).slice(-2) + " - tap the mic to stop");
@@ -943,6 +984,7 @@
       }, 500);
       micState("Recording 0:00 - tap the mic to stop");
     }).catch(function (error) {
+      starting = false;
       recording = null;
       micState(error && error.name === "NotAllowedError"
         ? "The microphone is blocked. Allow it for this site in the browser settings."
@@ -950,13 +992,14 @@
     });
   }
 
-  if (!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia && window.MediaRecorder)) {
+  if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia && window.MediaRecorder) {
+    micButton.addEventListener("click", function () {
+      if (recording) stopRecording(false);
+      else if (!sending) startRecording();
+    });
+  } else {
     micButton.hidden = true;
   }
-  micButton.addEventListener("click", function () {
-    if (recording) stopRecording(false);
-    else if (!sending) startRecording();
-  });
 
   attachButton.addEventListener("click", function () { fileInput.click(); });
   fileInput.addEventListener("change", function () {
