@@ -221,7 +221,7 @@
   // Your own messages stay literal text (no Markdown), but bare URLs are links.
   function linkify(container, text) {
     text = String(text);
-    var pattern = /https?:\/\/[^\s<>()"]+[^\s<>().,;:!?'"]/gi;
+    var pattern = /https?:\/\/(?:[^\s<>()"]|\([^\s<>()"]{0,500}\)){0,2000}(?:[^\s<>()"'.,;:!?]|\([^\s<>()"]{0,500}\))/gi;
     var last = 0;
     var match;
     while ((match = pattern.exec(text))) {
