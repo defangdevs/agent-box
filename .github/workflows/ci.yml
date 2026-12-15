@@ -116,8 +116,8 @@ jobs:
           restore-prefixes-first-match: |
             nix-cachix-${{ runner.os }}-native-${{ hashFiles('flake.lock') }}-
             nix-cachix-${{ runner.os }}-native-
-          save: true # MEASURE-TEMP
-          purge: true # MEASURE-TEMP
+          save: ${{ github.ref == 'refs/heads/master' }}
+          purge: ${{ github.ref == 'refs/heads/master' }}
           purge-prefixes: nix-cachix-${{ runner.os }}-native-
           purge-created: 0
           purge-primary-key: never
@@ -171,8 +171,8 @@ jobs:
           restore-prefixes-first-match: |
             nix-cachix-${{ runner.os }}-vm-${{ matrix.lane }}-${{ hashFiles('flake.lock') }}-
             nix-cachix-${{ runner.os }}-vm-${{ matrix.lane }}-
-          save: true # MEASURE-TEMP
-          purge: true # MEASURE-TEMP
+          save: ${{ github.ref == 'refs/heads/master' }}
+          purge: ${{ github.ref == 'refs/heads/master' }}
           purge-prefixes: nix-cachix-${{ runner.os }}-vm-${{ matrix.lane }}-
           purge-created: 0
           purge-primary-key: never
