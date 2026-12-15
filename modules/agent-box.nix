@@ -43403,7 +43403,7 @@ var qrcode = function() {
         // Said whether or not WebAuthn is available: on plain HTTP at an IP
         // address it is not, and the reason is still the address.
         if (add && hostIsIp()) {
-          say("Adding a security key needs this box to be opened by a DNS name, not an IP address.");
+          say("Adding a security key needs this box to be opened by a DNS name, not an IP address. Point a name at this box under Maintenance → Custom domain, then open the box at that name.");
         }
       }
       if (base() && !loaded) { loaded = true; void refresh(); }
