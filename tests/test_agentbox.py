@@ -4857,9 +4857,11 @@ class ApplyActivationTest(unittest.TestCase):
 
         The per-user hash and cookie secret reach caddy through
         EnvironmentFile=/run/agent-box-web/env, so a validate run without
-        them fails on its own missing inputs. HOME and the XDG variables
-        point into a throwaway temp directory so root-run `caddy validate`
-        scatters files into neither root's home nor live /var/lib/caddy.
+        them fails on its own missing inputs. HOME stays /var/lib/caddy so
+        `{$HOME}` placeholders resolve like caddy.service, while XDG_DATA_HOME
+        and XDG_CONFIG_HOME point into a throwaway temp directory so root-run
+        `caddy validate` never writes certmagic/PKI files into /var/lib/caddy
+        or root's home.
         """
         with tempfile.TemporaryDirectory() as tmp:
             env = Path(tmp) / "env"
@@ -4879,10 +4881,12 @@ class ApplyActivationTest(unittest.TestCase):
         self.assertEqual(rc, 0, err)
         self.assertEqual(passed.get("WEB_PASSWORD_HASH_AGENT"), "hashed")
         self.assertEqual(passed.get("WEB_COOKIE_SECRET_AGENT"), "deadbeef")
-        self.assertEqual(passed.get("XDG_DATA_HOME"), passed.get("HOME"))
-        self.assertEqual(passed.get("XDG_CONFIG_HOME"), passed.get("HOME"))
-        self.assertNotIn(passed.get("HOME"), ("", "/var/lib", "/var/lib/caddy",
-                                              os.environ.get("HOME")))
+        self.assertEqual(passed.get("HOME"), "/var/lib/caddy")
+        self.assertEqual(passed.get("XDG_DATA_HOME"),
+                         passed.get("XDG_CONFIG_HOME"))
+        self.assertNotIn(passed.get("XDG_DATA_HOME"),
+                         ("", "/var/lib", "/var/lib/caddy",
+                          os.environ.get("HOME")))
         self.assertNotIn("written unchecked", out)
 
     def test_the_caddyfile_check_is_skipped_when_the_secrets_are_absent(self):
