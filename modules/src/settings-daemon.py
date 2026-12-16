@@ -10143,6 +10143,7 @@ CHAT_PAGE = """<!doctype html>
   <h1>@USER@<small>@HOST@</small></h1>
   <button type="button" id="notify" hidden>Notify me</button>
   <a id="workspace" href="@WORKSPACE@" title="Open the terminal workspace">Terminal</a>
+  <a id="settings" href="@SETTINGS@" title="Settings" aria-label="Settings">@ICON_GEAR@</a>
 </header>
 <div id="signin" hidden>Your sign-in to this box expired. <a href="./">Sign in again</a></div>
 </div>
@@ -11149,6 +11150,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     .replace("@USER@", html.escape(USER)).replace("@HOST@", html.escape(host))
                     .replace("@SHORT@", html.escape(USER[:12])).replace("@COLOR@", chat_color(host))
                     .replace("@WORKSPACE@", html.escape(TERM_HOME))
+                    .replace("@SETTINGS@", html.escape(BASE + "/")).replace("@ICON_GEAR@", ICON_GEAR)
                     .replace("@ICON_X@", ICON_X).replace("@ICON_SEND@", ICON_SEND)
                     .replace("@ICON_CLIP@", ICON_CLIP).replace("@ICON_MIC@", ICON_MIC))
             self._chat_send(page.encode("utf-8"), "text/html; charset=utf-8", "no-store", {
