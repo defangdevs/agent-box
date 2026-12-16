@@ -2447,6 +2447,8 @@
         " | grep 'AGENT_BOX_WEBHOOK_PINNED_SCRIPT=/nix/store/' >/dev/null"
     )
     set_cache_version("0.0.1")
+    # This block needs the supervisor to write the retry marker beside the file.
+    machine.succeed("chown -R agent:users /home/agent/.claude/plugins")
     machine.succeed("rm -f /home/agent/.claude/plugins/.agent-box-plugin-sync")
     machine.succeed("systemctl restart agent-box@agent.service")
     machine.wait_for_unit("agent-box@agent.service")
