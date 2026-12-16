@@ -706,7 +706,10 @@ class PasswordHelperTest(unittest.TestCase):
         sys.modules.update(stubs)
         self.addCleanup(lambda: [sys.modules.pop(k) if v is None else sys.modules.__setitem__(k, v)
                                  for k, v in saved.items()])
-        source = (REPO / "modules" / "src" / "password-helper.py").read_text()
+        # The rendered helper (the check's sources hold the golden tree, not
+        # modules/src); the constants appended below override its own.
+        source = (REPO / "tests" / "golden" / "web" / "payloads" / "agent-box-password-agent"
+                  / "bin" / "agent-box-password-agent").read_text()
         source += ("\nHASH_FILE = %r\nCOOKIE_FILE = %r\nENV_SUFFIX = 'AGENT'\nCADDY = %r\n"
                    "AUTH_ENV_FILE = %r\nAUTH_ENV_LOCK = %r\nSYSTEMCTL = '/bin/false'\n"
                    % (os.path.join(d, "hash"), os.path.join(d, "cookie"), caddy, env,
