@@ -2300,6 +2300,15 @@ open(sys.argv[3], "w").write(header + yaml.safe_dump(data, sort_keys=True))' \
               cp log "$out"
             '';
 
+          # The "skip the post-merge rerun" lookup in ci.yml: it must skip
+          # only on a matching, successful, github-actions gate annotation.
+          ci-verified-tree = pkgs.runCommand "agent-box-ci-verified-tree" {
+            nativeBuildInputs = [ pkgs.python3 ];
+          } ''
+            python3 ${./tests/test-ci-verified-tree.py} ${./scripts/ci_verified_tree.py}
+            touch "$out"
+          '';
+
           webhook-pin-update = pkgs.runCommand "agent-box-webhook-pin-update" {
             nativeBuildInputs = [ pkgs.bash (pkgs.python3.withPackages (ps: [ ps.pyyaml ])) ];
           } ''
@@ -2931,6 +2940,29 @@ open(sys.argv[3], "w").write(header + yaml.safe_dump(data, sort_keys=True))' \
               cp log "$out"
             '';
 
+          # The settings page's custom-domain row (issue #1235): a typed name
+          # becomes a Caddy snippet, so the name check, the DNS-before-write
+          # refusal and the restore after a rejected reload are pinned on
+          # the GOLDEN PAYLOAD, like the panels above.
+          custom-domain =
+            pkgs.runCommand "agent-box-custom-domain"
+              {
+                nativeBuildInputs = [ pkgs.python3 ];
+                daemon = ./tests/golden/web/payloads/agent-box-settings/bin/agent-box-settings;
+                tests = ./tests/test-custom-domain.py;
+              } ''
+              install -d repo/tests/golden/web/payloads/agent-box-settings/bin
+              cp "$daemon" \
+                repo/tests/golden/web/payloads/agent-box-settings/bin/agent-box-settings
+              cp "$tests" repo/tests/test-custom-domain.py
+              python3 repo/tests/test-custom-domain.py > log 2>&1 || {
+                cat log
+                exit 1
+              }
+              cat log
+              cp log "$out"
+            '';
+
           # The settings daemon's Codex pairing API (issue #780): the JSON
           # a portal pairs the Codex apps with. Same subject as the checks
           # above (the GOLDEN PAYLOAD), plus a fake codex app-server on a
@@ -3191,7 +3223,7 @@ open(sys.argv[3], "w").write(header + yaml.safe_dump(data, sort_keys=True))' \
                 cat log
                 exit 1
               }
-              bash "$agySupervisorTests" "$supervisor" "$agentsLib" >> log 2>&1 || {
+              bash "$agySupervisorTests" "$supervisor" "$agentsLib" "$sessionStartHook" >> log 2>&1 || {
                 cat log
                 exit 1
               }

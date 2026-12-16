@@ -163,6 +163,7 @@ header button, header a {
 }
 .st { text-align: right; }
 .st.err { color: var(--err); }
+.st .open { color: inherit; text-decoration: underline; }
 .tm, .meta .cancel { flex: none; white-space: nowrap; }
 .meta .cancel {
   border: 0;
@@ -218,6 +219,7 @@ header button, header a {
   padding: 8px 10px;
   padding-bottom: calc(8px + env(safe-area-inset-bottom));
 }
+#composer.kbd { padding-bottom: 8px; }
 #text {
   flex: 1;
   min-height: 42px;

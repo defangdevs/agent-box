@@ -1,5 +1,8 @@
 [Unit]
 Description=Per-user secrets settings page for %i
+# /var/lib/agent-box-sites/%i is the custom-domain snippet dir (issue #1235);
+# it exists wherever this unit does (tmpfiles creates it with the web vhost).
+#
 # agent-box@%i is ordered BEFORE this, not merely wanted: /run/agent-box-%i
 # is that unit's RuntimeDirectory (nothing else creates it — no tmpfiles rule
 # on either backend), and it is listed in ReadWritePaths below. A path in
@@ -37,7 +40,7 @@ EnvironmentFile=-/etc/agent-box/units/agent-box-settings-%i.env
 EnvironmentFile=-/etc/agent-box/units/agent-box-settings-%i.local.env
 ExecStart=agent-box-settings
 ProtectSystem=strict
-ReadWritePaths=/home/%i /run/agent-box-%i /var/lib/agent-box-web
+ReadWritePaths=/home/%i /run/agent-box-%i /var/lib/agent-box-web /var/lib/agent-box-sites/%i
 ProtectHome=false
 PrivateDevices=true
 ProtectKernelTunables=true

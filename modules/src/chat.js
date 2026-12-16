@@ -20,8 +20,28 @@
   var root = document.getElementById("chat");
   var api = root.getAttribute("data-api");
   var list = document.getElementById("messages");
+  var workspace = document.getElementById("workspace");
   var form = document.getElementById("composer");
   var input = document.getElementById("text");
+  // With the software keyboard up the home indicator is covered, so the
+  // composer must not keep its bottom safe-area padding (it shows as a large
+  // empty margin). A hardware keyboard also focuses the field but does not
+  // shrink the viewport, so detect the keyboard by the lost height.
+  var baseHeight = window.innerHeight;
+  var baseWidth = window.innerWidth;
+  function syncKeyboard() {
+    var focused = document.activeElement === input;
+    // A width change is a rotation or window resize, not a keyboard: start over.
+    if (window.innerWidth !== baseWidth) {
+      baseWidth = window.innerWidth;
+      baseHeight = window.innerHeight;
+    }
+    if (!focused) baseHeight = window.innerHeight;
+    form.classList.toggle("kbd", focused && window.innerHeight < baseHeight - 120);
+  }
+  input.addEventListener("focus", syncKeyboard);
+  input.addEventListener("blur", function () { baseHeight = window.innerHeight; syncKeyboard(); });
+  window.addEventListener("resize", syncKeyboard);
   var quoteBar = document.getElementById("quote");
   var quoteText = document.getElementById("quote-text");
   var statusDot = document.getElementById("status");
@@ -216,6 +236,20 @@
     a.target = "_blank";
     a.rel = "noopener noreferrer";
     container.appendChild(a);
+  }
+
+  // Your own messages stay literal text (no Markdown), but bare URLs are links.
+  function linkify(container, text) {
+    text = String(text);
+    var pattern = /https?:\/\/(?:[^\s<>()"]|\([^\s<>()"]{0,500}\)){0,2000}(?:[^\s<>()"'.,;:!?]|\([^\s<>()"]{0,500}\))/gi;
+    var last = 0;
+    var match;
+    while ((match = pattern.exec(text))) {
+      if (match.index > last) container.appendChild(document.createTextNode(text.slice(last, match.index)));
+      link(container, match[0], match[0]);
+      last = pattern.lastIndex;
+    }
+    if (last < text.length) container.appendChild(document.createTextNode(text.slice(last)));
   }
 
   function renderInline(container, text) {
@@ -443,13 +477,24 @@
     var b = el("div", "bubble");
     if (item.re) b.appendChild(quoteBlock(view, item.re));
     var body = el("div", "body");
-    if (mine) body.textContent = item.text;
+    if (mine) linkify(body, item.text);
     else renderText(body, item.text);
     if (body.childNodes.length || !(item.files || []).length) b.appendChild(body);
     if ((item.files || []).length) b.appendChild(filesBlock(item.files));
     var meta = el("div", "meta");
     if (mine && item.state !== undefined) {
-      var st = el("span", "st " + item.state + (item.error ? " err" : ""), ownerStatus(item));
+      var routed = item.state === "routed" && item.session;
+      var st = el("span", "st " + item.state + (item.error ? " err" : ""), routed ? "to " : ownerStatus(item));
+      if (routed) {
+        // The session name links to its tab in the terminal workspace.
+        var link = el("a", "open", item.session);
+        link.href = workspace.getAttribute("href") + "?tab=" + encodeURIComponent(item.session);
+        link.target = "_blank";
+        link.rel = "noopener";
+        link.addEventListener("click", function (event) { event.stopPropagation(); });
+        st.appendChild(link);
+        if (item.acked && !item.answers.length) st.appendChild(document.createTextNode(" - working"));
+      }
       meta.appendChild(st);
       if (item.state === "pending" && item.error && !item.claimed) {
         var cancel = el("button", "cancel", "Cancel");

@@ -1456,6 +1456,7 @@ GH_BIN = "${pkgs.gh}/bin/gh"
     "agent-box-secret-broker" = "${secretBrokerBin}/bin/agent-box-secret-broker";
     "agent-box-sk-agent" = "${skAgentBin}/bin/agent-box-sk-agent";
     "agent-box-secret-worker" = "${secretWorkerBin}/bin/agent-box-secret-worker";
+    "agent-box-claude-session-start-hook" = "${claudeSessionStartHook}";
   };
   # Resolve one manifest entry to the value this backend binds it to. An
   # unknown kind or program is a hard error at eval time (the whole point of
@@ -4528,11 +4529,20 @@ in
         @@include:src/caddyfile-header.caddy@@
       ''
       + lib.concatMapStringsSep "\n"
-          (name: indent "  " (webhookCaddyBlock name + portalCaddyBlock name
+          (name: indent "  " (webhookCaddyBlock name
                               + terminalCaddyBlock name)) terminalUsers
       + "\n"
       + lib.optionalString (rootUser != null) (indent "  " (rootBlock rootUser))
       + "}\n\n"
+      + lib.replaceStrings [ "@DOMAIN@" "@TLS_POLICY@" "@PORTAL_ROUTES@" ]
+          [ cfg.web.domain
+            (if webDomainIsPrivateIpv4 then "internal_ca"
+             else if webDomainIsIpv4 then "acme_ip_shortlived" else "acme_alpn_only")
+            # The portal handover stays on the primary address only; it is not
+            # part of the (agent_box_ui) snippet a custom name imports.
+            (lib.concatMapStrings (name: indent "  " (portalCaddyBlock name)) terminalUsers) ] ''
+        @@include:src/caddyfile-primary.caddy@@
+      '' + "\n"
       + lib.concatMapStrings (alias:
         lib.replaceStrings [ "@ALIAS@" "@DOMAIN@" "@WEBHOOK_ROUTES@" ]
           [ alias cfg.web.domain
@@ -4828,6 +4838,13 @@ in
             # what needs to know where the tree is. The same dir the
             # tmpfiles rule creates and ~/downloads points at.
             + "AGENT_BOX_DOWNLOADS_DIR=${downloadsDirOf name}\n"
+            # The custom-domain card (issue #1235) writes its Caddy snippet
+            # into this user's ~/sites backing dir and must refuse the names
+            # the Caddyfile already serves.
+            + "AGENT_BOX_SITES_DIR=/var/lib/agent-box-sites/${name}\n"
+            + "AGENT_BOX_WEB_DOMAIN=${cfg.web.domain}\n"
+            + lib.optionalString (webAliases != [ ])
+                "AGENT_BOX_WEB_ALIASES=${lib.concatStringsSep "," webAliases}\n"
             + lib.optionalString (name == rootUser) (
                 # This daemon also serves the vhost root: GET / picks a
                 # user (with one terminal user, the norm, it redirects

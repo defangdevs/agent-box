@@ -107,6 +107,7 @@ sys.exit(int(os.environ["FAILURE"]))
             "NATIVE": "${{ needs.native.result }}",
             "VM": "${{ needs.vm.result }}",
             "BUILD": "${{ needs.changes.outputs.build }}",
+            "TREE": "${{ needs.changes.outputs.tree }}",
         })
         for changes in ["success", "failure", "cancelled", "skipped"]:
             for build in ["true", "false", "", "invalid"]:
@@ -119,7 +120,7 @@ sys.exit(int(os.environ["FAILURE"]))
                                 capture_output=True,
                                 env={**os.environ, "CHANGES": changes,
                                      "BUILD": build, "NATIVE": native,
-                                     "VM": vm},
+                                     "VM": vm, "TREE": "t"},
                                 timeout=10,
                             )
                             # `changes` must succeed, and each of native/vm

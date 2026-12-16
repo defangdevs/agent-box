@@ -2093,14 +2093,15 @@
     }
     function enroll() {
       var label = window.prompt("Name for this security key", "security key");
+      label = label ? label.trim() : "";
       if (!label) { return; }
       say("Touch your security key...");
       navigator.credentials.create({ publicKey: {
         rp: { id: location.hostname, name: "Agent Box" },
-        user: { id: crypto.getRandomValues(new Uint8Array(16)), name: "ssh", displayName: "ssh" },
+        user: { id: crypto.getRandomValues(new Uint8Array(16)), name: label, displayName: label },
         challenge: crypto.getRandomValues(new Uint8Array(32)),
         pubKeyCredParams: [{ type: "public-key", alg: -7 }],
-        authenticatorSelection: { authenticatorAttachment: "cross-platform", userVerification: "preferred" },
+        authenticatorSelection: { residentKey: "preferred", userVerification: "preferred" },
         attestation: "none"
       } }).then(function (cred) {
         return post("/enroll", {
@@ -2276,9 +2277,12 @@
             cell.appendChild(name); cell.appendChild(host); cell.appendChild(line);
             var remove = document.createElement("button");
             remove.type = "button";
-            remove.className = "btn danger-btn";
+            remove.className = "icon idanger";
             remove.setAttribute("data-sk-delete", key.id);
-            remove.textContent = "Remove";
+            remove.setAttribute("aria-label", "Remove");
+            remove.title = "Remove " + key.label;
+            // Same trash glyph as ICON_TRASH in settings-daemon.py.
+            remove.innerHTML = '<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M11 1.75V3h2.25a.75.75 0 0 1 0 1.5H2.75a.75.75 0 0 1 0-1.5H5V1.75C5 .784 5.784 0 6.75 0h2.5C10.216 0 11 .784 11 1.75ZM4.496 6.675l.66 6.6a.25.25 0 0 0 .249.225h5.19a.25.25 0 0 0 .249-.225l.66-6.6a.75.75 0 0 1 1.492.149l-.66 6.6A1.748 1.748 0 0 1 10.595 15h-5.19a1.75 1.75 0 0 1-1.741-1.575l-.66-6.6a.75.75 0 1 1 1.492-.15ZM6.5 1.75V3h3V1.75a.25.25 0 0 0-.25-.25h-2.5a.25.25 0 0 0-.25.25Z"/></svg>';
             item.appendChild(cell); item.appendChild(remove);
             rows.appendChild(item);
           });
@@ -2318,7 +2322,7 @@
         // Said whether or not WebAuthn is available: on plain HTTP at an IP
         // address it is not, and the reason is still the address.
         if (add && hostIsIp()) {
-          say("Adding a security key needs this box to be opened by a DNS name, not an IP address.");
+          say("Adding a security key needs this box to be opened by a DNS name, not an IP address. Point a name at this box under Maintenance → Custom domain, then open the box at that name.");
         }
       }
       if (base() && !loaded) { loaded = true; void refresh(); }

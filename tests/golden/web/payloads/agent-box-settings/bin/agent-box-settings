@@ -1255,6 +1255,7 @@ import hashlib
 import hmac
 import html
 import http.server
+import ipaddress
 import json
 import mimetypes
 import os
@@ -2994,6 +2995,9 @@ def kill_session(name):
 # have no download button — see transcript_of.
 CLAUDE_PROJECTS_DIR = os.path.join(HOME_DIR, ".claude", "projects")
 CODEX_SESSIONS_DIR = os.path.join(HOME_DIR, ".codex", "sessions")
+AGY_BRAIN_DIR = os.path.join(
+    HOME_DIR, ".gemini", "antigravity-cli", "brain"
+)
 LIVE_ID_DIR = os.path.join(
     HOME_DIR, ".local", "state", "agent-box", "live-session-id"
 )
@@ -3083,6 +3087,17 @@ def codex_index():
             index.setdefault(match.group(1).decode("ascii").lower(), path)
     _codex_index = (now, index)
     return index
+
+
+def agy_transcript(box_id):
+    """Path of the transcript agy would resume for this launch id, or None."""
+    live = read_live_id(box_id)
+    if not live:
+        return None
+    path = os.path.join(
+        AGY_BRAIN_DIR, live, ".system_generated", "logs", "transcript.jsonl"
+    )
+    return path if os.path.isfile(path) else None
 
 
 def session_state_path(name):
@@ -3206,6 +3221,8 @@ def transcript_of(name, entry):
             path = claude_transcript(box_id)
         elif agent == "codex":
             path = codex_index().get(box_id.lower())
+        elif agent == "agy":
+            path = agy_transcript(box_id)
         else:
             # shell sessions have no conversation, and an agent whose
             # on-disk layout the box does not know is not worth a guess
@@ -6474,6 +6491,318 @@ def restart_all():
             sys.stderr.write("restart_all: pid %d: %s\n" % (pid, exc))
 
 
+# Custom domain (issue #1235). The primary address of the box is fixed by the
+# root-owned config; this lets the user serve the same pages on a name of
+# their own with no root. The daemon writes ONE Caddy snippet into the
+# caddy-readable ~/sites backing dir and reloads caddy (the polkit grant that
+# ~/sites already relies on). The snippet imports the (agent_box_ui) snippet
+# of the generated Caddyfile, so the terminal, settings and downloads answer
+# on the new name exactly as they do on the primary. The portal handover
+# stays on the primary address.
+SITES_DIR = os.environ.get("AGENT_BOX_SITES_DIR", "")
+WEB_DOMAIN = os.environ.get("AGENT_BOX_WEB_DOMAIN", "")
+WEB_ALIASES = [a.lower() for a in
+               os.environ.get("AGENT_BOX_WEB_ALIASES", "").split(",") if a]
+CUSTOM_DOMAIN_FILE = "agent-box-domain.caddy"
+CUSTOM_DOMAIN_MARK = "# agent-box custom domain: "
+_DOMAIN_LABEL = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
+_domain_lock = threading.Lock()
+
+
+def normalize_custom_domain(raw):
+    """The lower-case DNS name, or an error string beginning "!".
+
+    Strict on purpose: the name is written into a Caddyfile, so anything but
+    letters, digits, hyphens and dots is refused instead of escaped.
+    """
+    name = (raw or "").strip().lower().rstrip(".")
+    if not name or len(name) > 253:
+        return "!Enter a DNS name such as box.example.com."
+    labels = name.split(".")
+    if len(labels) < 2 or not all(_DOMAIN_LABEL.fullmatch(x) for x in labels):
+        return ("!Use a DNS name with at least two parts, such as "
+                "box.example.com. Letters, digits and hyphens only.")
+    if labels[-1].isdigit():
+        return "!An IP address is not a DNS name."
+    if name == WEB_DOMAIN.lower() or name in WEB_ALIASES:
+        return "!The box already serves %s." % name
+    return name
+
+
+def custom_domain_path():
+    return os.path.join(SITES_DIR, CUSTOM_DOMAIN_FILE)
+
+
+def read_custom_domain_file():
+    """(text, error). text is None when the file is absent; error is a
+    message when it exists but cannot be read, so callers refuse to replace
+    it instead of crashing the page."""
+    # O_NOFOLLOW: a dangling symlink is an entry that is not ours, not an
+    # absent one. O_NONBLOCK: a named pipe with no writer must not hang the
+    # page; the fstat below then refuses anything but a regular file.
+    try:
+        fd = os.open(custom_domain_path(),
+                     os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return None, ""
+    except OSError as exc:
+        return None, "%s cannot be read (%s)." % (
+            CUSTOM_DOMAIN_FILE, exc.strerror or "not a regular file")
+    try:
+        with os.fdopen(fd, encoding="utf-8") as handle:
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                return None, ("%s is not a regular file, so it was left "
+                              "alone." % CUSTOM_DOMAIN_FILE)
+            return handle.read(), ""
+    except (OSError, UnicodeDecodeError) as exc:
+        return None, "%s cannot be read (%s)." % (
+            CUSTOM_DOMAIN_FILE, getattr(exc, "strerror", None) or "not text")
+
+
+def custom_domain_conflict(text):
+    """Message when an existing file is not ours to replace or delete."""
+    if text is not None and not text.startswith(CUSTOM_DOMAIN_MARK):
+        return ("%s in ~/sites was not written by Settings, so it was left "
+                "alone. Rename or remove it first." % CUSTOM_DOMAIN_FILE)
+    return ""
+
+
+def current_custom_domain():
+    """The name in the snippet this daemon wrote, or "" when there is none."""
+    text, _error = read_custom_domain_file()
+    if not text or not text.startswith(CUSTOM_DOMAIN_MARK):
+        return ""
+    name = text.split("\n", 1)[0][len(CUSTOM_DOMAIN_MARK):]
+    return name if normalize_custom_domain(name) == name else ""
+
+
+def box_ipv4():
+    """The IPv4 address the DNS record must point at, or "" if unknown."""
+    try:
+        socket.inet_aton(WEB_DOMAIN)
+        return WEB_DOMAIN
+    except OSError:
+        pass
+    try:
+        return socket.gethostbyname(WEB_DOMAIN) if WEB_DOMAIN else ""
+    except OSError:
+        return ""
+
+
+def private_web_domain():
+    """True when the primary address is one no public CA validates: then the
+    custom name must use caddy's own CA too, as the primary does."""
+    try:
+        ip = ipaddress.ip_address(WEB_DOMAIN)
+    except ValueError:
+        return False
+    if ip.version != 4:
+        return False
+    # Explicit ranges, as the renderers use: `is_private` also covers the
+    # documentation ranges, which are not what a box on a public IP is.
+    return any(ip in ipaddress.ip_network(net) for net in (
+        "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10",
+        "127.0.0.0/8", "169.254.0.0/16"))
+
+
+_DNS_ABSENT = {getattr(socket, n) for n in
+               ("EAI_NONAME", "EAI_NODATA", "EAI_ADDRFAMILY")
+               if hasattr(socket, n)}
+
+
+def dns_points_here(name):
+    """(ok, problem). Every A answer must be this box and no AAAA may exist:
+    a stale record sends some clients (and the CA) to another server."""
+    here = box_ipv4()
+    found = {}
+    for family, label in ((socket.AF_INET, "A"), (socket.AF_INET6, "AAAA")):
+        try:
+            infos = socket.getaddrinfo(name, 443, family, socket.SOCK_STREAM)
+        except socket.gaierror as exc:
+            # Only a definite "no such record" counts as absence. A resolver
+            # failure (timeout, SERVFAIL) proves nothing about the AAAA.
+            if exc.errno not in _DNS_ABSENT:
+                return False, ("The %s lookup failed (%s). Try again in a "
+                               "moment." % (label, exc.strerror or exc))
+            infos = []
+        except OSError as exc:
+            return False, ("The %s lookup failed (%s). Try again in a "
+                           "moment." % (label, exc.strerror or exc))
+        found[label] = sorted({info[4][0] for info in infos})
+    if found["A"] != [here]:
+        return False, ("DNS answered A: %s." % (", ".join(found["A"])
+                                                or "nothing"))
+    if found["AAAA"]:
+        return False, ("Remove the AAAA record (%s); only the A record may "
+                       "point at this box." % ", ".join(found["AAAA"]))
+    return True, ""
+
+
+def caddy_reload():
+    """True when caddy accepted the new configuration. A reload of an invalid
+    Caddyfile is refused and leaves the running configuration in place. The
+    timeout outlasts systemd's own 90 s limit on the reload job, so the answer
+    is the job's final result and not a guess."""
+    # The bound path first: a native box's runtime ships no systemctl.
+    systemctl = (SYSTEMCTL or shutil.which("systemctl")
+                 or "/run/current-system/sw/bin/systemctl")
+    try:
+        proc = subprocess.run([systemctl, "reload", "caddy.service"],
+                              check=False, capture_output=True, timeout=150)
+    except (OSError, subprocess.SubprocessError) as exc:
+        sys.stderr.write("custom_domain: reload: %s\n" % exc)
+        return False
+    sys.stderr.write("custom_domain: reload rc=%d\n" % proc.returncode)
+    return proc.returncode == 0
+
+
+def _write_custom_domain(text):
+    """Replace the snippet atomically; None removes it."""
+    path = custom_domain_path()
+    if text is None:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(path)
+        return
+    fd, tmp = tempfile.mkstemp(dir=SITES_DIR, prefix=".domain-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
+def custom_domain_snippet(name):
+    tls = "internal_ca" if private_web_domain() else "acme_alpn_only"
+    return (
+        CUSTOM_DOMAIN_MARK + name + "\n"
+        "# Written by Settings -> Maintenance -> Custom domain. Remove it\n"
+        "# there, or delete this file and reload caddy.\n"
+        + name + " {\n"
+        "  import " + tls + "\n"
+        "  import agent_box_ui\n"
+        "}\n")
+
+
+def _restore_custom_domain(previous):
+    """True when the file is back as it was (or was never there)."""
+    try:
+        _write_custom_domain(previous)
+    except OSError:
+        return False
+    return True
+
+
+def set_custom_domain(raw):
+    """(message, kind) for the page. Refuses a name whose DNS does not point
+    at this box yet: asking Let's Encrypt for a certificate before that only
+    burns its failed-validation quota."""
+    if not SITES_DIR:
+        return "Custom domains are not available on this box.", "error"
+    name = normalize_custom_domain(raw)
+    if name.startswith("!"):
+        return name[1:], "error"
+    ok, problem = dns_points_here(name)
+    if not ok:
+        return ("%s does not point at this box yet. Create the A record "
+                "%s -> %s, wait for DNS, and try again. %s"
+                % (name, name, box_ipv4() or "(unknown)", problem), "error")
+    with _domain_lock:
+        previous, error = read_custom_domain_file()
+        error = error or custom_domain_conflict(previous)
+        if error:
+            return error, "error"
+        try:
+            _write_custom_domain(custom_domain_snippet(name))
+        except OSError as exc:
+            return "Could not write the Caddy snippet: %s." % exc.strerror, "error"
+        if caddy_reload():
+            if private_web_domain():
+                return ("Caddy accepted %s. This box is on a private address, "
+                        "so its certificate comes from Caddy's own CA and "
+                        "browsers must trust it." % name, "ok")
+            return ("Caddy accepted %s. HTTPS can take a few minutes to "
+                    "become available while the certificate is issued."
+                    % name, "ok")
+        # Caddy refused the file (or is not reachable): put things back so a
+        # later, unrelated reload cannot trip over it.
+        if _restore_custom_domain(previous):
+            return ("Caddy did not accept the new name, so nothing changed.",
+                    "error")
+        return ("Caddy did not accept the new name, and the old snippet "
+                "could not be restored: %s is still the rejected one. Fix or "
+                "delete it in ~/sites." % CUSTOM_DOMAIN_FILE, "error")
+
+
+def clear_custom_domain(shown=None):
+    """`shown` is the name the user's form displayed; when it is given and no
+    longer matches, nothing is removed (another tab changed it)."""
+    if not SITES_DIR:
+        return "Custom domains are not available on this box.", "error"
+    with _domain_lock:
+        previous, error = read_custom_domain_file()
+        error = error or custom_domain_conflict(previous)
+        if error:
+            return error, "error"
+        if shown is not None and shown != current_custom_domain():
+            return ("The custom domain changed since this page loaded. It is "
+                    "now %s. Check it and press Remove again."
+                    % (current_custom_domain() or "empty"), "error")
+        try:
+            _write_custom_domain(None)
+        except OSError as exc:
+            return "Could not remove the snippet: %s." % exc.strerror, "error"
+        if caddy_reload():
+            return "The custom domain is removed.", "ok"
+        # Keep Remove available: the live config may still serve the name.
+        if _restore_custom_domain(previous):
+            return ("Caddy did not reload, so the name is still served. "
+                    "Try Remove again.", "error")
+    return ("The snippet is gone but Caddy did not reload; the name may "
+            "still be served until the next reload.", "error")
+
+
+def render_domain_row():
+    if not SITES_DIR:
+        return ""
+    name = current_custom_domain()
+    ip = box_ipv4()
+    record = ("Create this DNS record at your DNS provider: <code>A</code> "
+              "record for your name, pointing at <code>%s</code>. "
+              % html.escape(ip)) if ip else ""
+    if name:
+        state = ("Serving <a href=\"https://%s/\">%s</a>. " %
+                 (html.escape(name), html.escape(name)))
+        clear = ("""<form method="post" action="%s/domain" data-native
+              onsubmit="return confirm('Stop serving this name?');">
+          <input type="hidden" name="action" value="clear">
+          <input type="hidden" name="shown" value="%s">
+          <button type="submit" class="btn danger-btn">Remove</button>
+        </form>""" % (html.escape(BASE), html.escape(name)))
+    else:
+        state, clear = "", ""
+    return """<li>
+        <span class="dz"><strong>Custom domain</strong>
+        <span class="note">Serve this box on a name of your own, in addition
+        to its main address. {state}{record}Saving checks that the name
+        resolves to this box, then asks Caddy to accept it; the
+        certificate is issued on the first visit. Sign-in through the portal
+        stays on the main address.</span></span>
+        <form method="post" action="{base}/domain" data-native>
+          <input type="hidden" name="action" value="set">
+          <input type="text" name="name" placeholder="box.example.com"
+                 value="{value}" maxlength="253" spellcheck="false"
+                 autocomplete="off" required>
+          <button type="submit" class="btn" data-busy-label="Checking&hellip;">Save</button>
+        </form>
+        {clear}
+      </li>""".format(state=state, record=record, base=html.escape(BASE),
+                      value=html.escape(name), clear=clear)
+
+
 def update_box():
     """Trigger the box update oneshot via the allowlisted sudo command.
     --no-block (baked into UPDATE_CMD) means this returns immediately;
@@ -7326,6 +7655,9 @@ STYLE = """<style>
   .dz { display: flex; flex-direction: column; min-width: 0; }
   .dz strong { font-size: 14px; }
   .dz .note { margin: 2px 0 0; }
+  /* Security keys: the key line fills the row; the trash button stays at the end. */
+  #sk-rows .dz { flex: 1 1 auto; }
+  #sk-rows .sk-line { box-sizing: border-box; width: 100%; margin-top: 6px; }
   .update-state { color: #8b949e; }
   .update-state[data-state=available] { color: #d29922; }
   .update-state[data-state=current] { color: #3fb950; }
@@ -8084,6 +8416,7 @@ BODY = """<main>
           <button type="submit" class="btn danger-btn">Restart all sessions</button>
         </form>
       </li>
+      {domain_row}
       {update_row}
       {reboot_row}
     </ul>
@@ -12811,14 +13144,15 @@ var qrcode = function() {
     }
     function enroll() {
       var label = window.prompt("Name for this security key", "security key");
+      label = label ? label.trim() : "";
       if (!label) { return; }
       say("Touch your security key...");
       navigator.credentials.create({ publicKey: {
         rp: { id: location.hostname, name: "Agent Box" },
-        user: { id: crypto.getRandomValues(new Uint8Array(16)), name: "ssh", displayName: "ssh" },
+        user: { id: crypto.getRandomValues(new Uint8Array(16)), name: label, displayName: label },
         challenge: crypto.getRandomValues(new Uint8Array(32)),
         pubKeyCredParams: [{ type: "public-key", alg: -7 }],
-        authenticatorSelection: { authenticatorAttachment: "cross-platform", userVerification: "preferred" },
+        authenticatorSelection: { residentKey: "preferred", userVerification: "preferred" },
         attestation: "none"
       } }).then(function (cred) {
         return post("/enroll", {
@@ -12994,9 +13328,12 @@ var qrcode = function() {
             cell.appendChild(name); cell.appendChild(host); cell.appendChild(line);
             var remove = document.createElement("button");
             remove.type = "button";
-            remove.className = "btn danger-btn";
+            remove.className = "icon idanger";
             remove.setAttribute("data-sk-delete", key.id);
-            remove.textContent = "Remove";
+            remove.setAttribute("aria-label", "Remove");
+            remove.title = "Remove " + key.label;
+            // Same trash glyph as ICON_TRASH in settings-daemon.py.
+            remove.innerHTML = '<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M11 1.75V3h2.25a.75.75 0 0 1 0 1.5H2.75a.75.75 0 0 1 0-1.5H5V1.75C5 .784 5.784 0 6.75 0h2.5C10.216 0 11 .784 11 1.75ZM4.496 6.675l.66 6.6a.25.25 0 0 0 .249.225h5.19a.25.25 0 0 0 .249-.225l.66-6.6a.75.75 0 0 1 1.492.149l-.66 6.6A1.748 1.748 0 0 1 10.595 15h-5.19a1.75 1.75 0 0 1-1.741-1.575l-.66-6.6a.75.75 0 1 1 1.492-.15ZM6.5 1.75V3h3V1.75a.25.25 0 0 0-.25-.25h-2.5a.25.25 0 0 0-.25.25Z"/></svg>';
             item.appendChild(cell); item.appendChild(remove);
             rows.appendChild(item);
           });
@@ -13036,7 +13373,7 @@ var qrcode = function() {
         // Said whether or not WebAuthn is available: on plain HTTP at an IP
         // address it is not, and the reason is still the address.
         if (add && hostIsIp()) {
-          say("Adding a security key needs this box to be opened by a DNS name, not an IP address.");
+          say("Adding a security key needs this box to be opened by a DNS name, not an IP address. Point a name at this box under Maintenance → Custom domain, then open the box at that name.");
         }
       }
       if (base() && !loaded) { loaded = true; void refresh(); }
@@ -15258,6 +15595,7 @@ def render_page(message="", kind="ok", prefer_connect_feedback=False,
             + (render_sk_section() if want("sk-section") else ""),
             # Neither row is a region a partial render can keep, and each
             # asks systemd for its unit's state.
+            domain_row=render_domain_row() if sections is None else "",
             update_row=(
                 UPDATE_ROW.format(base=html.escape(BASE), update_line=render_update_line())
                 if UPDATE_CMD and sections is None else ""
@@ -17521,6 +17859,7 @@ header button, header a {
 }
 .st { text-align: right; }
 .st.err { color: var(--err); }
+.st .open { color: inherit; text-decoration: underline; }
 .tm, .meta .cancel { flex: none; white-space: nowrap; }
 .meta .cancel {
   border: 0;
@@ -17576,6 +17915,7 @@ header button, header a {
   padding: 8px 10px;
   padding-bottom: calc(8px + env(safe-area-inset-bottom));
 }
+#composer.kbd { padding-bottom: 8px; }
 #text {
   flex: 1;
   min-height: 42px;
@@ -17667,8 +18007,28 @@ CHAT_SCRIPT = """
   var root = document.getElementById("chat");
   var api = root.getAttribute("data-api");
   var list = document.getElementById("messages");
+  var workspace = document.getElementById("workspace");
   var form = document.getElementById("composer");
   var input = document.getElementById("text");
+  // With the software keyboard up the home indicator is covered, so the
+  // composer must not keep its bottom safe-area padding (it shows as a large
+  // empty margin). A hardware keyboard also focuses the field but does not
+  // shrink the viewport, so detect the keyboard by the lost height.
+  var baseHeight = window.innerHeight;
+  var baseWidth = window.innerWidth;
+  function syncKeyboard() {
+    var focused = document.activeElement === input;
+    // A width change is a rotation or window resize, not a keyboard: start over.
+    if (window.innerWidth !== baseWidth) {
+      baseWidth = window.innerWidth;
+      baseHeight = window.innerHeight;
+    }
+    if (!focused) baseHeight = window.innerHeight;
+    form.classList.toggle("kbd", focused && window.innerHeight < baseHeight - 120);
+  }
+  input.addEventListener("focus", syncKeyboard);
+  input.addEventListener("blur", function () { baseHeight = window.innerHeight; syncKeyboard(); });
+  window.addEventListener("resize", syncKeyboard);
   var quoteBar = document.getElementById("quote");
   var quoteText = document.getElementById("quote-text");
   var statusDot = document.getElementById("status");
@@ -17863,6 +18223,20 @@ CHAT_SCRIPT = """
     a.target = "_blank";
     a.rel = "noopener noreferrer";
     container.appendChild(a);
+  }
+
+  // Your own messages stay literal text (no Markdown), but bare URLs are links.
+  function linkify(container, text) {
+    text = String(text);
+    var pattern = /https?:\\/\\/(?:[^\\s<>()"]|\\([^\\s<>()"]{0,500}\\)){0,2000}(?:[^\\s<>()"'.,;:!?]|\\([^\\s<>()"]{0,500}\\))/gi;
+    var last = 0;
+    var match;
+    while ((match = pattern.exec(text))) {
+      if (match.index > last) container.appendChild(document.createTextNode(text.slice(last, match.index)));
+      link(container, match[0], match[0]);
+      last = pattern.lastIndex;
+    }
+    if (last < text.length) container.appendChild(document.createTextNode(text.slice(last)));
   }
 
   function renderInline(container, text) {
@@ -18090,13 +18464,24 @@ CHAT_SCRIPT = """
     var b = el("div", "bubble");
     if (item.re) b.appendChild(quoteBlock(view, item.re));
     var body = el("div", "body");
-    if (mine) body.textContent = item.text;
+    if (mine) linkify(body, item.text);
     else renderText(body, item.text);
     if (body.childNodes.length || !(item.files || []).length) b.appendChild(body);
     if ((item.files || []).length) b.appendChild(filesBlock(item.files));
     var meta = el("div", "meta");
     if (mine && item.state !== undefined) {
-      var st = el("span", "st " + item.state + (item.error ? " err" : ""), ownerStatus(item));
+      var routed = item.state === "routed" && item.session;
+      var st = el("span", "st " + item.state + (item.error ? " err" : ""), routed ? "to " : ownerStatus(item));
+      if (routed) {
+        // The session name links to its tab in the terminal workspace.
+        var link = el("a", "open", item.session);
+        link.href = workspace.getAttribute("href") + "?tab=" + encodeURIComponent(item.session);
+        link.target = "_blank";
+        link.rel = "noopener";
+        link.addEventListener("click", function (event) { event.stopPropagation(); });
+        st.appendChild(link);
+        if (item.acked && !item.answers.length) st.appendChild(document.createTextNode(" - working"));
+      }
       meta.appendChild(st);
       if (item.state === "pending" && item.error && !item.claimed) {
         var cancel = el("button", "cancel", "Cancel");
@@ -18834,7 +19219,7 @@ CHAT_PAGE = """<!doctype html>
   <span id="status" title="Connecting"></span>
   <h1>@USER@<small>@HOST@</small></h1>
   <button type="button" id="notify" hidden>Notify me</button>
-  <a href="@WORKSPACE@" title="Open the terminal workspace">Terminal</a>
+  <a id="workspace" href="@WORKSPACE@" title="Open the terminal workspace">Terminal</a>
 </header>
 <div id="signin" hidden>Your sign-in to this box expired. <a href="./">Sign in again</a></div>
 </div>
@@ -22388,6 +22773,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
             # EnvironmentFiles, which per-session restarts can't.
             restart_all()
             self._redirect("ok=restarted")
+        elif path == BASE + "/domain" and SITES_DIR:
+            if form.get("action", [""])[0] == "clear":
+                message, kind = clear_custom_domain(
+                    form.get("shown", [""])[0])
+            else:
+                message, kind = set_custom_domain(form.get("name", [""])[0])
+            self._send_html(render_page(message, kind=kind),
+                            status=200 if kind == "ok" else 400)
         elif path == BASE + "/update" and UPDATE_CMD:
             update_box()
             self._redirect("ok=update")

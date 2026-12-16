@@ -348,6 +348,8 @@ standard runner. New native checks need no workflow list edit. Run
 architecture. Workflow lint uses the flake's pinned actionlint, and
 `vm-image-eval` forces both image derivations without building the qcow image.
 
+**CI cache and post-merge skip.** Each `native`/`vm` job restores its own Nix store from GitHub's Actions cache (`cache-nix-action`, key `nix-cachix-<os>-<job>.<flake.lock hash>-<sha>`). Only master (a push or the daily 03:17 UTC run) saves and purges; pull requests restore master's cache and never save, because a PR-scoped cache is unreadable from master and the six caches (about 1.2-1.5 GB each, 8.8 GB together) nearly fill the 10 GB repository limit. Keep the delimiter after the job name a `.`: the cache API reads `_` as a wildcard, so a `_` key let `vm-sessions` purge `vm-sessions-lifecycle`. On a push to master, `changes` skips the run when a pull request's `CI gate` already recorded the same tree (`scripts/ci_verified_tree.py`); the gate still reports, so `promote.yml` is unaffected. Anything unknown runs the full suite.
+
 Register VM tests in `vmTestsFor` and assign each to exactly one `ciVmLanes`
 entry in `flake.nix`. The `ci-scheduling` check rejects missing or duplicate
 assignments and mismatches with the workflow matrix. Each lane prepares only
@@ -532,7 +534,7 @@ Either way it belongs in the repo that owns the fix, not the one you happen to b
 
 ## Commit & Pull Request Guidelines
 
-History uses concise imperative subjects and scoped Conventional Commit forms such as `feat(web): ...`, `fix(sessions): ...`, and `docs(agents-md): ...`. Reference issues when applicable. Pull requests should explain motivation, summarize user-visible and security effects, list exact checks run, and link the issue when there is one - a PR that IS the fix, filed instead of an issue, has none to link. Include screenshots for changes to the workspace or settings UI, and call out AWS cost, IAM, networking, or migration impacts.
+History uses concise imperative subjects and scoped Conventional Commit forms such as `feat(web): ...`, `fix(sessions): ...`, and `docs(agents-md): ...`. Reference issues when applicable. Pull requests should explain motivation, summarize user-visible and security effects, list exact checks run, and link the issue when there is one - a PR that IS the fix, filed instead of an issue, has none to link. A PR that changes any UI (workspace, settings, or any page the browser renders) MUST include a screenshot of the result in its description; a UI PR without one is not ready for review. Call out AWS cost, IAM, networking, or migration impacts.
 
 Attach those screenshots with `agent-box-upload FILE --repo defangdevs/agent-box`, which prints the markdown to paste - the same store the browser's paste uses, so no binary lands in the diff. The URL it prints answers 404 until a comment references it and then goes live seconds after you post, so a link that looks dead before you submit is not evidence of a failed upload. Do **not** add another `assets/*` branch: PRs #210, #228 and #243 each parked PNGs on one to keep the diff clean, each said "delete after merge", and all four branches (`assets/175-new-session-ui`, `assets/227-webhook-subscriptions-panel`, `assets/236-long-session-names`, `assets/241-stopped-session-ui`) are still here. Leave them, and leave the `defangdevs/assets` repo - closed PRs #133 and #209 embed images from them, and deleting either breaks that history - but do not add to either.
 
