@@ -2875,11 +2875,15 @@ open(sys.argv[3], "w").write(header + yaml.safe_dump(data, sort_keys=True))' \
               {
                 nativeBuildInputs = [ pkgs.python3 pkgs.openssl ];
                 daemon = ./tests/golden/web/payloads/agent-box-settings/bin/agent-box-settings;
+                helper = ./tests/golden/web/payloads/agent-box-password-agent/bin/agent-box-password-agent;
                 tests = ./tests/test-passkey.py;
               } ''
               install -d repo/tests/golden/web/payloads/agent-box-settings/bin
               cp "$daemon" \
                 repo/tests/golden/web/payloads/agent-box-settings/bin/agent-box-settings
+              install -d repo/tests/golden/web/payloads/agent-box-password-agent/bin
+              cp "$helper" \
+                repo/tests/golden/web/payloads/agent-box-password-agent/bin/agent-box-password-agent
               cp "$tests" repo/tests/test-passkey.py
               python3 repo/tests/test-passkey.py > log 2>&1 || {
                 cat log
