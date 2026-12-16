@@ -448,7 +448,7 @@ class PasskeyTest(unittest.TestCase):
         self.assertIsNone(cookie)
         self.assertEqual(self.session_files(), [])
 
-    def test_a_sign_in_cannot_publish_a_session_across_a_password_change(self):
+    def test_a_sign_in_verified_before_a_password_change_is_refused(self):
         self.assertEqual(self.enroll()[0], 200)
         real = self.module.passkey_signature_ok
 
@@ -458,17 +458,18 @@ class PasskeyTest(unittest.TestCase):
             self.module.passkey_revoke_sessions(None)
             return ok
         self.module.passkey_signature_ok = verify_then_rotate
-        status, _, cookie, _ = self.login(self.assertion())
-        # The session was minted AFTER the rotation, in the new epoch: live.
+        status, reply, cookie, _ = self.login(self.assertion())
+        self.assertEqual(status, 401, reply)       # verified in the OLD state
+        self.assertIsNone(cookie)
+        self.module.passkey_signature_ok = real
+        status, _, cookie, _ = self.login(self.assertion())   # a fresh sign-in works
         self.assertEqual((status, self.verify(cookie)), (200, 204))
         # A session minted in the old epoch is dead whatever the scan saw.
-        self.module.passkey_signature_ok = real
-        _, _, old, _ = self.login(self.assertion())
-        path = self.module.portal_record_path("sessions", old)
+        path = self.module.portal_record_path("sessions", cookie)
         record = json.load(open(path))
         record["epoch"] -= 1
         json.dump(record, open(path, "w"))
-        self.assertEqual(self.verify(old), 401)
+        self.assertEqual(self.verify(cookie), 401)
 
     def test_password_change_revokes_even_unreadable_session_records(self):
         self.assertEqual(self.enroll()[0], 200)
@@ -613,6 +614,123 @@ class PasskeyTest(unittest.TestCase):
         conn.endheaders()
         self.assertEqual(conn.getresponse().status, 404)               # no body was awaited
         conn.close()
+
+
+    def test_a_lock_that_cannot_open_is_a_defined_error(self):
+        self.assertEqual(self.enroll()[0], 200)
+        real_open = open
+
+        def no_lock(path, *args, **kwargs):
+            if str(path).endswith(".lock"):
+                raise PermissionError("no lock for you")
+            return real_open(path, *args, **kwargs)
+        self.module.open = no_lock
+        try:
+            status, reply, _ = self.call("/agent/settings/passkeys/options", {"label": "ok"})
+            self.assertEqual(status, 503, reply)
+            self.assertEqual(self.login(self.assertion())[0], 503)
+            with self.assertRaises(self.module.PasskeyUnavailable):
+                self.module.passkey_remove_all()
+            # The password route has replaced the password by now: it must
+            # still answer, not exit without a response.
+            self.module.PASSWORD_CMD = "x"
+            self.module.change_password = lambda *a: 0
+            req = urllib.request.Request(
+                self.base + "/agent/settings/password", method="POST", data=(
+                    "previous_password=old-password-123456&new_password=new-password-1234567"
+                    "&confirm_password=new-password-1234567").encode())
+            req.add_header("Host", HOST)
+            req.add_header("Sec-Fetch-Site", "same-origin")
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(req)
+            self.assertEqual(ctx.exception.code, 500)
+        finally:
+            del self.module.open
+
+    def test_options_asked_for_during_a_transfer_belong_to_the_new_owner(self):
+        self.assertEqual(self.enroll()[0], 200)
+        _, before, _ = self.call("/agent/settings/passkeys/options", {"label": "x"})
+        result = {}
+        with self.module.passkey_lock():                # the transfer holds this
+            thread = threading.Thread(target=lambda: result.update(
+                zip(("status", "options"), self.call(
+                    "/agent/settings/passkeys/options", {"label": "x"})[:2])))
+            thread.start()
+            thread.join(0.5)
+            self.assertTrue(thread.is_alive())          # it waits, it is not issued
+            self.module.passkey_bump_epoch_locked(clear=True)
+        thread.join(5)
+        self.assertEqual(result["status"], 200)
+        second = Authenticator(self.root, "new-owner")
+        body = lambda options: {   # noqa: E731
+            "id": b64u(second.id), "alg": -7, "label": "n", "spki": b64u(second.spki),
+            "clientDataJSON": b64u(client_data("webauthn.create", options["challenge"])),
+            "authenticatorData": b64u(second.auth_data(attested=True))}
+        # Issued before the transfer: refused. Issued after it: fine.
+        self.assertEqual(self.call("/agent/settings/passkeys/add", body(before))[0], 400)
+        self.assertEqual(self.call("/agent/settings/passkeys/add", body(result["options"]))[0], 200)
+
+    def test_a_transfer_is_not_complete_without_its_replay_marker(self):
+        real = self.module.portal_spend_jti
+        self.module.portal_spend_jti = lambda *a: False       # the write failed
+        self.assertFalse(self.module.portal_transfer_marked("req-1", int(__import__("time").time()) + 60))
+        self.module.portal_spend_jti = real
+        self.assertTrue(self.module.portal_transfer_marked("req-1", int(__import__("time").time()) + 60))
+        # Already present: an idempotent retry still succeeds.
+        self.module.portal_spend_jti = lambda *a: False
+        self.assertTrue(self.module.portal_transfer_marked("req-1", 0))
+
+
+class PasswordHelperTest(unittest.TestCase):
+    """password-helper.py exit codes, with its two crypto imports stubbed."""
+
+    def run_helper(self, env_file_exists):
+        import types
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        d = tmp.name
+        for name, text in (("hash", "$2b$old\n"), ("cookie", "c\n")):
+            with open(os.path.join(d, name), "w") as handle:
+                handle.write(text)
+        env = os.path.join(d, "env")
+        if env_file_exists:
+            with open(env, "w") as handle:
+                handle.write("X=1\n")
+        caddy = os.path.join(d, "caddy")
+        with open(caddy, "w") as handle:
+            handle.write("#!/bin/sh\necho '$argon2id$stub'\n")
+        os.chmod(caddy, 0o755)
+        stubs = {"argon2": types.ModuleType("argon2"), "bcrypt": types.ModuleType("bcrypt")}
+        stubs["bcrypt"].checkpw = lambda *a: True
+        saved = {k: sys.modules.get(k) for k in stubs}
+        sys.modules.update(stubs)
+        self.addCleanup(lambda: [sys.modules.pop(k) if v is None else sys.modules.__setitem__(k, v)
+                                 for k, v in saved.items()])
+        source = (REPO / "modules" / "src" / "password-helper.py").read_text()
+        source += ("\nHASH_FILE = %r\nCOOKIE_FILE = %r\nENV_SUFFIX = 'AGENT'\nCADDY = %r\n"
+                   "AUTH_ENV_FILE = %r\nAUTH_ENV_LOCK = %r\nSYSTEMCTL = '/bin/false'\n"
+                   % (os.path.join(d, "hash"), os.path.join(d, "cookie"), caddy, env,
+                      os.path.join(d, "lock")))
+        scope = {"__name__": "helper"}
+        exec(compile(source, "password-helper.py", "exec"), scope)
+        saved_stdin = sys.stdin
+        import io
+        sys.stdin = io.StringIO(json.dumps({"previous": "old-password-123456",
+                                            "new": "new-password-1234567"}))
+        try:
+            scope["main"]()
+        except SystemExit as exc:
+            return exc.code
+        finally:
+            sys.stdin = saved_stdin
+        return 0
+
+    def test_exit_codes_say_whether_the_password_was_replaced(self):
+        # The reload (systemctl = /bin/false) fails AFTER the save: 6.
+        self.assertEqual(self.run_helper(env_file_exists=True), 6)
+        # The environment file cannot be read, also AFTER the hash is saved
+        # (it used to escape as exit 5, so passkey sessions were kept): 6.
+        self.assertEqual(self.run_helper(env_file_exists=False), 6)
 
 
 if __name__ == "__main__":
