@@ -7661,6 +7661,13 @@ STYLE = """<style>
   .dz { display: flex; flex-direction: column; min-width: 0; }
   .dz strong { font-size: 14px; }
   .dz .note { margin: 2px 0 0; }
+  /* Custom domain: the note is long, so it takes the whole row and the name
+     field, Save and Remove wrap beneath it (a phone left it one word wide). */
+  #custom-domain { flex-wrap: wrap; }
+  #custom-domain > .dz { flex: 1 1 100%; }
+  #custom-domain > form { display: flex; gap: 8px; margin: 0; min-width: 0; }
+  #custom-domain > form:first-of-type { flex: 1 1 260px; }
+  #custom-domain > form:first-of-type input[type=text] { flex: 1 1 auto; min-width: 0; width: auto; }
   /* Security keys: the key line fills the row; the trash button stays at the end. */
   #sk-rows .dz { flex: 1 1 auto; }
   #sk-rows .sk-line { box-sizing: border-box; width: 100%; margin-top: 6px; }
