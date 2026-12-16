@@ -420,12 +420,31 @@
         " LOCAL_WEBHOOK_STATE_DIR=/home/agent/.local/state/local-webhook"
         " LOCAL_WEBHOOK_SESSION=agent-main"
     )
+    # The cache fixture is read-only to the agent user (#1225): VM (webhook)
+    # kept failing with "no local-webhook@local-channels entry" right after the
+    # fixture was written, with no process visible in the log, so something
+    # rewrites installed_plugins.json as `agent`. Root owns the directory and
+    # file, so that writer gets EACCES instead of clobbering the fixture. The
+    # block ends by handing the tree back to agent.
+    ipd = "/home/agent/.claude/plugins"
+    pin_cache = (
+        f"chown root:root {ipd} {ipd}/installed_plugins.json && chmod 755 {ipd}"
+        f" && chmod 644 {ipd}/installed_plugins.json"
+    )
+    def cache_diag():
+        # A failed quiet status names the writer if the lock above does not hold.
+        print(machine.execute(
+            f"ls -la --time-style=full-iso {ipd}; cat {ipd}/installed_plugins.json;"
+            " ps -eo pid,ppid,user,etimes,args --sort=start_time | tail -40"
+        )[1])
     def status(expect_warning=None):
         # stdout must stay parseable JSON whatever the verdict is; warnings go
         # to stderr so a caller that pipes status into jq is unaffected.
         out = machine.succeed(f"{hookenv} agent-box-webhook status 2>/tmp/status.err")
         err = machine.succeed("cat /tmp/status.err")
         if expect_warning is None:
+            if err.strip():
+                cache_diag()
             assert err.strip() == "", f"expected a quiet status, got: {err}"
         else:
             assert expect_warning in err, f"expected {expect_warning!r} in: {err}"
@@ -443,7 +462,7 @@
         " jq -n --arg v '%s' '{version: 2, plugins: {\"local-webhook@local-channels\":"
         " [{scope: \"user\", version: $v, installPath: (\"/cache/\" + $v)}]}}'"
         " > /home/agent/.claude/plugins/installed_plugins.json &&"
-        " chown -R agent:users /home/agent/.claude" % pinned
+        " chown -R agent:users /home/agent/.claude && " % pinned + pin_cache
     )
     st = status()
     assert st["plugin"]["sessionVersions"] == [pinned], st["plugin"]
@@ -455,7 +474,7 @@
             "jq '.plugins[\"local-webhook@local-channels\"][0].version = \"%s\"'"
             " /home/agent/.claude/plugins/installed_plugins.json > /tmp/ip.json &&"
             " mv /tmp/ip.json /home/agent/.claude/plugins/installed_plugins.json &&"
-            " chown agent:users /home/agent/.claude/plugins/installed_plugins.json" % v
+            " " % v + pin_cache
         )
 
     # A cache OLDER than the pin is a fault: name both versions and the cure.
@@ -506,10 +525,10 @@
     # "cannot tell" used to say the file was missing even when it merely
     # failed to parse, or parsed fine to no versions for this plugin (#568).
     ip = "/home/agent/.claude/plugins/installed_plugins.json"
-    machine.succeed(f"echo 'not json' > {ip} && chown agent:users {ip}")
+    machine.succeed(f"echo 'not json' > {ip} && {pin_cache}")
     st = status(expect_warning="did not parse as JSON")
     assert st["plugin"]["sessionVersions"] == [], st["plugin"]
-    machine.succeed(f"jq -n '{{version: 2, plugins: {{}}}}' > {ip} && chown agent:users {ip}")
+    machine.succeed(f"jq -n '{{version: 2, plugins: {{}}}}' > {ip} && {pin_cache}")
     st = status(expect_warning="has no local-webhook@local-channels entry")
     assert st["plugin"]["sessionVersions"] == [], st["plugin"]
     # A record exists but carries no .version: a different fault than none at
@@ -517,11 +536,12 @@
     # own valid-but-falsy top-level values (null, false) as unparseable.
     machine.succeed(
         "jq -n '{version: 2, plugins: {\"local-webhook@local-channels\": [{}]}}'"
-        f" > {ip} && chown agent:users {ip}"
+        f" > {ip} && {pin_cache}"
     )
     st = status(expect_warning="entry with no version")
     assert st["plugin"]["sessionVersions"] == [], st["plugin"]
 
+    machine.succeed("chown -R agent:users /home/agent/.claude")
     machine.succeed("systemctl start agent-box@agent.service")
 
     # --- deliveries --------------------------------------------------------
