@@ -345,17 +345,24 @@ daemon_startup() {
   daemon_run start "$codex" app-server daemon start "$@" || return 1
   daemon_run "enable remote control" "$codex" app-server daemon enable-remote-control
 }
+# A start can also race a loaded box or a fresh package swap: the app-server
+# is spawned but its control socket does not appear before the client gives
+# up ("app server did not become ready", openai/codex#50978). Nothing is
+# wrong underneath, so that is retryable too, but only after a stop: the
+# half-started app-server would otherwise make the retry a no-op.
 daemon_transient() {
-  grep -q 'Connection reset without closing handshake' "$daemon_err" 2>/dev/null
+  grep -q -e 'Connection reset without closing handshake' \
+    -e 'app server did not become ready' "$daemon_err" 2>/dev/null
 }
 daemon_attempt=1
 while ! daemon_startup "$@"; do
   if [ "$daemon_attempt" -ge 3 ] || ! daemon_transient; then
     daemon_failed "$daemon_step"; stop; exit 1
   fi
-  printf '%s\n' "  agent-box: codex daemon $daemon_step lost its websocket (try $daemon_attempt of 3); retrying." >&2
+  printf '%s\n' "  agent-box: codex daemon $daemon_step failed transiently (try $daemon_attempt of 3); retrying." >&2
   daemon_attempt=$((daemon_attempt + 1))
-  sleep 3
+  stop
+  sleep $((daemon_attempt * 5))
 done
 rm -f "$daemon_err"
 wake_task() {
