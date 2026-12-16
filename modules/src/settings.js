@@ -1993,6 +1993,25 @@
       }).then(function (r) { return r.json().catch(function () { return { ok: false, reason: "unreadable response" }; }); });
     }
     var ipHost = /^\d{1,3}(\.\d{1,3}){3}$/.test(location.hostname) || location.hostname.indexOf(":") !== -1;
+    var ipHint = document.getElementById("passkey-ip-hint");
+    if (ipHint && ipHost) { ipHint.hidden = false; }
+    // The hint's link jumps to Maintenance -> Custom domain and puts the
+    // cursor in the name box. A fold around it (if the page ever has one)
+    // is opened first, or the scroll would land on nothing.
+    section.addEventListener("click", function (event) {
+      var link = event.target.closest("[data-domain-link]");
+      if (!link) { return; }
+      var input = document.getElementById("custom-domain-name");
+      if (!input) { return; }   // not on this page: let the plain anchor act
+      event.preventDefault();
+      for (var fold = input.closest("details"); fold; fold = fold.parentElement && fold.parentElement.closest("details")) {
+        fold.open = true;
+      }
+      var row = document.getElementById("custom-domain") || input;
+      row.scrollIntoView({ behavior: "smooth", block: "center" });
+      input.focus({ preventScroll: true });
+      if (history.replaceState) { history.replaceState(null, "", "#custom-domain"); }
+    });
     var add = section.querySelector("[data-passkey-add]");
     if (add && window.PublicKeyCredential && navigator.credentials &&
         credSupported() && !ipHost) { add.hidden = false; }
@@ -2004,8 +2023,15 @@
       add.addEventListener("click", function () {
         var label = window.prompt("Name this passkey (for example the device it is on)", "");
         if (!label) { return; }
+        label = label.trim();
+        // The box refuses these in /add; say so now, before the device has
+        // made a credential the box would not recognise.
+        if (!label || label.length > 64 || /[\u0000-\u001f\u007f]/.test(label)) {
+          say("Give the passkey a name of 1 to 64 characters."); return;
+        }
         say("Follow your device's prompt...");
-        post("/options").then(function (options) {
+        // /options checks the label and the 20-passkey limit first.
+        post("/options", { label: label }).then(function (options) {
           if (!options.ok) { throw new Error(options.reason || "unavailable"); }
           return navigator.credentials.create({ publicKey: {
             rp: { id: options.rp_id, name: "Agent Box" },
@@ -2038,7 +2064,7 @@
       if (remove) {
         if (!window.confirm("Remove this passkey? Devices signed in with it are signed out.")) { return; }
         post("/remove", { id: remove.getAttribute("data-passkey-remove") }).then(function (reply) {
-          if (reply.ok) { location.reload(); } else { say("Could not remove it: " + (reply.reason || "failed")); }
+          if (reply.ok || reply.removed) { location.reload(); } else { say("Could not remove it: " + (reply.reason || "failed")); }
         }).catch(function () { say("Could not remove it: the box did not answer."); });
       }
       if (event.target.closest("[data-passkey-signout]")) {

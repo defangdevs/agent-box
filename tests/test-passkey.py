@@ -144,13 +144,15 @@ class PasskeyTest(unittest.TestCase):
 
     def enroll(self, device=None, label="phone", flags=0x05, mutate=None, **call):
         device = device or self.device
-        status, options, _ = self.call("/agent/settings/passkeys/options", {}, **call)
+        status, options, _ = self.call("/agent/settings/passkeys/options", {"label": label}, **call)
         if status != 200:
             return status, options
         self.assertEqual(options["rp_id"], call.get("host", HOST))
         body = {"id": b64u(device.id), "alg": -7, "label": label, "spki": b64u(device.spki),
-                "clientDataJSON": b64u(client_data("webauthn.create", options["challenge"])),
-                "authenticatorData": b64u(device.auth_data(flags=flags, attested=True))}
+                "clientDataJSON": b64u(client_data("webauthn.create", options["challenge"],
+                                                   "https://" + call.get("host", HOST))),
+                "authenticatorData": b64u(device.auth_data(rp_id=call.get("host", HOST),
+                                                           flags=flags, attested=True))}
         if mutate:
             mutate(body, options)
         status, reply, _ = self.call("/agent/settings/passkeys/add", body, **call)
@@ -213,7 +215,7 @@ class PasskeyTest(unittest.TestCase):
     def test_every_tampered_assertion_is_refused(self):
         self.assertEqual(self.enroll()[0], 200)
         other = Authenticator(self.root, "stranger")
-        _, register_options, _ = self.call("/agent/settings/passkeys/options", {})
+        _, register_options, _ = self.call("/agent/settings/passkeys/options", {"label": "x"})
         cases = {
             "wrong origin": self.assertion(origin="https://evil.example.com"),
             "wrong rp id": self.assertion(rp_id="evil.example.com"),
@@ -297,7 +299,7 @@ class PasskeyTest(unittest.TestCase):
     def test_password_change_and_portal_transfer_revoke(self):
         self.assertEqual(self.enroll()[0], 200)
         _, _, cookie, _ = self.login(self.assertion())
-        self.module.passkey_revoke_sessions(None)          # what a password change does
+        self.module.passkey_bump_epoch()                   # what a password change does
         self.assertEqual(self.verify(cookie), 401)
         self.assertEqual(len(self.module.passkey_load()["credentials"]), 1)
         _, _, cookie, _ = self.login(self.assertion())
@@ -324,7 +326,8 @@ class PasskeyTest(unittest.TestCase):
         n = self.module.passkey_next
         self.assertEqual(n("/agent/settings/chat/"), "/agent/settings/chat/")
         for bad in ("https://evil.example.com/", "//evil.example.com/agent/", "/robot/",
-                    "/agent//evil", "/agent/\\evil", "/agent/<script>", None):
+                    "/agent//evil", "/agent/\\evil", "/agent/<script>", None,
+                    "/agent/../robot/", "/agent/..", "/agent/%2E%2e/robot/"):
             self.assertEqual(n(bad), "/agent/")
 
     def test_no_state_dir_means_no_passkeys_and_no_stray_files(self):
@@ -354,6 +357,262 @@ class PasskeyTest(unittest.TestCase):
         self.assertIn("my phone", page)
         self.assertIn("data-passkey-add", page)
         self.assertIn("/agent/auth/passkey/", page)
+        # On an IP-only box the hint links to Maintenance -> Custom domain.
+        self.assertIn('id="passkey-ip-hint"', page)
+        self.assertIn('href="#custom-domain" data-domain-link', page)
+
+    # ------------------------------------------- review follow-ups (PR 1194)
+
+    def store(self):
+        return self.module.passkey_store_path()
+
+    def session_files(self):
+        sessions = os.path.join(self.module.WEB_SESSION_DIR, "sessions")
+        return [n for n in os.listdir(sessions) if not n.startswith(".")]
+
+    def test_malformed_base64_and_deep_json_get_a_400(self):
+        self.assertEqual(self.enroll()[0], 200)
+        # A character set that passes the regex but cannot decode (length 1 mod 4).
+        status, reply = self.enroll(device=Authenticator(self.root, "b"),
+                                    mutate=lambda b, o: b.update(spki="A"))
+        self.assertEqual(status, 400, reply)
+        status, reply, _ = self.call("/agent/settings/passkeys/add", {"id": "A"})
+        self.assertEqual(status, 400, reply)
+        # Nesting deeper than the interpreter allows: a refusal, not a crash.
+        deep = "[" * 50000 + "]" * 50000
+        for path in ("/agent/settings/passkeys/add", "/agent/auth/passkey/login"):
+            req = urllib.request.Request(self.base + path, data=deep.encode(), method="POST")
+            req.add_header("Host", HOST)
+            req.add_header("Sec-Fetch-Site", "same-origin")
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(req)
+            self.assertIn(ctx.exception.code, (400, 413), path)
+        status, reply = self.enroll(device=Authenticator(self.root, "c"), mutate=lambda b, o: b.update(
+            clientDataJSON=b64u(b"[" * 5000 + b"]" * 5000)))
+        self.assertEqual(status, 400, reply)
+
+    def test_an_unreadable_store_is_never_overwritten_or_used_to_end_sessions(self):
+        self.assertEqual(self.enroll()[0], 200)
+        _, _, cookie, _ = self.login(self.assertion())
+        good = open(self.store()).read()
+        for broken in ("{not json", '{"credentials": 5}', '{"credentials": {"a": 1}}',
+                       '{"credentials": [{"id": "x"}], "user": ""}', "[]"):
+            with self.subTest(broken):
+                with open(self.store(), "w") as handle:
+                    handle.write(broken)
+                # Enrollment is refused (503), and the file is left alone.
+                status, reply, _ = self.call("/agent/settings/passkeys/options", {"label": "ok"})
+                self.assertEqual(status, 503, reply)
+                self.assertEqual(open(self.store()).read(), broken)
+                # Access is denied, but the session record is kept...
+                self.assertEqual(self.verify(cookie), 401)
+                self.assertEqual(len(self.session_files()), 1)
+                # ...so it works again once the store is readable.
+                with open(self.store(), "w") as handle:
+                    handle.write(good)
+                self.assertEqual(self.verify(cookie), 204)
+        # A mix of valid and malformed entries is not filtered and rewritten.
+        doc = json.loads(good)
+        doc["credentials"].append({"id": 7})
+        with open(self.store(), "w") as handle:
+            json.dump(doc, handle)
+        mixed = open(self.store()).read()
+        self.assertEqual(self.call("/agent/settings/passkeys/options", {"label": "ok"})[0], 503)
+        self.assertEqual(open(self.store()).read(), mixed)
+
+    def test_a_storage_fault_during_sign_in_is_503_not_a_refusal(self):
+        self.assertEqual(self.enroll()[0], 200)
+        original = self.module.passkey_session_new
+
+        def broken(*args):
+            raise OSError("disk full")
+        self.module.passkey_session_new = broken
+        status, reply, cookie, _ = self.login(self.assertion())
+        self.assertEqual(status, 503, reply)
+        self.assertIsNone(cookie)
+        self.module.passkey_session_new = original
+        self.assertEqual(self.login(self.assertion())[0], 200)
+
+    def test_sign_in_loses_a_race_with_removal(self):
+        self.assertEqual(self.enroll()[0], 200)
+        cred = self.module.passkey_load()["credentials"][0]["id"]
+        real = self.module.passkey_signature_ok
+
+        def verify_then_remove(*args):
+            ok = real(*args)
+            self.module.passkey_remove(cred)       # lands between verify and session
+            return ok
+        self.module.passkey_signature_ok = verify_then_remove
+        status, reply, cookie, _ = self.login(self.assertion())
+        self.assertEqual(status, 401, reply)       # not {"ok": true}
+        self.assertIsNone(cookie)
+        self.assertEqual(self.session_files(), [])
+
+    def test_a_sign_in_cannot_publish_a_session_across_a_password_change(self):
+        self.assertEqual(self.enroll()[0], 200)
+        real = self.module.passkey_signature_ok
+
+        def verify_then_rotate(*args):
+            ok = real(*args)
+            self.module.passkey_bump_epoch()       # the password handler, mid sign-in
+            self.module.passkey_revoke_sessions(None)
+            return ok
+        self.module.passkey_signature_ok = verify_then_rotate
+        status, _, cookie, _ = self.login(self.assertion())
+        # The session was minted AFTER the rotation, in the new epoch: live.
+        self.assertEqual((status, self.verify(cookie)), (200, 204))
+        # A session minted in the old epoch is dead whatever the scan saw.
+        self.module.passkey_signature_ok = real
+        _, _, old, _ = self.login(self.assertion())
+        path = self.module.portal_record_path("sessions", old)
+        record = json.load(open(path))
+        record["epoch"] -= 1
+        json.dump(record, open(path, "w"))
+        self.assertEqual(self.verify(old), 401)
+
+    def test_password_change_revokes_even_unreadable_session_records(self):
+        self.assertEqual(self.enroll()[0], 200)
+        _, _, cookie, _ = self.login(self.assertion())
+        path = self.module.portal_record_path("sessions", cookie)
+        good = open(path).read()
+        open(path, "w").write("")                  # unreadable during rotation
+        self.module.passkey_bump_epoch()
+        self.module.passkey_revoke_sessions(None)
+        open(path, "w").write(good)                # readable again afterwards
+        self.assertEqual(self.verify(cookie), 401)
+
+    def test_epoch_bump_creates_nothing_on_a_box_without_passkeys(self):
+        self.module.passkey_bump_epoch()
+        self.assertFalse(os.path.exists(self.store()))
+
+    def test_password_change_outcomes(self):
+        self.assertEqual(self.enroll()[0], 200)
+        self.module.PASSWORD_CMD = "x"
+        form = ("previous_password=old-password-123456&new_password=new-password-1234567"
+                "&confirm_password=new-password-1234567")
+        for code, live in ((5, 204), (6, 401), (0, 401)):
+            with self.subTest(code):
+                self.module.change_password = lambda *a, code=code: code
+                _, _, cookie, _ = self.login(self.assertion())
+                req = urllib.request.Request(self.base + "/agent/settings/password",
+                                             data=form.encode(), method="POST")
+                req.add_header("Host", HOST)
+                req.add_header("Sec-Fetch-Site", "same-origin")
+                try:
+                    urllib.request.urlopen(req)
+                except urllib.error.HTTPError:
+                    pass
+                # 5: the helper replaced nothing, so nobody is signed out.
+                self.assertEqual(self.verify(cookie), live)
+
+    def test_a_registration_challenge_does_not_survive_a_transfer(self):
+        status, options, _ = self.call("/agent/settings/passkeys/options", {"label": "x"})
+        self.assertEqual(status, 200)
+        self.assertEqual(self.enroll()[0], 200)    # a first passkey exists
+        status, options, _ = self.call("/agent/settings/passkeys/options", {"label": "x"})
+        self.module.passkey_remove_all()           # the box changes hands
+        second = Authenticator(self.root, "late")
+        body = {"id": b64u(second.id), "alg": -7, "label": "late", "spki": b64u(second.spki),
+                "clientDataJSON": b64u(client_data("webauthn.create", options["challenge"])),
+                "authenticatorData": b64u(second.auth_data(attested=True))}
+        self.assertEqual(self.call("/agent/settings/passkeys/add", body)[0], 400)
+        self.assertEqual(self.module.passkey_load()["credentials"], [])
+
+    def test_the_challenge_deadline_is_checked_when_it_is_spent(self):
+        raw = base64.urlsafe_b64decode(self.module.passkey_challenge_new("login") + "==")
+        self.assertTrue(self.module.passkey_challenge_spend(raw))
+        self.assertFalse(self.module.passkey_challenge_spend(raw))      # single use
+        spent = os.path.join(self.module.WEB_SESSION_DIR, "passkey-spent")
+        for name in os.listdir(spent):
+            self.assertIn("expires", json.load(open(os.path.join(spent, name))))
+        old = bytes(16) + (1).to_bytes(8, "big") + bytes(16)           # expired in 1970
+        self.assertFalse(self.module.passkey_challenge_spend(old))
+
+    def test_a_failed_first_key_write_does_not_wedge_enrollment(self):
+        key = os.path.join(self.module.portal_dir("passkey"), "challenge.key")
+        open(key, "wb").close()                    # what a failed write used to leave
+        self.assertEqual(len(self.module.passkey_hmac_key()), 32)
+        self.assertEqual(self.enroll()[0], 200)
+
+    def test_prune_leaves_young_unreadable_records(self):
+        marker = os.path.join(self.module.portal_dir("passkey-spent"), "young")
+        open(marker, "w").close()
+        self.module.portal_prune()
+        self.assertTrue(os.path.exists(marker))    # a writer may still be filling it
+        old = os.stat(marker).st_mtime - 3600
+        os.utime(marker, (old, old))
+        self.module.portal_prune()
+        self.assertFalse(os.path.exists(marker))
+
+    def test_removal_can_be_retried_through_cleanup(self):
+        self.assertEqual(self.enroll()[0], 200)
+        _, _, cookie, _ = self.login(self.assertion())
+        cred = self.module.passkey_load()["credentials"][0]["id"]
+        real = os.unlink
+
+        def flaky(path, *args, **kwargs):
+            if os.path.basename(os.path.dirname(path)) == "sessions" and not self.flaky_done:
+                self.flaky_done = True
+                raise PermissionError("nope")
+            return real(path, *args, **kwargs)
+        self.flaky_done = False
+        os.unlink = flaky
+        try:
+            status, reply, _ = self.call("/agent/settings/passkeys/remove", {"id": cred})
+        finally:
+            os.unlink = real
+        self.assertEqual(status, 503, reply)
+        self.assertTrue(reply["removed"])           # the page can refresh the list
+        self.assertEqual(self.module.passkey_load()["credentials"], [])
+        self.assertEqual(len(self.session_files()), 1)              # still on disk
+        # The retry sweeps the leftover record instead of answering 404.
+        status, reply, _ = self.call("/agent/settings/passkeys/remove", {"id": cred})
+        self.assertEqual((status, reply), (200, {"ok": True}))
+        self.assertEqual(self.session_files(), [])
+        self.assertEqual(self.verify(cookie), 401)  # no passkey, no session
+        self.assertEqual(self.call("/agent/settings/passkeys/remove", {"id": cred})[0], 404)
+
+    def test_label_and_capacity_are_refused_before_the_device_makes_a_credential(self):
+        status, reply, _ = self.call("/agent/settings/passkeys/options", {"label": "x" * 65})
+        self.assertEqual(status, 400, reply)
+        status, reply, _ = self.call("/agent/settings/passkeys/options", {"label": "ok"})
+        self.assertEqual(status, 200, reply)
+        self.module.PASSKEY_MAX = 1
+        self.assertEqual(self.enroll()[0], 200)
+        status, reply, _ = self.call("/agent/settings/passkeys/options", {"label": "ok"})
+        self.assertEqual(status, 400, reply)
+
+    def test_the_sign_in_link_waits_for_a_passkey(self):
+        page = self.call("/agent/settings/")[1]
+        self.assertIn('id="passkey-section"', page)
+        self.assertNotIn('href="/agent/auth/passkey/"', page)
+        self.assertIn("DNS name", page)
+        self.assertEqual(self.enroll()[0], 200)
+        self.assertIn('href="/agent/auth/passkey/"', self.call("/agent/settings/")[1])
+
+    def test_a_passkey_works_on_the_name_it_was_added_on(self):
+        # A box answers to several names (its own and a custom domain, #1235).
+        # Each credential is bound to the host it was enrolled on.
+        custom = "indigo.example.org"
+        status, reply = self.enroll(host=custom)
+        self.assertEqual(status, 200, reply)
+        self.assertEqual(self.module.passkey_load()["credentials"][0]["rp_id"], custom)
+        origin = "https://" + custom
+        status, _, cookie, _ = self.login(self.assertion(origin=origin, rp_id=custom))
+        self.assertEqual((status, self.verify(cookie)), (200, 204))
+        self.assertEqual(self.login(self.assertion())[0], 401)         # the other name
+
+    def test_a_large_declared_body_is_not_buffered_while_passkeys_are_off(self):
+        import http.client
+        host, port = self.base.rsplit("//", 1)[1].split(":")
+        conn = http.client.HTTPConnection(host, int(port), timeout=5)
+        conn.putrequest("POST", "/agent/auth/passkey/login", skip_host=True)
+        conn.putheader("Host", HOST)
+        conn.putheader("Sec-Fetch-Site", "same-origin")
+        conn.putheader("Content-Length", str(10 ** 9))
+        conn.endheaders()
+        self.assertEqual(conn.getresponse().status, 404)               # no body was awaited
+        conn.close()
 
 
 if __name__ == "__main__":
