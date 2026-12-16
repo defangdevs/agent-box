@@ -10,6 +10,16 @@
 # The daemon 404s both unless this box was PROVISIONED for handover
 # (portalUser + portalProject + an issuer + a key), so a box nobody
 # wired to a portal serves no unauthenticated endpoint at all.
+# This handle also matches /@USER@/auth/passkey*, ahead of the passkey
+# handle in the terminal fragment (the named matchers between them stop caddy
+# sorting the longer path first), so it carries the same body bound. A
+# handover token is at most 16 KiB; the daemon bounds both again.
+# (reverse_proxy is written first only because the portal-route check reads
+# this block up to its first closing brace; caddy runs request_body first
+# whatever the order here.)
 handle /@USER@/auth/* {
   reverse_proxy unix/@SETTINGS_SOCKET@
+  request_body {
+    max_size 32KB
+  }
 }

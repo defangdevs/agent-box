@@ -1965,6 +1965,117 @@
   // Still armed for the moment before the feed reports itself open; it
   // no-ops from then on.
   startPolling(8);
+  // Passkeys for signing in to this box (issue #999). The list is rendered
+  // by the server; this runs the WebAuthn ceremonies and reloads.
+  (function () {
+    var section = document.getElementById("passkey-section");
+    if (!section) { return; }
+    var base = section.getAttribute("data-passkey-base");
+    var status = document.getElementById("passkey-status");
+    function say(text) { if (status) { status.textContent = text; } }
+    function b64u(buf) {
+      var bytes = new Uint8Array(buf), text = "";
+      for (var i = 0; i < bytes.length; i++) { text += String.fromCharCode(bytes[i]); }
+      return btoa(text).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+    }
+    function unb64u(text) {
+      var pad = text.replace(/-/g, "+").replace(/_/g, "/");
+      while (pad.length % 4) { pad += "="; }
+      var raw = atob(pad), out = new Uint8Array(raw.length);
+      for (var i = 0; i < raw.length; i++) { out[i] = raw.charCodeAt(i); }
+      return out;
+    }
+    function post(path, body) {
+      return fetch(base + path, {
+        method: "POST", credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body || {})
+      }).then(function (r) { return r.json().catch(function () { return { ok: false, reason: "unreadable response" }; }); });
+    }
+    var ipHost = /^\d{1,3}(\.\d{1,3}){3}$/.test(location.hostname) || location.hostname.indexOf(":") !== -1;
+    var ipHint = document.getElementById("passkey-ip-hint");
+    if (ipHint && ipHost) { ipHint.hidden = false; }
+    // The hint's link jumps to Maintenance -> Custom domain and puts the
+    // cursor in the name box. A fold around it (if the page ever has one)
+    // is opened first, or the scroll would land on nothing.
+    section.addEventListener("click", function (event) {
+      var link = event.target.closest("[data-domain-link]");
+      if (!link) { return; }
+      var input = document.getElementById("custom-domain-name");
+      if (!input) { return; }   // not on this page: let the plain anchor act
+      event.preventDefault();
+      for (var fold = input.closest("details"); fold; fold = fold.parentElement && fold.parentElement.closest("details")) {
+        fold.open = true;
+      }
+      var row = document.getElementById("custom-domain") || input;
+      row.scrollIntoView({ behavior: "smooth", block: "center" });
+      input.focus({ preventScroll: true });
+      if (history.replaceState) { history.replaceState(null, "", "#custom-domain"); }
+    });
+    var add = section.querySelector("[data-passkey-add]");
+    if (add && window.PublicKeyCredential && navigator.credentials &&
+        credSupported() && !ipHost) { add.hidden = false; }
+    function credSupported() {
+      return typeof AuthenticatorAttestationResponse !== "undefined" &&
+        typeof AuthenticatorAttestationResponse.prototype.getPublicKey === "function";
+    }
+    if (add) {
+      add.addEventListener("click", function () {
+        var label = window.prompt("Name this passkey (for example the device it is on)", "");
+        if (!label) { return; }
+        label = label.trim();
+        // The box refuses these in /add; say so now, before the device has
+        // made a credential the box would not recognise.
+        if (!label || label.length > 64 || /[\u0000-\u001f\u007f]/.test(label)) {
+          say("Give the passkey a name of 1 to 64 characters."); return;
+        }
+        say("Follow your device's prompt...");
+        // /options checks the label and the 20-passkey limit first.
+        post("/options", { label: label }).then(function (options) {
+          if (!options.ok) { throw new Error(options.reason || "unavailable"); }
+          return navigator.credentials.create({ publicKey: {
+            rp: { id: options.rp_id, name: "Agent Box" },
+            user: { id: unb64u(options.user), name: options.name + "@" + options.rp_id, displayName: options.name },
+            challenge: unb64u(options.challenge),
+            pubKeyCredParams: [{ type: "public-key", alg: -7 }],
+            excludeCredentials: options.exclude.map(function (id) { return { type: "public-key", id: unb64u(id) }; }),
+            authenticatorSelection: { residentKey: "required", requireResidentKey: true, userVerification: "required" },
+            attestation: "none", timeout: 120000
+          } });
+        }).then(function (cred) {
+          var r = cred.response;
+          return post("/add", {
+            id: b64u(cred.rawId), clientDataJSON: b64u(r.clientDataJSON),
+            authenticatorData: b64u(r.getAuthenticatorData()), spki: b64u(r.getPublicKey()),
+            alg: r.getPublicKeyAlgorithm(), label: label
+          });
+        }).then(function (reply) {
+          if (!reply.ok) { throw new Error(reply.reason || "refused"); }
+          say("Passkey added.");
+          location.reload();
+        }).catch(function (error) {
+          say(error && error.name === "NotAllowedError" ? "No passkey was added." :
+            "Could not add the passkey: " + (error && error.message || "failed"));
+        });
+      });
+    }
+    section.addEventListener("click", function (event) {
+      var remove = event.target.closest("[data-passkey-remove]");
+      if (remove) {
+        if (!window.confirm("Remove this passkey? Devices signed in with it are signed out.")) { return; }
+        post("/remove", { id: remove.getAttribute("data-passkey-remove") }).then(function (reply) {
+          if (reply.ok || reply.removed) { location.reload(); } else { say("Could not remove it: " + (reply.reason || "failed")); }
+        }).catch(function () { say("Could not remove it: the box did not answer."); });
+      }
+      if (event.target.closest("[data-passkey-signout]")) {
+        post("/signout").then(function (reply) {
+          if (reply.ok === false) { say("Could not sign out: " + (reply.reason || "failed")); return; }
+          location.href = reply.next || "/";
+        })
+          .catch(function () { say("Could not sign out: the box did not answer."); });
+      }
+    });
+  })();
   // Security keys (issue #1117): enrollment, removal, and the touch prompt
   // for SSH sign requests that the box's ssh-agent hands to this tab.
   (function () {

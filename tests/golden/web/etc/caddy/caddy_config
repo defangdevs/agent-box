@@ -239,6 +239,17 @@ https:// {
   handle /agent/receive/* {
     respond 404
   }
+  # agent's passkey sign-in (issue #999): the page and its two JSON routes,
+  # served WITHOUT auth -- signing in is what they are for. The daemon answers
+  # 404 until a passkey has been enrolled, so a box with none exposes nothing
+  # new; the POSTs are same-origin and bounded here and again in the daemon.
+  # A path matcher, so caddy orders it ahead of a portal box's /agent/auth/*.
+  handle /agent/auth/passkey* {
+    request_body {
+      max_size 32KB
+    }
+    reverse_proxy unix//run/agent-box-settings/agent.sock
+  }
   # The chat app's manifest and home-screen icons carry no secret, and a
   # phone fetches them WITHOUT the login cookie (iOS apple-touch-icon, the
   # Android install prompt): behind the login they were 401, and the phone
@@ -526,6 +537,17 @@ https:// {
   }
   handle /robot/receive/* {
     respond 404
+  }
+  # robot's passkey sign-in (issue #999): the page and its two JSON routes,
+  # served WITHOUT auth -- signing in is what they are for. The daemon answers
+  # 404 until a passkey has been enrolled, so a box with none exposes nothing
+  # new; the POSTs are same-origin and bounded here and again in the daemon.
+  # A path matcher, so caddy orders it ahead of a portal box's /robot/auth/*.
+  handle /robot/auth/passkey* {
+    request_body {
+      max_size 32KB
+    }
+    reverse_proxy unix//run/agent-box-settings/robot.sock
   }
   # The chat app's manifest and home-screen icons carry no secret, and a
   # phone fetches them WITHOUT the login cookie (iOS apple-touch-icon, the
