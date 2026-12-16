@@ -61,7 +61,14 @@ header {
   -webkit-backdrop-filter: blur(14px) saturate(1.4);
   backdrop-filter: blur(14px) saturate(1.4);
 }
-#top { top: 0; }
+/* The header is solid: blurred message text showing through it looks fuzzy
+   next to the status bar on iOS. Only the composer stays translucent. */
+#top {
+  top: 0;
+  background: var(--panel);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
 #bottom { bottom: 0; }
 @supports (background: color-mix(in srgb, red 50%, transparent)) {
   #top, #bottom { background: color-mix(in srgb, var(--panel) 72%, transparent); }
@@ -89,6 +96,7 @@ header button, header a {
   cursor: pointer;
   text-decoration: none;
 }
+#settings { display: inline-flex; align-items: center; }
 #signin {
   padding: 10px 14px;
   background: var(--err);
