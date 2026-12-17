@@ -658,11 +658,18 @@ def secrets_enabled():
     return bool(SECRET_BIN and SECRET_SOCKET)
 
 
-# `list` answers are cached briefly: the Profiles panel asks once per
-# profile on every render and each ask forks a CLI (about 100 ms). Any
-# other verb changes what a list would say, so it drops the cache first.
-SECRET_LIST_TTL = 30.0
-_secret_list_cache = {}
+# `list` answers are served stale-while-revalidate: the Profiles panel asks
+# once per profile on every render and each ask forks a CLI (about 100 ms).
+# An answer younger than SECRET_LIST_FRESH is used as is; an older one, up
+# to SECRET_LIST_STALE, is used too while ONE background call replaces it.
+# Any other verb changes what a list would say, so it bumps the generation:
+# every cached answer from before it is then too old to use and the next
+# render waits for a real one.
+SECRET_LIST_FRESH = 30.0
+SECRET_LIST_STALE = 300.0
+_secret_list_cache = {}      # profile -> (generation, stamp, entries)
+_secret_list_refreshing = set()
+_secret_generation = 0
 _secret_list_lock = threading.Lock()
 
 
@@ -671,8 +678,9 @@ def secret_call(profile, verb, name="", value=None):
     (False, message). The value goes in on stdin, never argv, and no
     response carries one (the broker has no verb that reads a value back)."""
     if verb != "list":
+        global _secret_generation
         with _secret_list_lock:
-            _secret_list_cache.clear()
+            _secret_generation += 1
     cmd = [SECRET_BIN, "--socket", SECRET_SOCKET, "--profile", profile,
            "--json", verb]
     if name:
@@ -705,8 +713,25 @@ def secret_entries(profile):
     now = time.monotonic()
     with _secret_list_lock:
         hit = _secret_list_cache.get(profile)
-    if hit is not None and now - hit[0] < SECRET_LIST_TTL:
-        return [dict(item) for item in hit[1]]
+        generation = _secret_generation
+        if hit is not None and hit[0] == generation:
+            age = now - hit[1]
+            if age < SECRET_LIST_FRESH:
+                return [dict(item) for item in hit[2]]
+            if (age < SECRET_LIST_STALE
+                    and profile not in _secret_list_refreshing):
+                _secret_list_refreshing.add(profile)
+                threading.Thread(target=_refresh_secret_list,
+                                 args=(profile,), daemon=True).start()
+                return [dict(item) for item in hit[2]]
+            if age < SECRET_LIST_STALE:
+                return [dict(item) for item in hit[2]]
+    return _fetch_secret_list(profile)
+
+
+def _fetch_secret_list(profile):
+    with _secret_list_lock:
+        generation = _secret_generation
     ok, payload = secret_call(profile, "list")
     if not ok:
         return None
@@ -714,8 +739,18 @@ def secret_entries(profile):
                 "configured": bool(item.get("configured"))}
                for item in payload.get("secrets", []) if isinstance(item, dict)]
     with _secret_list_lock:
-        _secret_list_cache[profile] = (now, entries)
+        if generation == _secret_generation:
+            _secret_list_cache[profile] = (generation, time.monotonic(),
+                                           entries)
     return [dict(item) for item in entries]
+
+
+def _refresh_secret_list(profile):
+    try:
+        _fetch_secret_list(profile)
+    finally:
+        with _secret_list_lock:
+            _secret_list_refreshing.discard(profile)
 
 
 def read_profile_secrets(profiles):
@@ -1379,6 +1414,10 @@ CODEX_MARKER_RE = re.compile(rb"agent-box session ([0-9a-fA-F-]{36})")
 # that a segment rotation or a fresh codex rollout shows up while the operator
 # is still looking at the page.
 TRANSCRIPT_TTL = 5.0
+# A transcript that WAS found does not move: its size and mtime are read
+# fresh on every render, so only the expensive search for the path may be
+# remembered for long. A miss keeps the short TTL so a new one appears soon.
+TRANSCRIPT_PATH_TTL = 300.0
 _transcript_cache = {}
 _codex_index = (-1e9, {})
 
@@ -1560,7 +1599,8 @@ def transcript_of(name, entry):
     agent = str((entry or {}).get("agent") or "")
     now = time.monotonic()
     cached = _transcript_cache.get(box_id)
-    if cached and now - cached[0] < TRANSCRIPT_TTL:
+    if cached and now - cached[0] < (
+            TRANSCRIPT_PATH_TTL if cached[1] else TRANSCRIPT_TTL):
         # A cache HIT does not refresh the stamp: renders can arrive faster
         # than the TTL (the live feed re-renders on every state change), and
         # a stamp pushed forward by each of them would pin the first answer
@@ -14424,6 +14464,11 @@ def warm_probes():
             webhook_view()
         if WEBHOOKS and os.path.isfile(EMAIL_CONFIG):
             PROBES.get("email", email_list_files(), email_list_text)
+        profiles = read_profiles()
+        read_profile_secrets(profiles)
+        render_model_hints(profiles)
+        for name, entry in read_sessions().items():
+            transcript_of(name, entry)
     except Exception as exc:  # noqa: BLE001 - never stop the daemon starting
         sys.stderr.write("settings: probe warm-up failed: %s\n" % exc)
 
