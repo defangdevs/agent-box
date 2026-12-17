@@ -124,11 +124,17 @@
         if (!after[cid]) { removedHere[cid] = true; delete localOnly[cid]; }
       });
     }
-    if (navigator.locks && navigator.locks.request) {
-      return navigator.locks.request(storeKey + ":outbox-lock", run);
-    }
-    return Promise.resolve().then(run);
+    // Counted so an automatic reload (see checkVersion) never lands between
+    // a send clearing the composer and its outbox write running.
+    writesPending += 1;
+    function done() { writesPending -= 1; }
+    var result = (navigator.locks && navigator.locks.request)
+      ? navigator.locks.request(storeKey + ":outbox-lock", run)
+      : Promise.resolve().then(run);
+    result.then(done, done);
+    return result;
   }
+  var writesPending = 0;
 
   window.addEventListener("storage", function (event) {
     if (event.key !== storeKey + ":outbox") return;
@@ -768,6 +774,32 @@
     document.getElementById("signin").hidden = false;
   }
 
+  // A phone keeps the installed app suspended for days, so its script can be
+  // older than the box. Compare the rev this page was served with against the
+  // box's current one: on a change, reload when nothing is being typed, else
+  // show a bar. A build without a rev (a dev run) never checks.
+  var servedRev = root.getAttribute("data-rev") || "";
+  function checkVersion() {
+    if (!servedRev) return;
+    fetch(api + "version", {credentials: "same-origin", cache: "no-store"}).then(function (r) {
+      return r.ok ? r.json() : null;
+    }).then(function (data) {
+      if (!data || !data.rev || data.rev === servedRev) return;
+      // Reload by itself only when nothing would be lost: no draft, no staged
+      // files, no message waiting in the outbox or still being written to it.
+      if (!input.value && !staged.length && !outbox.length && !writesPending) { location.reload(); return; }
+      document.getElementById("update").hidden = false;
+    }).catch(function () { /* offline: the next check tries again */ });
+  }
+  // The bar's link would drop a typed draft or staged files: ask first.
+  document.getElementById("update-reload").addEventListener("click", function (event) {
+    if ((input.value || staged.length) && !confirm("Reload now? Your unsent message and attachments will be lost.")) {
+      event.preventDefault();
+    }
+  });
+  setInterval(function () { if (!document.hidden) checkVersion(); }, 600000);
+  checkVersion();
+
   var stream = null;
   function listen() {
     if (!window.EventSource || stream) return;
@@ -783,7 +815,7 @@
 
   setInterval(function () { if (!stream || stream.readyState !== 1) sync(); flush(); }, 15000);
   document.addEventListener("visibilitychange", function () {
-    if (!document.hidden) { sync(); flush(); }
+    if (!document.hidden) { sync(); flush(); checkVersion(); }
   });
   window.addEventListener("online", function () { sync(); flush(); });
 

@@ -214,6 +214,10 @@ UPDATE_CMD = os.environ.get("AGENT_BOX_UPDATE_CMD", "")
 # used by its non-blocking GitHub update check.
 REPO = os.environ.get("AGENT_BOX_REPO", "")
 REV = os.environ.get("AGENT_BOX_REV", "")
+# What the chat app compares to notice a newer box. Boxes without self-update
+# have no REV, so fall back to an id of this process: the daemon restarts when
+# the box is updated, which is exactly when the app should reload.
+CHAT_REV = REV or secrets.token_hex(8)
 # Read-only handles for the {BASE}/status progress endpoint the page
 # polls after triggering an update: the update oneshot's unit name and
 # a systemctl binary to `show` its state with. Both empty unless
@@ -10928,7 +10932,7 @@ CHAT_PAGE = """<!doctype html>
 <style nonce="@NONCE@">@STYLE@</style>
 </head>
 <body>
-<div id="chat" data-api="api/" data-sw="sw.js" data-title="@TITLE@">
+<div id="chat" data-api="api/" data-sw="sw.js" data-title="@TITLE@" data-rev="@REV@">
 <div id="top">
 <header>
   <span id="status" title="Connecting"></span>
@@ -10938,6 +10942,7 @@ CHAT_PAGE = """<!doctype html>
   <a id="settings" href="@SETTINGS@" title="Settings" aria-label="Settings">@ICON_GEAR@</a>
 </header>
 <div id="signin" hidden>Your sign-in to this box expired. <a href="./">Sign in again</a></div>
+<div id="update" hidden>A new version is ready. <a href="./" id="update-reload">Reload</a></div>
 </div>
 <main id="messages" aria-live="polite"></main>
 <div id="bottom">
@@ -11938,7 +11943,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             nonce = secrets.token_urlsafe(18)
             title = html.escape("%s @ %s" % (USER, host))
             page = (CHAT_PAGE.replace("@STYLE@", CHAT_STYLE).replace("@SCRIPT@", CHAT_SCRIPT)
-                    .replace("@NONCE@", nonce).replace("@TITLE@", title)
+                    .replace("@NONCE@", nonce).replace("@TITLE@", title).replace("@REV@", html.escape(CHAT_REV))
                     .replace("@USER@", html.escape(USER)).replace("@HOST@", html.escape(host))
                     .replace("@SHORT@", html.escape(USER[:12])).replace("@COLOR@", chat_color(host))
                     .replace("@WORKSPACE@", html.escape(TERM_HOME))
@@ -11968,6 +11973,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self._send_json(chat_history(after, params.get("epoch", [""])[0]))
             except (OSError, ChatError) as exc:
                 self._send_json({"ok": False, "reason": str(exc)}, status=503)
+        elif rest == "/api/version":
+            # The page compares this with the rev it was served with, so an
+            # app left open for days notices that the box was updated.
+            self._send_json({"ok": True, "rev": CHAT_REV})
         elif rest == "/api/events":
             self._send_events(("chat",))
         elif rest.startswith("/api/media/"):

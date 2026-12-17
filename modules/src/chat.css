@@ -104,6 +104,13 @@ header button, header a {
   font-size: 14px;
 }
 #signin a { color: #fff; font-weight: 600; }
+#update {
+  padding: 10px 14px;
+  background: #1f4f8f;   /* dark in both themes: white text stays readable */
+  color: #fff;
+  font-size: 14px;
+}
+#update a { color: #fff; font-weight: 600; }
 #messages {
   height: 100%;
   overflow-y: auto;

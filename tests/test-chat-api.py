@@ -17,6 +17,7 @@ import importlib.util
 import json
 import os
 import pathlib
+import shutil
 import tempfile
 import threading
 import unittest
@@ -27,6 +28,9 @@ import urllib.request
 REPO = pathlib.Path(__file__).resolve().parent.parent
 DAEMON = (REPO / "tests" / "golden" / "web" / "payloads"
           / "agent-box-settings" / "bin" / "agent-box-settings")
+
+
+KNOWN_REV = "0123456789abcdef0123456789abcdef01234567"
 
 
 def daemon_with(**env):
@@ -60,6 +64,7 @@ class ChatApi(unittest.TestCase):
             AGENT_BOX_SETTINGS_ENV_FILE=env_file,
             AGENT_BOX_SESSIONS_FILE=os.path.join(conf, "sessions.json"),
             AGENT_BOX_SETTINGS_BASE="/agent/settings",
+            AGENT_BOX_REV=KNOWN_REV,
             HOME=root)
         self.module.CHAT_DIR = os.path.join(root, ".local/state/agent-box/chat")
         server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), self.module.Handler)
@@ -89,6 +94,26 @@ class ChatApi(unittest.TestCase):
         status, body, _ = self.call("api/history?after=%d&epoch=%s" % (after, epoch))
         self.assertEqual(status, 200)
         return json.loads(body)
+
+    def test_version_endpoint_reports_the_rev_the_page_carries(self):
+        status, body, _ = self.call("api/version")
+        self.assertEqual(status, 200)
+        data = json.loads(body)
+        self.assertTrue(data["ok"])
+        self.assertEqual(data["rev"], KNOWN_REV)
+        _, page, _ = self.call("")
+        self.assertIn(('data-rev="%s"' % KNOWN_REV).encode(), page)
+
+    def test_version_falls_back_to_a_process_id_without_a_rev(self):
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root, True)
+        env_file = os.path.join(root, "env")
+        open(env_file, "w").close()
+        module = daemon_with(AGENT_BOX_SETTINGS_ENV_FILE=env_file,
+                             AGENT_BOX_SESSIONS_FILE=os.path.join(root, "sessions.json"),
+                             AGENT_BOX_REV="", HOME=root)
+        self.assertEqual(module.REV, "")
+        self.assertRegex(module.CHAT_REV, r"^[0-9a-f]{16}$")
 
     def test_app_shell_is_served_under_the_settings_base_with_a_nonce_csp(self):
         status, body, headers = self.call("")
