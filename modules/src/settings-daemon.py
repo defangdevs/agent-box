@@ -10928,7 +10928,7 @@ CHAT_PAGE = """<!doctype html>
 <style nonce="@NONCE@">@STYLE@</style>
 </head>
 <body>
-<div id="chat" data-api="api/" data-sw="sw.js" data-title="@TITLE@">
+<div id="chat" data-api="api/" data-sw="sw.js" data-title="@TITLE@" data-rev="@REV@">
 <div id="top">
 <header>
   <span id="status" title="Connecting"></span>
@@ -10938,6 +10938,7 @@ CHAT_PAGE = """<!doctype html>
   <a id="settings" href="@SETTINGS@" title="Settings" aria-label="Settings">@ICON_GEAR@</a>
 </header>
 <div id="signin" hidden>Your sign-in to this box expired. <a href="./">Sign in again</a></div>
+<div id="update" hidden>A new version is ready. <a href="./" id="update-reload">Reload</a></div>
 </div>
 <main id="messages" aria-live="polite"></main>
 <div id="bottom">
@@ -11938,7 +11939,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             nonce = secrets.token_urlsafe(18)
             title = html.escape("%s @ %s" % (USER, host))
             page = (CHAT_PAGE.replace("@STYLE@", CHAT_STYLE).replace("@SCRIPT@", CHAT_SCRIPT)
-                    .replace("@NONCE@", nonce).replace("@TITLE@", title)
+                    .replace("@NONCE@", nonce).replace("@TITLE@", title).replace("@REV@", html.escape(REV))
                     .replace("@USER@", html.escape(USER)).replace("@HOST@", html.escape(host))
                     .replace("@SHORT@", html.escape(USER[:12])).replace("@COLOR@", chat_color(host))
                     .replace("@WORKSPACE@", html.escape(TERM_HOME))
@@ -11968,6 +11969,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self._send_json(chat_history(after, params.get("epoch", [""])[0]))
             except (OSError, ChatError) as exc:
                 self._send_json({"ok": False, "reason": str(exc)}, status=503)
+        elif rest == "/api/version":
+            # The page compares this with the rev it was served with, so an
+            # app left open for days notices that the box was updated.
+            self._send_json({"ok": True, "rev": REV})
         elif rest == "/api/events":
             self._send_events(("chat",))
         elif rest.startswith("/api/media/"):

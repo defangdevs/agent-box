@@ -768,6 +768,24 @@
     document.getElementById("signin").hidden = false;
   }
 
+  // A phone keeps the installed app suspended for days, so its script can be
+  // older than the box. Compare the rev this page was served with against the
+  // box's current one: on a change, reload when nothing is being typed, else
+  // show a bar. A build without a rev (a dev run) never checks.
+  var servedRev = root.getAttribute("data-rev") || "";
+  function checkVersion() {
+    if (!servedRev) return;
+    fetch(api + "version", {credentials: "same-origin", cache: "no-store"}).then(function (r) {
+      return r.ok ? r.json() : null;
+    }).then(function (data) {
+      if (!data || !data.rev || data.rev === servedRev) return;
+      if (!input.value && !staged.length) { location.reload(); return; }
+      document.getElementById("update").hidden = false;
+    }).catch(function () { /* offline: the next check tries again */ });
+  }
+  setInterval(function () { if (!document.hidden) checkVersion(); }, 600000);
+  checkVersion();
+
   var stream = null;
   function listen() {
     if (!window.EventSource || stream) return;
@@ -783,7 +801,7 @@
 
   setInterval(function () { if (!stream || stream.readyState !== 1) sync(); flush(); }, 15000);
   document.addEventListener("visibilitychange", function () {
-    if (!document.hidden) { sync(); flush(); }
+    if (!document.hidden) { sync(); flush(); checkVersion(); }
   });
   window.addEventListener("online", function () { sync(); flush(); });
 

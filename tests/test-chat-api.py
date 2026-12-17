@@ -90,6 +90,14 @@ class ChatApi(unittest.TestCase):
         self.assertEqual(status, 200)
         return json.loads(body)
 
+    def test_version_endpoint_reports_the_rev_the_page_carries(self):
+        status, body, _ = self.call("api/version")
+        self.assertEqual(status, 200)
+        data = json.loads(body)
+        self.assertTrue(data["ok"])
+        _, page, _ = self.call("")
+        self.assertIn(('data-rev="%s"' % data["rev"]).encode(), page)
+
     def test_app_shell_is_served_under_the_settings_base_with_a_nonce_csp(self):
         status, body, headers = self.call("")
         self.assertEqual(status, 200)

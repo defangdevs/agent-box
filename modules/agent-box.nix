@@ -48262,6 +48262,13 @@ header button, header a {
   font-size: 14px;
 }
 #signin a { color: #fff; font-weight: 600; }
+#update {
+  padding: 10px 14px;
+  background: var(--accent, #2563eb);
+  color: #fff;
+  font-size: 14px;
+}
+#update a { color: #fff; font-weight: 600; }
 #messages {
   height: 100%;
   overflow-y: auto;
@@ -49225,6 +49232,24 @@ CHAT_SCRIPT = """
     document.getElementById("signin").hidden = false;
   }
 
+  // A phone keeps the installed app suspended for days, so its script can be
+  // older than the box. Compare the rev this page was served with against the
+  // box's current one: on a change, reload when nothing is being typed, else
+  // show a bar. A build without a rev (a dev run) never checks.
+  var servedRev = root.getAttribute("data-rev") || "";
+  function checkVersion() {
+    if (!servedRev) return;
+    fetch(api + "version", {credentials: "same-origin", cache: "no-store"}).then(function (r) {
+      return r.ok ? r.json() : null;
+    }).then(function (data) {
+      if (!data || !data.rev || data.rev === servedRev) return;
+      if (!input.value && !staged.length) { location.reload(); return; }
+      document.getElementById("update").hidden = false;
+    }).catch(function () { /* offline: the next check tries again */ });
+  }
+  setInterval(function () { if (!document.hidden) checkVersion(); }, 600000);
+  checkVersion();
+
   var stream = null;
   function listen() {
     if (!window.EventSource || stream) return;
@@ -49240,7 +49265,7 @@ CHAT_SCRIPT = """
 
   setInterval(function () { if (!stream || stream.readyState !== 1) sync(); flush(); }, 15000);
   document.addEventListener("visibilitychange", function () {
-    if (!document.hidden) { sync(); flush(); }
+    if (!document.hidden) { sync(); flush(); checkVersion(); }
   });
   window.addEventListener("online", function () { sync(); flush(); });
 
@@ -49700,7 +49725,7 @@ CHAT_PAGE = """<!doctype html>
 <style nonce="@NONCE@">@STYLE@</style>
 </head>
 <body>
-<div id="chat" data-api="api/" data-sw="sw.js" data-title="@TITLE@">
+<div id="chat" data-api="api/" data-sw="sw.js" data-title="@TITLE@" data-rev="@REV@">
 <div id="top">
 <header>
   <span id="status" title="Connecting"></span>
@@ -49710,6 +49735,7 @@ CHAT_PAGE = """<!doctype html>
   <a id="settings" href="@SETTINGS@" title="Settings" aria-label="Settings">@ICON_GEAR@</a>
 </header>
 <div id="signin" hidden>Your sign-in to this box expired. <a href="./">Sign in again</a></div>
+<div id="update" hidden>A new version is ready. <a href="./" id="update-reload">Reload</a></div>
 </div>
 <main id="messages" aria-live="polite"></main>
 <div id="bottom">
@@ -51017,7 +51043,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             nonce = secrets.token_urlsafe(18)
             title = html.escape("%s @ %s" % (USER, host))
             page = (CHAT_PAGE.replace("@STYLE@", CHAT_STYLE).replace("@SCRIPT@", CHAT_SCRIPT)
-                    .replace("@NONCE@", nonce).replace("@TITLE@", title)
+                    .replace("@NONCE@", nonce).replace("@TITLE@", title).replace("@REV@", html.escape(REV))
                     .replace("@USER@", html.escape(USER)).replace("@HOST@", html.escape(host))
                     .replace("@SHORT@", html.escape(USER[:12])).replace("@COLOR@", chat_color(host))
                     .replace("@WORKSPACE@", html.escape(TERM_HOME))
@@ -51047,6 +51073,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self._send_json(chat_history(after, params.get("epoch", [""])[0]))
             except (OSError, ChatError) as exc:
                 self._send_json({"ok": False, "reason": str(exc)}, status=503)
+        elif rest == "/api/version":
+            # The page compares this with the rev it was served with, so an
+            # app left open for days notices that the box was updated.
+            self._send_json({"ok": True, "rev": REV})
         elif rest == "/api/events":
             self._send_events(("chat",))
         elif rest.startswith("/api/media/"):
