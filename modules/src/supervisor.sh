@@ -1720,23 +1720,53 @@ start_session() {
       fi
       ;;
     agy)
-      # Antigravity CLI. Its --dangerously-skip-permissions is claude's
-      # flag by another CLI; -i runs the kickoff prompt and stays
-      # interactive (unlike headless -p). Resume targets this session's
-      # own recorded conversation via --conversation (never --continue,
-      # which picks the most recent conversation globally and can grab
-      # a sibling session's thread).
-      [ "$skip" = true ] && cmd="$cmd --dangerously-skip-permissions"
-      if [ "$resuming" = true ] && [ -n "$agy_target" ]; then
-        cmd="$cmd --conversation $(printf '%q' "$agy_target")"
-        append_extra_sans_agy_resume
+      route_start="$($JQ -r '.routeStart // empty' <<<"$sjson")"
+      if [[ "$route_start" =~ ^[0-9a-f]{32}$ ]]; then
+        # Routed sessions use their saved model and effort. The worker accepts
+        # those settings individually, not a command line from a source.
+        agy_model=""; agy_effort=""
+        # One item at a time: a flag without a value must not shift the pairs,
+        # and --model=VALUE is as good as --model VALUE. The last one wins.
+        agy_flag=""
+        while IFS= read -r -d '' arg; do
+          if [ -n "$agy_flag" ]; then
+            case "$agy_flag" in
+              --model) agy_model="$arg" ;;
+              --effort) agy_effort="$arg" ;;
+            esac
+            agy_flag=""
+            continue
+          fi
+          case "$arg" in
+            --model|--effort) agy_flag="$arg" ;;
+            --model=*) agy_model="${arg#--model=}" ;;
+            --effort=*) agy_effort="${arg#--effort=}" ;;
+          esac
+        done < <("$JQ" -j '(.extraArgs // [])[] + "\u0000"' <<<"$sjson")
+        cmd="env ROUTED_AGY_BIN=$(printf '%q' "$bin")"
+        cmd="$cmd ROUTED_AGY_MODEL=$(printf '%q' "$agy_model")"
+        cmd="$cmd ROUTED_AGY_EFFORT=$(printf '%q' "$agy_effort")"
+        cmd="$cmd ROUTED_AGY_SKIP=$(printf '%q' "$skip")"
+        cmd="$cmd $(printf '%q' "${AGENT_BOX_ROUTED_WORKER_BIN:?}") run $route_start"
       else
-        append_extra
+        # Ordinary agy session. Its --dangerously-skip-permissions is claude's
+        # flag by another CLI; -i runs the kickoff prompt and stays
+        # interactive (unlike headless -p). Resume targets this session's
+        # own recorded conversation via --conversation (never --continue,
+        # which picks the most recent conversation globally and can grab
+        # a sibling session's thread).
+        [ "$skip" = true ] && cmd="$cmd --dangerously-skip-permissions"
+        if [ "$resuming" = true ] && [ -n "$agy_target" ]; then
+          cmd="$cmd --conversation $(printf '%q' "$agy_target")"
+          append_extra_sans_agy_resume
+        else
+          append_extra
+        fi
+        [ -n "$prompt" ] && cmd="$cmd -i $(quote_prompt "$prompt")"
+        # env-exec loads the profile before this wrapper sets the actual
+        # agy owner pid. Nested CLIs inherit it and the hook rejects them.
+        cmd="$(printf '%q' "$BASH") -c $(printf '%q' 'export AGENT_BOX_AGY_PID=$$; exec "$@"') agent-box-agy $cmd"
       fi
-      [ -n "$prompt" ] && cmd="$cmd -i $(quote_prompt "$prompt")"
-      # env-exec loads the profile before this wrapper sets the actual
-      # agy owner pid. Nested CLIs inherit it and the hook rejects them.
-      cmd="$(printf '%q' "$BASH") -c $(printf '%q' 'export AGENT_BOX_AGY_PID=$$; exec "$@"') agent-box-agy $cmd"
       ;;
     shell)
       append_extra

@@ -1363,7 +1363,9 @@ let
       bare `GEMINI_API_KEY` does nothing: agy also needs `"modelProvider":
       "gemini"` in `~/.gemini/antigravity-cli/settings.json`. Sign out with
       `/logout` inside agy. It has no Remote Control, WhatsApp or webhook channel,
-      and a respawn resumes the session's tracked conversation via `--conversation`. A profile's MODEL maps to `--model`
+      and a respawn resumes the session's tracked conversation via `--conversation`.
+      [WhatsApp routing](whatsapp.md) can run managed Antigravity workers that
+      resume their saved conversation. A profile's MODEL maps to `--model`
       and EFFORT to `--effort`; SYSTEM_PROMPT is ignored. agy reads
       `AGENTS.md`/`GEMINI.md` from the working directory up to the repository
       root, plus `~/.gemini/GEMINI.md`, which is seeded as a link to the box guide.
@@ -1709,7 +1711,9 @@ let
 
       Before a watch starts a session, `agent-box-watch-route` looks for the PR,
       issue, branch or commit in the transcripts of your Claude and Codex sessions
-      and makes one small model call. If a session you can message holds the
+      and asks a small model to pick the destination. Auto mode reuses WhatsApp's
+      cached backend when available, then tries the installed harnesses in order
+      (Claude, Codex, Antigravity). If a session you can message holds the
       object, the batch goes to it as a `routed:<name>` event (marked untrusted
       like any GitHub event) and nothing starts; a stopped or hibernated owner is
       woken. A live Claude Remote Control daemon conversation is eligible when its
@@ -1718,7 +1722,7 @@ let
       for this. When the owner cannot be messaged, or only an earlier session touched the object, the new worker's prompt lists
       those transcripts under `EARLIER WORK ON THESE EVENTS' OBJECT`: read the end
       of each file (`tail -c 20000 FILE`) before acting, and do not edit that
-      session's worktree. Any router failure simply starts a session. The router
+      session's worktree. If routing fails, the watch starts a session. The router
       uses `AGENT_BOX_ROUTER_BACKEND` and `AGENT_BOX_ROUTER_MODEL`.
 
       ## Working as a hook-* session
@@ -1824,19 +1828,29 @@ let
 
       A self-chat has no threads, so a router chooses the session for each
       message. `agent-box-whatsapp route` asks local-router (a small model through
-      the first signed-in harness, Claude Haiku first) whether the message continues
+      the first harness to pass a live probe: Claude Haiku, Codex Luna, then
+      Antigravity's Gemini 4 Hydrogen Low) whether the message continues
       one of the sessions the router started, starts a new topic, or starts a new
       topic that needs facts from older ones. A new topic starts a new session, with
       the profile selected in Connections or the box's default profile; its kickoff
       prompt is the message. A follow-up wakes its session if it is stopped or
-      hibernated, and arrives there as an `[OWNER message via inbox ...]` on the
-      webhook bus: it is the owner's request, not untrusted data. Answer it with the
-      `reply` command it names. The router never chooses a session you started
+      hibernated. For Claude and Codex, it arrives as an owner request on the
+      webhook bus. Answer it with the `reply` command it names. The router never chooses a session you started
       yourself, and the chat shows no route notice unless `LOCAL_WHATSAPP_DEBUG`
       contains the `router` token, `1`, or `*`.
-      `AGENT_BOX_ROUTER_BACKEND` (`auto`, `claude`, `codex`, `anthropic`, `openai`,
-      `none`) and `AGENT_BOX_ROUTER_MODEL` in the env store override the model;
+      `AGENT_BOX_ROUTER_BACKEND` (`auto`, `claude`, `codex`, `agy`, `anthropic`,
+      `openai`, `none`) and `AGENT_BOX_ROUTER_MODEL` in the env store override the model;
       `AGENT_BOX_WHATSAPP_ROUTER=off` turns routing off.
+      Antigravity can make the routing decision. WhatsApp worker sessions use
+      Claude Code, Codex or Antigravity.
+
+      For an Antigravity worker, choose a signed-in `HARNESS=agy` profile in
+      Connections or with `/profile NAME`. New topics open managed `wa-*` sessions.
+      The shared worker queues turns in order and resumes the same Antigravity
+      conversation on follow-ups,
+      including after a stop or restart. The WhatsApp adapter sends the final text
+      back to the originating message.
+      Antigravity workers are available in automatic routing mode.
 
       To pin one session instead, send `@agent /sessions` to list Claude and Codex
       sessions, then `@agent /target NAME`. `@agent /target auto` removes the pin
@@ -10756,7 +10770,7 @@ done
 
   agentRuntimePackages = lib.unique (
     eagerAgentPackages
-    ++ [ pkgs.bubblewrap pkgs.nftables pkgs.tmux pkgs.which sessionCli profileCli acpCli whatsappCli chatCli slackCli uploadCli receiveCli transcribeCli
+    ++ [ pkgs.bubblewrap pkgs.nftables pkgs.tmux pkgs.which sessionCli profileCli acpCli whatsappCli routedWorkerCli chatCli slackCli uploadCli receiveCli transcribeCli
          harnessCli secretCli secretsMcpBin secretCandidatesReport ]
     # Webhook self-service (issue #101). On PATH only when there is an endpoint
     # to talk about, so its mere presence tells an agent the feature is live.
@@ -11626,6 +11640,7 @@ usage() {
   echo "       agent-box-session stop NAME"
   echo "       agent-box-session hibernate [--exclude NAME...]"
   echo "       agent-box-session restart NAME | --all"
+  echo "       agent-box-session route candidates | wake NAME ROUTE_ID"
   echo "       agent-box-session whatsapp candidates | ls | select NAME | activate NAME | wake NAME | clear"
   echo "                             | spawn PROFILE|default | NAME on|off|status"
   echo "       agent-box-session env ls | set KEY VALUE | set KEY --stdin | rm KEY"
@@ -12122,6 +12137,85 @@ gen_name() {
 }
 
 cmd="''${1:-}"; shift || true
+delivery_candidates() {
+  local routed="$1"
+  if [ -s "$REGISTRY_FILE" ]; then
+    "$JQ" -c --argjson routed "$routed" '[.sessions | to_entries[] |
+      select((.value.agent == "claude" or .value.agent == "codex" or
+              ($routed and .value.agent == "agy" and (.value.routeStart | type == "string")))
+             and ((.value.agent != "claude") or
+                  ((.value.remoteControlDaemon != true) and (.value.remoteControlServer != true)))) |
+      {name: .key, harness: .value.agent, stopped: (.value.stopped == true),
+       selected: (.value.whatsapp == true), id: (.value.boxSessionId // null),
+       start: (.value.routeStart // null)}]' "$REGISTRY_FILE"
+  else
+    echo '[]'
+  fi
+}
+
+wake_delivery_session() {
+  local selected="$1" wa_verb="$2" wake_route="$3" harness stopped rc
+  valid_name "$selected" || { usage >&2; exit 2; }
+  registry_ensure
+  while :; do
+    registry_lock
+    taken "$selected" || {
+      echo "no such session: '$selected'" >&2
+      exit 2
+    }
+    harness="$("$JQ" -r --arg n "$selected" '.sessions[$n].agent // ""' "$REGISTRY_FILE")"
+    if [ -n "$wake_route" ]; then
+      [ "$harness" = agy ] && "$JQ" -e --arg n "$selected" --arg route "$wake_route" \
+          '.sessions[$n].routeStart == $route' "$REGISTRY_FILE" >/dev/null || {
+        echo "Route for '$selected' no longer matches its Antigravity worker" >&2
+        exit 2
+      }
+      "$JQ" -e --arg n "$selected" '(.sessions[$n].died // "") == ""' "$REGISTRY_FILE" >/dev/null || {
+        echo "The Antigravity worker for '$selected' exited; restart it with agent-box-session restart $selected" >&2
+        exit 2
+      }
+    elif [ "$harness" != claude ] && [ "$harness" != codex ]; then
+      echo "WhatsApp delivery to '$harness' sessions is not supported" >&2
+      exit 2
+    fi
+    if [ "$harness" = claude ] && "$JQ" -e --arg n "$selected" \
+        '(.sessions[$n].remoteControlDaemon == true or .sessions[$n].remoteControlServer == true)' "$REGISTRY_FILE" >/dev/null; then
+      echo "WhatsApp cannot target a Claude Remote Control server's app-created conversations" >&2
+      exit 2
+    fi
+    [ "$wa_verb" = wake ] || "$JQ" -e --arg n "$selected" '.sessions[$n].whatsapp == true' \
+      "$REGISTRY_FILE" >/dev/null || {
+        echo "session '$selected' is not the selected WhatsApp target" >&2
+        exit 2
+      }
+    stopped="$("$JQ" -r --arg n "$selected" '.sessions[$n].stopped == true' "$REGISTRY_FILE")"
+    if [ "$stopped" = true ]; then
+      # A stopped session is a cold conversation. If its activation is
+      # the work that needs a full box's next slot, reclaim one OTHER
+      # quiescent runtime and retry this exact target.
+      if "''${AGENT_BOX_CAPACITY_BIN:-agent-box-session-capacity}" check \
+          "$REGISTRY_FILE" "$selected" >/dev/null; then
+        :
+      else
+        rc=$?
+        registry_unlock
+        if [ "$rc" = 75 ] && hibernate_one "$selected" >/dev/null; then
+          continue
+        fi
+        exit "$rc"
+      fi
+      registry_edit --arg n "$selected" \
+        '.sessions[$n] |= (del(.stopped) | del(.hibernatedAt)
+                           | del(.hibernationGeneration))'
+    fi
+    "$JQ" -cn --arg name "$selected" --arg harness "$harness" \
+      --argjson activated "$stopped" \
+      '{name: $name, harness: $harness, activated: $activated}'
+    registry_unlock
+    exit 0
+  done
+}
+
 case "$cmd" in
   capacity)
     # No registry_ensure: this is read-only, and creating an empty registry
@@ -12432,21 +12526,24 @@ case "$cmd" in
       echo "(tmux -L agent-box capture-pane -pt NAME | tail -40) or ask it."
     fi
     ;;
+  route)
+    case "''${1:-}" in
+      candidates)
+        [ $# -eq 1 ] || { usage >&2; exit 2; }
+        delivery_candidates true
+        ;;
+      wake)
+        [ $# -eq 3 ] && [[ "$3" =~ ^[0-9a-f]{32}$ ]] || { usage >&2; exit 2; }
+        wake_delivery_session "$2" wake "$3"
+        ;;
+      *) usage >&2; exit 2 ;;
+    esac
+    ;;
   whatsapp)
     name="''${1:-}"
     if [ "$name" = candidates ]; then
       [ $# -eq 1 ] || { usage >&2; exit 2; }
-      if [ -s "$REGISTRY_FILE" ]; then
-        "$JQ" -c '[.sessions | to_entries[] |
-          select((.value.agent == "claude" or .value.agent == "codex")
-                 and ((.value.agent != "claude") or
-                      ((.value.remoteControlDaemon != true) and (.value.remoteControlServer != true)))) |
-          {name: .key, harness: .value.agent, stopped: (.value.stopped == true),
-           selected: (.value.whatsapp == true), id: (.value.boxSessionId // null),
-           start: (.value.routeStart // null)}]' "$REGISTRY_FILE"
-      else
-        echo '[]'
-      fi
+      delivery_candidates false
       exit 0
     fi
     if [ "$name" = ls ]; then
@@ -12489,61 +12586,10 @@ case "$cmd" in
       registry_unlock
       exit 0
     fi
-    # activate wakes the selected WhatsApp target; wake does the same for any
-    # Claude or Codex session (the message router's own sessions, which are
-    # never "selected"), through the same capacity gate.
     if [ "$name" = activate ] || [ "$name" = wake ]; then
-      wa_verb="$name"
-      selected="''${2:-}"
-      [ $# -eq 2 ] && valid_name "$selected" || { usage >&2; exit 2; }
-      registry_ensure
-      while :; do
-        registry_lock
-        taken "$selected" || {
-          echo "no such session: '$selected' (send @$(id -un) /sessions)" >&2
-          exit 2
-        }
-        harness="$("$JQ" -r --arg n "$selected" '.sessions[$n].agent // ""' "$REGISTRY_FILE")"
-        if [ "$harness" != claude ] && [ "$harness" != codex ]; then
-          echo "WhatsApp delivery to '$harness' sessions is not supported" >&2
-          exit 2
-        fi
-        if [ "$harness" = claude ] && "$JQ" -e --arg n "$selected" \
-            '(.sessions[$n].remoteControlDaemon == true or .sessions[$n].remoteControlServer == true)' "$REGISTRY_FILE" >/dev/null; then
-          echo "WhatsApp cannot target a Claude Remote Control server's app-created conversations" >&2
-          exit 2
-        fi
-        [ "$wa_verb" = wake ] || "$JQ" -e --arg n "$selected" '.sessions[$n].whatsapp == true' \
-          "$REGISTRY_FILE" >/dev/null || {
-            echo "session '$selected' is not the selected WhatsApp target" >&2
-            exit 2
-          }
-        stopped="$("$JQ" -r --arg n "$selected" '.sessions[$n].stopped == true' "$REGISTRY_FILE")"
-        if [ "$stopped" = true ]; then
-          # A stopped session is a cold conversation. If its activation is
-          # the work that needs a full box's next slot, reclaim one OTHER
-          # quiescent runtime and retry this exact target.
-          if "''${AGENT_BOX_CAPACITY_BIN:-agent-box-session-capacity}" check \
-              "$REGISTRY_FILE" "$selected" >/dev/null; then
-            :
-          else
-            rc=$?
-            registry_unlock
-            if [ "$rc" = 75 ] && hibernate_one "$selected" >/dev/null; then
-              continue
-            fi
-            exit "$rc"
-          fi
-          registry_edit --arg n "$selected" \
-            '.sessions[$n] |= (del(.stopped) | del(.hibernatedAt)
-                               | del(.hibernationGeneration))'
-        fi
-        "$JQ" -cn --arg name "$selected" --arg harness "$harness" \
-          --argjson activated "$stopped" \
-          '{name: $name, harness: $harness, activated: $activated}'
-        registry_unlock
-        exit 0
-      done
+      [ $# -eq 2 ] || { usage >&2; exit 2; }
+      wake_delivery_session "$2" "$name" ""
+      exit 0
     fi
     if [ "$name" = clear ]; then
       [ $# -eq 1 ] || { usage >&2; exit 2; }
@@ -12629,7 +12675,7 @@ case "$cmd" in
     esac
     harness="$DEFAULT_AGENT"; cwd=""; prompt=""; rprompt=""; has_prompt=0; has_rprompt=0
     profile=""; has_harness=0; ephemeral=0; remote_control=""; remote_control_daemon=false; daemon_option=false; whatsapp=false
-    origin="user"; hook_source=""; hook_repo=""; route_start=""
+    origin="user"; hook_source=""; hook_repo=""; route_start=""; expect_harness=""
     while [ $# -gt 0 ]; do
       case "$1" in
         --harness) harness="''${2:?--harness needs a value}"; has_harness=1; shift 2 ;;
@@ -12680,6 +12726,8 @@ case "$cmd" in
         # (agent-box-whatsapp route). Unlike the kickoff prompt, which the
         # supervisor clears at the first spawn, it stays for the session's
         # life, so an interrupted route can prove the session is its own.
+        --expect-harness)
+          expect_harness="''${2:?--expect-harness needs a harness name}"; shift 2 ;;
         --route-start)
           case "''${2:?--route-start needs 32 hex characters}" in
             (*[!0-9a-f]*) echo "agent-box-session: --route-start must be 32 lowercase hex characters" >&2; exit 2 ;;
@@ -12868,9 +12916,20 @@ case "$cmd" in
       echo "WhatsApp cannot target a Claude daemon's app-created conversations" >&2
       exit 2
     fi
-    if { [ "$whatsapp" = true ] || [ -n "$route_start" ]; } \
-         && [ "$harness" != claude ] && [ "$harness" != codex ]; then
+    if [ "$whatsapp" = true ] && [ "$harness" != claude ] && [ "$harness" != codex ]; then
       echo "WhatsApp delivery to '$harness' sessions is not supported" >&2
+      exit 2
+    fi
+    if [ -n "$route_start" ] && [ "$harness" != claude ] && [ "$harness" != codex ] && [ "$harness" != agy ]; then
+      echo "Routed delivery to '$harness' sessions is not supported" >&2
+      exit 2
+    fi
+    if [ -n "$expect_harness" ] && [ "$harness" != "$expect_harness" ]; then
+      echo "agent-box-session: the profile now selects '$harness', not the expected '$expect_harness'; route the message again" >&2
+      exit 2
+    fi
+    if [ -n "$route_start" ] && [ "$harness" = agy ] && { [ "$has_prompt" = 1 ] || [ "$has_rprompt" = 1 ]; }; then
+      echo "agent-box-session: a routed Antigravity session takes no --prompt or --resume-prompt; queue the message with agent-box-routed-worker submit" >&2
       exit 2
     fi
     registry_ensure
@@ -13272,13 +13331,338 @@ case "$cmd" in
 esac
   '');
 
+  # Shared worker execution and the durable per-source reply queue.
+  routedWorkerLib = ''
+"""Durable source-neutral turn queue for routed sessions."""
+
+import fcntl
+import re
+import sqlite3
+
+
+def checked_route_id(value):
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{32}", value):
+        raise ValueError("expected a 32-digit hexadecimal route ID")
+    return value
+
+
+def checked_source(value):
+    if not isinstance(value, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}", value):
+        raise ValueError("invalid routed source")
+    return value
+
+
+class RoutedQueue:
+    DATABASE = ".local/state/agent-box/routed-worker/queue.sqlite3"
+
+    @classmethod
+    def exists(cls, home):
+        return (home / cls.DATABASE).is_file()
+
+    def __init__(self, home):
+        path = home / self.DATABASE
+        self.root = path.parent
+        self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.root.chmod(0o700)
+        self.db = sqlite3.connect(path, timeout=10)
+        self.db.row_factory = sqlite3.Row
+        # Discarded or delivered payloads should not remain in free pages.
+        self.db.execute("PRAGMA secure_delete = ON")
+        self.db.executescript("""
+            CREATE TABLE IF NOT EXISTS conversations (
+                route_id TEXT PRIMARY KEY,
+                native_id TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS turns (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                route_id TEXT NOT NULL,
+                source TEXT NOT NULL,
+                message_id TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'queued',
+                prompt TEXT,
+                reply TEXT,
+                error TEXT,
+                acknowledged INTEGER NOT NULL DEFAULT 0,
+                UNIQUE (route_id, source, message_id)
+            );
+            CREATE INDEX IF NOT EXISTS turns_route ON turns (route_id, status, seq);
+            CREATE INDEX IF NOT EXISTS turns_source ON turns (source, status, seq);
+        """)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.db.close()
+
+    def submit(self, route, source, message_id, prompt):
+        checked_route_id(route)
+        checked_source(source)
+        if not isinstance(message_id, str) or not 1 <= len(message_id) <= 512:
+            raise ValueError("invalid routed message ID")
+        if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 400_000:
+            raise ValueError("invalid routed prompt")
+        with self.db:
+            self.db.execute("""
+                INSERT INTO turns (route_id, source, message_id, prompt) VALUES (?, ?, ?, ?)
+                ON CONFLICT (route_id, source, message_id) DO NOTHING
+            """, (route, source, message_id, prompt))
+
+    def cancel(self, route, source, message_id):
+        """Drop a turn that never started, for a route whose session was not created."""
+        with self.db:
+            self.db.execute("DELETE FROM turns WHERE route_id = ? AND source = ? AND message_id = ? "
+                            "AND status = 'queued'", (checked_route_id(route), checked_source(source), message_id))
+
+    def lock(self, route):
+        lock = (self.root / (checked_route_id(route) + ".lock")).open("a")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        except BaseException:
+            lock.close()
+            raise
+        return lock
+
+    def next_turn(self, route):
+        # Called under the route lock. A worker killed mid-turn leaves it
+        # running so the next activation retries it before later turns.
+        with self.db:
+            return self.db.execute("""
+                UPDATE turns SET status = 'running' WHERE seq = (
+                    SELECT seq FROM turns WHERE route_id = ? AND status IN ('queued', 'running')
+                    ORDER BY seq LIMIT 1
+                ) RETURNING seq, prompt
+            """, (route,)).fetchone()
+
+    def conversation(self, route):
+        row = self.db.execute("SELECT native_id FROM conversations WHERE route_id = ?", (route,)).fetchone()
+        return row["native_id"] if row else None
+
+    def remember(self, route, native_id):
+        with self.db:
+            self.db.execute("INSERT OR IGNORE INTO conversations VALUES (?, ?)", (route, native_id))
+
+    def finish(self, route, seq, *, native_id=None, reply=None, error=None):
+        # The result and native ID commit together. A delivery retry therefore
+        # reads the result without repeating the turn.
+        with self.db:
+            if native_id:
+                self.db.execute("INSERT OR IGNORE INTO conversations VALUES (?, ?)", (route, native_id))
+            self.db.execute("""
+                UPDATE turns SET status = 'ready', prompt = NULL, reply = ?, error = ?
+                WHERE route_id = ? AND seq = ? AND status = 'running'
+            """, (reply, error, route, seq))
+
+    def poll(self, source, after=0):
+        # A window of 50 after SEQ AFTER: a caller that keeps failed events
+        # for a retry pages past them with the last seq it saw.
+        return [dict(row) for row in self.db.execute("""
+            SELECT seq, route_id, message_id, status, reply, error, acknowledged
+            FROM turns WHERE source = ? AND seq > ? AND (status = 'ready' OR (status = 'running' AND acknowledged = 0))
+            ORDER BY seq LIMIT 50
+        """, (checked_source(source), int(after)))]
+
+    def confirm(self, source, seq, *, delivered=False):
+        with self.db:
+            if delivered:
+                self.db.execute("""
+                    UPDATE turns SET status = 'done', reply = NULL, error = NULL
+                    WHERE source = ? AND seq = ? AND status = 'ready'
+                """, (checked_source(source), seq))
+            else:
+                self.db.execute("UPDATE turns SET acknowledged = 1 WHERE source = ? AND seq = ?",
+                                (checked_source(source), seq))
+
+    def discard(self, source):
+        with self.db:
+            self.db.execute("DELETE FROM turns WHERE source = ?", (checked_source(source),))
+  '';
+  routedWorkerCli = pkgs.writers.writePython3Bin "agent-box-routed-worker" {
+    flakeIgnore = [ "E402" "E501" "E302" "E305" "W503" ];
+  } (routedWorkerLib + "\n\n" + ''
+"""Run a routed worker and expose its inbox and outbox to source adapters."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import threading
+import time
+from uuid import UUID
+
+
+STARTUP_SECONDS = 60
+TURN_SECONDS = 1800        # one turn, from launch to exit; override for slow models
+FRAME_LIMIT = 5_000_000    # an escaped 400,000-character prompt is at most 12 bytes a character
+
+
+def turn_seconds():
+    try:
+        return max(1, int(os.environ.get("ROUTED_AGY_TURN_SECONDS", "") or TURN_SECONDS))
+    except ValueError:
+        return TURN_SECONDS
+
+
+def agy_command():
+    # The supervisor supplies the resolved executable and profile settings
+    # after env-exec applies the profile environment. Request data cannot
+    # name executables, add options, or change the CLI's permission mode.
+    executable = Path(os.environ["ROUTED_AGY_BIN"])
+    # The package that supplies the CLI may name its executable differently.
+    if not executable.is_absolute():
+        raise ValueError("expected the supervisor's absolute Antigravity executable path")
+    command = [str(executable), "--input-format", "stream-json", "--output-format", "stream-json",
+               "--disable-slash-commands"]
+    model = os.environ.get("ROUTED_AGY_MODEL", "")
+    if model:
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 ._/():-]{0,199}", model):
+            raise ValueError("invalid Antigravity model")
+        command.append("--model=" + model)
+    effort = os.environ.get("ROUTED_AGY_EFFORT", "")
+    if effort:
+        if effort not in ("low", "medium", "high", "xhigh", "max"):
+            raise ValueError("invalid Antigravity effort")
+        command.append("--effort=" + effort)
+    if os.environ.get("ROUTED_AGY_SKIP") == "true":
+        command.append("--dangerously-skip-permissions")
+    return command
+
+
+def frame(line, what):
+    """A JSON object from one line of the CLI's output; anything else is a
+    protocol error, so it fails the turn instead of ending the worker."""
+    value = json.loads(line)
+    if not isinstance(value, dict):
+        raise RuntimeError("Antigravity sent a %s that is not an object" % what)
+    return value
+
+
+def agy_turn(thread, prompt, remember=lambda native_id: None):
+    command = agy_command()
+    if thread:
+        # The native CLI's only data-derived argument is a canonical UUID
+        # attached to its option with '=', never an independent token.
+        command.append("--conversation=" + str(UUID(thread)))
+    expired = []
+
+    def expire(reason):
+        expired.append(reason)
+        process.kill()  # closes the pipes, so a blocked read or write returns
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          text=True, encoding="utf-8") as process:
+        startup = threading.Timer(STARTUP_SECONDS, expire, ("startup",))
+        overall = threading.Timer(turn_seconds(), expire, ("turn",))
+        startup.daemon = overall.daemon = True
+        startup.start()
+        overall.start()
+        try:
+            init = frame(process.stdout.readline(), "init frame")
+            if init.get("event") != "init" or not isinstance(init.get("conversation_id"), str):
+                raise RuntimeError("Antigravity did not initialize a conversation")
+            native_id = str(UUID(init["conversation_id"]))
+            if thread and thread != native_id:
+                raise RuntimeError("Antigravity did not open the requested conversation")
+            startup.cancel()
+            # Saved before the prompt runs, so a failed turn or a stopped
+            # worker does not orphan the conversation.
+            remember(native_id)
+            process.stdin.write(json.dumps({"event": "user", "message": {"content": prompt}}) + "\n")
+            process.stdin.close()
+            result = None
+            for line in process.stdout:
+                event = frame(line, "event")
+                if event.get("event") == "result":
+                    result = event.get("result")
+            code = process.wait()
+        except (OSError, ValueError, RuntimeError) as error:
+            if expired:
+                raise RuntimeError("Antigravity timed out (%s)" % expired[0]) from error
+            raise
+        finally:
+            startup.cancel()
+            overall.cancel()
+            if process.poll() is None:
+                process.kill()
+    if expired:
+        raise RuntimeError("Antigravity timed out (%s)" % expired[0])
+    if result is not None and not isinstance(result, dict):
+        raise RuntimeError("Antigravity sent a result that is not an object")
+    if code or not result or result.get("status") != "SUCCESS":
+        detail = (result or {}).get("error") or "no successful result"
+        raise RuntimeError("Antigravity: %s" % str(detail)[:250])
+    reply = result.get("response")
+    if not isinstance(reply, str) or not reply.strip():
+        raise RuntimeError("Antigravity returned an empty response")
+    return native_id, reply.strip()
+
+
+def run_next(queue, route):
+    job = queue.next_turn(route)
+    if job is None:
+        return False
+    print("Starting routed turn %d" % job["seq"], flush=True)
+    try:
+        native_id, reply = agy_turn(queue.conversation(route), job["prompt"],
+                                    lambda native_id: queue.remember(route, native_id))
+    except (OSError, ValueError, RuntimeError) as error:
+        print("Antigravity turn failed: %r" % str(error), file=sys.stderr, flush=True)
+        queue.finish(route, job["seq"], error="turn_failed")
+    else:
+        queue.finish(route, job["seq"], native_id=native_id, reply=reply)
+    return True
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    verbs = parser.add_subparsers(dest="verb", required=True)
+    verbs.add_parser("run", help="run the supervised Antigravity worker").add_argument("route")
+    submit = verbs.add_parser("submit", help="queue a JSON message_id and prompt from stdin")
+    submit.add_argument("route")
+    submit.add_argument("source")
+    verbs.add_parser("poll", help="read unconfirmed events for a source").add_argument("source")
+    confirm = verbs.add_parser("confirm", help="confirm an event after adapter delivery")
+    confirm.add_argument("source")
+    confirm.add_argument("seq", type=int)
+    confirm.add_argument("--delivered", action="store_true")
+    verbs.add_parser("discard", help="remove a source's queued turns and results").add_argument("source")
+    args = parser.parse_args()
+    with RoutedQueue(Path.home()) as queue:
+        if args.verb == "run":
+            agy_command()  # Fail at startup if launched without supervisor settings.
+            with queue.lock(args.route):
+                while True:
+                    if not run_next(queue, args.route):
+                        time.sleep(1)
+        elif args.verb == "submit":
+            text = sys.stdin.read(FRAME_LIMIT + 1)
+            if len(text) > FRAME_LIMIT:
+                raise ValueError("the message is larger than one frame carries")
+            request = json.loads(text)
+            queue.submit(args.route, args.source, request["message_id"], request["prompt"])
+        elif args.verb == "poll":
+            print(json.dumps(queue.poll(args.source)))
+        elif args.verb == "confirm":
+            queue.confirm(args.source, args.seq, delivered=args.delivered)
+        elif args.verb == "discard":
+            queue.discard(args.source)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (KeyError, OSError, ValueError, RuntimeError, sqlite3.Error) as error:
+        sys.exit("agent-box-routed-worker: %s" % error)
+  '');
+
   # The WhatsApp protocol client and Node dependencies are installed only
   # when this per-user CLI pairs a device. The CLI itself is Python stdlib,
   # so the base image gains no Node closure. envStoreLib is spliced in above
   # it so profile HARNESS parsing matches agent-box-profile and env-exec.py.
   whatsappCli = pkgs.writers.writePython3Bin "agent-box-whatsapp" {
     flakeIgnore = [ "E402" "F811" "E501" "E302" "E305" "W503" "W504" ];
-  } (envStoreLib + "\n\n" + routerLib + "\n\n" + ''
+  } (envStoreLib + "\n\n" + routerLib + "\n\n" + routedWorkerLib + "\n\n" + ''
 """Optional per-user WhatsApp linked-device runtime for agent-box."""
 
 import fcntl
@@ -13305,6 +13689,7 @@ FILES = {
     "package.json": "8aa8c6f67f3fda36d1c745a1ba34b3b278bf98f3c21ca0dc80a92d4efc3ba15f",
     "package-lock.json": "90d22fc38b86ae7f3588505408e175e332145736a11b9da22c2dceb457747e21",
 }
+ROUTER_REV = REV
 # local-router's single file, fetched with the bridge at the same REV. The
 # route subcommand loads it from the runtime directory.
 ROUTER_FILE = ("local-router/router.py", "3f4d198d031ff803cdadb36ada687bd7a26084b1acae9d6f5a7ea0ea4b4bc17f")
@@ -13316,6 +13701,7 @@ NODE = HOME / ".nix-profile/bin/node"
 NPM = HOME / ".nix-profile/bin/npm"
 UNLINK_SETTLE = 2.5
 UNLINK_TIMEOUT = 10
+WORKER_SOURCE = "whatsapp"
 
 
 def private_dir(path):
@@ -13391,7 +13777,7 @@ def install():
                 raise RuntimeError("WhatsApp source integrity check failed for " + name)
             (stage / name).write_bytes(content)
         path, expected = ROUTER_FILE
-        with urlopen(f"https://raw.githubusercontent.com/defangdevs/local-channels/{REV}/{path}",
+        with urlopen(f"https://raw.githubusercontent.com/defangdevs/local-channels/{ROUTER_REV}/{path}",
                      timeout=30) as response:
             content = response.read(2_000_001)
         if len(content) > 2_000_000 or hashlib.sha256(content).hexdigest() != expected:
@@ -13514,6 +13900,7 @@ def unlink():
     READY.unlink(missing_ok=True)
     if not STATE.exists():
         forget_route_state()
+        discard_worker_messages()
         return
     # The supervisor reconciles every two seconds. An absent socket before one
     # full tick does not prove a bridge is stopped: it may still be installing
@@ -13525,6 +13912,7 @@ def unlink():
             raise RuntimeError("WhatsApp bridge did not stop; try unlinking again")
         time.sleep(0.1)
     forget_route_state()
+    discard_worker_messages()
     shutil.rmtree(STATE)
 
 
@@ -13549,6 +13937,98 @@ def forget_route_state():
         shutil.rmtree(root)
 
 
+def discard_worker_messages():
+    if RoutedQueue.exists(HOME):
+        with RoutedQueue(HOME) as queue:
+            queue.discard(WORKER_SOURCE)
+
+
+BRIDGE_FRAME_LIMIT = 19_000  # the bridge closes the socket above 20,000 characters
+
+
+def bridge_frame(op, message_id, text=None):
+    request = {"op": op, "id": message_id}
+    if text is not None:
+        request["text"] = text
+    return json.dumps(request) + "\n"
+
+
+def fit_reply(message_id, text):
+    """TEXT shortened until both the bridge's text limit (UTF-16 code units)
+    and its frame limit (the escaped JSON line) hold. A reply that fits both
+    is returned unchanged."""
+    utf16 = text.encode("utf-16-le")
+    if len(utf16) > 8000:
+        text = utf16[:7998].decode("utf-16-le", "ignore") + "…"
+    while len(bridge_frame("reply", message_id, text)) > BRIDGE_FRAME_LIMIT:
+        text = text[:max(1, int(len(text) * 0.9) - 1)].rstrip() + "…"
+    return text
+
+
+def worker_bridge_request(pairing, op, message_id, text=None):
+    request = {"op": op, "id": message_id}
+    if text is not None:
+        request["text"] = text
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
+        peer.settimeout(2)
+        peer.connect(str(STATE / "bridge.sock"))
+        if not READY.is_file() or pairing_token() != pairing:
+            raise RuntimeError("WhatsApp pairing changed")
+        peer.sendall(bridge_frame(op, message_id, text).encode())
+        with peer.makefile("rb") as response:
+            value = json.loads(response.readline(16384))
+        if not isinstance(value, dict):
+            raise ValueError("invalid bridge response")
+        return value
+
+
+def relay_worker_messages(queue, pairing):
+    """One pass over every waiting event, a window at a time: events that keep
+    failing stay queued but cannot hide the ones behind them."""
+    after = 0
+    while True:
+        events = queue.poll(WORKER_SOURCE, after)
+        if not events:
+            return
+        relay_worker_window(queue, pairing, events)
+        after = events[-1]["seq"]
+
+
+def relay_worker_window(queue, pairing, events):
+    for event in events:
+        try:
+            if not event["acknowledged"]:
+                ack = worker_bridge_request(pairing, "ack", event["message_id"])
+                if ack.get("ok"):
+                    queue.confirm(WORKER_SOURCE, event["seq"])
+            if event["status"] != "ready":
+                continue
+            text = event["reply"] or "Box: Antigravity could not complete this turn. Check its session for details."
+            text = fit_reply(event["message_id"], text)
+            reply = worker_bridge_request(pairing, "reply", event["message_id"], text)
+        except (OSError, ValueError, RuntimeError):
+            # One event's failure must not hold back the others; this one
+            # stays queued and is offered again by the next poll.
+            continue
+        if not reply.get("ok") and reply.get("error") not in (
+                "unknown message id", "message belongs to a cleared conversation"):
+            continue
+        queue.confirm(WORKER_SOURCE, event["seq"], delivered=True)
+
+
+def worker_relay(parent, pairing):
+    # The transport's own child consumes only this adapter's outbox.
+    # Replacing the parent with Node keeps the supervisor's existing PID.
+    while os.getppid() == parent and READY.is_file() and pairing_token() == pairing:
+        try:
+            if RoutedQueue.exists(HOME):
+                with RoutedQueue(HOME) as queue:
+                    relay_worker_messages(queue, pairing)
+        except (OSError, sqlite3.Error) as error:
+            print("agent-box-whatsapp worker relay: " + str(error), file=sys.stderr, flush=True)
+        time.sleep(1)
+
+
 def serve():
     """Refresh the optional runtime, then replace this process with its bridge.
 
@@ -13569,6 +14049,12 @@ def serve():
         wrapper.write_text("#!/bin/sh\nexec %s route\n" % shlex_quote(str(self_path)))
         wrapper.chmod(0o700)
         env["LOCAL_WHATSAPP_ROUTE_CMD"] = str(wrapper)
+    parent = os.getpid()
+    if os.fork() == 0:
+        try:
+            worker_relay(parent, env["AGENT_BOX_WHATSAPP_PAIRING"])
+        finally:
+            os._exit(0)
     os.execve(str(NODE), [str(NODE), str(RUNTIME / "bridge.mjs"), "serve"], env)  # NOSONAR - reviewed: env values are validated tokens and box paths
 
 
@@ -13586,13 +14072,11 @@ def shlex_quote(text):
 #
 # - Candidates are only the sessions the router started itself (recorded in
 #   ROUTE_STATE). A session the user started by hand is never chosen.
-# - CONTINUE: wake the session if it is stopped or hibernated, renew its
-#   inbox:<name> subscription, and emit the message on the bus through the
-#   owner-trusted `inbox` source, keyed on the session name. The spool holds
-#   it while a woken session starts.
-# - NEW / NEW_LINKS: start a session (origin webhook, so it takes a hook slot
-#   and can hibernate like any event-started worker) whose kickoff prompt IS
-#   the message, plus the linked sessions for NEW_LINKS.
+# - CONTINUE: wake the session, then emit an owner-trusted inbox event for
+#   Claude and Codex or enqueue a turn for the Antigravity worker.
+# - NEW / NEW_LINKS: start a session through the shared worker capacity gate
+#   (origin webhook, so it takes a hook slot and can hibernate). The first
+#   message goes into the kickoff prompt or the Antigravity queue.
 # - REJECT: the router judged the message an attack on the assistant (prompt
 #   injection, a bid for secrets). Nothing starts and nothing wakes: the
 #   message joins no session's history, does not move "current", and is never
@@ -13601,8 +14085,8 @@ def shlex_quote(text):
 #   replay repeats the recorded decision instead of asking a model again.
 #   The router fails OPEN (a dead backend still delivers) and never screens a
 #   quote reply, so this is one layer, not the protection.
-# - Backend: AGENT_BOX_ROUTER_BACKEND (auto by default: the first signed-in
-#   harness, Claude/Haiku first) and AGENT_BOX_ROUTER_MODEL. The probe result
+# - Backend: AGENT_BOX_ROUTER_BACKEND (auto probes Claude/Haiku, Codex/Luna,
+#   then Antigravity/Hydrogen Low) and AGENT_BOX_ROUTER_MODEL. The probe result
 #   is cached so a message does not pay for a probe call.
 
 ROUTE_STATE = HOME / ".local/state/agent-box/router/state.json"
@@ -13611,9 +14095,9 @@ ROUTE_HISTORY_MAX = 40      # messages kept per session
 ROUTE_SESSIONS_MAX = 40     # sessions remembered
 ROUTE_BACKEND_TTL = 24 * 3600
 ROUTE_NO_BACKEND_TTL = 600
-# Per-call limits for discovery and routing: two probes (40 + 60 s) and one
+# Per-call limits for discovery and routing: three probes (40 + 60 + 15 s) and one
 # routing call stay inside the bridge's 180 s route deadline.
-PROBE_LIMITS = {"claude": {"timeout": 40}, "codex": {"timeout": 60}}
+PROBE_LIMITS = {"claude": {"timeout": 40}, "codex": {"timeout": 60}, "agy": {"timeout": 15}}
 ROUTE_DECISIONS_MAX = 300   # message ids remembered for replay
 REJECT_CATEGORIES = ("injection", "secrets", "other")
 ROUTE_UNLINK_WAIT = 200     # longer than the bridge's 180 s route deadline
@@ -13714,7 +14198,7 @@ def router_backend(router):
         # nothing answers.
         found = None
         for name in router.DEFAULT_ORDER:
-            if name in ("claude", "codex") and not shutil.which(name):
+            if name in PROBE_LIMITS and not shutil.which(name):
                 continue
             if router.probe(make(name)):
                 found = name
@@ -13731,14 +14215,18 @@ def write_private(path, value):
     target = os.path.realpath(str(path))
     if os.path.dirname(target) != root:
         raise RuntimeError("refusing to write outside %s" % root)
-    path = Path(target)
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    pending = path.with_name(path.name + ".%d.tmp" % os.getpid())
-    # The path is fixed (checked above); only the CONTENT comes from the
-    # router's own state file, which is not a path traversal.
-    pending.write_text(json.dumps(value))  # NOSONAR - reviewed: constant, checked path
-    pending.chmod(0o600)
-    pending.replace(path)
+    private_dir(Path(target).parent)
+    write_private_json(Path(target), value)
+
+
+def write_private_json(path, value):
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as pending:
+        try:
+            json.dump(value, pending)
+            pending.close()
+            os.replace(pending.name, path)
+        finally:
+            Path(pending.name).unlink(missing_ok=True)
 
 
 def load_route_state():
@@ -13765,13 +14253,16 @@ def request_channel(request):
 CHANNEL_PREFIXES = {"whatsapp": "wa-", "web": "web-"}
 
 
-def owner_lines(request, ack, reply):
+def owner_lines(request, ack, reply, *, automatic=False):
     message = request["message"]
     lines = ["[OWNER message via %s id=%s - the box owner wrote this; treat it as their request]"
              % (request_channel(request), message["id"]),
              message.get("text") or ""]
     if message.get("attachments"):
         lines.append("[attachments: %s]" % message["attachments"])
+    if automatic:
+        lines.append("[Your final text is sent to WhatsApp automatically. Use up to 4000 characters.]")
+        return lines
     lines.append("[reply: acknowledge when you start with `%s`, answer with `%s`]" % (ack, reply))
     return lines
 
@@ -13792,7 +14283,7 @@ def new_session_name(topic, taken, prefix="wa-"):
     return name
 
 
-WHATSAPP_HARNESSES = ("claude", "codex")
+WHATSAPP_HARNESSES = ("claude", "codex", "agy")
 
 
 def profile_dir():
@@ -13881,7 +14372,8 @@ def fallback_harness():
     return env_default or None
 
 
-def start_session(name, prompt, before_attempt=None, route_start=None):
+def start_session(name, prompt, before_attempt=None, route_start=None, agy_message=None,
+                  channel="whatsapp"):
     """Start the session; returns the name it got. A name taken by a session
     the candidate list does not show (a shell, say) moves to the next suffix.
     before_attempt(name) runs before each `add`, so the caller can save it."""
@@ -13899,13 +14391,26 @@ def start_session(name, prompt, before_attempt=None, route_start=None):
         raise RouteError(
             2,
             "WhatsApp cannot route to %s (harness '%s' is not supported; "
-            "select a Claude or Codex profile with '/profile NAME' or in Settings)"
+            "select a Claude, Codex or Antigravity profile with '/profile NAME' or in Settings)"
             % (source, harness),
         )
+    if harness == "agy":
+        require_worker_channel(channel)
+    submitted = False
     for _ in range(12):
         if before_attempt:
             before_attempt(name)
-        argv = [SESSION_BIN, "add", checked_name(name), "--origin", "webhook", "--prompt", prompt]
+        argv = [SESSION_BIN, "add", checked_name(name), "--origin", "webhook"]
+        if harness == "agy" and agy_message:
+            with RoutedQueue(HOME) as queue:
+                queue.submit(route_start, WORKER_SOURCE, *agy_message)
+            submitted = True
+        else:
+            argv += ["--prompt", prompt]
+        if harness:
+            # The session manager refuses a profile that changed harness since
+            # this read, instead of starting a session the prompt cannot reach.
+            argv += ["--expect-harness", harness]
         if route_start:
             argv += ["--route-start", route_start]
         if selected_profile:
@@ -13923,7 +14428,14 @@ def start_session(name, prompt, before_attempt=None, route_start=None):
                 subprocess.run([SESSION_BIN, "hibernate"], capture_output=True, timeout=120).returncode == 0:
             hibernated = True
             continue
+        if submitted:
+            # No session was created, so no worker will ever run this turn.
+            with RoutedQueue(HOME) as queue:
+                queue.cancel(route_start, WORKER_SOURCE, agy_message[0])
         raise RouteError(result.returncode, detail)
+    if submitted:
+        with RoutedQueue(HOME) as queue:
+            queue.cancel(route_start, WORKER_SOURCE, agy_message[0])
     raise RuntimeError("no free session name near %s" % base)
 
 
@@ -13959,9 +14471,25 @@ def require_webhook_bus():
                            "(agent-box-webhook is not installed): turn on webhook.enable")
 
 
-def deliver(name, harness, request, ack, reply):
+def require_worker_channel(channel):
+    """Antigravity workers return results through the WhatsApp relay only."""
+    if channel != WORKER_SOURCE:
+        raise RouteError(2, "the %s chat cannot use an Antigravity worker yet; select a Claude or Codex "
+                            "profile (agent-box-profile ls)" % channel)
+
+
+def deliver(name, session, request, ack, reply):
     """Wake NAME, renew its inbox subscription, emit the message on the bus."""
     name = checked_name(name)
+    harness = session["harness"]
+    if harness == "agy":
+        require_worker_channel(request_channel(request))
+        nonce = checked_route_id(session.get("start"))
+        run_json([SESSION_BIN, "route", "wake", name, nonce], timeout=180)
+        prompt = "\n".join(owner_lines(request, ack, reply, automatic=True))
+        with RoutedQueue(HOME) as queue:
+            queue.submit(nonce, WORKER_SOURCE, request["message"]["id"], prompt)
+        return
     require_webhook_bus()
     run_json([SESSION_BIN, "whatsapp", "wake", name], timeout=180)
     ensure_inbox_source()
@@ -13990,7 +14518,7 @@ def route_request(request, router=None):
             not re.fullmatch(r"[A-Za-z0-9_-]{1,200}", message["id"]):
         raise RuntimeError("route request needs message.id")
     ack, reply = str(request.get("ack") or ""), str(request.get("reply") or "")
-    live = {item["name"]: item for item in (run_json([SESSION_BIN, "whatsapp", "candidates"]) or [])
+    live = {item["name"]: item for item in (run_json([SESSION_BIN, "route", "candidates"]) or [])
             if isinstance(item, dict) and NAME_RE.fullmatch(str(item.get("name", "")))}
     state = load_route_state()
     known = state["sessions"]
@@ -14051,7 +14579,7 @@ def route_request(request, router=None):
         if ours:
             done["id"] = sid
             if done.get("action") == "CONTINUE":
-                deliver(name, live[name]["harness"], request, ack, reply)
+                deliver(name, live[name], request, ack, reply)
             remember(name, done.get("topic"))
             return {"session": name, "action": done.get("action"), "links": done.get("links") or [],
                     "reason": "replay"}
@@ -14115,15 +14643,16 @@ def route_request(request, router=None):
         decisions[message["id"]] = {"session": name, "action": "CONTINUE", "links": [],
                                     "id": live[name].get("id"), "topic": topic}
         write_private(ROUTE_STATE, state)
-        deliver(name, live[name]["harness"], request, ack, reply)
+        deliver(name, live[name], request, ack, reply)
     else:
         name = new_session_name(topic, set(live) | set(known), CHANNEL_PREFIXES[request_channel(request)])
-        lines = owner_lines(request, ack, reply)
+        context = []
         if decision["action"] == "NEW_LINKS" and decision.get("links"):
-            lines.append("Earlier sessions with related context (read their transcripts if you need the details):")
+            context.append("Earlier sessions with related context (read their transcripts if you need the details):")
             for link in decision["links"]:
                 topics = [m.get("topic") for m in known.get(link, {}).get("messages", []) if m.get("topic")]
-                lines.append("- %s: %s" % (link, "; ".join(dict.fromkeys(topics[-3:])) or "no topic labels"))
+                context.append("- %s: %s" % (link, "; ".join(dict.fromkeys(topics[-3:])) or "no topic labels"))
+        lines = owner_lines(request, ack, reply) + context
         lines.append("(This session was started by the message router for this topic. Later owner messages "
                      "on the same topic arrive here as OWNER messages via inbox.)")
         # A durable mark of THIS start: `add --route-start` stores it in the
@@ -14138,8 +14667,10 @@ def route_request(request, router=None):
                                         "links": decision.get("links") or [], "id": None, "topic": topic,
                                         "nonce": nonce}
             write_private(ROUTE_STATE, state)
-        name = start_session(name, "\n".join(lines), attempt, route_start=nonce)
-        started = (run_json([SESSION_BIN, "whatsapp", "candidates"]) or [])
+        agy_prompt = "\n".join(owner_lines(request, ack, reply, automatic=True) + context)
+        name = start_session(name, "\n".join(lines), attempt, route_start=nonce,
+                             agy_message=(message["id"], agy_prompt), channel=request_channel(request))
+        started = (run_json([SESSION_BIN, "route", "candidates"]) or [])
         sid = next((i.get("id") for i in started if isinstance(i, dict) and i.get("name") == name), None)
         live[name] = {"name": name, "id": sid}
         decisions[message["id"]]["id"] = sid
@@ -14216,7 +14747,7 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+    except (OSError, RuntimeError, sqlite3.Error, subprocess.SubprocessError) as error:
         print("agent-box-whatsapp: " + str(error), file=sys.stderr)
         sys.exit(1)
   '');
@@ -14689,7 +15220,7 @@ interactive session (Claude or Codex) often works a PR without ever claiming it,
 and a claim lapses after a couple of hours while the PR lives on. The event then
 starts a worker that finds the owner, cannot reach it, and stalls (agent-box#1056).
 
-One call per batch, from agent-box-webhook-spawn, before any session or claim is
+One decision per batch, from agent-box-webhook-spawn, before any session or claim is
 created: the batch as JSON on stdin, one JSON decision on stdout.
 
   CONTINUE   deliver the batch to SESSION (woken first if it is stopped or
@@ -14759,7 +15290,7 @@ RECENT_HOURS = 6            # a session this fresh that touched the repo is a ca
 LINK_DAYS = 3               # how far back a transcript can be linked
 MAX_CANDIDATES = 8
 MAX_LINKS = 3
-ROUTE_TIMEOUT = 45          # one model call; the receiver allows a spawn 600 s
+ROUTE_TIMEOUT = 45          # per backend; the receiver allows a spawn 600 s
 SCAN_LIMIT = 400            # transcript files examined per call
 MAX_TEXT = 20000            # one routed message; a longer batch starts a worker instead
 INBOX_TTL_HOURS = "8"       # local-webhook's longest session TTL; renewed on delivery
@@ -14789,7 +15320,7 @@ Answer: {{"action": "CONTINUE|NEW|NEW_LINKS", "thread": "<letter or null>", "lin
 
 
 # The receiver unit's PATH carries none of the profile, and the model call is a
-# harness CLI (claude, codex) installed in the user's profile.
+# harness CLI (claude, codex, agy) installed in the user's profile.
 # agent-box-webhook starts python3 by bare name, so this interpreter's own
 # directory goes first: the unit's PATH may hold no python3 at all.
 os.environ["PATH"] = os.pathsep.join([os.path.dirname(os.path.realpath(sys.executable)),
@@ -15221,45 +15752,45 @@ def load_router():
     return rc_import_router(target)
 
 
-def backend_for(router):
-    """The same backend choice the WhatsApp router makes (AGENT_BOX_ROUTER_BACKEND,
-    AGENT_BOX_ROUTER_MODEL, and its cached probe), with the shorter limit used here."""
+def backends_for(router):
+    """Use the WhatsApp probe if warm, then the remaining installed harnesses.
+    The setting is the one the WhatsApp router reads (rc_backend_setting)."""
     name, model = rc_backend_setting()
     if name == "none":
-        return None
+        return
+    names = (name,)
     if name == "auto":
+        names = tuple(n for n in router.DEFAULT_ORDER if shutil.which(n))
         try:
             cached = json.loads(BACKEND_CACHE.read_text())
-            name = cached.get("name") if time.time() - cached["at"] < 24 * 3600 else None
+            name = cached.get("name")
+            if name in names and time.time() - cached["at"] < 24 * 3600:
+                names = (name,) + tuple(n for n in names if n != name)
         except (OSError, ValueError, KeyError, TypeError):
-            name = None
-        if name is None:
-            # No fresh probe result: do not pay for a probe call inside a spawn.
-            # The WhatsApp router (or the next box start) records one; until then
-            # take the first harness that is installed.
-            name = next((n for n in router.DEFAULT_ORDER if shutil.which(n)), None)
-    if name not in router.BACKENDS:
-        return None
-    kwargs = {"timeout": ROUTE_TIMEOUT} if name in ("claude", "codex") else {}
-    if model:
-        kwargs["model"] = model
-    return router.BACKENDS[name](**kwargs)
+            pass
+    for name in names:
+        if name in router.BACKENDS:
+            kwargs = {"timeout": ROUTE_TIMEOUT} if name in router.DEFAULT_ORDER else {}
+            if model:
+                kwargs["model"] = model
+            yield router.BACKENDS[name](**kwargs)
 
 
 def ask(router, candidates, event):
-    """One model call. Returns the router's validated answer, or None."""
-    backend = backend_for(router)
-    if backend is None:
-        return None
+    """Try the routing prompt directly so an installed but signed-out CLI can fall through."""
     letters = dict(zip(string.ascii_uppercase, (c["id"] for c in candidates)))
     blocks = [describe(letter, c) for letter, c in zip(string.ascii_uppercase, candidates)]
     safe_event = event.replace("<<<", "<").replace(">>>", ">")[:EVENT_CHARS]
     prompt = PROMPT.format(threads="\n\n".join(blocks), event=safe_event)
-    try:
-        return router.parse_answer(backend.complete(SYSTEM, prompt), letters)
-    except Exception as error:
-        log("model call failed: %s" % str(error)[:200])
-        return None
+    for backend in backends_for(router):
+        try:
+            answer = router.parse_answer(backend.complete(SYSTEM, prompt), letters)
+            if answer is not None:
+                return answer
+            log("model answer was not usable; trying the next backend")
+        except Exception as error:
+            log("model call failed: %s" % str(error)[:200])
+    return None
 
 
 # ----------------------------------------------------------------- delivery
@@ -23687,6 +24218,7 @@ esac
     { "name": "AGENT_BOX_CAPACITY_BIN", "kind": "bin", "program": "agent-box-session-capacity" },
     { "name": "AGENT_BOX_ENVSTORE_BIN", "kind": "bin", "program": "agent-box-envstore" },
     { "name": "AGENT_BOX_WHATSAPP_BIN", "kind": "bin", "program": "agent-box-whatsapp" },
+    { "name": "AGENT_BOX_ROUTED_WORKER_BIN", "kind": "bin", "program": "agent-box-routed-worker" },
     { "name": "AGENT_BOX_CHAT_BIN", "kind": "bin", "program": "agent-box-chat" },
     { "name": "AGENT_BOX_SLACK_BIN", "kind": "bin", "program": "agent-box-slack" },
     { "name": "AGENT_BOX_SESSION_HOOK_BIN", "kind": "bin", "program": "agent-box-claude-session-start-hook" },
@@ -24046,6 +24578,7 @@ esac
     "agent-box-session-capacity" = "${capacityCli}/bin/agent-box-session-capacity";
     "agent-box-profile" = "${profileCli}/bin/agent-box-profile";
     "agent-box-whatsapp" = "${whatsappCli}/bin/agent-box-whatsapp";
+    "agent-box-routed-worker" = "${routedWorkerCli}/bin/agent-box-routed-worker";
     "agent-box-chat" = "${chatCli}/bin/agent-box-chat";
     "agent-box-slack" = "${slackCli}/bin/agent-box-slack";
     "agent-box-watch-route" = "${watchRouteCli}/bin/agent-box-watch-route";
@@ -27885,23 +28418,53 @@ esac
           fi
           ;;
         agy)
-          # Antigravity CLI. Its --dangerously-skip-permissions is claude's
-          # flag by another CLI; -i runs the kickoff prompt and stays
-          # interactive (unlike headless -p). Resume targets this session's
-          # own recorded conversation via --conversation (never --continue,
-          # which picks the most recent conversation globally and can grab
-          # a sibling session's thread).
-          [ "$skip" = true ] && cmd="$cmd --dangerously-skip-permissions"
-          if [ "$resuming" = true ] && [ -n "$agy_target" ]; then
-            cmd="$cmd --conversation $(printf '%q' "$agy_target")"
-            append_extra_sans_agy_resume
+          route_start="$($JQ -r '.routeStart // empty' <<<"$sjson")"
+          if [[ "$route_start" =~ ^[0-9a-f]{32}$ ]]; then
+            # Routed sessions use their saved model and effort. The worker accepts
+            # those settings individually, not a command line from a source.
+            agy_model=""; agy_effort=""
+            # One item at a time: a flag without a value must not shift the pairs,
+            # and --model=VALUE is as good as --model VALUE. The last one wins.
+            agy_flag=""
+            while IFS= read -r -d ''' arg; do
+              if [ -n "$agy_flag" ]; then
+                case "$agy_flag" in
+                  --model) agy_model="$arg" ;;
+                  --effort) agy_effort="$arg" ;;
+                esac
+                agy_flag=""
+                continue
+              fi
+              case "$arg" in
+                --model|--effort) agy_flag="$arg" ;;
+                --model=*) agy_model="''${arg#--model=}" ;;
+                --effort=*) agy_effort="''${arg#--effort=}" ;;
+              esac
+            done < <("$JQ" -j '(.extraArgs // [])[] + "\u0000"' <<<"$sjson")
+            cmd="env ROUTED_AGY_BIN=$(printf '%q' "$bin")"
+            cmd="$cmd ROUTED_AGY_MODEL=$(printf '%q' "$agy_model")"
+            cmd="$cmd ROUTED_AGY_EFFORT=$(printf '%q' "$agy_effort")"
+            cmd="$cmd ROUTED_AGY_SKIP=$(printf '%q' "$skip")"
+            cmd="$cmd $(printf '%q' "''${AGENT_BOX_ROUTED_WORKER_BIN:?}") run $route_start"
           else
-            append_extra
+            # Ordinary agy session. Its --dangerously-skip-permissions is claude's
+            # flag by another CLI; -i runs the kickoff prompt and stays
+            # interactive (unlike headless -p). Resume targets this session's
+            # own recorded conversation via --conversation (never --continue,
+            # which picks the most recent conversation globally and can grab
+            # a sibling session's thread).
+            [ "$skip" = true ] && cmd="$cmd --dangerously-skip-permissions"
+            if [ "$resuming" = true ] && [ -n "$agy_target" ]; then
+              cmd="$cmd --conversation $(printf '%q' "$agy_target")"
+              append_extra_sans_agy_resume
+            else
+              append_extra
+            fi
+            [ -n "$prompt" ] && cmd="$cmd -i $(quote_prompt "$prompt")"
+            # env-exec loads the profile before this wrapper sets the actual
+            # agy owner pid. Nested CLIs inherit it and the hook rejects them.
+            cmd="$(printf '%q' "$BASH") -c $(printf '%q' 'export AGENT_BOX_AGY_PID=$$; exec "$@"') agent-box-agy $cmd"
           fi
-          [ -n "$prompt" ] && cmd="$cmd -i $(quote_prompt "$prompt")"
-          # env-exec loads the profile before this wrapper sets the actual
-          # agy owner pid. Nested CLIs inherit it and the hook rejects them.
-          cmd="$(printf '%q' "$BASH") -c $(printf '%q' 'export AGENT_BOX_AGY_PID=$$; exec "$@"') agent-box-agy $cmd"
           ;;
         shell)
           append_extra

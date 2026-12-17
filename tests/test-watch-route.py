@@ -102,6 +102,40 @@ class WatchRouteTest(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps({"sessions": sessions}))
 
+    def test_auto_tries_agy_after_installed_harnesses_that_cannot_answer(self):
+        router = StubRouter({"action": "NEW"})
+        router.DEFAULT_ORDER = ("claude", "codex", "agy")
+        calls = []
+        def make(name):
+            def complete(*args):
+                calls.append(name)
+                if name != "agy":
+                    raise RuntimeError("signed out")
+                return '{"action":"NEW"}'
+            return mock.Mock(return_value=mock.Mock(complete=complete))
+        router.BACKENDS = {name: make(name) for name in router.DEFAULT_ORDER}
+        with mock.patch.object(self.wr.shutil, "which", side_effect=lambda name: name):
+            self.assertEqual(self.wr.ask(router, [], "test event")["action"], "NEW")
+        self.assertEqual(calls, ["claude", "codex", "agy"])
+        router.BACKENDS["agy"].assert_called_once_with(timeout=self.wr.ROUTE_TIMEOUT)
+
+    def test_an_unusable_answer_falls_through_to_the_next_backend(self):
+        router = StubRouter({"action": "NEW"})
+        router.DEFAULT_ORDER = ("claude", "codex")
+        router.parse_answer = lambda text, letters: None if text == "not JSON" else {"action": "NEW"}
+        replies = {"claude": "not JSON", "codex": '{"action":"NEW"}'}
+        calls = []
+
+        def make(name):
+            def complete(*args):
+                calls.append(name)
+                return replies[name]
+            return mock.Mock(return_value=mock.Mock(complete=complete))
+        router.BACKENDS = {name: make(name) for name in router.DEFAULT_ORDER}
+        with mock.patch.object(self.wr.shutil, "which", side_effect=lambda name: name):
+            self.assertEqual(self.wr.ask(router, [], "test event"), {"action": "NEW"})
+        self.assertEqual(calls, ["claude", "codex"])
+
     def claude_transcript(self, native, lines, age=60):
         path = self.home / ".claude/projects/-home-agent" / (native + ".jsonl")
         path.parent.mkdir(parents=True, exist_ok=True)
