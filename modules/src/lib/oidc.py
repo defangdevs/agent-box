@@ -116,7 +116,7 @@ class OidcIssuer:
         if public_dir:
             # Static, public by design: caddy serves these; no code runs per request.
             _write_public(public_dir, "jwks.json", {"keys": [self.jwk]})
-            _write_public(public_dir, "openid-configuration", discovery_document(self.issuer))
+            _write_public(public_dir, "openid-configuration.json", discovery_document(self.issuer))
 
     def subject(self, user, profile):
         q = urllib.parse.quote

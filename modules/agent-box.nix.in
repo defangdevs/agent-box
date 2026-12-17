@@ -431,9 +431,19 @@ let
   # these the unit fails 226/NAMESPACE (ReadWritePaths= names a directory
   # that does not exist). The broker block also publishes them in
   # internal.tmpfilesRules, whether or not web is enabled.
+  oidcEnabled = secretsEnabled && cfg.secrets.oidc.enable;
+  oidcPublicDir = "/var/lib/agent-box-oidc/public";
+  oidcIssuer =
+    if cfg.secrets.oidc.issuer != null then cfg.secrets.oidc.issuer
+    else "https://${lib.head (lib.optional (cfg.web.alias != "") cfg.web.alias
+                              ++ cfg.web.aliases ++ [ cfg.web.domain ])}/oidc";
   secretsTmpfilesRules = lib.optionals secretsEnabled [
     "d /var/lib/agent-box-secrets 0700 root root - -"
     "d /run/agent-box-secrets 0755 root root - -"
+  ] ++ lib.optionals oidcEnabled [
+    # Public by design: only the JWKS and discovery document, served by caddy.
+    "d /var/lib/agent-box-oidc 0755 root root - -"
+    "d ${oidcPublicDir} 0755 root root - -"
   ];
   webhookSocketDir = "/run/agent-box-webhook";
   webhookSocketOf = name: "${webhookSocketDir}/${name}.sock";
@@ -2468,6 +2478,29 @@ in
           tests/secrets.nix lands and this default flips.
         '';
       };
+
+      oidc = {
+        enable = lib.mkEnableOption ''
+          the box OIDC issuer: the secret broker holds one ES256 signing key
+          and `exec_with_secrets` can inject a short-lived identity token
+          (AGENT_BOX_OIDC_TOKEN, for that command only) that AWS, Azure or
+          GCP exchange for temporary credentials. The public JWKS and the
+          discovery document are static files caddy serves, unauthenticated,
+          under <issuer>/.well-known/. Needs web.enable and secrets.enable.
+        '';
+        issuer = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = null;
+          example = "https://box.example.com/oidc";
+          description = ''
+            The issuer URL a cloud is told to trust: https, no query or
+            fragment, ending in /oidc, on a name this box's caddy serves
+            (web.domain or one of its aliases). Defaults to /oidc on the
+            first web alias, else on web.domain. Prefer a DNS name: a cloud
+            may refuse a bare IP address as an issuer.
+          '';
+        };
+      };
     };
 
     web = {
@@ -4077,6 +4110,12 @@ in
     # in further down. Every configured user gets one, not just the ones
     # with a web front door.
     systemd.tmpfiles.rules = secretsTmpfilesRules;
+    assertions = lib.optionals cfg.secrets.oidc.enable [
+      { assertion = cfg.web.enable;
+        message = "services.agent-box.secrets.oidc needs web.enable: caddy serves the discovery files."; }
+      { assertion = builtins.match "https://[A-Za-z0-9.-]+(:[0-9]+)?/oidc" oidcIssuer != null;
+        message = "services.agent-box.secrets.oidc.issuer must be an https URL ending in /oidc, with no query or fragment."; }
+    ];
     # Published HERE, not in the web-gated block: a box with web.enable off
     # still applies these rules, so the inventory has to name them too.
     # mkAfter keeps them after the web rules, the order the golden records.
@@ -4094,9 +4133,16 @@ in
       # packaged unit text via systemd's own %i expansion.
       environment = lib.listToAttrs (map
         (e: lib.nameValuePair e.name (contractBin e))
-        secretBrokerContract.env);
+        secretBrokerContract.env) // lib.optionalAttrs oidcEnabled {
+        AGENT_BOX_OIDC_ISSUER = oidcIssuer;
+        AGENT_BOX_OIDC_PUBLIC_DIR = oidcPublicDir;
+      };
       serviceConfig = {
         ExecStart = [ "" (contractBin (lib.elemAt secretBrokerContract.execStart 0)) ];
+      } // lib.optionalAttrs oidcEnabled {
+        # The unit is ProtectSystem=strict; the public JWKS directory is the
+        # one extra place the broker may write.
+        ReadWritePaths = [ "/var/lib/agent-box-oidc" ];
       };
     }) (lib.attrNames cfg.users));
     # One instance per configured user. The unit is a template, and a
@@ -4459,6 +4505,12 @@ in
       # replaceStrings calls below are the one place the per-user values are
       # bound, and double as the placeholder contract for the future native
       # renderer (Phase 4).
+      # The box OIDC issuer's two static discovery routes (see
+      # src/caddyfile-oidc.caddy); empty unless secrets.oidc.enable.
+      oidcCaddyRoutes = lib.optionalString oidcEnabled (indent "  " ''
+        @@include:src/caddyfile-oidc.caddy@@
+      '');
+
       webhookCaddyBlock = name: lib.optionalString webhookEnabled
         (lib.replaceStrings
           [ "@WEBHOOK_PATH@" "@WEBHOOK_SOCKET@" ]
@@ -4541,20 +4593,22 @@ in
       + "\n"
       + lib.optionalString (rootUser != null) (indent "  " (rootBlock rootUser))
       + "}\n\n"
-      + lib.replaceStrings [ "@DOMAIN@" "@TLS_POLICY@" "@PORTAL_ROUTES@" ]
+      + lib.replaceStrings [ "@DOMAIN@" "@TLS_POLICY@" "@PORTAL_ROUTES@" "@OIDC_ROUTES@" ]
           [ cfg.web.domain
             (if webDomainIsPrivateIpv4 then "internal_ca"
              else if webDomainIsIpv4 then "acme_ip_shortlived" else "acme_alpn_only")
             # The portal handover stays on the primary address only; it is not
             # part of the (agent_box_ui) snippet a custom name imports.
-            (lib.concatMapStrings (name: indent "  " (portalCaddyBlock name)) terminalUsers) ] ''
+            (lib.concatMapStrings (name: indent "  " (portalCaddyBlock name)) terminalUsers)
+            oidcCaddyRoutes ] ''
         @@include:src/caddyfile-primary.caddy@@
       '' + "\n"
       + lib.concatMapStrings (alias:
-        lib.replaceStrings [ "@ALIAS@" "@DOMAIN@" "@WEBHOOK_ROUTES@" ]
+        lib.replaceStrings [ "@ALIAS@" "@DOMAIN@" "@WEBHOOK_ROUTES@" "@OIDC_ROUTES@" ]
           [ alias cfg.web.domain
             (lib.concatMapStrings (name: indent "  " (webhookCaddyBlock name))
-              terminalUsers) ] ''
+              terminalUsers)
+            oidcCaddyRoutes ] ''
           @@include:src/caddyfile-alias.caddy@@
         '' + "\n") webAliases
       # The same fragment the native renderer binds (issue #154 Phase 2), so

@@ -208,6 +208,10 @@ SK_CONTROL_UNIT_PREFIX = "agent-box-sk-control@"
 SK_SOCKET_DIR = "/run/agent-box-sk"
 SECRET_STORE_ROOT = "/var/lib/agent-box-secrets"
 SECRET_SOCKET_DIR = "/run/agent-box-secrets"
+# The box OIDC issuer's public files (JWKS + discovery), written by the root
+# broker and served by caddy; see modules/src/caddyfile-oidc.caddy.
+OIDC_STATE_DIR = "/var/lib/agent-box-oidc"
+OIDC_PUBLIC_DIR = OIDC_STATE_DIR + "/public"
 # Ubuntu 23.10 and later refuse an unprivileged user namespace outright
 # unless an AppArmor profile grants the binary `userns`. This sysctl is
 # the capability probe as well as the reason: a box that does not have it
@@ -840,7 +844,8 @@ BOX_SCHEMA = _Obj({
     # _Obj-with-a-hint shape as containers above; ON by default (see
     # Spec.__init__).
     "secrets": _Obj(
-        {"enable": BOOL},
+        {"enable": BOOL,
+         "oidc": _Obj({"enable": BOOL, "issuer": STR})},
         hint=" - to turn the secret broker off, write "
              "`secrets: {enable: false}`"),
     "users": _Map("user", USER_SCHEMA),
@@ -1015,6 +1020,21 @@ class Spec:
         # turns it off.
         secrets = data.get("secrets") or {}
         self.secrets_enable = bool(secrets.get("enable", True))
+        # Box OIDC issuer (workload identity for cloud access): OFF by
+        # default, like services.agent-box.secrets.oidc.enable. Needs the
+        # broker and the web front door; the issuer URL is validated once.
+        oidc = secrets.get("oidc") or {}
+        self.oidc_enable = bool(oidc.get("enable", False))
+        self.oidc_issuer = oidc.get("issuer") or None
+        if self.oidc_enable and not (self.secrets_enable and self.web_enable):
+            raise ConfigError(
+                "secrets.oidc needs secrets.enable and web.enable: the broker "
+                "signs, and caddy serves the discovery files")
+        if self.oidc_issuer and not re.fullmatch(
+                r"https://[A-Za-z0-9.-]+(:[0-9]+)?/oidc", self.oidc_issuer):
+            raise ConfigError(
+                "secrets.oidc.issuer must be an https URL ending in /oidc, "
+                "with no query or fragment")
         # Base-OS patching (see APT_CONF). Default on, because the failure
         # it prevents is silent: an unattended patch run that installs a
         # fix and restarts nothing looks exactly like one that worked.
@@ -1162,6 +1182,19 @@ class Spec:
     def webhook_enable(self):
         return bool(self._webhook_enable and self.web_enable
                     and self.webhook_repo and self.webhook_script)
+
+    @property
+    def oidc_active(self):
+        # The issuer needs the broker (the signer) and caddy (the public files).
+        return bool(self.oidc_enable and self.secrets_enable and self.web_enable)
+
+    @property
+    def oidc_issuer_url(self):
+        """Explicit issuer, else /oidc on the first web alias, else the domain.
+        Read late: first-boot resolves domain/aliases after construction."""
+        if self.oidc_issuer:
+            return self.oidc_issuer
+        return f"https://{(self.web_aliases or [self.domain])[0]}/oidc"
 
 
 class User:
@@ -3651,7 +3684,13 @@ class Renderer:
                    ] + [
                        f'Environment="{e["name"]}={self.contract_bin(e)}"'
                        for e in contract["env"]
-                   ] + [
+                   ] + ([
+                       f'Environment="AGENT_BOX_OIDC_ISSUER='
+                       f'{self.spec.oidc_issuer_url}"',
+                       f'Environment="AGENT_BOX_OIDC_PUBLIC_DIR={OIDC_PUBLIC_DIR}"',
+                       # ProtectSystem=strict: the one extra writable place.
+                       f"ReadWritePaths={OIDC_STATE_DIR}",
+                   ] if self.spec.oidc_active else []) + [
                        "ExecStart=",
                        f"ExecStart={self.contract_bin(contract['execStart'][0])}",
                    ]))
@@ -4048,6 +4087,9 @@ class Renderer:
                 f"d {SECRET_STORE_ROOT} 0700 root root - -",
                 f"d {SECRET_SOCKET_DIR} 0755 root root - -",
             ]
+            if self.spec.oidc_active:
+                lines += [f"d {OIDC_STATE_DIR} 0755 root root - -",
+                          f"d {OIDC_PUBLIC_DIR} 0755 root root - -"]
         t.file(self.p("/etc/tmpfiles.d/agent-box.conf"),
                "\n".join(lines) + "\n")
 
@@ -4290,7 +4332,7 @@ class Renderer:
                     text = text.replace(token, value)
             left = re.findall(r"@[A-Z_]+@", text.replace(
                 "@WEBHOOK_ROUTES@", "").replace("@PORTAL_HINT@", "")
-                .replace("@PORTAL_ROUTES@", ""))
+                .replace("@PORTAL_ROUTES@", "").replace("@OIDC_ROUTES@", ""))
             if left:
                 raise ConfigError(
                     f"caddyfile-{name}.caddy has unbound token(s) "
@@ -4313,14 +4355,23 @@ class Renderer:
         # of the (agent_box_ui) snippet a custom name imports.
         portal = "".join(bind("portal", u) for u in self.spec.users
                          if self.portal_handoff(u))
-        parts.append(bind("primary").replace("@PORTAL_ROUTES@", portal))
+        # The issuer's static discovery routes, on the primary address and on
+        # every alias (the issuer URL may name either).
+        oidc_routes = ""
+        if self.spec.oidc_active:
+            oidc_routes = "".join(
+                f"  {line}\n" if line else "\n"
+                for line in bind("oidc").splitlines())
+        parts.append(bind("primary").replace("@PORTAL_ROUTES@", portal)
+                     .replace("@OIDC_ROUTES@", oidc_routes))
         routes = "".join(
             "".join(f"  {line}\n" if line else "\n"
                     for line in bind("webhook", u).splitlines())
             for u in self.spec.users if self.spec.webhook_enable)
         for alias in self.spec.web_aliases:
             parts.append(bind("alias", alias=alias).replace(
-                "@WEBHOOK_ROUTES@", routes))
+                "@WEBHOOK_ROUTES@", routes).replace(
+                "@OIDC_ROUTES@", oidc_routes))
         # The self-serve extension point the header fragment documents, and
         # the reason caddy_reload_policy() permits `systemctl reload
         # caddy.service`: one `import` per user, since Caddyfile's `import`

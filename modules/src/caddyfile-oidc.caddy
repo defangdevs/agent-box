@@ -1,0 +1,14 @@
+# Box OIDC issuer discovery (workload identity for cloud access): two static
+# files the root secret broker writes and caddy serves, UNAUTHENTICATED by
+# design - a cloud's token service has to fetch them without a login. They
+# hold only the public key and issuer metadata. No code runs per request.
+handle /oidc/.well-known/jwks.json {
+  rewrite * /jwks.json
+  root * /var/lib/agent-box-oidc/public
+  file_server
+}
+handle /oidc/.well-known/openid-configuration {
+  rewrite * /openid-configuration.json
+  root * /var/lib/agent-box-oidc/public
+  file_server
+}

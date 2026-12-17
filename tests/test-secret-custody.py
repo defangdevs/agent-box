@@ -910,7 +910,7 @@ class OidcIssuer(unittest.TestCase):
         self.assertEqual(claims["aud"], "sts.amazonaws.com")
         self.assertEqual(claims["sub"], "box:box.example.test:user:agent:profile:testprofile")
         self.assertEqual(claims["exp"] - claims["iat"], 300)
-        discovery = json.loads(Path(self.public, "openid-configuration").read_text())
+        discovery = json.loads(Path(self.public, "openid-configuration.json").read_text())
         self.assertEqual(discovery["issuer"], self.ISSUER)
         self.assertEqual(discovery["jwks_uri"], self.ISSUER + "/.well-known/jwks.json")
 

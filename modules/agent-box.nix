@@ -2604,9 +2604,19 @@ let
   # these the unit fails 226/NAMESPACE (ReadWritePaths= names a directory
   # that does not exist). The broker block also publishes them in
   # internal.tmpfilesRules, whether or not web is enabled.
+  oidcEnabled = secretsEnabled && cfg.secrets.oidc.enable;
+  oidcPublicDir = "/var/lib/agent-box-oidc/public";
+  oidcIssuer =
+    if cfg.secrets.oidc.issuer != null then cfg.secrets.oidc.issuer
+    else "https://${lib.head (lib.optional (cfg.web.alias != "") cfg.web.alias
+                              ++ cfg.web.aliases ++ [ cfg.web.domain ])}/oidc";
   secretsTmpfilesRules = lib.optionals secretsEnabled [
     "d /var/lib/agent-box-secrets 0700 root root - -"
     "d /run/agent-box-secrets 0755 root root - -"
+  ] ++ lib.optionals oidcEnabled [
+    # Public by design: only the JWKS and discovery document, served by caddy.
+    "d /var/lib/agent-box-oidc 0755 root root - -"
+    "d ${oidcPublicDir} 0755 root root - -"
   ];
   webhookSocketDir = "/run/agent-box-webhook";
   webhookSocketOf = name: "${webhookSocketDir}/${name}.sock";
@@ -3619,6 +3629,13 @@ ENV_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\Z")
 IDEMPOTENCY_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,%d}$" % SECRET_MAX_IDEMPOTENCY_LEN)
 
 
+OIDC_TOKEN_ENV = "AGENT_BOX_OIDC_TOKEN"
+OIDC_DEFAULT_TTL = 300
+OIDC_MAX_TTL = 600
+OIDC_AUDIENCE_MAX = 1024
+OIDC_CTRL_OR_SPACE = re.compile(r"[\x00-\x20\x7f-\x9f\u2028\u2029]")
+
+
 class SecretError(Exception):
     """A refusal the caller may be told about; never carries a value."""
 
@@ -3631,6 +3648,23 @@ def valid_secret_value(value):
     if not isinstance(value, str) or value == "" or "\0" in value:
         return False
     return len(value.encode("utf-8")) <= SECRET_MAX_VALUE
+
+
+def valid_oidc_request(spec):
+    """{"audience": str, "ttlSeconds"?: int}. The audience must be an
+    exact external audience: no whitespace/control characters, bounded."""
+    if not isinstance(spec, dict) or set(spec) - {"audience", "ttlSeconds"}:
+        return False
+    audience = spec.get("audience")
+    if (not isinstance(audience, str) or not audience
+            or len(audience) > OIDC_AUDIENCE_MAX
+            or OIDC_CTRL_OR_SPACE.search(audience)):
+        return False
+    if "ttlSeconds" in spec:
+        ttl = spec["ttlSeconds"]
+        if not isinstance(ttl, int) or isinstance(ttl, bool) or not (0 < ttl <= OIDC_MAX_TTL):
+            return False
+    return True
 
 
 def valid_profile(name):
@@ -3763,7 +3797,7 @@ def validate_request(req):
         "set": {"op", "profile", "name", "value"},
         "remove": {"op", "profile", "name"},
         "exec": {"op", "profile", "argv", "command", "shell", "secretNames",
-                 "cwd", "env", "timeoutMs", "idempotencyKey"},
+                 "cwd", "env", "timeoutMs", "idempotencyKey", "oidc"},
         "status": {"op", "profile", "jobId"},
         "cancel": {"op", "profile", "jobId"},
     }[op]
@@ -3820,6 +3854,13 @@ def _validate_exec_request(req):
         timeout = req["timeoutMs"]
         if not isinstance(timeout, int) or isinstance(timeout, bool) or not (0 < timeout <= SECRET_MAX_TIMEOUT_MS):
             raise SecretError("invalid timeoutMs")
+    if "oidc" in req:
+        # The token's env name is reserved: a caller can neither name it as a
+        # secret nor set it, so nothing but the broker decides its value.
+        if not valid_oidc_request(req["oidc"]):
+            raise SecretError("invalid oidc")
+        if OIDC_TOKEN_ENV in names or OIDC_TOKEN_ENV in req.get("env", {}):
+            raise SecretError("AGENT_BOX_OIDC_TOKEN is reserved")
     if "idempotencyKey" in req:
         key = req["idempotencyKey"]
         if not isinstance(key, str) or not IDEMPOTENCY_RE.match(key):
@@ -4209,6 +4250,7 @@ def fingerprint_request(req):
         "cwd": req.get("cwd"),
         "env": req.get("env", {}),
         "timeoutMs": req.get("timeoutMs"),
+        "oidc": req.get("oidc"),
     }
     blob = json.dumps(material, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(blob).hexdigest()
@@ -4742,6 +4784,146 @@ def format_hint(candidates):
     lines.append(HINT_LINES[1])
     return "\n".join(lines)
   '';
+  # The box OIDC issuer (ES256 key, JWKS, token signing): broker only, since
+  # it needs `cryptography` and holds the private key.
+  secretOidcLib = ''
+# Box OIDC issuer (workload identity for cloud access).
+#
+# The root secret broker holds ONE ES256 (P-256) signing key per box and
+# mints short-lived identity tokens for a single `exec` job. The agent never
+# reads the key and never sees the token except inside that job's own
+# environment (AGENT_BOX_OIDC_TOKEN), where the job engine redacts it from
+# captured output like any other secret value. A cloud (AWS, Azure, GCP)
+# trusts this issuer once and then maps `iss` + `aud` + `sub` to a role.
+#
+# `sub` is built here, from the kernel-checked peer uid's user name and a
+# validated profile name - never from a request field. The user is the hard
+# part of the identity: sessions of one Linux user share authority (see the
+# Users-vs-Sessions wiki page), so the profile is a label inside that user.
+#
+# Spliced into secret-broker.py after secret-jobs.py; reuses SecretError and
+# the helpers of secret-protocol.py, and needs `cryptography`.
+import base64
+import contextlib
+import json
+import os
+import time
+import urllib.parse
+import uuid
+
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
+
+OIDC_ALG = "ES256"
+
+
+def _b64u(data):
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def _int_b64u(value):
+    return _b64u(value.to_bytes(32, "big"))
+
+
+def load_oidc_key(path):
+    """The box's signing key, created on first use (0600, atomic, race-safe
+    like load_root_key). PKCS8 PEM, P-256 only."""
+    def read():
+        with open(path, "rb") as handle:
+            key = serialization.load_pem_private_key(handle.read(), password=None)
+        if not isinstance(key, ec.EllipticCurvePrivateKey) or key.curve.name != "secp256r1":
+            raise SecretError("oidc key is not P-256")
+        return key
+    try:
+        return read()
+    except FileNotFoundError:
+        pass
+    directory = os.path.dirname(path) or "."
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    tmp = f"{path}.tmp.{os.getpid()}"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        pem = ec.generate_private_key(ec.SECP256R1()).private_bytes(
+            serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption())
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(pem)
+            handle.flush()
+            os.fsync(handle.fileno())
+        try:
+            os.link(tmp, path)
+        except FileExistsError:
+            pass
+    finally:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+    _fsync_dir(directory)
+    return read()
+
+
+def public_jwk(key):
+    numbers = key.public_key().public_numbers()
+    jwk = {"kty": "EC", "crv": "P-256", "x": _int_b64u(numbers.x), "y": _int_b64u(numbers.y)}
+    # RFC 7638 thumbprint: required members, lexicographic order, no spaces.
+    canonical = json.dumps(jwk, sort_keys=True, separators=(",", ":")).encode("ascii")
+    digest = hashes.Hash(hashes.SHA256())
+    digest.update(canonical)
+    return {**jwk, "kid": _b64u(digest.finalize()), "use": "sig", "alg": OIDC_ALG}
+
+
+def discovery_document(issuer):
+    return {
+        "issuer": issuer,
+        "jwks_uri": issuer + "/.well-known/jwks.json",
+        "response_types_supported": ["id_token"],
+        "subject_types_supported": ["public"],
+        "id_token_signing_alg_values_supported": [OIDC_ALG],
+        "claims_supported": ["iss", "sub", "aud", "iat", "nbf", "exp", "jti", "box", "user", "profile"],
+    }
+
+
+def _write_public(directory, name, document):
+    os.makedirs(directory, mode=0o755, exist_ok=True)
+    tmp = os.path.join(directory, f".{name}.tmp.{os.getpid()}")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644)
+    with os.fdopen(fd, "w") as handle:
+        json.dump(document, handle, sort_keys=True)
+    os.rename(tmp, os.path.join(directory, name))
+
+
+class OidcIssuer:
+    def __init__(self, issuer, key, public_dir=None):
+        issuer = issuer.rstrip("/")
+        parsed = urllib.parse.urlsplit(issuer)
+        if parsed.scheme != "https" or not parsed.hostname or parsed.query or parsed.fragment:
+            raise SecretError("oidc issuer must be an https URL")
+        self.issuer = issuer
+        self.host = parsed.hostname
+        self.key = key
+        self.jwk = public_jwk(key)
+        if public_dir:
+            # Static, public by design: caddy serves these; no code runs per request.
+            _write_public(public_dir, "jwks.json", {"keys": [self.jwk]})
+            _write_public(public_dir, "openid-configuration.json", discovery_document(self.issuer))
+
+    def subject(self, user, profile):
+        q = urllib.parse.quote
+        return f"box:{q(self.host, safe=''')}:user:{q(user, safe=''')}:profile:{q(profile, safe=''')}"
+
+    def mint(self, user, profile, audience, ttl=None, now=None):
+        ttl = OIDC_DEFAULT_TTL if ttl is None else ttl
+        now = int(time.time() if now is None else now)
+        header = {"alg": OIDC_ALG, "typ": "JWT", "kid": self.jwk["kid"]}
+        claims = {"iss": self.issuer, "sub": self.subject(user, profile), "aud": audience,
+                  "iat": now, "nbf": now, "exp": now + ttl, "jti": str(uuid.uuid4()),
+                  "box": self.host, "user": user, "profile": profile}
+        signing_input = (_b64u(json.dumps(header, separators=(",", ":")).encode())
+                         + "." + _b64u(json.dumps(claims, separators=(",", ":")).encode()))
+        r, s = decode_dss_signature(self.key.sign(signing_input.encode("ascii"),
+                                                  ec.ECDSA(hashes.SHA256())))
+        return signing_input + "." + _b64u(r.to_bytes(32, "big") + s.to_bytes(32, "big"))
+  '';
   secretCli = pkgs.writers.writePython3Bin "agent-box-secret" {
     libraries = [ pkgs.python3Packages.cryptography ];
     flakeIgnore = [ "E402" "F811" "E501" "W503" "W504" ];
@@ -4933,6 +5115,8 @@ if __name__ == "__main__":
 
   '' + secretJobsLib + ''
 
+  '' + secretOidcLib + ''
+
 
 """agent-box-secret-broker - root custodian for ONE agent user's secrets
 (#922).
@@ -5047,12 +5231,13 @@ class Broker:
     # SECRET_MAX_NAMESPACES_PER_USER in Store.
     MAX_OPEN_STORES = 64
 
-    def __init__(self, user, uid, store_root, root_key, job_manager):
+    def __init__(self, user, uid, store_root, root_key, job_manager, oidc=None):
         self.user = user
         self.uid = uid
         self.store_root = store_root
         self.root_key = root_key
         self.job_manager = job_manager
+        self.oidc = oidc
         self._stores = {}
         self._stores_lock = threading.Lock()
 
@@ -5101,6 +5286,20 @@ class Broker:
             # "no such secret: NAME" for each; with no secretNames the job
             # simply runs.
             resolve = store.get if store is not None else (lambda name: None)
+            spec = req.get("oidc")
+            if spec is not None:
+                if self.oidc is None:
+                    raise SecretError("oidc is not enabled on this box")
+                # The token is just one more secret value of THIS job: the
+                # job engine redacts it from output and hands it only to the
+                # worker. It is minted lazily (only for a job that really
+                # starts, not for an idempotent retry), and `sub` comes from
+                # this broker's own user plus the validated profile.
+                inner, user, profile = resolve, self.user, profile
+                resolve = (lambda name: self.oidc.mint(user, profile, spec["audience"],
+                                                       spec.get("ttlSeconds"))
+                           if name == OIDC_TOKEN_ENV else inner(name))
+                req = dict(req, secretNames=[*req.get("secretNames", []), OIDC_TOKEN_ENV])
             job_id = self.job_manager.start(profile, req, resolve)
             return {"ok": True, "jobId": job_id}
         raise SecretError("unsupported operation")
@@ -5233,6 +5432,19 @@ def main():
                 "AGENT_BOX_SECRET_BROKER_ALLOW_DEV_LAUNCHER=1 in the environment\n")
             raise SystemExit(2)
 
+    oidc = None
+    issuer = os.environ.get("AGENT_BOX_OIDC_ISSUER")
+    if issuer:
+        # Built BEFORE the socket exists, so a bad issuer/key can never leave
+        # a listening broker that silently lacks the feature.
+        # One key per box, beside the box-wide root key. Fail closed: a bad
+        # issuer or key stops the broker rather than silently disabling it.
+        oidc = OidcIssuer(
+            issuer,
+            load_oidc_key(os.environ.get("AGENT_BOX_OIDC_KEY_PATH") or os.path.join(
+                os.path.dirname(os.path.normpath(args.store_root)), ".oidc-key.pem")),
+            os.environ.get("AGENT_BOX_OIDC_PUBLIC_DIR") or None)
+
     if args.socket:
         listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         listener.bind(args.socket)
@@ -5259,7 +5471,7 @@ def main():
     job_manager = JobManager(launcher, SECRET_MAX_OUTPUT_BYTES, SECRET_MAX_JOBS_PER_USER)
     threading.Thread(target=_sweeper, args=(job_manager,), daemon=True).start()
 
-    broker = Broker(args.user, args.uid, args.store_root, root_key, job_manager)
+    broker = Broker(args.user, args.uid, args.store_root, root_key, job_manager, oidc)
     while True:
         serve_one(listener, broker, args.uid)
 
@@ -6622,6 +6834,7 @@ def exec_with_secrets(
     env: dict[str, str] | None = None,
     timeoutMs: int | None = None,
     idempotencyKey: str | None = None,
+    oidc: dict | None = None,
 ) -> dict:
     """Run a command with ONLY the named secrets injected into its
     environment. Give either argv (a literal argument list, preferred) or
@@ -6631,7 +6844,11 @@ def exec_with_secrets(
     value's exact text redacted. Returns before the job may have finished
     for a long-running command; poll with exec_with_secrets_status using
     the returned jobId. idempotencyKey makes a retried call with the exact
-    same request return the original job instead of starting a second one."""
+    same request return the original job instead of starting a second one.
+    oidc={"audience": "<exact audience>", "ttlSeconds": 300} also injects a
+    short-lived OIDC identity token for this box as AGENT_BOX_OIDC_TOKEN, for
+    this command only (redacted from output); a cloud that trusts this box's
+    issuer exchanges it for temporary credentials. secretNames may be empty."""
     req = {"op": "exec", "secretNames": secretNames}
     if argv is not None:
         req["argv"] = argv
@@ -6647,6 +6864,8 @@ def exec_with_secrets(
         req["timeoutMs"] = timeoutMs
     if idempotencyKey is not None:
         req["idempotencyKey"] = idempotencyKey
+    if oidc is not None:
+        req["oidc"] = oidc
     try:
         profile = resolve_profile(os.environ.get("AGENT_BOX_PROFILE") or None)
     except SecretError as exc:
@@ -29157,6 +29376,29 @@ in
           tests/secrets.nix lands and this default flips.
         '';
       };
+
+      oidc = {
+        enable = lib.mkEnableOption ''
+          the box OIDC issuer: the secret broker holds one ES256 signing key
+          and `exec_with_secrets` can inject a short-lived identity token
+          (AGENT_BOX_OIDC_TOKEN, for that command only) that AWS, Azure or
+          GCP exchange for temporary credentials. The public JWKS and the
+          discovery document are static files caddy serves, unauthenticated,
+          under <issuer>/.well-known/. Needs web.enable and secrets.enable.
+        '';
+        issuer = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = null;
+          example = "https://box.example.com/oidc";
+          description = ''
+            The issuer URL a cloud is told to trust: https, no query or
+            fragment, ending in /oidc, on a name this box's caddy serves
+            (web.domain or one of its aliases). Defaults to /oidc on the
+            first web alias, else on web.domain. Prefer a DNS name: a cloud
+            may refuse a bare IP address as an issuer.
+          '';
+        };
+      };
     };
 
     web = {
@@ -30777,6 +31019,12 @@ in
     # in further down. Every configured user gets one, not just the ones
     # with a web front door.
     systemd.tmpfiles.rules = secretsTmpfilesRules;
+    assertions = lib.optionals cfg.secrets.oidc.enable [
+      { assertion = cfg.web.enable;
+        message = "services.agent-box.secrets.oidc needs web.enable: caddy serves the discovery files."; }
+      { assertion = builtins.match "https://[A-Za-z0-9.-]+(:[0-9]+)?/oidc" oidcIssuer != null;
+        message = "services.agent-box.secrets.oidc.issuer must be an https URL ending in /oidc, with no query or fragment."; }
+    ];
     # Published HERE, not in the web-gated block: a box with web.enable off
     # still applies these rules, so the inventory has to name them too.
     # mkAfter keeps them after the web rules, the order the golden records.
@@ -30794,9 +31042,16 @@ in
       # packaged unit text via systemd's own %i expansion.
       environment = lib.listToAttrs (map
         (e: lib.nameValuePair e.name (contractBin e))
-        secretBrokerContract.env);
+        secretBrokerContract.env) // lib.optionalAttrs oidcEnabled {
+        AGENT_BOX_OIDC_ISSUER = oidcIssuer;
+        AGENT_BOX_OIDC_PUBLIC_DIR = oidcPublicDir;
+      };
       serviceConfig = {
         ExecStart = [ "" (contractBin (lib.elemAt secretBrokerContract.execStart 0)) ];
+      } // lib.optionalAttrs oidcEnabled {
+        # The unit is ProtectSystem=strict; the public JWKS directory is the
+        # one extra place the broker may write.
+        ReadWritePaths = [ "/var/lib/agent-box-oidc" ];
       };
     }) (lib.attrNames cfg.users));
     # One instance per configured user. The unit is a template, and a
@@ -53805,6 +54060,25 @@ if __name__ == "__main__":
       # replaceStrings calls below are the one place the per-user values are
       # bound, and double as the placeholder contract for the future native
       # renderer (Phase 4).
+      # The box OIDC issuer's two static discovery routes (see
+      # src/caddyfile-oidc.caddy); empty unless secrets.oidc.enable.
+      oidcCaddyRoutes = lib.optionalString oidcEnabled (indent "  " ''
+        # Box OIDC issuer discovery (workload identity for cloud access): two static
+        # files the root secret broker writes and caddy serves, UNAUTHENTICATED by
+        # design - a cloud's token service has to fetch them without a login. They
+        # hold only the public key and issuer metadata. No code runs per request.
+        handle /oidc/.well-known/jwks.json {
+          rewrite * /jwks.json
+          root * /var/lib/agent-box-oidc/public
+          file_server
+        }
+        handle /oidc/.well-known/openid-configuration {
+          rewrite * /openid-configuration.json
+          root * /var/lib/agent-box-oidc/public
+          file_server
+        }
+      '');
+
       webhookCaddyBlock = name: lib.optionalString webhookEnabled
         (lib.replaceStrings
           [ "@WEBHOOK_PATH@" "@WEBHOOK_SOCKET@" ]
@@ -54438,23 +54712,25 @@ if __name__ == "__main__":
       + "\n"
       + lib.optionalString (rootUser != null) (indent "  " (rootBlock rootUser))
       + "}\n\n"
-      + lib.replaceStrings [ "@DOMAIN@" "@TLS_POLICY@" "@PORTAL_ROUTES@" ]
+      + lib.replaceStrings [ "@DOMAIN@" "@TLS_POLICY@" "@PORTAL_ROUTES@" "@OIDC_ROUTES@" ]
           [ cfg.web.domain
             (if webDomainIsPrivateIpv4 then "internal_ca"
              else if webDomainIsIpv4 then "acme_ip_shortlived" else "acme_alpn_only")
             # The portal handover stays on the primary address only; it is not
             # part of the (agent_box_ui) snippet a custom name imports.
-            (lib.concatMapStrings (name: indent "  " (portalCaddyBlock name)) terminalUsers) ] ''
+            (lib.concatMapStrings (name: indent "  " (portalCaddyBlock name)) terminalUsers)
+            oidcCaddyRoutes ] ''
         @DOMAIN@ {
           import @TLS_POLICY@
-        @PORTAL_ROUTES@  import agent_box_ui
+        @PORTAL_ROUTES@@OIDC_ROUTES@  import agent_box_ui
         }
       '' + "\n"
       + lib.concatMapStrings (alias:
-        lib.replaceStrings [ "@ALIAS@" "@DOMAIN@" "@WEBHOOK_ROUTES@" ]
+        lib.replaceStrings [ "@ALIAS@" "@DOMAIN@" "@WEBHOOK_ROUTES@" "@OIDC_ROUTES@" ]
           [ alias cfg.web.domain
             (lib.concatMapStrings (name: indent "  " (webhookCaddyBlock name))
-              terminalUsers) ] ''
+              terminalUsers)
+            oidcCaddyRoutes ] ''
           # A DNS alias is served only when configured. Its certificate is requested
           # on the first TLS handshake, so an unused sslip.io name consumes no quota.
           # Webhook routes are served here, not redirected: a sender such as GitHub
@@ -54478,7 +54754,7 @@ if __name__ == "__main__":
               }
               on_demand
             }
-          @WEBHOOK_ROUTES@  # Caddy runs `redir` before `handle`, so the redirect must be a handle of
+          @WEBHOOK_ROUTES@@OIDC_ROUTES@  # Caddy runs `redir` before `handle`, so the redirect must be a handle of
             # its own or it would shadow the routes above.
             handle {
               redir https://@DOMAIN@{uri} permanent
