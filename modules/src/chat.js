@@ -124,11 +124,17 @@
         if (!after[cid]) { removedHere[cid] = true; delete localOnly[cid]; }
       });
     }
-    if (navigator.locks && navigator.locks.request) {
-      return navigator.locks.request(storeKey + ":outbox-lock", run);
-    }
-    return Promise.resolve().then(run);
+    // Counted so an automatic reload (see checkVersion) never lands between
+    // a send clearing the composer and its outbox write running.
+    writesPending += 1;
+    function done() { writesPending -= 1; }
+    var result = (navigator.locks && navigator.locks.request)
+      ? navigator.locks.request(storeKey + ":outbox-lock", run)
+      : Promise.resolve().then(run);
+    result.then(done, done);
+    return result;
   }
+  var writesPending = 0;
 
   window.addEventListener("storage", function (event) {
     if (event.key !== storeKey + ":outbox") return;
@@ -779,10 +785,18 @@
       return r.ok ? r.json() : null;
     }).then(function (data) {
       if (!data || !data.rev || data.rev === servedRev) return;
-      if (!input.value && !staged.length) { location.reload(); return; }
+      // Reload by itself only when nothing would be lost: no draft, no staged
+      // files, no message waiting in the outbox or still being written to it.
+      if (!input.value && !staged.length && !outbox.length && !writesPending) { location.reload(); return; }
       document.getElementById("update").hidden = false;
     }).catch(function () { /* offline: the next check tries again */ });
   }
+  // The bar's link would drop a typed draft or staged files: ask first.
+  document.getElementById("update-reload").addEventListener("click", function (event) {
+    if ((input.value || staged.length) && !confirm("Reload now? Your unsent message and attachments will be lost.")) {
+      event.preventDefault();
+    }
+  });
   setInterval(function () { if (!document.hidden) checkVersion(); }, 600000);
   checkVersion();
 

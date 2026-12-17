@@ -1370,6 +1370,10 @@ UPDATE_CMD = os.environ.get("AGENT_BOX_UPDATE_CMD", "")
 # used by its non-blocking GitHub update check.
 REPO = os.environ.get("AGENT_BOX_REPO", "")
 REV = os.environ.get("AGENT_BOX_REV", "")
+# What the chat app compares to notice a newer box. Boxes without self-update
+# have no REV, so fall back to an id of this process: the daemon restarts when
+# the box is updated, which is exactly when the app should reload.
+CHAT_REV = REV or secrets.token_hex(8)
 # Read-only handles for the {BASE}/status progress endpoint the page
 # polls after triggering an update: the update oneshot's unit name and
 # a systemctl binary to `show` its state with. Both empty unless
@@ -18034,7 +18038,7 @@ header button, header a {
 #signin a { color: #fff; font-weight: 600; }
 #update {
   padding: 10px 14px;
-  background: var(--accent, #2563eb);
+  background: #1f4f8f;   /* dark in both themes: white text stays readable */
   color: #fff;
   font-size: 14px;
 }
@@ -18358,11 +18362,17 @@ CHAT_SCRIPT = """
         if (!after[cid]) { removedHere[cid] = true; delete localOnly[cid]; }
       });
     }
-    if (navigator.locks && navigator.locks.request) {
-      return navigator.locks.request(storeKey + ":outbox-lock", run);
-    }
-    return Promise.resolve().then(run);
+    // Counted so an automatic reload (see checkVersion) never lands between
+    // a send clearing the composer and its outbox write running.
+    writesPending += 1;
+    function done() { writesPending -= 1; }
+    var result = (navigator.locks && navigator.locks.request)
+      ? navigator.locks.request(storeKey + ":outbox-lock", run)
+      : Promise.resolve().then(run);
+    result.then(done, done);
+    return result;
   }
+  var writesPending = 0;
 
   window.addEventListener("storage", function (event) {
     if (event.key !== storeKey + ":outbox") return;
@@ -19013,10 +19023,18 @@ CHAT_SCRIPT = """
       return r.ok ? r.json() : null;
     }).then(function (data) {
       if (!data || !data.rev || data.rev === servedRev) return;
-      if (!input.value && !staged.length) { location.reload(); return; }
+      // Reload by itself only when nothing would be lost: no draft, no staged
+      // files, no message waiting in the outbox or still being written to it.
+      if (!input.value && !staged.length && !outbox.length && !writesPending) { location.reload(); return; }
       document.getElementById("update").hidden = false;
     }).catch(function () { /* offline: the next check tries again */ });
   }
+  // The bar's link would drop a typed draft or staged files: ask first.
+  document.getElementById("update-reload").addEventListener("click", function (event) {
+    if ((input.value || staged.length) && !confirm("Reload now? Your unsent message and attachments will be lost.")) {
+      event.preventDefault();
+    }
+  });
   setInterval(function () { if (!document.hidden) checkVersion(); }, 600000);
   checkVersion();
 
@@ -20813,7 +20831,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             nonce = secrets.token_urlsafe(18)
             title = html.escape("%s @ %s" % (USER, host))
             page = (CHAT_PAGE.replace("@STYLE@", CHAT_STYLE).replace("@SCRIPT@", CHAT_SCRIPT)
-                    .replace("@NONCE@", nonce).replace("@TITLE@", title).replace("@REV@", html.escape(REV))
+                    .replace("@NONCE@", nonce).replace("@TITLE@", title).replace("@REV@", html.escape(CHAT_REV))
                     .replace("@USER@", html.escape(USER)).replace("@HOST@", html.escape(host))
                     .replace("@SHORT@", html.escape(USER[:12])).replace("@COLOR@", chat_color(host))
                     .replace("@WORKSPACE@", html.escape(TERM_HOME))
@@ -20846,7 +20864,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif rest == "/api/version":
             # The page compares this with the rev it was served with, so an
             # app left open for days notices that the box was updated.
-            self._send_json({"ok": True, "rev": REV})
+            self._send_json({"ok": True, "rev": CHAT_REV})
         elif rest == "/api/events":
             self._send_events(("chat",))
         elif rest.startswith("/api/media/"):

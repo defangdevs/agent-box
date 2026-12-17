@@ -106,7 +106,7 @@ header button, header a {
 #signin a { color: #fff; font-weight: 600; }
 #update {
   padding: 10px 14px;
-  background: var(--accent, #2563eb);
+  background: #1f4f8f;   /* dark in both themes: white text stays readable */
   color: #fff;
   font-size: 14px;
 }
