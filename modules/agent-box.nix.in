@@ -553,6 +553,11 @@ let
   secretCandidatesLib = ''
 @@include:src/lib/secret-candidates.py@@
   '';
+  # The box OIDC issuer (ES256 key, JWKS, token signing): broker only, since
+  # it needs `cryptography` and holds the private key.
+  secretOidcLib = ''
+@@include:src/lib/oidc.py@@
+  '';
   secretCli = pkgs.writers.writePython3Bin "agent-box-secret" {
     libraries = [ pkgs.python3Packages.cryptography ];
     flakeIgnore = [ "E402" "F811" "E501" "W503" "W504" ];
@@ -573,6 +578,8 @@ let
   } (secretProtocolLib + ''
 
   '' + secretJobsLib + ''
+
+  '' + secretOidcLib + ''
 
 
 @@include:src/secret-broker.py@@

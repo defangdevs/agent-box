@@ -65,6 +65,7 @@ def exec_with_secrets(
     env: dict[str, str] | None = None,
     timeoutMs: int | None = None,
     idempotencyKey: str | None = None,
+    oidc: dict | None = None,
 ) -> dict:
     """Run a command with ONLY the named secrets injected into its
     environment. Give either argv (a literal argument list, preferred) or
@@ -74,7 +75,11 @@ def exec_with_secrets(
     value's exact text redacted. Returns before the job may have finished
     for a long-running command; poll with exec_with_secrets_status using
     the returned jobId. idempotencyKey makes a retried call with the exact
-    same request return the original job instead of starting a second one."""
+    same request return the original job instead of starting a second one.
+    oidc={"audience": "<exact audience>", "ttlSeconds": 300} also injects a
+    short-lived OIDC identity token for this box as AGENT_BOX_OIDC_TOKEN, for
+    this command only (redacted from output); a cloud that trusts this box's
+    issuer exchanges it for temporary credentials. secretNames may be empty."""
     req = {"op": "exec", "secretNames": secretNames}
     if argv is not None:
         req["argv"] = argv
@@ -90,6 +95,8 @@ def exec_with_secrets(
         req["timeoutMs"] = timeoutMs
     if idempotencyKey is not None:
         req["idempotencyKey"] = idempotencyKey
+    if oidc is not None:
+        req["oidc"] = oidc
     try:
         profile = resolve_profile(os.environ.get("AGENT_BOX_PROFILE") or None)
     except SecretError as exc:

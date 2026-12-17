@@ -111,12 +111,13 @@ class Broker:
     # SECRET_MAX_NAMESPACES_PER_USER in Store.
     MAX_OPEN_STORES = 64
 
-    def __init__(self, user, uid, store_root, root_key, job_manager):
+    def __init__(self, user, uid, store_root, root_key, job_manager, oidc=None):
         self.user = user
         self.uid = uid
         self.store_root = store_root
         self.root_key = root_key
         self.job_manager = job_manager
+        self.oidc = oidc
         self._stores = {}
         self._stores_lock = threading.Lock()
 
@@ -165,6 +166,20 @@ class Broker:
             # "no such secret: NAME" for each; with no secretNames the job
             # simply runs.
             resolve = store.get if store is not None else (lambda name: None)
+            spec = req.get("oidc")
+            if spec is not None:
+                if self.oidc is None:
+                    raise SecretError("oidc is not enabled on this box")
+                # The token is just one more secret value of THIS job: the
+                # job engine redacts it from output and hands it only to the
+                # worker. It is minted lazily (only for a job that really
+                # starts, not for an idempotent retry), and `sub` comes from
+                # this broker's own user plus the validated profile.
+                inner, user, profile = resolve, self.user, profile
+                resolve = (lambda name: self.oidc.mint(user, profile, spec["audience"],
+                                                       spec.get("ttlSeconds"))
+                           if name == OIDC_TOKEN_ENV else inner(name))
+                req = dict(req, secretNames=[*req.get("secretNames", []), OIDC_TOKEN_ENV])
             job_id = self.job_manager.start(profile, req, resolve)
             return {"ok": True, "jobId": job_id}
         raise SecretError("unsupported operation")
@@ -297,6 +312,19 @@ def main():
                 "AGENT_BOX_SECRET_BROKER_ALLOW_DEV_LAUNCHER=1 in the environment\n")
             raise SystemExit(2)
 
+    oidc = None
+    issuer = os.environ.get("AGENT_BOX_OIDC_ISSUER")
+    if issuer:
+        # Built BEFORE the socket exists, so a bad issuer/key can never leave
+        # a listening broker that silently lacks the feature.
+        # One key per box, beside the box-wide root key. Fail closed: a bad
+        # issuer or key stops the broker rather than silently disabling it.
+        oidc = OidcIssuer(
+            issuer,
+            load_oidc_key(os.environ.get("AGENT_BOX_OIDC_KEY_PATH") or os.path.join(
+                os.path.dirname(os.path.normpath(args.store_root)), ".oidc-key.pem")),
+            os.environ.get("AGENT_BOX_OIDC_PUBLIC_DIR") or None)
+
     if args.socket:
         listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         listener.bind(args.socket)
@@ -323,7 +351,7 @@ def main():
     job_manager = JobManager(launcher, SECRET_MAX_OUTPUT_BYTES, SECRET_MAX_JOBS_PER_USER)
     threading.Thread(target=_sweeper, args=(job_manager,), daemon=True).start()
 
-    broker = Broker(args.user, args.uid, args.store_root, root_key, job_manager)
+    broker = Broker(args.user, args.uid, args.store_root, root_key, job_manager, oidc)
     while True:
         serve_one(listener, broker, args.uid)
 

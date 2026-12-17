@@ -34,8 +34,9 @@ ENVSTORE = (SRC / "lib" / "envstore.py").read_text()
 PROTOCOL = (SRC / "lib" / "secret-protocol.py").read_text()
 JOBS = (SRC / "lib" / "secret-jobs.py").read_text()
 CANDIDATES = (SRC / "lib" / "secret-candidates.py").read_text()
+OIDC = (SRC / "lib" / "oidc.py").read_text()
 LIB = PROTOCOL + "\n" + JOBS
-BROKER = LIB + "\n" + (SRC / "secret-broker.py").read_text()
+BROKER = LIB + "\n" + OIDC + "\n" + (SRC / "secret-broker.py").read_text()
 CLI = ENVSTORE + "\n" + PROTOCOL + "\n" + CANDIDATES + "\n" + (SRC / "secret-cli.py").read_text()
 # secret-worker.py is standalone (see its own header) and runs under a bare
 # python3, deliberately without `cryptography` - do not prepend PROTOCOL here.
@@ -69,7 +70,7 @@ def check_crypto_available():
 
 
 class Broker:
-    def __init__(self, tmp, uid=None, user="agent", direct_launcher=True):
+    def __init__(self, tmp, uid=None, user="agent", direct_launcher=True, extra_env=None):
         self.tmp = tmp
         self.sock = os.path.join(tmp, "b.sock")
         self.root = os.path.join(tmp, "store")
@@ -82,6 +83,7 @@ class Broker:
                "--store-root", self.root, "--socket", self.sock,
                "--worker", worker]
         env = dict(os.environ)
+        env.update(extra_env or {})
         if direct_launcher:
             args.append("--dev-direct-launcher")
             env["AGENT_BOX_SECRET_BROKER_ALLOW_DEV_LAUNCHER"] = "1"
@@ -849,6 +851,132 @@ class Bounds(unittest.TestCase):
         # The retention sweep frees the slots again.
         manager.sweep(-1)
         manager.start("p", dict(req), lambda name: None)
+
+
+class OidcIssuer(unittest.TestCase):
+    ISSUER = "https://box.example.test/oidc"
+
+    @classmethod
+    def setUpClass(cls):
+        check_crypto_available()
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.public = os.path.join(self.tmp, "public")
+        self.broker = Broker(self.tmp, extra_env={
+            "AGENT_BOX_OIDC_ISSUER": self.ISSUER,
+            "AGENT_BOX_OIDC_PUBLIC_DIR": self.public,
+        })
+        self.addCleanup(self.broker.stop)
+
+    def run_job(self, **extra):
+        req = {"op": "exec", "argv": ["sh", "-c", 'printf %s "$AGENT_BOX_OIDC_TOKEN" > "$OUT"; echo "t=$AGENT_BOX_OIDC_TOKEN"'],
+               "secretNames": [], "cwd": self.tmp,
+               "env": {"OUT": os.path.join(self.tmp, "tok")}}
+        req.update(extra)
+        resp = self.broker.ask(req)
+        self.assertTrue(resp["ok"], resp)
+        return self.broker.wait_job(resp["jobId"])
+
+    def decode(self, token):
+        import base64
+        head, body, sig = token.split(".")
+        pad = lambda v: base64.urlsafe_b64decode(v + "=" * (-len(v) % 4))
+        return json.loads(pad(head)), json.loads(pad(body)), pad(sig), head + "." + body
+
+    def test_token_reaches_only_the_job_and_verifies_against_the_published_jwks(self):
+        from cryptography.hazmat.primitives import hashes
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
+        status = self.run_job(oidc={"audience": "sts.amazonaws.com"})
+        self.assertEqual(status["state"], "done", status)
+        # Redacted from captured output, never in the broker's reply.
+        token = Path(self.tmp, "tok").read_text()
+        self.assertNotIn(token, json.dumps(status))
+        self.assertIn("t=***redacted***", status["stdout"])
+        header, claims, sig, signing_input = self.decode(token)
+        jwks = json.loads(Path(self.public, "jwks.json").read_text())
+        self.assertEqual(len(jwks["keys"]), 1)
+        jwk = jwks["keys"][0]
+        self.assertNotIn("d", jwk)
+        self.assertEqual((header["alg"], header["kid"]), ("ES256", jwk["kid"]))
+        self.assertEqual(len(sig), 64)
+        import base64
+        num = lambda v: int.from_bytes(base64.urlsafe_b64decode(v + "=" * (-len(v) % 4)), "big")
+        public = ec.EllipticCurvePublicNumbers(num(jwk["x"]), num(jwk["y"]), ec.SECP256R1()).public_key()
+        public.verify(encode_dss_signature(int.from_bytes(sig[:32], "big"), int.from_bytes(sig[32:], "big")),
+                      signing_input.encode(), ec.ECDSA(hashes.SHA256()))
+        self.assertEqual(claims["iss"], self.ISSUER)
+        self.assertEqual(claims["aud"], "sts.amazonaws.com")
+        self.assertEqual(claims["sub"], "box:box.example.test:user:agent:profile:testprofile")
+        self.assertEqual(claims["exp"] - claims["iat"], 300)
+        discovery = json.loads(Path(self.public, "openid-configuration").read_text())
+        self.assertEqual(discovery["issuer"], self.ISSUER)
+        self.assertEqual(discovery["jwks_uri"], self.ISSUER + "/.well-known/jwks.json")
+
+    def test_signing_key_is_private_and_stable_across_restart(self):
+        key_path = os.path.join(self.tmp, ".oidc-key.pem")
+        self.assertEqual(os.stat(key_path).st_mode & 0o777, 0o600)
+        first = json.loads(Path(self.public, "jwks.json").read_text())
+        self.broker.stop()
+        os.unlink(self.broker.sock)
+        self.broker = Broker(self.tmp, extra_env={
+            "AGENT_BOX_OIDC_ISSUER": self.ISSUER, "AGENT_BOX_OIDC_PUBLIC_DIR": self.public})
+        self.addCleanup(self.broker.stop)
+        self.assertEqual(json.loads(Path(self.public, "jwks.json").read_text()), first)
+
+    def test_ttl_is_bounded_and_audience_must_be_external_and_clean(self):
+        status = self.run_job(oidc={"audience": "api://x", "ttlSeconds": 600})
+        _, claims, _, _ = self.decode(Path(self.tmp, "tok").read_text())
+        self.assertEqual(claims["exp"] - claims["iat"], 600)
+        for bad in ({"audience": "a b"}, {"audience": ""}, {"audience": "x" * 1025},
+                    {"audience": "a\nb"}, {"audience": "x", "ttlSeconds": 601},
+                    {"audience": "x", "ttlSeconds": 0}, {"audience": "x", "extra": 1}, {}):
+            resp = self.broker.ask({"op": "exec", "argv": ["true"], "oidc": bad})
+            self.assertFalse(resp["ok"], bad)
+
+    def test_the_token_env_name_is_reserved(self):
+        self.broker.ask({"op": "set", "name": "AGENT_BOX_OIDC_TOKEN", "value": CANARY})
+        for extra in ({"secretNames": ["AGENT_BOX_OIDC_TOKEN"]},
+                      {"env": {"AGENT_BOX_OIDC_TOKEN": "x"}}):
+            resp = self.broker.ask({"op": "exec", "argv": ["true"],
+                                    "oidc": {"audience": "x"}, **extra})
+            self.assertFalse(resp["ok"], extra)
+
+    def test_a_request_cannot_choose_the_subject(self):
+        resp = self.broker.ask({"op": "exec", "argv": ["true"],
+                                "oidc": {"audience": "x"}, "user": "root"})
+        self.assertFalse(resp["ok"])
+        resp = self.broker.ask({"op": "exec", "argv": ["true"],
+                                "oidc": {"audience": "x", "sub": "root"}})
+        self.assertFalse(resp["ok"])
+
+    def test_profile_is_part_of_the_subject(self):
+        resp = self.broker.ask({"op": "exec", "profile": "other-1", "argv": ["sh", "-c",
+                                'printf %s "$AGENT_BOX_OIDC_TOKEN" > "$OUT"'],
+                                "env": {"OUT": os.path.join(self.tmp, "tok")},
+                                "oidc": {"audience": "x"}, "cwd": self.tmp})
+        self.broker.wait_job(resp["jobId"], profile="other-1")
+        _, claims, _, _ = self.decode(Path(self.tmp, "tok").read_text())
+        self.assertTrue(claims["sub"].endswith(":profile:other-1"))
+
+
+class OidcDisabled(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        check_crypto_available()
+
+    def test_oidc_request_is_refused_when_no_issuer_is_configured(self):
+        tmp = tempfile.mkdtemp()
+        broker = Broker(tmp)
+        self.addCleanup(broker.stop)
+        resp = broker.ask({"op": "exec", "argv": ["true"], "oidc": {"audience": "x"}})
+        self.assertEqual(resp, {"ok": False, "error": "oidc is not enabled on this box"})
+        self.assertFalse(os.path.exists(os.path.join(tmp, ".oidc-key.pem")))
+
+    def test_a_non_https_issuer_stops_the_broker(self):
+        with self.assertRaises(RuntimeError):
+            Broker(tempfile.mkdtemp(), extra_env={"AGENT_BOX_OIDC_ISSUER": "http://box.example.test/oidc"})
 
 
 if __name__ == "__main__":

@@ -58,6 +58,7 @@ def fingerprint_request(req):
         "cwd": req.get("cwd"),
         "env": req.get("env", {}),
         "timeoutMs": req.get("timeoutMs"),
+        "oidc": req.get("oidc"),
     }
     blob = json.dumps(material, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(blob).hexdigest()
