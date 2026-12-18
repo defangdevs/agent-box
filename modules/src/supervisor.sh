@@ -1972,7 +1972,7 @@ supervise_whatsapp() {
   # The message router's switches come from the store the same way, so
   # saving AGENT_BOX_WHATSAPP_ROUTER=off or a router backend/model takes
   # effect at the next bridge start. Empty keeps the bridge's default.
-  wa_debug=""; wa_router=""; wa_backend=""; wa_model=""
+  wa_debug=""; wa_router=""; wa_backend=""; wa_model=""; wa_rc=""
   # LOCAL_WHATSAPP_PREFIX is different: an explicitly empty value turns the
   # "@agent " requirement off, so unset and empty must stay distinguishable.
   # It is only passed to the bridge when the store defines it (issue #1089).

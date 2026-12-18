@@ -1840,6 +1840,9 @@ let
       `AGENT_BOX_ROUTER_REMOTE_CONTROL=off` starts routed sessions without Remote
       Control, so the Claude app does not notify you for each new topic. It applies to
       every message source that uses the router: WhatsApp and the web chat (PWA).
+      Save it in the env store, then restart the WhatsApp bridge and the web chat worker
+      (a running worker does not re-read the store); restarting a routed session does
+      not apply it.
 
       To pin one session instead, send `@agent /sessions` to list Claude and Codex
       sessions, then `@agent /target NAME`. `@agent /target auto` removes the pin
@@ -27679,7 +27682,7 @@ esac
       # The message router's switches come from the store the same way, so
       # saving AGENT_BOX_WHATSAPP_ROUTER=off or a router backend/model takes
       # effect at the next bridge start. Empty keeps the bridge's default.
-      wa_debug=""; wa_router=""; wa_backend=""; wa_model=""
+      wa_debug=""; wa_router=""; wa_backend=""; wa_model=""; wa_rc=""
       # LOCAL_WHATSAPP_PREFIX is different: an explicitly empty value turns the
       # "@agent " requirement off, so unset and empty must stay distinguishable.
       # It is only passed to the bridge when the store defines it (issue #1089).
