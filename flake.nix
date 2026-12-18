@@ -3279,6 +3279,21 @@ open(sys.argv[3], "w").write(header + yaml.safe_dump(data, sort_keys=True))' \
               cp log "$out"
             '';
 
+          # #1207: the supervisor parks a quiet hook on memory pressure.
+          memory-pressure-park =
+            pkgs.runCommand "agent-box-memory-pressure-park"
+              {
+                nativeBuildInputs = [ pkgs.bash pkgs.coreutils pkgs.gnused pkgs.gnugrep ];
+                supervisor = ./modules/src/supervisor.sh;
+                tests = ./tests/test-memory-pressure-park.sh;
+              } ''
+              bash "$tests" "$supervisor" > "$out" 2>&1 || {
+                cat "$out"
+                exit 1
+              }
+              cat "$out"
+            '';
+
           whatsapp-session =
             pkgs.runCommand "agent-box-whatsapp-session"
               {
