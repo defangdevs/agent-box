@@ -32578,10 +32578,29 @@ def secrets_enabled():
     return bool(SECRET_BIN and SECRET_SOCKET)
 
 
+# `list` answers are served stale-while-revalidate: the Profiles panel asks
+# once per profile on every render and each ask forks a CLI (about 100 ms).
+# An answer younger than SECRET_LIST_FRESH is used as is; an older one, up
+# to SECRET_LIST_STALE, is used too while ONE background call replaces it.
+# Any other verb changes what a list would say, so it bumps the generation:
+# every cached answer from before it is then too old to use and the next
+# render waits for a real one.
+SECRET_LIST_FRESH = 30.0
+SECRET_LIST_STALE = 300.0
+_secret_list_cache = {}      # profile -> (generation, stamp, entries)
+_secret_list_refreshing = set()
+_secret_generation = 0
+_secret_list_lock = threading.Lock()
+
+
 def secret_call(profile, verb, name="", value=None):
     """One `agent-box-secret` call for `profile`: (True, payload) or
     (False, message). The value goes in on stdin, never argv, and no
     response carries one (the broker has no verb that reads a value back)."""
+    if verb != "list":
+        global _secret_generation
+        with _secret_list_lock:
+            _secret_generation += 1
     cmd = [SECRET_BIN, "--socket", SECRET_SOCKET, "--profile", profile,
            "--json", verb]
     if name:
@@ -32611,12 +32630,47 @@ def secret_entries(profile):
     the assistant's environment."""
     if not secrets_enabled():
         return None
+    now = time.monotonic()
+    with _secret_list_lock:
+        hit = _secret_list_cache.get(profile)
+        generation = _secret_generation
+        if hit is not None and hit[0] == generation:
+            age = now - hit[1]
+            if age < SECRET_LIST_FRESH:
+                return [dict(item) for item in hit[2]]
+            if (age < SECRET_LIST_STALE
+                    and profile not in _secret_list_refreshing):
+                _secret_list_refreshing.add(profile)
+                threading.Thread(target=_refresh_secret_list,
+                                 args=(profile,), daemon=True).start()
+                return [dict(item) for item in hit[2]]
+            if age < SECRET_LIST_STALE:
+                return [dict(item) for item in hit[2]]
+    return _fetch_secret_list(profile)
+
+
+def _fetch_secret_list(profile):
+    with _secret_list_lock:
+        generation = _secret_generation
     ok, payload = secret_call(profile, "list")
     if not ok:
         return None
-    return [{"name": item.get("name", ""),
-             "configured": bool(item.get("configured"))}
-            for item in payload.get("secrets", []) if isinstance(item, dict)]
+    entries = [{"name": item.get("name", ""),
+                "configured": bool(item.get("configured"))}
+               for item in payload.get("secrets", []) if isinstance(item, dict)]
+    with _secret_list_lock:
+        if generation == _secret_generation:
+            _secret_list_cache[profile] = (generation, time.monotonic(),
+                                           entries)
+    return [dict(item) for item in entries]
+
+
+def _refresh_secret_list(profile):
+    try:
+        _fetch_secret_list(profile)
+    finally:
+        with _secret_list_lock:
+            _secret_list_refreshing.discard(profile)
 
 
 def read_profile_secrets(profiles):
@@ -33280,6 +33334,10 @@ CODEX_MARKER_RE = re.compile(rb"agent-box session ([0-9a-fA-F-]{36})")
 # that a segment rotation or a fresh codex rollout shows up while the operator
 # is still looking at the page.
 TRANSCRIPT_TTL = 5.0
+# A transcript that WAS found does not move: its size and mtime are read
+# fresh on every render, so only the expensive search for the path may be
+# remembered for long. A miss keeps the short TTL so a new one appears soon.
+TRANSCRIPT_PATH_TTL = 300.0
 _transcript_cache = {}
 _codex_index = (-1e9, {})
 
@@ -33461,7 +33519,8 @@ def transcript_of(name, entry):
     agent = str((entry or {}).get("agent") or "")
     now = time.monotonic()
     cached = _transcript_cache.get(box_id)
-    if cached and now - cached[0] < TRANSCRIPT_TTL:
+    if cached and now - cached[0] < (
+            TRANSCRIPT_PATH_TTL if cached[1] else TRANSCRIPT_TTL):
         # A cache HIT does not refresh the stamp: renders can arrive faster
         # than the TTL (the live feed re-renders on every state change), and
         # a stamp pushed forward by each of them would pin the first answer
@@ -45778,6 +45837,22 @@ def render_head(title):
 # screen. No header (or no known name in it) is the full page, as before:
 # the no-JS form flow and every other client see no difference.
 SECTIONS_HEADER = "X-Agent-Box-Sections"
+# Render metering: each costly stage of render_page() records how long it
+# took on the request thread. _send_html() reports the list as a
+# Server-Timing header (browser devtools show it) and logs one line when the
+# whole render was slow, so the next slowdown names its cause.
+SLOW_RENDER_SECONDS = 1.0
+
+
+@contextlib.contextmanager
+def render_stage(name):
+    started = time.monotonic()
+    try:
+        yield
+    finally:
+        stages = getattr(_request_local, "timings", None)
+        if stages is not None:
+            stages.append((name, time.monotonic() - started))
 PAGE_SECTIONS = frozenset((
     "msg-slot", "restart-banner", "secrets-list", "sessions-list",
     "profile-picker",
@@ -45785,6 +45860,11 @@ PAGE_SECTIONS = frozenset((
 ))
 _request_local = threading.local()
 _FROM_REQUEST = object()
+
+
+def _staged(name, func, *args):
+    with render_stage(name):
+        return func(*args)
 
 
 def parse_sections(value):
@@ -45839,12 +45919,14 @@ def render_page(message="", kind="ok", prefer_connect_feedback=False,
         unavailable = webhook_unavailable()
         if not unavailable and want("sessions-list", "profiles-list",
                                     "webhooks-list"):
-            subs, watches = webhook_view()
+            with render_stage("webhooks"):
+                subs, watches = webhook_view()
     # One directory scan per render, feeding the picker in the Sessions row
     # and the panel below it — the same rule the subscription pass above
     # states, for the same reason.
-    profiles = read_profiles() if want(
-        "sessions-list", "profile-picker", "profiles-list") else {}
+    with render_stage("profiles-read"):
+        profiles = read_profiles() if want(
+            "sessions-list", "profile-picker", "profiles-list") else {}
     # Which of those profiles a standing watch is actually spending right
     # now (#582) - computed once here, from the same `watches` the webhooks
     # panel below already walks, so the profiles panel's delete warning and
@@ -45872,16 +45954,17 @@ def render_page(message="", kind="ok", prefer_connect_feedback=False,
             # Every user, primary included: the HOME root page is the
             # terminal workspace, so session CRUD lives here.
             sessions_section=(
-                render_sessions_section(subs, profiles)
+                _staged("sessions", render_sessions_section, subs, profiles)
                 if want("sessions-list", "profile-picker") else ""),
             profiles_section=PROFILES_SECTION_TPL.format(
                 base=html.escape(BASE),
                 harnesses=render_harness_options(),
                 effort=render_effort_options(),
-                profiles=render_profiles(profiles, usage,
-                                         read_profile_secrets(profiles),
-                                         usage_unknown),
-                modelhints=render_model_hints(profiles),
+                profiles=_staged(
+                    "profiles", render_profiles, profiles, usage,
+                    _staged("secrets", read_profile_secrets, profiles),
+                    usage_unknown),
+                modelhints=_staged("model-hints", render_model_hints, profiles),
                 new_secrets=NEW_PROFILE_SECRETS if secrets_enabled() else "",
                 kv_dialog=kv_dialog_html(html.escape(BASE)),
             ) if want("profiles-list") else "",
@@ -50327,7 +50410,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
         that carried a body would be read as the start of the next
         one."""
         data = body.encode("utf-8")
+        stages = getattr(_request_local, "timings", None) or []
         self.send_response(status)
+        if stages:
+            self.send_header("Server-Timing", ", ".join(
+                "%s;dur=%.1f" % (re.sub(r"[^A-Za-z0-9_-]", "_", n), d * 1000)
+                for n, d in stages))
+            # Wall clock, not the sum: stages nest (secrets run inside
+            # profiles), so adding them up would count that time twice.
+            if (time.monotonic() - getattr(_request_local, "started",
+                                           time.monotonic())
+                    >= SLOW_RENDER_SECONDS):
+                sys.stderr.write("settings: slow render %s\n" % " ".join(
+                    "%s=%.2fs" % (n, d) for n, d in stages))
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
@@ -51706,6 +51801,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         without each passing it along."""
         _request_local.sections = parse_sections(
             self.headers.get(SECTIONS_HEADER))
+        _request_local.timings = []
+        _request_local.started = time.monotonic()
         # Whether caddy admitted this request on a session cookie (a portal
         # handover or a passkey) rather than the password (issue #999).
         _request_local.session_cookie = bool(
@@ -53502,6 +53599,11 @@ def warm_probes():
             webhook_view()
         if WEBHOOKS and os.path.isfile(EMAIL_CONFIG):
             PROBES.get("email", email_list_files(), email_list_text)
+        profiles = read_profiles()
+        read_profile_secrets(profiles)
+        render_model_hints(profiles)
+        for name, entry in read_sessions().items():
+            transcript_of(name, entry)
     except Exception as exc:  # noqa: BLE001 - never stop the daemon starting
         sys.stderr.write("settings: probe warm-up failed: %s\n" % exc)
 
