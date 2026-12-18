@@ -19057,6 +19057,31 @@ CHAT_SCRIPT = """
   });
   window.addEventListener("online", function () { sync(); flush(); });
 
+  // wake-lock begin
+  // iOS dims and locks the screen while the owner dictates, because dictation
+  // is not touch input, and that ends the dictation. Hold a screen wake lock
+  // while the field has the focus. The browser drops it when the page is
+  // hidden, so take it again when the page is visible and the field is still
+  // focused. A browser without the API just keeps the old behavior.
+  var wakeLock = null;
+  function holdScreen() {
+    if (!navigator.wakeLock || wakeLock || document.hidden || document.activeElement !== input) return;
+    navigator.wakeLock.request("screen").then(function (lock) {
+      wakeLock = lock;
+      lock.addEventListener("release", function () { if (wakeLock === lock) wakeLock = null; });
+      if (document.activeElement !== input) releaseScreen();
+    }, function () {});
+  }
+  function releaseScreen() {
+    var lock = wakeLock;
+    wakeLock = null;
+    if (lock) lock.release().catch(function () {});
+  }
+  input.addEventListener("focus", holdScreen);
+  input.addEventListener("blur", releaseScreen);
+  document.addEventListener("visibilitychange", holdScreen);
+  // wake-lock end
+
   // ------------------------------------------------------------ floating bars
 
   // The header and composer float over the list (see chat.css); tell the list

@@ -40,3 +40,36 @@ const r = rig();
 r.sandbox.refocus(true);
 assert.equal(r.state.focused, 1);
 console.log('chat-focus ok');
+
+// Wake lock: held while the field is focused, released on blur, retaken when
+// the page becomes visible again with the field still focused.
+{
+  const ws = source.indexOf('  // wake-lock begin');
+  const we = source.indexOf('  // wake-lock end');
+  assert.ok(ws > 0 && we > ws, 'wake-lock block not found');
+  const handlers = {};
+  const doc = { hidden: false, activeElement: null, addEventListener: (t, f) => { handlers['doc:' + t] = f; } };
+  const input = { addEventListener: (t, f) => { handlers[t] = f; } };
+  let requests = 0, releases = 0;
+  const nav = { wakeLock: { request: () => { requests++; return Promise.resolve({ addEventListener() {}, release: () => { releases++; return Promise.resolve(); } }); } } };
+  const sb = { document: doc, input, navigator: nav };
+  vm.createContext(sb);
+  vm.runInContext(source.slice(ws, we), sb);  // NOSONAR: runs this repo's own chat.js in a stub
+  const tick = () => new Promise((r) => setImmediate(r));
+  (async () => {
+    doc.activeElement = input;
+    handlers.focus(); await tick();
+    assert.equal(requests, 1);
+    handlers.focus(); await tick();
+    assert.equal(requests, 1, 'no second lock while one is held');
+    doc.activeElement = null;
+    handlers.blur(); await tick();
+    assert.equal(releases, 1);
+    handlers['doc:visibilitychange'](); await tick();
+    assert.equal(requests, 1, 'not retaken while the field is blurred');
+    doc.activeElement = input;
+    handlers['doc:visibilitychange'](); await tick();
+    assert.equal(requests, 2);
+    console.log('wake-lock ok');
+  })().catch((e) => { console.error(e); process.exit(1); });
+}
