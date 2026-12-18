@@ -1,4 +1,4 @@
-// Tap-to-reply in chat.js, run in a stub browser: a tap quotes the bubble,
+// Tap-to-reply in chat.js, run in a stub browser: a tap shows the bubble's thread,
 // a selection (drag, long-press, double-click) does not.
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -18,8 +18,7 @@ function rig() {
     window: { getSelection: () => ({ isCollapsed: state.selected === '', toString: () => state.selected }) },
     setTimeout: (fn) => { timers.push(fn); return timers.length; },
     clearTimeout: (n) => { timers[n - 1] = null; },
-    startQuote: (id, text) => quoted.push([id, text]),
-    ofItem: (item) => item.text,
+    toggleThread: (item) => quoted.push([item.id, item.text]),
   };
   vm.createContext(sandbox);
   vm.runInContext(source.slice(start, end) + '\nthis.tapToReply = tapToReply;', sandbox);  // NOSONAR: runs this repo's own chat.js in a stub
