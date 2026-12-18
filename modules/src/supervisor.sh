@@ -1972,7 +1972,10 @@ supervise_whatsapp() {
   # The message router's switches come from the store the same way, so
   # saving AGENT_BOX_WHATSAPP_ROUTER=off or a router backend/model takes
   # effect at the next bridge start. Empty keeps the bridge's default.
-  wa_debug=""; wa_router=""; wa_backend=""; wa_model=""; wa_rc=""
+  wa_debug=""; wa_router=""; wa_backend=""; wa_model=""
+  # Keep the last good value if the store cannot be read, so a failed read
+  # never turns an "off" back on (the other switches fall back to defaults).
+  wa_rc="${wa_rc-}"
   # LOCAL_WHATSAPP_PREFIX is different: an explicitly empty value turns the
   # "@agent " requirement off, so unset and empty must stay distinguishable.
   # It is only passed to the bridge when the store defines it (issue #1089).
@@ -2028,7 +2031,7 @@ supervise_chat() {
   now="$(date +%s)"
   [ "$((now - chat_last_start))" -ge 10 ] || return 0
   chat_last_start="$now"
-  chat_backend=""; chat_model=""; chat_rc=""
+  chat_backend=""; chat_model=""; chat_rc="${chat_rc-}"
   envstore="${AGENT_BOX_ENVSTORE_BIN:-}"
   if [ -x "$envstore" ]; then
     chat_env="$("$envstore" json 2>/dev/null)" || chat_env=""
