@@ -27,6 +27,7 @@ its subject comes up; do not guess from this summary.
   voice notes (`agent-box-transcribe`), screenshots in GitHub issues.
 - `slash-commands.md` - typing a slash command into your own pane safely.
 - `whatsapp.md` - the WhatsApp connection, its router and its commands.
+- `simplex.md` - the optional SimpleX Chat connection (pairing only so far).
 - `email.md` - inbound email addresses and how mail reaches you.
 - `ssh-key.md` - outbound SSH signed by the operator's hardware key.
 - `acp.md` - serving an agent profile to Buzz over ACP and SSH.

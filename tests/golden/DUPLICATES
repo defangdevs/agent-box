@@ -15,6 +15,7 @@ web/etc/agent-box-guides/topics/acp.md -> vm/etc/agent-box-guides/topics/acp.md
 web/etc/agent-box-guides/topics/email.md -> vm/etc/agent-box-guides/topics/email.md
 web/etc/agent-box-guides/topics/files.md -> vm/etc/agent-box-guides/topics/files.md
 web/etc/agent-box-guides/topics/sessions.md -> vm/etc/agent-box-guides/topics/sessions.md
+web/etc/agent-box-guides/topics/simplex.md -> vm/etc/agent-box-guides/topics/simplex.md
 web/etc/agent-box-guides/topics/slash-commands.md -> vm/etc/agent-box-guides/topics/slash-commands.md
 web/etc/agent-box-guides/topics/ssh-key.md -> vm/etc/agent-box-guides/topics/ssh-key.md
 web/etc/agent-box-guides/topics/webhook-senders.md -> vm/etc/agent-box-guides/topics/webhook-senders.md

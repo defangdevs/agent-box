@@ -3279,6 +3279,24 @@ open(sys.argv[3], "w").write(header + yaml.safe_dump(data, sort_keys=True))' \
               cp log "$out"
             '';
 
+          simplex-cli =
+            pkgs.runCommand "agent-box-simplex-cli"
+              {
+                nativeBuildInputs = [ pkgs.python3 ];
+                cli = ./modules/src/simplex-cli.py;
+                tests = ./tests/test-simplex-cli.py;
+              } ''
+              install -d repo/modules/src repo/tests
+              cp "$cli" repo/modules/src/simplex-cli.py
+              cp "$tests" repo/tests/test-simplex-cli.py
+              python3 repo/tests/test-simplex-cli.py > log 2>&1 || {
+                cat log
+                exit 1
+              }
+              cat log
+              cp log "$out"
+            '';
+
           whatsapp-session =
             pkgs.runCommand "agent-box-whatsapp-session"
               {
