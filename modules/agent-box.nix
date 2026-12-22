@@ -1837,6 +1837,13 @@ let
       `AGENT_BOX_ROUTER_BACKEND` (`auto`, `claude`, `codex`, `anthropic`, `openai`,
       `none`) and `AGENT_BOX_ROUTER_MODEL` in the env store override the model;
       `AGENT_BOX_WHATSAPP_ROUTER=off` turns routing off.
+      `AGENT_BOX_ROUTER_REMOTE_CONTROL=off` starts routed sessions without Remote
+      Control, so the Claude app does not notify you for each new topic. It applies to
+      every message source that uses the router: WhatsApp and the web chat (PWA).
+      Save it in the env store, then restart the supervisor so the WhatsApp bridge and the
+      web chat worker re-read it: use Settings > Restart all sessions (it stops every
+      session, so unsaved work is lost). Restarting a single routed session does not
+      apply it.
 
       To pin one session instead, send `@agent /sessions` to list Claude and Codex
       sessions, then `@agent /target NAME`. `@agent /target auto` removes the pin
@@ -13910,6 +13917,11 @@ def start_session(name, prompt, before_attempt=None, route_start=None):
             argv += ["--route-start", route_start]
         if selected_profile:
             argv[3:3] = ["--profile", selected_profile]
+        # Remote Control makes the Claude app notify the owner for every new
+        # session. AGENT_BOX_ROUTER_REMOTE_CONTROL=off starts routed sessions
+        # without it (the answer still arrives in the chat).
+        if os.environ.get("AGENT_BOX_ROUTER_REMOTE_CONTROL", "").strip().lower() in ("off", "0", "false", "no"):
+            argv += ["--remote-control", "false"]
         result = subprocess.run(argv, capture_output=True, text=True, timeout=60)
         if result.returncode == 0:
             return name
@@ -28260,6 +28272,9 @@ esac
       # saving AGENT_BOX_WHATSAPP_ROUTER=off or a router backend/model takes
       # effect at the next bridge start. Empty keeps the bridge's default.
       wa_debug=""; wa_router=""; wa_backend=""; wa_model=""
+      # Keep the last good value if the store cannot be read, so a failed read
+      # never turns an "off" back on (the other switches fall back to defaults).
+      wa_rc="''${wa_rc-}"
       # LOCAL_WHATSAPP_PREFIX is different: an explicitly empty value turns the
       # "@agent " requirement off, so unset and empty must stay distinguishable.
       # It is only passed to the bridge when the store defines it (issue #1089).
@@ -28272,6 +28287,7 @@ esac
           wa_router="$("$JQ" -r '.AGENT_BOX_WHATSAPP_ROUTER // empty' <<<"$wa_env" 2>/dev/null)" || wa_router=""
           wa_backend="$("$JQ" -r '.AGENT_BOX_ROUTER_BACKEND // empty' <<<"$wa_env" 2>/dev/null)" || wa_backend=""
           wa_model="$("$JQ" -r '.AGENT_BOX_ROUTER_MODEL // empty' <<<"$wa_env" 2>/dev/null)" || wa_model=""
+          wa_rc="$("$JQ" -r '.AGENT_BOX_ROUTER_REMOTE_CONTROL // empty' <<<"$wa_env" 2>/dev/null)" || wa_rc=""
           if [ "$("$JQ" -r 'if (type == "object" and has("LOCAL_WHATSAPP_PREFIX") and (.LOCAL_WHATSAPP_PREFIX | type) == "string") then "yes" else "no" end' <<<"$wa_env" 2>/dev/null)" = yes ]; then
             wa_prefix="$("$JQ" -r '.LOCAL_WHATSAPP_PREFIX' <<<"$wa_env")" || wa_prefix=""
             wa_prefix_env=("LOCAL_WHATSAPP_PREFIX=$wa_prefix")
@@ -28282,13 +28298,13 @@ esac
         env ''${wa_prefix_env[@]+"''${wa_prefix_env[@]}"} \
           LOCAL_WHATSAPP_SESSION_BIN="$session_cli" LOCAL_WHATSAPP_DEBUG="$wa_debug" \
           AGENT_BOX_WHATSAPP_ROUTER="$wa_router" AGENT_BOX_ROUTER_BACKEND="$wa_backend" \
-          AGENT_BOX_ROUTER_MODEL="$wa_model" \
+          AGENT_BOX_ROUTER_MODEL="$wa_model" AGENT_BOX_ROUTER_REMOTE_CONTROL="$wa_rc" \
           LOCAL_WHATSAPP_CODEX_BIN="$codex_cli" "$whatsapp" serve &
       else
         env ''${wa_prefix_env[@]+"''${wa_prefix_env[@]}"} \
           LOCAL_WHATSAPP_SESSION_BIN="$session_cli" LOCAL_WHATSAPP_DEBUG="$wa_debug" \
           AGENT_BOX_WHATSAPP_ROUTER="$wa_router" AGENT_BOX_ROUTER_BACKEND="$wa_backend" \
-          AGENT_BOX_ROUTER_MODEL="$wa_model" \
+          AGENT_BOX_ROUTER_MODEL="$wa_model" AGENT_BOX_ROUTER_REMOTE_CONTROL="$wa_rc" \
           "$whatsapp" serve &
       fi
       whatsapp_pid=$!
@@ -28314,13 +28330,14 @@ esac
       now="$(date +%s)"
       [ "$((now - chat_last_start))" -ge 10 ] || return 0
       chat_last_start="$now"
-      chat_backend=""; chat_model=""
+      chat_backend=""; chat_model=""; chat_rc="''${chat_rc-}"
       envstore="''${AGENT_BOX_ENVSTORE_BIN:-}"
       if [ -x "$envstore" ]; then
         chat_env="$("$envstore" json 2>/dev/null)" || chat_env=""
         if [ -n "$chat_env" ]; then
           chat_backend="$("$JQ" -r '.AGENT_BOX_ROUTER_BACKEND // empty' <<<"$chat_env" 2>/dev/null)" || chat_backend=""
           chat_model="$("$JQ" -r '.AGENT_BOX_ROUTER_MODEL // empty' <<<"$chat_env" 2>/dev/null)" || chat_model=""
+          chat_rc="$("$JQ" -r '.AGENT_BOX_ROUTER_REMOTE_CONTROL // empty' <<<"$chat_env" 2>/dev/null)" || chat_rc=""
         fi
       fi
       # stderr to a file the owner can read (this user is not in the journal
@@ -28330,7 +28347,7 @@ esac
         : > "$chat_log"
       fi
       AGENT_BOX_ROUTER_BACKEND="$chat_backend" AGENT_BOX_ROUTER_MODEL="$chat_model" \
-        "$chat" serve 2>>"$chat_log" &
+        AGENT_BOX_ROUTER_REMOTE_CONTROL="$chat_rc" "$chat" serve 2>>"$chat_log" &
       chat_pid=$!
     }
 

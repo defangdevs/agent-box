@@ -3632,6 +3632,9 @@ supervise_whatsapp() {
   # saving AGENT_BOX_WHATSAPP_ROUTER=off or a router backend/model takes
   # effect at the next bridge start. Empty keeps the bridge's default.
   wa_debug=""; wa_router=""; wa_backend=""; wa_model=""
+  # Keep the last good value if the store cannot be read, so a failed read
+  # never turns an "off" back on (the other switches fall back to defaults).
+  wa_rc="${wa_rc-}"
   # LOCAL_WHATSAPP_PREFIX is different: an explicitly empty value turns the
   # "@agent " requirement off, so unset and empty must stay distinguishable.
   # It is only passed to the bridge when the store defines it (issue #1089).
@@ -3644,6 +3647,7 @@ supervise_whatsapp() {
       wa_router="$("$JQ" -r '.AGENT_BOX_WHATSAPP_ROUTER // empty' <<<"$wa_env" 2>/dev/null)" || wa_router=""
       wa_backend="$("$JQ" -r '.AGENT_BOX_ROUTER_BACKEND // empty' <<<"$wa_env" 2>/dev/null)" || wa_backend=""
       wa_model="$("$JQ" -r '.AGENT_BOX_ROUTER_MODEL // empty' <<<"$wa_env" 2>/dev/null)" || wa_model=""
+      wa_rc="$("$JQ" -r '.AGENT_BOX_ROUTER_REMOTE_CONTROL // empty' <<<"$wa_env" 2>/dev/null)" || wa_rc=""
       if [ "$("$JQ" -r 'if (type == "object" and has("LOCAL_WHATSAPP_PREFIX") and (.LOCAL_WHATSAPP_PREFIX | type) == "string") then "yes" else "no" end' <<<"$wa_env" 2>/dev/null)" = yes ]; then
         wa_prefix="$("$JQ" -r '.LOCAL_WHATSAPP_PREFIX' <<<"$wa_env")" || wa_prefix=""
         wa_prefix_env=("LOCAL_WHATSAPP_PREFIX=$wa_prefix")
@@ -3654,13 +3658,13 @@ supervise_whatsapp() {
     env ${wa_prefix_env[@]+"${wa_prefix_env[@]}"} \
       LOCAL_WHATSAPP_SESSION_BIN="$session_cli" LOCAL_WHATSAPP_DEBUG="$wa_debug" \
       AGENT_BOX_WHATSAPP_ROUTER="$wa_router" AGENT_BOX_ROUTER_BACKEND="$wa_backend" \
-      AGENT_BOX_ROUTER_MODEL="$wa_model" \
+      AGENT_BOX_ROUTER_MODEL="$wa_model" AGENT_BOX_ROUTER_REMOTE_CONTROL="$wa_rc" \
       LOCAL_WHATSAPP_CODEX_BIN="$codex_cli" "$whatsapp" serve &
   else
     env ${wa_prefix_env[@]+"${wa_prefix_env[@]}"} \
       LOCAL_WHATSAPP_SESSION_BIN="$session_cli" LOCAL_WHATSAPP_DEBUG="$wa_debug" \
       AGENT_BOX_WHATSAPP_ROUTER="$wa_router" AGENT_BOX_ROUTER_BACKEND="$wa_backend" \
-      AGENT_BOX_ROUTER_MODEL="$wa_model" \
+      AGENT_BOX_ROUTER_MODEL="$wa_model" AGENT_BOX_ROUTER_REMOTE_CONTROL="$wa_rc" \
       "$whatsapp" serve &
   fi
   whatsapp_pid=$!
@@ -3686,13 +3690,14 @@ supervise_chat() {
   now="$(date +%s)"
   [ "$((now - chat_last_start))" -ge 10 ] || return 0
   chat_last_start="$now"
-  chat_backend=""; chat_model=""
+  chat_backend=""; chat_model=""; chat_rc="${chat_rc-}"
   envstore="${AGENT_BOX_ENVSTORE_BIN:-}"
   if [ -x "$envstore" ]; then
     chat_env="$("$envstore" json 2>/dev/null)" || chat_env=""
     if [ -n "$chat_env" ]; then
       chat_backend="$("$JQ" -r '.AGENT_BOX_ROUTER_BACKEND // empty' <<<"$chat_env" 2>/dev/null)" || chat_backend=""
       chat_model="$("$JQ" -r '.AGENT_BOX_ROUTER_MODEL // empty' <<<"$chat_env" 2>/dev/null)" || chat_model=""
+      chat_rc="$("$JQ" -r '.AGENT_BOX_ROUTER_REMOTE_CONTROL // empty' <<<"$chat_env" 2>/dev/null)" || chat_rc=""
     fi
   fi
   # stderr to a file the owner can read (this user is not in the journal
@@ -3702,7 +3707,7 @@ supervise_chat() {
     : > "$chat_log"
   fi
   AGENT_BOX_ROUTER_BACKEND="$chat_backend" AGENT_BOX_ROUTER_MODEL="$chat_model" \
-    "$chat" serve 2>>"$chat_log" &
+    AGENT_BOX_ROUTER_REMOTE_CONTROL="$chat_rc" "$chat" serve 2>>"$chat_log" &
   chat_pid=$!
 }
 

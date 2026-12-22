@@ -44,6 +44,13 @@ contains the `router` token, `1`, or `*`.
 `AGENT_BOX_ROUTER_BACKEND` (`auto`, `claude`, `codex`, `anthropic`, `openai`,
 `none`) and `AGENT_BOX_ROUTER_MODEL` in the env store override the model;
 `AGENT_BOX_WHATSAPP_ROUTER=off` turns routing off.
+`AGENT_BOX_ROUTER_REMOTE_CONTROL=off` starts routed sessions without Remote
+Control, so the Claude app does not notify you for each new topic. It applies to
+every message source that uses the router: WhatsApp and the web chat (PWA).
+Save it in the env store, then restart the supervisor so the WhatsApp bridge and the
+web chat worker re-read it: use Settings > Restart all sessions (it stops every
+session, so unsaved work is lost). Restarting a single routed session does not
+apply it.
 
 To pin one session instead, send `@agent /sessions` to list Claude and Codex
 sessions, then `@agent /target NAME`. `@agent /target auto` removes the pin
