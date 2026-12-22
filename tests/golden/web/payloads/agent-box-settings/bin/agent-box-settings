@@ -18062,6 +18062,17 @@ header button, header a {
   transition: box-shadow 0.3s;
 }
 .mine .bubble { background: var(--mine); }
+.replybtn {
+  align-self: center; margin: 0 4px; padding: 2px 6px; border: 0; border-radius: 50%;
+  background: transparent; color: inherit; font-size: 16px; cursor: pointer; opacity: 0;
+}
+.rowtools { display: flex; align-self: center; }
+.mine .rowtools { order: -1; }
+.row:hover .replybtn, .replybtn:focus-visible { opacity: 0.7; }
+.replybtn:focus-visible { outline: 2px solid var(--accent); }
+.replybtn[aria-pressed="true"] { opacity: 1; }
+@media (hover: none) { .replybtn { opacity: 0.45; } }
+.threadbar { position: sticky; top: var(--top-h, 60px); z-index: 1; text-align: center; padding: 4px; font-size: 13px; background: var(--quote); border-radius: 8px; margin-bottom: 4px; }
 .bubble.flash, .row.flash .bubble { box-shadow: 0 0 0 3px var(--accent); }
 .body { white-space: pre-wrap; }
 .theirs .body { white-space: normal; }
@@ -18694,7 +18705,8 @@ CHAT_SCRIPT = """
   }
 
   // tap-to-reply begin
-  // A tap on a bubble quotes it. The decision waits a moment: a double-click
+  // A tap on a bubble shows only its session's messages (a second tap shows
+  // all again); the reply button on the bubble quotes it. The decision waits a moment: a double-click
   // (its second click cancels the first) selects a word, and a tap inside
   // selected text clears the selection only after the click event, so the
   // selection is read when the timer fires, not at click time. Text that is
@@ -18709,11 +18721,19 @@ CHAT_SCRIPT = """
         timer = null;
         var sel = window.getSelection && window.getSelection();
         if (sel && !sel.isCollapsed && sel.toString().length > 0) return;
-        startQuote(item.id, ofItem(item));
+        toggleThread(item);
       }, TAP_DELAY);
     };
   }
   // tap-to-reply end
+
+  var threadOnly = null;   // session whose messages alone are shown
+
+  function toggleThread(item) {
+    if (!item.session) return;   // not routed yet: no thread to show
+    threadOnly = threadOnly === item.session ? null : item.session;
+    render();
+  }
 
   function bubble(view, item, mine) {
     var row = el("div", "row " + (mine ? "mine" : "theirs"));
@@ -18760,7 +18780,30 @@ CHAT_SCRIPT = """
     meta.appendChild(el("span", "tm", time(item.at)));
     b.appendChild(meta);
     b.addEventListener("click", tapToReply(item));
+    var reply = el("button", "replybtn", "\\u21a9");
+    reply.type = "button";
+    reply.title = "Reply to this message";
+    reply.setAttribute("aria-label", "Reply to this message");
+    reply.addEventListener("click", function (event) {
+      event.stopPropagation();
+      startQuote(item.id, ofItem(item));
+    });
+    var tools = el("div", "rowtools");
+    if (item.session) {
+      var only = el("button", "replybtn", "\\u29c9");
+      only.type = "button";
+      only.title = "Show only this session";
+      only.setAttribute("aria-label", "Show only " + item.session);
+      only.setAttribute("aria-pressed", threadOnly === item.session ? "true" : "false");
+      only.addEventListener("click", function (event) {
+        event.stopPropagation();
+        toggleThread(item);
+      });
+      tools.appendChild(only);
+    }
+    tools.appendChild(reply);
     row.appendChild(b);
+    row.appendChild(tools);
     return row;
   }
 
@@ -18769,15 +18812,25 @@ CHAT_SCRIPT = """
     var atBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 80;
     var frag = document.createDocumentFragment();
     var accepted = {};
+    if (threadOnly) {
+      var bar = el("div", "threadbar");
+      bar.appendChild(el("span", null, "Only " + threadOnly + " "));
+      var all = el("button", "cancel", "Show all");
+      all.type = "button";
+      all.addEventListener("click", function () { threadOnly = null; render(); });
+      bar.appendChild(all);
+      frag.appendChild(bar);
+    }
     view.order.forEach(function (id) {
       var m = view.byId[id];
       if (m.cid) accepted[m.cid] = true;
+      if (threadOnly && m.session !== threadOnly) return;
       frag.appendChild(bubble(view, m, true));
-      m.answers.forEach(function (a) { frag.appendChild(bubble(view, a, false)); });
+      m.answers.forEach(function (a) { a.session = m.session; frag.appendChild(bubble(view, a, false)); });
     });
     // Messages still on their way to the box.
     outbox.forEach(function (o) {
-      if (accepted[o.cid]) return;
+      if (accepted[o.cid] || (threadOnly && !o.failed && !(quoteProblem(o) || {}).broken)) return;   // refusals and broken quotes stay visible
       var row = bubble(view, {id: "local-" + o.cid, text: o.text, files: o.files, re: o.re, at: o.at}, true);
       var meta = row.querySelector(".meta");
       var tm = row.querySelector(".tm");
@@ -18825,7 +18878,7 @@ CHAT_SCRIPT = """
     if (!view.order.length && !outbox.length) {
       var empty = el("div", "empty");
       empty.appendChild(el("p", null, "Send a message to this workspace. The box picks the session it belongs to, or starts a new one, and the answer appears here quoting your message."));
-      empty.appendChild(el("p", null, "Tap any message to reply to it: the reply goes to the same session."));
+      empty.appendChild(el("p", null, "Tap a message to show only its session; use the reply arrow beside it to reply to it. The reply goes to the same session."));
       frag.appendChild(empty);
     }
     list.replaceChildren(frag);

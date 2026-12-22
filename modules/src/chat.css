@@ -130,6 +130,17 @@ header button, header a {
   transition: box-shadow 0.3s;
 }
 .mine .bubble { background: var(--mine); }
+.replybtn {
+  align-self: center; margin: 0 4px; padding: 2px 6px; border: 0; border-radius: 50%;
+  background: transparent; color: inherit; font-size: 16px; cursor: pointer; opacity: 0;
+}
+.rowtools { display: flex; align-self: center; }
+.mine .rowtools { order: -1; }
+.row:hover .replybtn, .replybtn:focus-visible { opacity: 0.7; }
+.replybtn:focus-visible { outline: 2px solid var(--accent); }
+.replybtn[aria-pressed="true"] { opacity: 1; }
+@media (hover: none) { .replybtn { opacity: 0.45; } }
+.threadbar { position: sticky; top: var(--top-h, 60px); z-index: 1; text-align: center; padding: 4px; font-size: 13px; background: var(--quote); border-radius: 8px; margin-bottom: 4px; }
 .bubble.flash, .row.flash .bubble { box-shadow: 0 0 0 3px var(--accent); }
 .body { white-space: pre-wrap; }
 .theirs .body { white-space: normal; }
