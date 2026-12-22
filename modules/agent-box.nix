@@ -48296,10 +48296,13 @@ header button, header a {
   align-self: center; margin: 0 4px; padding: 2px 6px; border: 0; border-radius: 50%;
   background: transparent; color: inherit; font-size: 16px; cursor: pointer; opacity: 0;
 }
-.mine .replybtn { order: -1; }
+.rowtools { display: flex; align-self: center; }
+.mine .rowtools { order: -1; }
 .row:hover .replybtn, .replybtn:focus-visible { opacity: 0.7; }
+.replybtn:focus-visible { outline: 2px solid var(--accent); }
+.replybtn[aria-pressed="true"] { opacity: 1; }
 @media (hover: none) { .replybtn { opacity: 0.45; } }
-.threadbar { position: sticky; top: 0; z-index: 1; text-align: center; padding: 4px; font-size: 13px; background: var(--quote); border-radius: 8px; margin-bottom: 4px; }
+.threadbar { position: sticky; top: var(--top-h, 60px); z-index: 1; text-align: center; padding: 4px; font-size: 13px; background: var(--quote); border-radius: 8px; margin-bottom: 4px; }
 .bubble.flash, .row.flash .bubble { box-shadow: 0 0 0 3px var(--accent); }
 .body { white-space: pre-wrap; }
 .theirs .body { white-space: normal; }
@@ -49015,8 +49018,22 @@ CHAT_SCRIPT = """
       event.stopPropagation();
       startQuote(item.id, ofItem(item));
     });
+    var tools = el("div", "rowtools");
+    if (item.session) {
+      var only = el("button", "replybtn", "\\u29c9");
+      only.type = "button";
+      only.title = "Show only this session";
+      only.setAttribute("aria-label", "Show only " + item.session);
+      only.setAttribute("aria-pressed", threadOnly === item.session ? "true" : "false");
+      only.addEventListener("click", function (event) {
+        event.stopPropagation();
+        toggleThread(item);
+      });
+      tools.appendChild(only);
+    }
+    tools.appendChild(reply);
     row.appendChild(b);
-    row.appendChild(reply);
+    row.appendChild(tools);
     return row;
   }
 
@@ -49043,7 +49060,7 @@ CHAT_SCRIPT = """
     });
     // Messages still on their way to the box.
     outbox.forEach(function (o) {
-      if (accepted[o.cid] || threadOnly) return;
+      if (accepted[o.cid] || (threadOnly && !o.failed)) return;   // a refusal stays visible
       var row = bubble(view, {id: "local-" + o.cid, text: o.text, files: o.files, re: o.re, at: o.at}, true);
       var meta = row.querySelector(".meta");
       var tm = row.querySelector(".tm");

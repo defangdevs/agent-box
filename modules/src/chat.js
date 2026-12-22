@@ -539,8 +539,22 @@
       event.stopPropagation();
       startQuote(item.id, ofItem(item));
     });
+    var tools = el("div", "rowtools");
+    if (item.session) {
+      var only = el("button", "replybtn", "\u29c9");
+      only.type = "button";
+      only.title = "Show only this session";
+      only.setAttribute("aria-label", "Show only " + item.session);
+      only.setAttribute("aria-pressed", threadOnly === item.session ? "true" : "false");
+      only.addEventListener("click", function (event) {
+        event.stopPropagation();
+        toggleThread(item);
+      });
+      tools.appendChild(only);
+    }
+    tools.appendChild(reply);
     row.appendChild(b);
-    row.appendChild(reply);
+    row.appendChild(tools);
     return row;
   }
 
@@ -567,7 +581,7 @@
     });
     // Messages still on their way to the box.
     outbox.forEach(function (o) {
-      if (accepted[o.cid] || threadOnly) return;
+      if (accepted[o.cid] || (threadOnly && !o.failed)) return;   // a refusal stays visible
       var row = bubble(view, {id: "local-" + o.cid, text: o.text, files: o.files, re: o.re, at: o.at}, true);
       var meta = row.querySelector(".meta");
       var tm = row.querySelector(".tm");
