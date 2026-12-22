@@ -18830,7 +18830,7 @@ CHAT_SCRIPT = """
     });
     // Messages still on their way to the box.
     outbox.forEach(function (o) {
-      if (accepted[o.cid] || (threadOnly && !o.failed)) return;   // a refusal stays visible
+      if (accepted[o.cid] || (threadOnly && !o.failed && !(quoteProblem(o) || {}).broken)) return;   // refusals and broken quotes stay visible
       var row = bubble(view, {id: "local-" + o.cid, text: o.text, files: o.files, re: o.re, at: o.at}, true);
       var meta = row.querySelector(".meta");
       var tm = row.querySelector(".tm");
