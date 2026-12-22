@@ -50,7 +50,8 @@ class Links(HTMLParser):
         self.targets = []
 
     def handle_starttag(self, tag, attrs):
-        if tag == "a":
+        # The hidden passkey link has its own id; only portal links count here.
+        if tag == "a" and dict(attrs).get("id") != "pka":
             self.targets.append(dict(attrs).get("href"))
 
 
