@@ -76,12 +76,12 @@ sys.exit(int(os.environ["FAILURE"]))
                                     for pattern in FILTER if not pattern.startswith("#")), (event, path))
 
     def test_native_and_vm_are_gated_on_changes(self):
-        for job in ("native", "vm"):
+        for job, guard in (("native", "needs.changes.outputs.build == 'true'"),
+                           ("vm", "needs.changes.outputs.build == 'true' "
+                                  "&& needs.changes.outputs.vm == 'true'")):
             with self.subTest(job=job):
                 self.assertEqual(WORKFLOW["jobs"][job]["needs"], "changes")
-                self.assertEqual(
-                    WORKFLOW["jobs"][job]["if"],
-                    "needs.changes.outputs.build == 'true'")
+                self.assertEqual(WORKFLOW["jobs"][job]["if"], guard)
 
     def test_matrix_matches_nix_lanes_and_keeps_concurrency_budget(self):
         strategy = WORKFLOW["jobs"]["vm"]["strategy"]
@@ -107,20 +107,24 @@ sys.exit(int(os.environ["FAILURE"]))
             "NATIVE": "${{ needs.native.result }}",
             "VM": "${{ needs.vm.result }}",
             "BUILD": "${{ needs.changes.outputs.build }}",
+            "VM_NEEDED": "${{ needs.changes.outputs.vm }}",
             "TREE": "${{ needs.changes.outputs.tree }}",
         })
         for changes in ["success", "failure", "cancelled", "skipped"]:
             for build in ["true", "false", "", "invalid"]:
+              for vm_needed in ["true", "false", "", "invalid"]:
                 for native in ["success", "failure", "cancelled", "skipped"]:
                     for vm in ["success", "failure", "cancelled", "skipped"]:
                         with self.subTest(changes=changes, build=build,
+                                          vm_needed=vm_needed,
                                           native=native, vm=vm):
                             result = subprocess.run(
                                 ["bash", "-e", "-c", step["run"]],
                                 capture_output=True,
                                 env={**os.environ, "CHANGES": changes,
                                      "BUILD": build, "NATIVE": native,
-                                     "VM": vm, "TREE": "t"},
+                                     "VM": vm, "VM_NEEDED": vm_needed,
+                                     "TREE": "t"},
                                 timeout=10,
                             )
                             # `changes` must succeed, and each of native/vm
@@ -128,13 +132,20 @@ sys.exit(int(os.environ["FAILURE"]))
                             # while the build paths did NOT change (a skip
                             # while they DID change means the job's own
                             # guard expression is broken).
-                            def ok(job_result):
+                            def ok(job_result, needed="true"):
                                 return (job_result == "success"
                                         or (job_result == "skipped"
-                                            and build != "true"))
+                                            and (build != "true"
+                                                 or needed == "false")))
+                            # A skipped VM job is legitimate only when
+                            # `changes` said no VM lane is needed, and that
+                            # answer must itself be well formed whenever
+                            # the build paths changed.
                             expected = (changes == "success"
                                         and build in ("true", "false")
-                                        and ok(native) and ok(vm))
+                                        and (build != "true"
+                                             or vm_needed in ("true", "false"))
+                                        and ok(native) and ok(vm, vm_needed))
                             self.assertEqual(
                                 result.returncode == 0, expected,
                                 result.stderr)
