@@ -31491,6 +31491,7 @@ in
 #                                 All six empty = no handover route at all.
 
 import base64
+import colorsys
 import concurrent.futures
 import contextlib
 import email.utils
@@ -48173,7 +48174,6 @@ CHAT_HISTORY_MESSAGES = 200   # how far back a fresh app load goes
 CHAT_CID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
 CHAT_ICON_RE = re.compile(r"icon-(180|192|512)\.png")
 CHAT_HOST_RE = re.compile(r"[A-Za-z0-9.:-]{1,200}")
-CHAT_COLORS = ("#1f7a5a", "#2563eb", "#7c3aed", "#c2410c", "#0f766e", "#be123c", "#4d7c0f", "#a16207")
 CHAT_ICONS = {}
 
 CHAT_STYLE = """
@@ -49801,7 +49801,12 @@ def chat_color(host):
     """One colour per workspace, so two installed apps are told apart at a
     glance on a home screen."""
     digest = hashlib.sha256((USER + "@" + host).encode()).digest()
-    return CHAT_COLORS[digest[0] % len(CHAT_COLORS)]
+    # A hue from the hash, not a pick from a short palette: eight fixed
+    # colours collided one box in eight. Fixed lightness and saturation keep
+    # the white glyph readable on every hue.
+    hue = int.from_bytes(digest[:2], "big") % 360
+    red, green, blue = colorsys.hls_to_rgb(hue / 360, 0.36, 0.65)
+    return "#%02x%02x%02x" % (round(red * 255), round(green * 255), round(blue * 255))
 
 
 def chat_manifest(host):
