@@ -6152,7 +6152,14 @@ def render_passkey_section():
     # The sign-in page answers 404 until a passkey exists, so only link it
     # then; the DNS-name guidance stays visible either way.
     if creds:
-        link = html.escape(TERM_BASE + "/auth/passkey/", quote=True)
+        # A passkey only works on the name it was enrolled on, so link that
+        # name when this page is open on another one.
+        here = passkey_rp_id(getattr(_request_local, "host", ""))
+        names = [c["rp_id"] for c in creds]
+        host = "" if here in names else passkey_signin_host(creds)
+        link = html.escape(
+            (("https://" + host) if host else "") + TERM_BASE + "/auth/passkey/",
+            quote=True)
         signin = ' Sign in with a passkey at <a href="%s">%s</a>.' % (link, link)
     else:
         signin = ""
@@ -9852,6 +9859,17 @@ button[disabled]{opacity:.6;cursor:default}#status{min-height:1.5em;margin-top:1
 """
 
 
+def passkey_signin_host(creds):
+    """The name to send a browser to for a passkey sign-in, or "" to stay.
+    A passkey is bound to the name it was enrolled on (its RP ID), and the
+    session cookie is host-only, so signing in anywhere else cannot work."""
+    for cred in creds:
+        host = cred.get("rp_id", "")
+        if host and host != "localhost" and PASSKEY_HOST_RE.fullmatch(host):
+            return host
+    return ""
+
+
 def passkey_next(raw):
     """A safe place to go after sign-in: a path inside this user's tree."""
     if (isinstance(raw, str) and raw.startswith(TERM_HOME) and len(raw) <= 2048
@@ -12554,11 +12572,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
             "%s=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax"
             % portal_cookie_name())
         # The realm caddy's own basic_auth uses for this user, so the
-        # prompt the browser raises is the box's usual one.
-        self.send_header(
-            "WWW-Authenticate",
-            'Basic realm="%s"' % os.environ.get(
-                "AGENT_BOX_SETTINGS_USER", "agent"))
+        # prompt the browser raises is the box's usual one. A browser
+        # (it sends Sec-Fetch-Mode) is NOT challenged here: a navigation
+        # gets the sign-in page below, and a sub-request (script, fetch,
+        # WebSocket) must never raise a password prompt of its own, which
+        # is what made the prompt reappear on nested pages. The cookie is
+        # cleared, so reloading or following the passkey link signs in.
+        if not self.headers.get("Sec-Fetch-Mode"):
+            self.send_header(
+                "WWW-Authenticate",
+                'Basic realm="%s"' % os.environ.get(
+                    "AGENT_BOX_SETTINGS_USER", "agent"))
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
@@ -12575,6 +12599,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         # handover or a passkey) rather than the password (issue #999).
         _request_local.session_cookie = bool(
             portal_cookie_value(self.headers.get("Cookie", "")))
+        _request_local.host = self.headers.get("Host", "")
 
     def do_GET(self):
         self._note_sections()
@@ -12858,8 +12883,25 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if not passkey_enabled():
             self._send_html("<h1>404</h1>", status=404)
             return
+        next_path = passkey_next(query.get("next", [""])[0])
+        creds = passkey_load()["credentials"]
+        here = passkey_rp_id(self.headers.get("Host", ""))
+        if here not in [c["rp_id"] for c in creds]:
+            # Opened on a name no passkey was enrolled on (the box's own
+            # name while the passkey belongs to a custom domain): continue
+            # on the name that can use one.
+            target = passkey_signin_host(creds)
+            if target:
+                self.send_response(302)
+                self.send_header(
+                    "Location", "https://%s%s/auth/passkey/?next=%s" % (
+                        target, TERM_BASE, urllib.parse.quote(next_path, safe="/")))
+                self.send_header("Content-Length", "0")
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                return
         nonce = secrets.token_urlsafe(18)
-        data = passkey_page(nonce, passkey_next(query.get("next", [""])[0])).encode("utf-8")
+        data = passkey_page(nonce, next_path).encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
