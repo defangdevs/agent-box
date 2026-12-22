@@ -32597,10 +32597,25 @@ def secret_call(profile, verb, name="", value=None):
     """One `agent-box-secret` call for `profile`: (True, payload) or
     (False, message). The value goes in on stdin, never argv, and no
     response carries one (the broker has no verb that reads a value back)."""
-    if verb != "list":
-        global _secret_generation
-        with _secret_list_lock:
-            _secret_generation += 1
+    if verb == "list":
+        return _secret_call(profile, verb, name, value)
+    # Bumped before AND after: a list that started in between read the
+    # pre-edit state and must not be accepted as fresh, and a call that
+    # failed or timed out may still have changed the broker.
+    _bump_secret_generation()
+    try:
+        return _secret_call(profile, verb, name, value)
+    finally:
+        _bump_secret_generation()
+
+
+def _bump_secret_generation():
+    global _secret_generation
+    with _secret_list_lock:
+        _secret_generation += 1
+
+
+def _secret_call(profile, verb, name, value):
     cmd = [SECRET_BIN, "--socket", SECRET_SOCKET, "--profile", profile,
            "--json", verb]
     if name:
@@ -32623,13 +32638,16 @@ def secret_call(profile, verb, name="", value=None):
     return True, payload if isinstance(payload, dict) else {}
 
 
-def secret_entries(profile):
+def secret_entries(profile, fresh=False):
     """[{name, configured}] for one profile, or None when the broker is off or
     cannot be asked. A removed secret stays listed (configured false): the
     broker keeps its name reserved, and env-exec still strips that name from
-    the assistant's environment."""
+    the assistant's environment. `fresh` skips the cache, for a check whose
+    wrong answer would be saved (a cached list is only good for display)."""
     if not secrets_enabled():
         return None
+    if fresh:
+        return _fetch_secret_list(profile)
     now = time.monotonic()
     with _secret_list_lock:
         hit = _secret_list_cache.get(profile)
@@ -32690,7 +32708,7 @@ def harness_key_taken_by_secret(profile, key):
     profile, else "". env-exec strips every broker name from the assistant's
     environment, so a harness setting of that name would silently never
     arrive - refuse it where it is written instead."""
-    for item in secret_entries(profile) or []:
+    for item in secret_entries(profile, fresh=True) or []:
         if item["name"] == key:
             return ("%s is already a secret of profile %s, which the assistant "
                     "never sees, so it cannot also be a harness setting. A "
