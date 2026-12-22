@@ -33519,7 +33519,12 @@ def transcript_of(name, entry):
     agent = str((entry or {}).get("agent") or "")
     now = time.monotonic()
     cached = _transcript_cache.get(box_id)
-    if cached and now - cached[0] < (
+    # A rotation (clear, compact, resume) moves a claude session to a new
+    # transcript without touching the old one, so a remembered path is only
+    # good while the live-id record it was found under is unchanged. One
+    # small file read, cheaper than the glob it saves.
+    live = read_live_id(box_id) if agent == "claude" else None
+    if cached and cached[2] == live and now - cached[0] < (
             TRANSCRIPT_PATH_TTL if cached[1] else TRANSCRIPT_TTL):
         # A cache HIT does not refresh the stamp: renders can arrive faster
         # than the TTL (the live feed re-renders on every state change), and
@@ -33543,7 +33548,7 @@ def transcript_of(name, entry):
             # so the keyspace grows for the life of the daemon. Nothing here
             # is worth an eviction policy: drop the lot and re-resolve.
             _transcript_cache.clear()
-        _transcript_cache[box_id] = (now, path)
+        _transcript_cache[box_id] = (now, path, live)
     if not path:
         return None
     try:
