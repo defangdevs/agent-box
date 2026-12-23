@@ -34,6 +34,8 @@ class WhatsAppInstallTest(unittest.TestCase):
         self.cli = load_cli()
         self.cli.HOME = self.root
         self.cli.RUNTIME = self.root / ".local/share/local-whatsapp"
+        # unlink() forgets the router history: never the live one.
+        self.cli.ROUTE_STATE = self.root / ".local/state/agent-box/router/state.json"
         self.cli.STATE = self.root / ".local/state/local-whatsapp"
         self.cli.READY = self.cli.STATE / "ready"
         self.cli.NODE = self.root / ".nix-profile/bin/node"
