@@ -138,7 +138,8 @@ header button, header a {
 .mine .rowtools { order: -1; }
 .row:hover .replybtn, .replybtn:focus-visible { opacity: 0.7; }
 .replybtn:focus-visible { outline: 2px solid var(--accent); }
-.replybtn[aria-pressed="true"] { opacity: 1; }
+.copybtn { border-radius: 8px; font-size: 12px; }
+.bubble:focus-visible { outline: 2px solid var(--accent); }
 @media (hover: none) { .replybtn { opacity: 0.45; } }
 #thread { flex: 0 1 auto; min-width: 0; max-width: 45%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .bubble.flash, .row.flash .bubble { box-shadow: 0 0 0 3px var(--accent); }

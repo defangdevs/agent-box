@@ -48423,7 +48423,8 @@ header button, header a {
 .mine .rowtools { order: -1; }
 .row:hover .replybtn, .replybtn:focus-visible { opacity: 0.7; }
 .replybtn:focus-visible { outline: 2px solid var(--accent); }
-.replybtn[aria-pressed="true"] { opacity: 1; }
+.copybtn { border-radius: 8px; font-size: 12px; }
+.bubble:focus-visible { outline: 2px solid var(--accent); }
 @media (hover: none) { .replybtn { opacity: 0.45; } }
 #thread { flex: 0 1 auto; min-width: 0; max-width: 45%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .bubble.flash, .row.flash .bubble { box-shadow: 0 0 0 3px var(--accent); }
@@ -49090,6 +49091,25 @@ CHAT_SCRIPT = """
     render();
   }
 
+  function copyText(text, button) {
+    function done(ok) {
+      button.textContent = ok ? "Copied" : "Failed";
+      setTimeout(function () { button.textContent = "Copy"; }, 1200);
+    }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(function () { done(true); }, function () { done(false); });
+      return;
+    }
+    var ta = el("textarea");
+    ta.value = text;
+    document.body.appendChild(ta);
+    ta.select();
+    var ok = false;
+    try { ok = document.execCommand("copy"); } catch (e) { ok = false; }
+    ta.remove();
+    done(ok);
+  }
+
   function bubble(view, item, mine) {
     var row = el("div", "row " + (mine ? "mine" : "theirs"));
     row.id = "m-" + item.id;
@@ -49135,6 +49155,12 @@ CHAT_SCRIPT = """
     meta.appendChild(el("span", "tm", time(item.at)));
     b.appendChild(meta);
     b.addEventListener("click", tapToReply(item));
+    if (item.session) {
+      b.tabIndex = 0;
+      b.addEventListener("keydown", function (event) {
+        if (event.target === b && event.key === "Enter") toggleThread(item);
+      });
+    }
     var reply = el("button", "replybtn", "\\u21a9");
     reply.type = "button";
     reply.title = "Reply to this message";
@@ -49144,18 +49170,14 @@ CHAT_SCRIPT = """
       startQuote(item.id, ofItem(item));
     });
     var tools = el("div", "rowtools");
-    if (item.session) {
-      var only = el("button", "replybtn", "\\u2261");
-      only.type = "button";
-      only.title = "Show only this session";
-      only.setAttribute("aria-label", "Show only " + item.session);
-      only.setAttribute("aria-pressed", threadOnly === item.session ? "true" : "false");
-      only.addEventListener("click", function (event) {
-        event.stopPropagation();
-        toggleThread(item);
-      });
-      tools.appendChild(only);
-    }
+    var copy = el("button", "replybtn copybtn", "Copy");
+    copy.type = "button";
+    copy.title = "Copy the text of this message";
+    copy.addEventListener("click", function (event) {
+      event.stopPropagation();
+      copyText(ofItem(item), copy);
+    });
+    tools.appendChild(copy);
     tools.appendChild(reply);
     row.appendChild(b);
     row.appendChild(tools);
