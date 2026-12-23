@@ -82,7 +82,7 @@ agent-box has no separate staging app — verify against a real box:
 
 ## Phase 7 — PR & merge
 
-1. Open the PR referencing the issue (`Fixes #<n>` or `Ref #<n>`). Body: motivation, user-visible and security effects, exact checks run, screenshots if UI, AWS cost/IAM/networking/migration callouts if relevant.
+1. Open the PR referencing the issue (`Fixes #<n>` or `Ref #<n>`). Body: motivation, user-visible and security effects, exact checks run, a screenshot of the result if the PR changes any UI (required; a UI PR without one is not ready for review), AWS cost/IAM/networking/migration callouts if relevant.
 2. From here the PR body is the checklist of record — carry over anything still open from the issue body and stop editing the issue directly.
 3. Push, wait for CI, fix any red checks.
 4. Once green and every Phase 5 reviewer is addressed: self-merging is established practice in this repo. Match the existing merge method in recent history.
