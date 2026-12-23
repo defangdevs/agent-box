@@ -283,12 +283,13 @@ https:// {
       }
     }
     # The password cookie is a static 30-day secret, so it must not be enough
-    # to add a passkey (a permanent way in): those two routes skip this branch
+    # to add a passkey (a permanent way in): those two routes (and a trailing
+    # slash or suffix the daemon would still route to them) skip this branch
     # and fall through to basic_auth, which asks for the password itself. A
     # session cookie (portal or passkey) is judged by its age in the daemon.
     @cookie_settings_agent {
       header_regexp Cookie "(^|; )__Host-agent_box_auth_agent={$WEB_COOKIE_SECRET_AGENT}(;|$)"
-      not path /agent/settings/passkeys/options /agent/settings/passkeys/add
+      not path /agent/settings/passkeys/options* /agent/settings/passkeys/add*
     }
     handle @cookie_settings_agent {
       reverse_proxy unix//run/agent-box-settings/agent.sock
@@ -589,12 +590,13 @@ https:// {
       }
     }
     # The password cookie is a static 30-day secret, so it must not be enough
-    # to add a passkey (a permanent way in): those two routes skip this branch
+    # to add a passkey (a permanent way in): those two routes (and a trailing
+    # slash or suffix the daemon would still route to them) skip this branch
     # and fall through to basic_auth, which asks for the password itself. A
     # session cookie (portal or passkey) is judged by its age in the daemon.
     @cookie_settings_robot {
       header_regexp Cookie "(^|; )__Host-agent_box_auth_robot={$WEB_COOKIE_SECRET_ROBOT}(;|$)"
-      not path /robot/settings/passkeys/options /robot/settings/passkeys/add
+      not path /robot/settings/passkeys/options* /robot/settings/passkeys/add*
     }
     handle @cookie_settings_robot {
       reverse_proxy unix//run/agent-box-settings/robot.sock

@@ -38893,15 +38893,18 @@ def render_passkey_section():
         signin = ' Sign in with a passkey at <a href="%s">%s</a>.' % (link, link)
     else:
         signin = ""
-    if in_session and not getattr(_request_local, "session_fresh", False):
+    signout = ('<button type="button" class="btn" data-passkey-signout>'
+               'Sign out</button>')
+    fresh = in_session and portal_session_fresh(
+        getattr(_request_local, "session_value", ""))
+    if in_session and not fresh:
         status = ('<p class="note">You are signed in with a passkey or a portal link. '
                   'Adding a passkey needs a sign-in from the last %d minutes: sign out, '
-                  'then sign in again with the portal link or a passkey. '
-                  '<button type="button" class="btn" data-passkey-signout>'
-                  'Sign out</button></p>' % (PASSKEY_ADD_FRESH // 60))
+                  'then sign in again with the portal link or a passkey. %s</p>'
+                  % (PASSKEY_ADD_FRESH // 60, signout))
         add = ""
     else:
-        status = ""
+        status = '<p class="note">%s</p>' % signout if in_session else ""
         add = '<button type="button" class="btn" data-passkey-add hidden>Add passkey</button>'
     return PASSKEY_SECTION.format(
         base=html.escape(BASE, quote=True), add=add, status=status,
@@ -47072,9 +47075,14 @@ def passkey_register_precheck(label):
         raise PasskeyError("this box already has %d passkeys" % PASSKEY_MAX)
 
 
-def passkey_register(body, host):
+def passkey_register(body, host, session=""):
     """Verify a navigator.credentials.create() result and store it. Called
-    only from an authenticated settings request; returns the new entry."""
+    only from an authenticated settings request; returns the new entry.
+
+    `session` is the portal or passkey session cookie that authorized the
+    request, if any. It is judged again under the store lock, because
+    removing the authorizing passkey takes the same lock: an add that passed
+    the check at the door cannot commit after its passkey has been removed."""
     rp_id = passkey_rp_id(host)
     if not rp_id:
         raise PasskeyError("passkeys need the box's DNS name, not an IP address")
@@ -47099,6 +47107,9 @@ def passkey_register(body, host):
         doc = passkey_load(strict=True)
         if doc["epoch"] != epoch:
             raise PasskeyError("the box's sign-in state changed; start again")
+        if session and not portal_session_fresh(session):
+            raise PasskeyError("this sign-in ended or is too old to add a passkey; "
+                               "sign in again")
         if len(doc["credentials"]) >= PASSKEY_MAX:
             raise PasskeyError("this box already has %d passkeys" % PASSKEY_MAX)
         if passkey_find(doc, passkey_b64u(credential)):
@@ -52076,7 +52087,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         # handover or a passkey) rather than the password (issue #999).
         cookie = portal_cookie_value(self.headers.get("Cookie", ""))
         _request_local.session_cookie = bool(cookie)
-        _request_local.session_fresh = bool(cookie) and portal_session_fresh(cookie)
+        _request_local.session_value = cookie
         _request_local.host = self.headers.get("Host", "")
 
     def do_GET(self):
@@ -52552,7 +52563,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     "name": os.environ.get("AGENT_BOX_SETTINGS_USER", "agent"),
                     "exclude": [c["id"] for c in doc["credentials"]]})
             elif action == "add":
-                entry = passkey_register(body, self.headers.get("Host", ""))
+                entry = passkey_register(body, self.headers.get("Host", ""), session)
                 self._send_json({"ok": True, "id": entry["id"]})
             else:
                 self._send_json({"ok": False, "reason": "not found"}, status=404)
@@ -54386,12 +54397,13 @@ if __name__ == "__main__":
             }
           }
           # The password cookie is a static 30-day secret, so it must not be enough
-          # to add a passkey (a permanent way in): those two routes skip this branch
+          # to add a passkey (a permanent way in): those two routes (and a trailing
+          # slash or suffix the daemon would still route to them) skip this branch
           # and fall through to basic_auth, which asks for the password itself. A
           # session cookie (portal or passkey) is judged by its age in the daemon.
           @cookie_settings_@USER@ {
             header_regexp Cookie "(^|; )__Host-agent_box_auth_@USER@={$WEB_COOKIE_SECRET_@USER_ENV@}(;|$)"
-            not path /@USER@/settings/passkeys/options /@USER@/settings/passkeys/add
+            not path /@USER@/settings/passkeys/options* /@USER@/settings/passkeys/add*
           }
           handle @cookie_settings_@USER@ {
             reverse_proxy unix/@SETTINGS_SOCKET@

@@ -85,12 +85,13 @@ handle /@USER@/settings* {
     }
   }
   # The password cookie is a static 30-day secret, so it must not be enough
-  # to add a passkey (a permanent way in): those two routes skip this branch
+  # to add a passkey (a permanent way in): those two routes (and a trailing
+  # slash or suffix the daemon would still route to them) skip this branch
   # and fall through to basic_auth, which asks for the password itself. A
   # session cookie (portal or passkey) is judged by its age in the daemon.
   @cookie_settings_@USER@ {
     header_regexp Cookie "(^|; )__Host-agent_box_auth_@USER@={$WEB_COOKIE_SECRET_@USER_ENV@}(;|$)"
-    not path /@USER@/settings/passkeys/options /@USER@/settings/passkeys/add
+    not path /@USER@/settings/passkeys/options* /@USER@/settings/passkeys/add*
   }
   handle @cookie_settings_@USER@ {
     reverse_proxy unix/@SETTINGS_SOCKET@

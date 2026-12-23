@@ -296,6 +296,39 @@ class PasskeyTest(unittest.TestCase):
         self.assertEqual(status, 403, reply)
         self.assertEqual(len(self.module.passkey_load()["credentials"]), 1)
 
+    def test_removing_the_authorizing_passkey_stops_a_pending_add(self):
+        self.assertEqual(self.enroll()[0], 200)
+        first = self.module.passkey_load()["credentials"][0]["id"]
+        _, _, cookie, _ = self.login(self.assertion())
+        real = self.module.portal_session_fresh
+        calls = []
+
+        def removed_after_the_door_check(value):
+            # Calls: options (door), add (door), add (under the store lock).
+            # The owner removes the authorizing passkey right after the add
+            # request passed its door check.
+            ok = real(value)
+            calls.append(ok)
+            if len(calls) == 2:
+                self.module.passkey_remove(first)
+            return ok if len(calls) < 3 else real(value)
+        self.module.portal_session_fresh = removed_after_the_door_check
+        try:
+            status, reply = self.enroll(device=Authenticator(self.root, "second"),
+                                        cookie=cookie)
+        finally:
+            self.module.portal_session_fresh = real
+        self.assertEqual(status, 400, reply)
+        self.assertEqual(self.module.passkey_load()["credentials"], [])
+
+    def test_fresh_session_page_keeps_sign_out(self):
+        self.assertEqual(self.enroll()[0], 200)
+        _, _, cookie, _ = self.login(self.assertion())
+        self.module._request_local.session_cookie = True
+        self.module._request_local.session_value = cookie
+        self.assertIn("data-passkey-signout", self.module.render_passkey_section())
+        self.assertIn("data-passkey-add", self.module.render_passkey_section())
+
     def test_removing_a_passkey_ends_its_sessions(self):
         self.assertEqual(self.enroll()[0], 200)
         _, _, cookie, _ = self.login(self.assertion())
