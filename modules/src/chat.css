@@ -139,7 +139,7 @@ header button, header a {
 .mine .rowtools { order: -1; }
 .row:hover .replybtn, .replybtn:focus-visible { opacity: 0.7; }
 .replybtn:focus-visible { outline: 2px solid var(--accent); }
-.copybtn { border-radius: 8px; font-size: 12px; }
+.copybtn { display: inline-flex; align-items: center; border-radius: 8px; font-size: 12px; }
 .bubble:focus-visible { outline: 2px solid var(--accent); }
 @media (hover: none) { .replybtn { opacity: 0.45; } }
 #thread { flex: 0 1 auto; min-width: 0; max-width: 45%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
