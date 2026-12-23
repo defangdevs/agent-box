@@ -479,6 +479,8 @@
   // tap-to-reply end
 
   var threadOnly = null;   // session whose messages alone are shown
+  var threadChip = document.getElementById("thread");
+  threadChip.addEventListener("click", function () { threadOnly = null; render(); });
 
   function toggleThread(item) {
     if (!item.session) return;   // not routed yet: no thread to show
@@ -541,7 +543,7 @@
     });
     var tools = el("div", "rowtools");
     if (item.session) {
-      var only = el("button", "replybtn", "\u29c9");
+      var only = el("button", "replybtn", "\u2261");
       only.type = "button";
       only.title = "Show only this session";
       only.setAttribute("aria-label", "Show only " + item.session);
@@ -563,14 +565,11 @@
     var atBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 80;
     var frag = document.createDocumentFragment();
     var accepted = {};
+    threadChip.hidden = !threadOnly;
     if (threadOnly) {
-      var bar = el("div", "threadbar");
-      bar.appendChild(el("span", null, "Only " + threadOnly + " "));
-      var all = el("button", "cancel", "Show all");
-      all.type = "button";
-      all.addEventListener("click", function () { threadOnly = null; render(); });
-      bar.appendChild(all);
-      frag.appendChild(bar);
+      threadChip.textContent = threadOnly + " \u00d7";
+      threadChip.title = "Showing only " + threadOnly + ". Tap to show all.";
+      threadChip.setAttribute("aria-label", "Showing only " + threadOnly + ". Show all.");
     }
     view.order.forEach(function (id) {
       var m = view.byId[id];

@@ -140,7 +140,7 @@ header button, header a {
 .replybtn:focus-visible { outline: 2px solid var(--accent); }
 .replybtn[aria-pressed="true"] { opacity: 1; }
 @media (hover: none) { .replybtn { opacity: 0.45; } }
-.threadbar { position: sticky; top: var(--top-h, 60px); z-index: 1; text-align: center; padding: 4px; font-size: 13px; background: var(--quote); border-radius: 8px; margin-bottom: 4px; }
+#thread { flex: 0 1 auto; min-width: 0; max-width: 45%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .bubble.flash, .row.flash .bubble { box-shadow: 0 0 0 3px var(--accent); }
 .body { white-space: pre-wrap; }
 .theirs .body { white-space: normal; }

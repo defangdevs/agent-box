@@ -11043,6 +11043,7 @@ CHAT_PAGE = """<!doctype html>
 <header>
   <span id="status" title="Connecting"></span>
   <h1>@USER@<small>@HOST@</small></h1>
+  <button type="button" id="thread" hidden></button>
   <button type="button" id="notify" hidden>Notify me</button>
   <a id="workspace" href="@WORKSPACE@" title="Open the terminal workspace">Terminal</a>
   <a id="settings" href="@SETTINGS@" title="Settings" aria-label="Settings">@ICON_GEAR@</a>

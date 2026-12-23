@@ -18178,7 +18178,7 @@ header button, header a {
 .replybtn:focus-visible { outline: 2px solid var(--accent); }
 .replybtn[aria-pressed="true"] { opacity: 1; }
 @media (hover: none) { .replybtn { opacity: 0.45; } }
-.threadbar { position: sticky; top: var(--top-h, 60px); z-index: 1; text-align: center; padding: 4px; font-size: 13px; background: var(--quote); border-radius: 8px; margin-bottom: 4px; }
+#thread { flex: 0 1 auto; min-width: 0; max-width: 45%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .bubble.flash, .row.flash .bubble { box-shadow: 0 0 0 3px var(--accent); }
 .body { white-space: pre-wrap; }
 .theirs .body { white-space: normal; }
@@ -18834,6 +18834,8 @@ CHAT_SCRIPT = """
   // tap-to-reply end
 
   var threadOnly = null;   // session whose messages alone are shown
+  var threadChip = document.getElementById("thread");
+  threadChip.addEventListener("click", function () { threadOnly = null; render(); });
 
   function toggleThread(item) {
     if (!item.session) return;   // not routed yet: no thread to show
@@ -18896,7 +18898,7 @@ CHAT_SCRIPT = """
     });
     var tools = el("div", "rowtools");
     if (item.session) {
-      var only = el("button", "replybtn", "\\u29c9");
+      var only = el("button", "replybtn", "\\u2261");
       only.type = "button";
       only.title = "Show only this session";
       only.setAttribute("aria-label", "Show only " + item.session);
@@ -18918,14 +18920,11 @@ CHAT_SCRIPT = """
     var atBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 80;
     var frag = document.createDocumentFragment();
     var accepted = {};
+    threadChip.hidden = !threadOnly;
     if (threadOnly) {
-      var bar = el("div", "threadbar");
-      bar.appendChild(el("span", null, "Only " + threadOnly + " "));
-      var all = el("button", "cancel", "Show all");
-      all.type = "button";
-      all.addEventListener("click", function () { threadOnly = null; render(); });
-      bar.appendChild(all);
-      frag.appendChild(bar);
+      threadChip.textContent = threadOnly + " \\u00d7";
+      threadChip.title = "Showing only " + threadOnly + ". Tap to show all.";
+      threadChip.setAttribute("aria-label", "Showing only " + threadOnly + ". Show all.");
     }
     view.order.forEach(function (id) {
       var m = view.byId[id];
@@ -19677,6 +19676,7 @@ CHAT_PAGE = """<!doctype html>
 <header>
   <span id="status" title="Connecting"></span>
   <h1>@USER@<small>@HOST@</small></h1>
+  <button type="button" id="thread" hidden></button>
   <button type="button" id="notify" hidden>Notify me</button>
   <a id="workspace" href="@WORKSPACE@" title="Open the terminal workspace">Terminal</a>
   <a id="settings" href="@SETTINGS@" title="Settings" aria-label="Settings">@ICON_GEAR@</a>
