@@ -16,16 +16,19 @@
 #     date, settings-json, chat-api, sk-ui), not as a VM one.
 #   - Committed fixtures and unit tests are read by native checks only.
 # When in doubt leave the path out: a wrong entry skips a test, a missing
-# one only costs a run. Master pushes and the nightly run still run every
-# lane, so a wrong entry here costs one red master, not a lost test.
+# one only costs a run. Only pull requests use this list: master pushes and
+# the nightly run always run every lane, so a wrong entry here costs one red
+# master, not a lost test.
+#
+# Left out on purpose: lib/chat-store.py (spliced into the settings daemon the
+# settings-page VM test serves) and lib/router-common.py (spliced into the
+# watch-route CLI the webhook VM test spawns through).
 
 modules/src/chat-cli.py
 modules/src/chat.js
 modules/src/chat.css
 modules/src/chat-sw.js
 modules/src/chat-icon-glyph.b64
-modules/src/lib/chat-store.py
-modules/src/lib/router-common.py
 modules/src/whatsapp-cli.py
 modules/src/slack-cli.py
 modules/src/transcribe-cli.py

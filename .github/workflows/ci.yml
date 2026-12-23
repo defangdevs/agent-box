@@ -72,17 +72,24 @@ jobs:
           echo "tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
 
       # Chat, WhatsApp, docs and fixture-only changes touch nothing a VM
-      # test runs. Same fail-safe as above: an unreadable range answers
-      # "true", and push-to-master and the nightly run have no base to
-      # skip against, so they always run every lane.
+      # test runs, but ONLY a pull request may skip on that basis. A push to
+      # master and the nightly run always run every lane: they are the
+      # backstop for a wrong skip-list entry, and promote.yml trusts their
+      # "CI gate" to mean the VM matrix passed. Same fail-safe as above: an
+      # unreadable range answers "true".
       - name: Decide whether any VM lane is needed
         id: vm
         env:
+          EVENT: ${{ github.event_name }}
           BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
         run: |
-          answer=$(python3 scripts/changed_paths.py \
-            .github/path-filters/ci-vm-skip.paths --outside \
-            --base "$BASE" --head HEAD)
+          if [ "$EVENT" = pull_request ]; then
+            answer=$(python3 scripts/changed_paths.py \
+              .github/path-filters/ci-vm-skip.paths --outside \
+              --base "$BASE" --head HEAD)
+          else
+            answer=true
+          fi
           echo "vm=$answer" >> "$GITHUB_OUTPUT"
           echo "::notice::VM lanes needed: $answer"
 
@@ -281,11 +288,13 @@ jobs:
           check_job vm "$VM" "$VM_NEEDED"
 
           if [ "$BUILD" = "true" ]; then
-            # The evidence scripts/ci_verified_tree.py looks for on master.
-            echo "::notice title=verified-tree::$TREE"
             if [ "$VM_NEEDED" = "false" ]; then
+              # No verified-tree evidence: master must still run the VM
+              # lanes on this tree, since the PR did not.
               echo "CI passed (native only: no VM lane exercises the changed paths)."
             else
+              # The evidence scripts/ci_verified_tree.py looks for on master.
+              echo "::notice title=verified-tree::$TREE"
               echo "CI passed."
             fi
           else

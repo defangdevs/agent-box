@@ -151,10 +151,37 @@ class CiFilter(unittest.TestCase):
 class VmSkipFilter(unittest.TestCase):
     """Which changes may skip the VM lanes (ci-vm-skip.paths, --outside)."""
 
+    def test_spliced_libraries_still_run_the_vm_lanes(self):
+        # Spliced into the settings daemon and the watch-route CLI, which the
+        # settings-page and webhook VM tests exercise.
+        for name in ("modules/src/lib/chat-store.py",
+                     "modules/src/lib/router-common.py"):
+            with self.subTest(name):
+                self.assertTrue(outside("ci-vm-skip.paths", [name]))
+
+    def test_cli_outside_flag(self):
+        for files, expected in (("modules/src/chat.js\n", "false"),
+                                ("modules/src/chat.js\nflake.nix\n", "true")):
+            with self.subTest(files=files):
+                proc = subprocess.run(
+                    [sys.executable, str(ROOT / "scripts" / "changed_paths.py"),
+                     str(FILTERS / "ci-vm-skip.paths"), "--outside",
+                     "--files-from", "-"],
+                    input=files, capture_output=True, text=True)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(proc.stdout.strip(), expected)
+
+    def test_only_pull_requests_may_skip_the_vm_lanes(self):
+        text = (WORKFLOWS / "ci.yml").read_text(encoding="utf-8")
+        self.assertIn('if [ "$EVENT" = pull_request ]', text)
+        # Evidence for master's verified-tree reuse is published only when
+        # the VM lanes ran.
+        self.assertLess(text.index('if [ "$VM_NEEDED" = "false" ]'),
+                        text.index("title=verified-tree"))
+
     def test_untested_sources_skip_the_vm_lanes(self):
         for name in ("modules/src/chat.js",
                      "modules/src/chat-cli.py",
-                     "modules/src/lib/chat-store.py",
                      "modules/src/whatsapp-cli.py",
                      "modules/src/transcribe/requirements.txt",
                      "modules/agent-box.nix",
@@ -207,7 +234,7 @@ class VmSkipFilter(unittest.TestCase):
         # tests/*.nix names these sources or their commands.
         text = "\n".join(p.read_text(encoding="utf-8")
                          for p in ROOT.glob("tests/*.nix"))
-        for needle in ("chat-cli", "agent-box-chat", "chat-store", "router-common",
+        for needle in ("chat-cli", "agent-box-chat",
                        "whatsapp-cli", "agent-box-slack", "slack-cli",
                        "transcribe", "acp-cli", "sk-agent", "sk-keys"):
             with self.subTest(needle):
