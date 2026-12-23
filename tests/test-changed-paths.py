@@ -155,7 +155,8 @@ class VmSkipFilter(unittest.TestCase):
         # Spliced into the settings daemon and the watch-route CLI, which the
         # settings-page and webhook VM tests exercise.
         for name in ("modules/src/lib/chat-store.py",
-                     "modules/src/lib/router-common.py"):
+                     "modules/src/lib/router-common.py",
+                     "modules/src/lib/sk-keys.py"):
             with self.subTest(name):
                 self.assertTrue(outside("ci-vm-skip.paths", [name]))
 

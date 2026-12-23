@@ -20,7 +20,8 @@
 # the nightly run always run every lane, so a wrong entry here costs one red
 # master, not a lost test.
 #
-# Left out on purpose: lib/chat-store.py (spliced into the settings daemon the
+# Left out on purpose: lib/sk-keys.py (executable code in the settings daemon,
+# run at its start-up), lib/chat-store.py (spliced into the settings daemon the
 # settings-page VM test serves) and lib/router-common.py (spliced into the
 # watch-route CLI the webhook VM test spawns through).
 
@@ -35,7 +36,6 @@ modules/src/transcribe-cli.py
 modules/src/transcribe/**
 modules/src/acp-cli.py
 modules/src/sk-agent.py
-modules/src/lib/sk-keys.py
 
 # Generated from modules/src. A hand edit to it that no source explains is
 # caught by the native module-generated-up-to-date check.
