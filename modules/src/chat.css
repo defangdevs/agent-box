@@ -114,13 +114,15 @@ header button, header a {
 #messages {
   height: 100%;
   overflow-y: auto;
+  overflow-x: hidden;
   padding: calc(12px + var(--top-h, 60px)) 10px calc(12px + var(--bottom-h, 60px));
   -webkit-overflow-scrolling: touch;
 }
-.row { display: flex; margin: 3px 0; }
+.row { display: flex; margin: 3px 0; min-width: 0; }
 .row.mine { justify-content: flex-end; }
 .bubble {
-  max-width: min(85%, 640px);
+  max-width: min(calc(100% - 84px), 640px);   /* leave room for the two row buttons */
+  min-width: 0;
   padding: 6px 9px 4px;
   border-radius: 10px;
   background: var(--theirs);
@@ -132,9 +134,10 @@ header button, header a {
 .mine .bubble { background: var(--mine); }
 .replybtn {
   align-self: center; margin: 0 4px; padding: 2px 6px; border: 0; border-radius: 50%;
+  -webkit-appearance: none; appearance: none; font-family: system-ui, sans-serif;
   background: transparent; color: inherit; font-size: 16px; cursor: pointer; opacity: 0;
 }
-.rowtools { display: flex; align-self: center; }
+.rowtools { display: flex; align-self: center; flex: none; }
 .mine .rowtools { order: -1; }
 .row:hover .replybtn, .replybtn:focus-visible { opacity: 0.7; }
 .replybtn:focus-visible { outline: 2px solid var(--accent); }
