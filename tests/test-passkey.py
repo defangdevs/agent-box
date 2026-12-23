@@ -626,6 +626,12 @@ class PasskeyTest(unittest.TestCase):
             moved.getheader("Location"),
             "https://%s/agent/auth/passkey/?next=/agent/terminal/x" % custom)
         self.assertEqual(get(custom, "/agent/auth/passkey/").status, 200)
+        # The refusal pages' availability probe is answered in place.
+        self.assertEqual(get(HOST, "/agent/auth/passkey/?probe=1").status, 200)
+        # A name that only redirects to the primary is never a target.
+        self.module.WEB_ALIASES.append(custom)
+        self.assertEqual(get(HOST, "/agent/auth/passkey/").status, 200)
+        self.module.WEB_ALIASES.remove(custom)
         # The settings page links the name the passkey works on.
         page = self.call("/agent/settings/")[1]
         self.assertIn('href="https://%s/agent/auth/passkey/"' % custom, page)

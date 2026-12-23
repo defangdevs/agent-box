@@ -5668,7 +5668,7 @@ STYLE = """<style>
 # browser cancels a Basic-auth prompt, so no authenticated asset can be
 # assumed to load. Keep its palette and type scale aligned with the settings
 # and workspace pages without making a second request.
-AUTH_REQUIRED_BODY = """<!doctype html><html lang='en'><meta charset='utf-8'><meta name='viewport' content='width=device-width, initial-scale=1'><meta name='robots' content='noindex'><title>Sign in required - Agent Box</title><body style='margin:0;min-height:100vh;background:#0d1117;color:#e6edf3;font:14px/1.5 -apple-system,BlinkMacSystemFont,system-ui,sans-serif'><main style='max-width:720px;margin:0 auto;padding:32px 20px 48px'><section style='margin:28px 0;padding:20px;border:1px solid #30363d;border-radius:8px;background:#161b22'><p style='margin:0 0 4px;color:#8b949e;font-size:13px'>Agent Box</p><h1 style='margin:0 0 4px;font-size:24px;font-weight:600'>Sign in required</h1><p style='margin:0;color:#8b949e;font-size:13px'>Reload this page to sign in.</p><p id='pk' hidden style='margin:12px 0 0;font-size:14px'><a id='pka' style='color:#58a6ff'>Sign in with a passkey</a></p><script>var p=location.pathname.split('/')[1],u='/'+p+'/auth/passkey/';document.getElementById('pka').href=u+'?next='+encodeURIComponent(location.pathname+location.search);p&&fetch(u).then(r=>r.ok&&(document.getElementById('pk').hidden=false))</script></section></main></body></html>"""
+AUTH_REQUIRED_BODY = """<!doctype html><html lang='en'><meta charset='utf-8'><meta name='viewport' content='width=device-width, initial-scale=1'><meta name='robots' content='noindex'><title>Sign in required - Agent Box</title><body style='margin:0;min-height:100vh;background:#0d1117;color:#e6edf3;font:14px/1.5 -apple-system,BlinkMacSystemFont,system-ui,sans-serif'><main style='max-width:720px;margin:0 auto;padding:32px 20px 48px'><section style='margin:28px 0;padding:20px;border:1px solid #30363d;border-radius:8px;background:#161b22'><p style='margin:0 0 4px;color:#8b949e;font-size:13px'>Agent Box</p><h1 style='margin:0 0 4px;font-size:24px;font-weight:600'>Sign in required</h1><p style='margin:0;color:#8b949e;font-size:13px'>Reload this page to sign in.</p><p id='pk' hidden style='margin:12px 0 0;font-size:14px'><a id='pka' style='color:#58a6ff'>Sign in with a passkey</a></p><script>var p=location.pathname.split('/')[1],u='/'+p+'/auth/passkey/';document.getElementById('pka').href=u+'?next='+encodeURIComponent(location.pathname+location.search);p&&fetch(u+'?probe=1').then(r=>r.ok&&(document.getElementById('pk').hidden=false))</script></section></main></body></html>"""
 
 # The portal link (issue #937) the Caddy 401 page carries too, for a revoked
 # or expired portal session: forward_auth passes this daemon's refusal
@@ -9865,7 +9865,10 @@ def passkey_signin_host(creds):
     session cookie is host-only, so signing in anywhere else cannot work."""
     for cred in creds:
         host = cred.get("rp_id", "")
-        if host and host != "localhost" and PASSKEY_HOST_RE.fullmatch(host):
+        # A name that only redirects to the primary cannot host a sign-in:
+        # sending a browser there would bounce back and loop.
+        if host and host != "localhost" and host not in WEB_ALIASES \
+                and PASSKEY_HOST_RE.fullmatch(host):
             return host
     return ""
 
@@ -12882,6 +12885,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
         exists, so a box without one exposes no new page."""
         if not passkey_enabled():
             self._send_html("<h1>404</h1>", status=404)
+            return
+        if query.get("probe"):
+            # The refusal pages ask only "is there a passkey?". Answer on
+            # this origin: following the redirect below would make that
+            # fetch cross-origin, which fails and hides the link.
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
             return
         next_path = passkey_next(query.get("next", [""])[0])
         creds = passkey_load()["credentials"]
