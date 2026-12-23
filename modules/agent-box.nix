@@ -48510,6 +48510,7 @@ header button, header a {
 .mine .bubble { background: var(--mine); }
 .replybtn {
   align-self: center; margin: 0 4px; padding: 2px 6px; border: 0; border-radius: 50%;
+  -webkit-appearance: none; appearance: none; font-family: system-ui, sans-serif;
   background: transparent; color: inherit; font-size: 16px; cursor: pointer; opacity: 0;
 }
 .rowtools { display: flex; align-self: center; flex: none; }
@@ -49226,7 +49227,7 @@ CHAT_SCRIPT = """
     meta.appendChild(el("span", "tm", time(item.at)));
     b.appendChild(meta);
     b.addEventListener("click", tapToReply(item));
-    var reply = el("button", "replybtn", "\\u21a9");
+    var reply = el("button", "replybtn", "\\u21a9\\ufe0e");
     reply.type = "button";
     reply.title = "Reply to this message";
     reply.setAttribute("aria-label", "Reply to this message");
