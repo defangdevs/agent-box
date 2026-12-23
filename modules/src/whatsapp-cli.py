@@ -630,9 +630,9 @@ def start_session(name, prompt, before_attempt=None, route_start=None):
         if selected_profile:
             argv[3:3] = ["--profile", selected_profile]
         # Remote Control makes the Claude app notify the owner for every new
-        # session. AGENT_BOX_ROUTER_REMOTE_CONTROL=off starts routed sessions
-        # without it (the answer still arrives in the chat).
-        if os.environ.get("AGENT_BOX_ROUTER_REMOTE_CONTROL", "").strip().lower() in ("off", "0", "false", "no"):
+        # session, so routed sessions start without it (the answer still
+        # arrives in the chat). AGENT_BOX_ROUTER_REMOTE_CONTROL=on opts in.
+        if os.environ.get("AGENT_BOX_ROUTER_REMOTE_CONTROL", "").strip().lower() not in ("on", "1", "true", "yes"):
             argv += ["--remote-control", "false"]
         result = subprocess.run(argv, capture_output=True, text=True, timeout=60)
         if result.returncode == 0:
