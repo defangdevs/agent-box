@@ -13,11 +13,12 @@ assert.ok(start > 0 && end > start, 'tap-to-reply block not found');
 function rig() {
   const timers = [];
   const quoted = [];
-  const state = { selected: '' };
+  const state = { selected: '', focused: 0 };
   const sandbox = {
     window: { getSelection: () => ({ isCollapsed: state.selected === '', toString: () => state.selected }) },
     setTimeout: (fn) => { timers.push(fn); return timers.length; },
     clearTimeout: (n) => { timers[n - 1] = null; },
+    input: { focus: () => { state.focused += 1; } },
     toggleThread: (item) => quoted.push([item.id, item.text]),
   };
   vm.createContext(sandbox);
@@ -32,11 +33,16 @@ function rig() {
 let r = rig();
 r.handler({ target: r.body }); r.flush();
 assert.deepEqual(r.quoted, [['a1', 'hi']]);
+// ...and focuses the input at once, inside the gesture (iOS), not from the timer.
+r = rig();
+r.handler({ target: r.body });
+assert.equal(r.state.focused, 1);
 
 // A tap on a link or button never quotes.
 r = rig();
 r.handler({ target: r.link }); r.flush();
 assert.equal(r.quoted.length, 0);
+assert.equal(r.state.focused, 0);
 
 // Text still selected when the timer fires (drag, long-press): no quote.
 r = rig();
