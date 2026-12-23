@@ -14,7 +14,7 @@ and report the before and after `df -h /` numbers.
 
 ## 2. Nix (usually the biggest, and safe to collect)
 
-A root timer (`agent-box-nix-gc.timer`) already runs `nix-collect-garbage`
+A root systemd timer (unit name agent-box-nix-gc) already runs nix-collect-garbage
 daily, but your own profile's generations pin store paths, so it cannot free
 them. Drop old generations first, then collect. Pick ONE collector:
 
