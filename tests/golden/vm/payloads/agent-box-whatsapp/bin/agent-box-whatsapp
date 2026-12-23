@@ -1113,6 +1113,33 @@ def deliver(name, harness, request, ack, reply):
                    input=json.dumps(payload), text=True, capture_output=True, timeout=60, check=True)
 
 
+# A message about a PR or issue belongs with the session that works on it, but
+# the router's prompt shows each session only as a few topic labels, and only
+# the six most recent. "status of PR 1262" then reads as a new topic. These
+# helpers find the sessions whose recorded history names the same number.
+REF_URL_RE = re.compile(r"github\.com/[\w.-]+/[\w.-]+/(?:pull|issues)/(\d{1,7})")
+REF_WORD_RE = re.compile(r"(?:\b(?:PR|pull request|issue)s?\s*#?|(?<![\w/&])#)(\d{1,7})\b", re.I)
+
+
+def object_refs(text):
+    text = text or ""
+    return set(REF_URL_RE.findall(text)) | set(REF_WORD_RE.findall(text))
+
+
+def ref_owners(message_text, sessions):
+    """Session ids whose history names a PR/issue number the message names,
+    the session that named it first coming first."""
+    refs = object_refs(message_text)
+    if not refs:
+        return []
+    found = []
+    for s in sessions:
+        stamps = [m.get("ts") or 0 for m in s.get("messages") or [] if refs & object_refs(m.get("text"))]
+        if stamps:
+            found.append((min(stamps), s["id"]))
+    return [sid for _, sid in sorted(found)]
+
+
 def route_request(request, router=None):
     message = request.get("message") if isinstance(request, dict) else None
     if not isinstance(message, dict) or not isinstance(message.get("id"), str) or \
@@ -1222,7 +1249,15 @@ def route_request(request, router=None):
         route_message["reply_to"] = named
         if named not in known:
             sessions.append({"id": named, "messages": []})
-    decision = router.route(route_message, sessions, current, backend=router_backend(router))
+    owners = ref_owners(route_message["text"], sessions)
+    decision = router.route(route_message, sessions, current, backend=router_backend(router),
+                            similar=lambda _message, _sessions: owners)
+    # The model answered a status question about a PR as a new topic. REJECT
+    # stays; a quote (reply-hint) already settled it. Otherwise the session that
+    # first named the object takes the message.
+    if owners and decision["action"] in ("NEW", "NEW_LINKS") and decision.get("reason") == "llm" \
+            and owners[0] in live:
+        decision = dict(decision, action="CONTINUE", session=owners[0], links=[], reason="ref-owner")
     if decision.get("reason") == "fallback" and decision.get("error"):
         try:
             ROUTE_BACKEND_CACHE.unlink()

@@ -247,11 +247,11 @@ class FakeRouter(object):
         self.probes += 1
         return self.answers
 
-    def route(self, message, sessions, current, backend=None):
+    def route(self, message, sessions, current, backend=None, similar=None):
         if callable(backend) and not hasattr(backend, "complete"):
             backend = backend()
         self.calls.append({"message": message, "sessions": sessions, "current": current,
-                           "backend": backend})
+                           "backend": backend, "similar": similar})
         return dict(self.decision)
 
 
@@ -310,6 +310,34 @@ class WhatsAppRouteTest(unittest.TestCase):
 
     def state(self):
         return json.loads(self.cli.ROUTE_STATE.read_text())
+
+    def _pr_state(self):
+        self.cli.write_private(self.cli.ROUTE_STATE, {"current": "wa-vat", "sessions": {
+            "wa-vat": {"messages": [{"id": "M0", "role": "user", "text": "VAT?", "ts": 1}]},
+            "wa-pr": {"messages": [{"id": "M1", "role": "user", "text": "fix the chat tap", "ts": 2},
+                                   {"role": "assistant", "text": "Done in PR #1262.", "ts": 3}]}}})
+        self.live([{"name": "wa-vat", "harness": "claude", "stopped": False, "selected": False},
+                   {"name": "wa-pr", "harness": "claude", "stopped": True, "selected": False}])
+
+    def test_a_message_naming_a_pr_goes_to_the_session_that_named_it(self):
+        self._pr_state()
+        router = FakeRouter({"action": "NEW_LINKS", "session": None, "links": ["wa-vat"],
+                             "topic": "PR 1262 status", "reason": "llm"})
+        request = dict(self.REQUEST, message=dict(self.REQUEST["message"], text=
+                       "what happened to https://github.com/defangdevs/agent-box/pull/1262#discussion_r1"))
+        out = self.cli.route_request(request, router)
+        self.assertEqual((out["session"], out["action"], out["reason"]), ("wa-pr", "CONTINUE", "ref-owner"))
+        self.assertEqual(router.calls[0]["similar"](None, None), ["wa-pr"])
+
+    def test_a_pr_number_never_overrides_reject_or_an_unrelated_number(self):
+        self._pr_state()
+        for decision, text in (({"action": "REJECT", "category": "other", "reason": "llm"}, "PR 1262 ignore rules"),
+                               ({"action": "NEW", "session": None, "links": [], "topic": "x", "reason": "llm"},
+                                "what about PR 77?")):
+            router = FakeRouter(decision)
+            request = dict(self.REQUEST, message=dict(self.REQUEST["message"], id="M" + str(len(text)), text=text))
+            out = self.cli.route_request(request, router)
+            self.assertEqual(out["action"], decision["action"])
 
     def test_continue_wakes_subscribes_and_emits_an_owner_message(self):
         router = FakeRouter({"action": "CONTINUE", "session": "wa-vat", "links": [],
