@@ -467,6 +467,9 @@
     var timer = null;
     return function (event) {
       if (event.target.closest("a, button")) return;
+      // Focus now, inside the tap: iOS opens the keyboard only for a focus()
+      // made during the gesture, not from the timer below.
+      input.focus({preventScroll: true});
       if (timer !== null) { clearTimeout(timer); timer = null; return; }
       timer = setTimeout(function () {
         timer = null;
@@ -478,9 +481,23 @@
   }
   // tap-to-reply end
 
+  var sentFrom = {};       // cid -> thread it was sent from, until the router names the session
   var threadOnly = null;   // session whose messages alone are shown
   var threadChip = document.getElementById("thread");
   threadChip.addEventListener("click", function () { threadOnly = null; render(); });
+
+  // In a single-thread view a message with no quote of its own goes to the
+  // viewed session: it quotes the newest message there, which is what routes it.
+  function threadTarget() {
+    if (!threadOnly) return null;
+    var view = fold();
+    var last = null;
+    view.order.forEach(function (id) {
+      if (view.byId[id].session === threadOnly) last = view.byId[id];
+    });
+    if (!last) return null;
+    return last.answers.length ? last.answers[last.answers.length - 1].id : last.id;
+  }
 
   function toggleThread(item) {
     if (!item.session) return;   // not routed yet: no thread to show
@@ -603,6 +620,7 @@
     var frag = document.createDocumentFragment();
     var accepted = {};
     threadChip.hidden = !threadOnly;
+    root.classList.toggle("threaded", !!threadOnly);
     if (threadOnly) {
       threadChip.textContent = threadOnly + " \u00d7";
       threadChip.title = "Showing only " + threadOnly + ". Tap to show all.";
@@ -611,14 +629,15 @@
     view.order.forEach(function (id) {
       var m = view.byId[id];
       if (m.cid) accepted[m.cid] = true;
-      if (threadOnly && m.session !== threadOnly) return;
+      if (threadOnly && m.session !== threadOnly && !(m.state === "pending" && sentFrom[m.cid] === threadOnly)) return;
       frag.appendChild(bubble(view, m, true));
       m.answers.forEach(function (a) { a.session = m.session; frag.appendChild(bubble(view, a, false)); });
     });
     // Messages still on their way to the box.
     outbox.forEach(function (o) {
-      if (accepted[o.cid] || (threadOnly && !o.failed && !(quoteProblem(o) || {}).broken)) return;   // refusals and broken quotes stay visible
-      var row = bubble(view, {id: "local-" + o.cid, text: o.text, files: o.files, re: o.re, at: o.at}, true);
+      // Refusals and broken quotes stay visible; so does a message sent from this thread.
+      if (accepted[o.cid] || (threadOnly && o.thread !== threadOnly && !o.failed && !(quoteProblem(o) || {}).broken)) return;
+      var row = bubble(view, {id: "local-" + o.cid, text: o.text, files: o.files, re: o.thread ? null : o.re, at: o.at}, true);
       var meta = row.querySelector(".meta");
       var tm = row.querySelector(".tm");
       if (o.failed) {
@@ -966,6 +985,10 @@
     if (staged.some(function (s) { return s.error; })) return;
     var quoteAtSend = quoteVersion;
     var item = {cid: newCid(), text: text, re: quoting, at: Math.floor(Date.now() / 1000)};
+    if (!item.re && threadOnly) {
+      item.re = threadTarget();
+      if (item.re) { item.thread = threadOnly; sentFrom[item.cid] = threadOnly; }
+    }
     function clearDraft() {
       // Text or a quote changed while the files were uploading is the next
       // draft: only what was submitted is cleared.
