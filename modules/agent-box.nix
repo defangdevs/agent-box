@@ -1907,8 +1907,8 @@ let
       `AGENT_BOX_ROUTER_BACKEND` (`auto`, `claude`, `codex`, `anthropic`, `openai`,
       `none`) and `AGENT_BOX_ROUTER_MODEL` in the env store override the model;
       `AGENT_BOX_WHATSAPP_ROUTER=off` turns routing off.
-      `AGENT_BOX_ROUTER_REMOTE_CONTROL=off` starts routed sessions without Remote
-      Control, so the Claude app does not notify you for each new topic. It applies to
+      Routed sessions start without Remote Control, so the Claude app does not notify
+      you for each new topic. `AGENT_BOX_ROUTER_REMOTE_CONTROL=on` turns it back on. It applies to
       every message source that uses the router: WhatsApp and the web chat (PWA).
       Save it in the env store, then restart the supervisor so the WhatsApp bridge and the
       web chat worker re-read it: use Settings > Restart all sessions (it stops every
@@ -13988,9 +13988,9 @@ def start_session(name, prompt, before_attempt=None, route_start=None):
         if selected_profile:
             argv[3:3] = ["--profile", selected_profile]
         # Remote Control makes the Claude app notify the owner for every new
-        # session. AGENT_BOX_ROUTER_REMOTE_CONTROL=off starts routed sessions
-        # without it (the answer still arrives in the chat).
-        if os.environ.get("AGENT_BOX_ROUTER_REMOTE_CONTROL", "").strip().lower() in ("off", "0", "false", "no"):
+        # session, so routed sessions start without it (the answer still
+        # arrives in the chat). AGENT_BOX_ROUTER_REMOTE_CONTROL=on opts in.
+        if os.environ.get("AGENT_BOX_ROUTER_REMOTE_CONTROL", "").strip().lower() not in ("on", "1", "true", "yes"):
             argv += ["--remote-control", "false"]
         result = subprocess.run(argv, capture_output=True, text=True, timeout=60)
         if result.returncode == 0:
@@ -22224,12 +22224,7 @@ fi
 # remote-control daemon as a new thread there instead of a standalone
 # agent-box session (see codex_daemon_start_thread below) - the only way a
 # codex conversation ever reaches that app. Unresolved (unset, or neither
-# "true" nor "false") must fall back to each harness's OWN current default
-# rather than one shared guess: `agent-box-session add` already defaults
-# remote_control to true for claude and false for codex when no flag is
-# given, and silently overriding that box-wide would change every existing
-# watch's reachability the moment this wrapper updates. Resolved below, once
-# the harness is known.
+# "true" nor "false") means false for every harness, resolved below.
 watch_remote_control=""
 if [ -n "$watch_config" ]; then
   v=$("$JQ" -r \
@@ -22303,14 +22298,11 @@ if [ -n "$hook_profile" ]; then
 fi
 
 # The resolved remote-control setting: the watch's own answer if it gave one,
-# else this harness's EXISTING default (claude: remote_control defaults to
-# true; codex: to false - session-cli.sh's own precedence, matched here so a
-# box that never sets spawnConfig.remoteControl sees no behavior change at
-# all).
+# else false for every harness: a spawned hook session is fire-and-forget, and
+# Remote Control would notify the owner's phone for each one. A watch that
+# wants the mirror sets spawnConfig.remoteControl=true.
 if [ -n "$watch_remote_control" ]; then
   hook_remote_control="$watch_remote_control"
-elif [ "$hook_harness" = claude ]; then
-  hook_remote_control=true
 else
   hook_remote_control=false
 fi
