@@ -42,6 +42,9 @@ jobs:
       # byte-identical to one a pull request already passed, nothing runs.
       build: ${{ steps.verified.outputs.build || steps.filter.outputs.build }}
       tree: ${{ steps.filter.outputs.tree }}
+      # false only when every changed path is one no VM test exercises
+      # (.github/path-filters/ci-vm-skip.paths); the VM lanes then skip.
+      vm: ${{ steps.vm.outputs.vm }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -67,6 +70,28 @@ jobs:
           echo "build=$answer" >> "$GITHUB_OUTPUT"
           echo "::notice::CI build paths changed: $answer"
           echo "tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
+
+      # Chat, WhatsApp, docs and fixture-only changes touch nothing a VM
+      # test runs, but ONLY a pull request may skip on that basis. A push to
+      # master and the nightly run always run every lane: they are the
+      # backstop for a wrong skip-list entry, and promote.yml trusts their
+      # "CI gate" to mean the VM matrix passed. Same fail-safe as above: an
+      # unreadable range answers "true".
+      - name: Decide whether any VM lane is needed
+        id: vm
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event_name == 'pull_request' && github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if [ "$EVENT" = pull_request ]; then
+            answer=$(python3 scripts/changed_paths.py \
+              .github/path-filters/ci-vm-skip.paths --outside \
+              --base "$BASE" --head HEAD)
+          else
+            answer=true
+          fi
+          echo "vm=$answer" >> "$GITHUB_OUTPUT"
+          echo "::notice::VM lanes needed: $answer"
 
       # The merge commit used to re-run the identical tests the pull request
       # had just passed. Identical tree means identical result, so on a push
@@ -131,7 +156,7 @@ jobs:
   vm:
     name: VM (${{ matrix.lane }})
     needs: changes
-    if: needs.changes.outputs.build == 'true'
+    if: needs.changes.outputs.build == 'true' && needs.changes.outputs.vm == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     permissions:
@@ -216,6 +241,7 @@ jobs:
           NATIVE: ${{ needs.native.result }}
           VM: ${{ needs.vm.result }}
           BUILD: ${{ needs.changes.outputs.build }}
+          VM_NEEDED: ${{ needs.changes.outputs.vm }}
           TREE: ${{ needs.changes.outputs.tree }}
         run: |
           echo "changes=$CHANGES build=$BUILD native=$NATIVE vm=$VM"
@@ -228,14 +254,24 @@ jobs:
             exit 1
           fi
 
+          # Only the VM lanes can be skipped on purpose while the build
+          # paths changed: when every changed path is one no VM test
+          # exercises (ci-vm-skip.paths), `changes` answers vm=false.
+          if [ "$BUILD" = "true" ]; then
+            case "$VM_NEEDED" in
+              true|false) ;;
+              *) echo "::error::Missing or invalid VM-lane decision: $VM_NEEDED"; exit 1 ;;
+            esac
+          fi
+
           check_job() {
-            local name=$1 result=$2
+            local name=$1 result=$2 needed=${3:-true}
             case "$result" in
               success)
                 return 0
                 ;;
               skipped)
-                if [ "$BUILD" = "true" ]; then
+                if [ "$BUILD" = "true" ] && [ "$needed" != "false" ]; then
                   echo "::error::the build paths changed but $name was skipped - the guard expression on that job is wrong."
                   exit 1
                 fi
@@ -249,12 +285,18 @@ jobs:
           }
 
           check_job native "$NATIVE"
-          check_job vm "$VM"
+          check_job vm "$VM" "$VM_NEEDED"
 
           if [ "$BUILD" = "true" ]; then
-            # The evidence scripts/ci_verified_tree.py looks for on master.
-            echo "::notice title=verified-tree::$TREE"
-            echo "CI passed."
+            if [ "$VM_NEEDED" = "false" ]; then
+              # No verified-tree evidence: master must still run the VM
+              # lanes on this tree, since the PR did not.
+              echo "CI passed (native only: no VM lane exercises the changed paths)."
+            else
+              # The evidence scripts/ci_verified_tree.py looks for on master.
+              echo "::notice title=verified-tree::$TREE"
+              echo "CI passed."
+            fi
           else
             echo "No build-relevant path changed; CI had nothing to run."
           fi

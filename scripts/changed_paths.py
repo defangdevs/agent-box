@@ -34,6 +34,7 @@ Usage:
     changed_paths.py FILTER --base SHA --head SHA     # asks git
     changed_paths.py FILTER --files-from FILE         # or a given list
     changed_paths.py FILTER --files-from -            # ... on stdin
+    changed_paths.py FILTER --outside ...             # true if a path is NOT listed
 
 It prints `true` or `false` and exits 0 either way; a non-zero exit means
 the question could not be answered. With no usable base (a force-push, a
@@ -132,6 +133,10 @@ def main(argv=None):
     ap.add_argument("filter", help="a .paths file")
     ap.add_argument("--base", default="", help="the rev to diff from")
     ap.add_argument("--head", default="", help="the rev to diff to")
+    ap.add_argument("--outside", action="store_true",
+                    help="invert the question: print true if ANY changed path "
+                         "matches NO pattern (the filter then lists what is "
+                         "safe to skip, not what must run)")
     ap.add_argument("--files-from", default=None,
                     help="read the changed paths from a file, or - for stdin")
     args = ap.parse_args(argv)
@@ -151,6 +156,18 @@ def main(argv=None):
                   "running the checks", file=sys.stderr)
             print("true")
             return 0
+
+    if args.outside:
+        listed = {name for name, _ in matches(patterns, files)}
+        outside = [name for name in files if name not in listed]
+        for name in outside[:20]:
+            print(f"{name!r}  <-  not in {args.filter}", file=sys.stderr)
+        if len(outside) > 20:
+            print(f"... and {len(outside) - 20} more", file=sys.stderr)
+        print(f"{len(files)} changed path(s), {len(outside)} outside "
+              f"{args.filter}", file=sys.stderr)
+        print("true" if outside else "false")
+        return 0
 
     hits = matches(patterns, files)
     for name, pattern in hits[:20]:

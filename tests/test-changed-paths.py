@@ -39,6 +39,18 @@ GATED = {
 }
 
 
+# Filters that are not a workflow's build paths. ci-vm-skip.paths has the
+# opposite polarity: it lists what the VM lanes can skip (--outside).
+AUXILIARY = {"ci-vm-skip.paths"}
+
+
+def outside(filter_name, files):
+    """True if any path is NOT listed: the answer to "is a VM lane needed?"."""
+    patterns = changed_paths.load_patterns(str(FILTERS / filter_name))
+    listed = {name for name, _ in changed_paths.matches(patterns, files)}
+    return any(name not in listed for name in files)
+
+
 def decide(filter_name, files):
     """What the gate would answer for this set of changed paths."""
     patterns = changed_paths.load_patterns(str(FILTERS / filter_name))
@@ -136,6 +148,100 @@ class CiFilter(unittest.TestCase):
         self.assertTrue(decide("ci.paths", ["README.md"] * 50 + ["flake.nix"]))
 
 
+class VmSkipFilter(unittest.TestCase):
+    """Which changes may skip the VM lanes (ci-vm-skip.paths, --outside)."""
+
+    def test_spliced_libraries_still_run_the_vm_lanes(self):
+        # Spliced into the settings daemon and the watch-route CLI, which the
+        # settings-page and webhook VM tests exercise.
+        for name in ("modules/src/lib/chat-store.py",
+                     "modules/src/lib/router-common.py",
+                     "modules/src/lib/sk-keys.py"):
+            with self.subTest(name):
+                self.assertTrue(outside("ci-vm-skip.paths", [name]))
+
+    def test_cli_outside_flag(self):
+        for files, expected in (("modules/src/chat.js\n", "false"),
+                                ("modules/src/chat.js\nflake.nix\n", "true")):
+            with self.subTest(files=files):
+                proc = subprocess.run(
+                    [sys.executable, str(ROOT / "scripts" / "changed_paths.py"),
+                     str(FILTERS / "ci-vm-skip.paths"), "--outside",
+                     "--files-from", "-"],
+                    input=files, capture_output=True, text=True)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(proc.stdout.strip(), expected)
+
+    def test_only_pull_requests_may_skip_the_vm_lanes(self):
+        text = (WORKFLOWS / "ci.yml").read_text(encoding="utf-8")
+        self.assertIn('if [ "$EVENT" = pull_request ]', text)
+        # Evidence for master's verified-tree reuse is published only when
+        # the VM lanes ran.
+        self.assertLess(text.index('if [ "$VM_NEEDED" = "false" ]'),
+                        text.index("title=verified-tree"))
+
+    def test_untested_sources_skip_the_vm_lanes(self):
+        for name in ("modules/src/chat.js",
+                     "modules/src/chat-cli.py",
+                     "modules/src/whatsapp-cli.py",
+                     "modules/src/transcribe/requirements.txt",
+                     "modules/agent-box.nix",
+                     "tests/golden/web/etc/agent-box/x",
+                     "tests/native/expected/etc/x",
+                     "tests/test-chat-cli.py",
+                     "tests/test_agentbox.py",
+                     "README.md",
+                     "docs/architecture/c4.html",
+                     "deploy/aws/agent-box.yaml"):
+            with self.subTest(name):
+                self.assertFalse(outside("ci-vm-skip.paths", [name]))
+
+    def test_one_path_outside_runs_the_vm_lanes(self):
+        for name in ("modules/src/settings-daemon.py",
+                     "modules/src/supervisor.sh",
+                     "modules/src/session-cli.sh",
+                     "modules/src/webhook-cli.sh",
+                     "modules/src/units/agent-box@.service",
+                     "modules/agent-box.nix.in",
+                     "tests/webhook.nix",
+                     "tests/ipv4-tcp-mitigation.py",
+                     "flake.nix",
+                     "flake.lock",
+                     "nix/webhook-pin.nix",
+                     "docs/potato.svg",
+                     ".github/workflows/ci.yml",
+                     ".github/path-filters/ci-vm-skip.paths",
+                     "scripts/changed_paths.py"):
+            with self.subTest(name):
+                self.assertTrue(outside("ci-vm-skip.paths", [name]))
+                self.assertTrue(outside("ci-vm-skip.paths",
+                                        ["modules/src/chat.js", name]))
+
+    def test_a_mixed_chat_and_daemon_change_runs_them(self):
+        self.assertTrue(outside("ci-vm-skip.paths",
+                                ["modules/agent-box.nix", "modules/src/chat.js",
+                                 "modules/src/settings-daemon.py"]))
+
+    def test_every_skip_entry_names_something_that_exists(self):
+        # A renamed file would leave a dead entry that no longer skips.
+        for pattern in changed_paths.load_patterns(str(FILTERS / "ci-vm-skip.paths")):
+            if "*" in pattern or "?" in pattern:
+                continue
+            with self.subTest(pattern):
+                self.assertTrue((ROOT / pattern).exists(), pattern)
+
+    def test_no_vm_test_mentions_a_skipped_source(self):
+        # The premise of the filter, re-checked on every run: nothing in
+        # tests/*.nix names these sources or their commands.
+        text = "\n".join(p.read_text(encoding="utf-8")
+                         for p in ROOT.glob("tests/*.nix"))
+        for needle in ("chat-cli", "agent-box-chat",
+                       "whatsapp-cli", "agent-box-slack", "slack-cli",
+                       "transcribe", "acp-cli", "sk-agent", "sk-keys"):
+            with self.subTest(needle):
+                self.assertNotIn(needle, text)
+
+
 class DeployFilters(unittest.TestCase):
     def test_aws(self):
         self.assertTrue(decide("aws-ci.paths", ["deploy/aws/template.yaml"]))
@@ -187,7 +293,11 @@ class Wiring(unittest.TestCase):
 
     def test_no_orphan_filter_files(self):
         on_disk = {p.name for p in FILTERS.glob("*.paths")}
-        self.assertEqual(on_disk, set(GATED.values()))
+        self.assertEqual(on_disk, set(GATED.values()) | AUXILIARY)
+
+    def test_ci_reads_the_vm_skip_filter_with_outside(self):
+        text = (WORKFLOWS / "ci.yml").read_text(encoding="utf-8")
+        self.assertIn(".github/path-filters/ci-vm-skip.paths --outside", text)
 
 
 class Cli(unittest.TestCase):
