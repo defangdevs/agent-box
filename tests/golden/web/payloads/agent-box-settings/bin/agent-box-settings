@@ -8824,6 +8824,14 @@ ICON_MIC = (
     '0 0-1.5 0 5.5 5.5 0 0 0 4.75 5.45V14.5h-1.5a.75.75 0 0 0 0 1.5h4.5a.75.75 0 0 0 0-1.5h-1.5v-1.55'
     'A5.5 5.5 0 0 0 13.5 7.5a.75.75 0 0 0-1.5 0 4 4 0 0 1-8 0Z" transform="translate(0 -.5)"/></svg>'
 )
+ICON_BELL = (
+    '<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">'
+    '<path d="M8 16a2 2 0 0 0 1.985-1.75c.017-.137-.097-.25-.235-.25h-3.5c-.138 0-.252.113-.235.25A2 2 0 0 0 8 16ZM3 5a5 5 0 0 1 10 0v2.947c0 .05.015.098.042.139l1.703 2.555A1.519 1.519 0 0 1 13.482 13H2.518a1.516 1.516 0 0 1-1.263-2.36l1.703-2.554A.255.255 0 0 0 3 7.947Zm5-3.5A3.5 3.5 0 0 0 4.5 5v2.947c0 .346-.102.683-.294.97l-1.703 2.556a.017.017 0 0 0-.003.01l.001.006c0 .002.002.004.004.006l.006.004.007.001h10.964l.007-.001.006-.004.004-.006.001-.007a.017.017 0 0 0-.003-.01l-1.703-2.554a1.745 1.745 0 0 1-.294-.97V5A3.5 3.5 0 0 0 8 1.5Z"/></svg>'
+)
+ICON_TERM = (
+    '<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">'
+    '<path d="M0 2.75C0 1.784.784 1 1.75 1h12.5c.966 0 1.75.784 1.75 1.75v10.5A1.75 1.75 0 0 1 14.25 15H1.75A1.75 1.75 0 0 1 0 13.25Zm1.75-.25a.25.25 0 0 0-.25.25v10.5c0 .138.112.25.25.25h12.5a.25.25 0 0 0 .25-.25V2.75a.25.25 0 0 0-.25-.25ZM7.25 8a.75.75 0 0 1-.22.53l-2.25 2.25a.749.749 0 0 1-1.275-.326.749.749 0 0 1 .215-.734L5.44 8 3.72 6.28a.749.749 0 0 1 .326-1.275.749.749 0 0 1 .734.215l2.25 2.25c.141.14.22.331.22.53Zm1.5 1.5h3a.75.75 0 0 1 0 1.5h-3a.75.75 0 0 1 0-1.5Z"/></svg>'
+)
 ICON_X = (
     '<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">'
     '<path d="M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.749.749 0 0 1 1.275.326.749.749 '
@@ -18134,7 +18142,8 @@ header button, header a {
   cursor: pointer;
   text-decoration: none;
 }
-#settings { display: inline-flex; align-items: center; }
+#settings, #workspace, #notify { display: inline-flex; align-items: center; }
+#notify[hidden] { display: none; }
 #signin {
   padding: 10px 14px;
   background: var(--err);
@@ -19699,8 +19708,8 @@ CHAT_PAGE = """<!doctype html>
   <span id="status" title="Connecting"></span>
   <h1>@USER@<small>@HOST@</small></h1>
   <button type="button" id="thread" hidden></button>
-  <button type="button" id="notify" hidden>Notify me</button>
-  <a id="workspace" href="@WORKSPACE@" title="Open the terminal workspace">Terminal</a>
+  <button type="button" id="notify" title="Notify me" aria-label="Notify me" hidden>@ICON_BELL@</button>
+  <a id="workspace" href="@WORKSPACE@" title="Open the terminal workspace" aria-label="Terminal">@ICON_TERM@</a>
   <a id="settings" href="@SETTINGS@" title="Settings" aria-label="Settings">@ICON_GEAR@</a>
 </header>
 <div id="signin" hidden>Your sign-in to this box expired. <a href="./">Sign in again</a></div>
@@ -21034,7 +21043,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     .replace("@SHORT@", html.escape(USER[:12])).replace("@COLOR@", chat_color(host))
                     .replace("@WORKSPACE@", html.escape(TERM_HOME))
                     .replace("@SETTINGS@", html.escape(BASE + "/")).replace("@ICON_GEAR@", ICON_GEAR)
-                    .replace("@ICON_X@", ICON_X).replace("@ICON_SEND@", ICON_SEND)
+                    .replace("@ICON_BELL@", ICON_BELL).replace("@ICON_TERM@", ICON_TERM).replace("@ICON_X@", ICON_X).replace("@ICON_SEND@", ICON_SEND)
                     .replace("@ICON_CLIP@", ICON_CLIP).replace("@ICON_MIC@", ICON_MIC))
             self._chat_send(page.encode("utf-8"), "text/html; charset=utf-8", "no-store", {
                 "Referrer-Policy": "no-referrer",

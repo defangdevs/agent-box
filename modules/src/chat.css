@@ -96,7 +96,8 @@ header button, header a {
   cursor: pointer;
   text-decoration: none;
 }
-#settings { display: inline-flex; align-items: center; }
+#settings, #workspace, #notify { display: inline-flex; align-items: center; }
+#notify[hidden] { display: none; }
 #signin {
   padding: 10px 14px;
   background: var(--err);
