@@ -138,8 +138,9 @@ usage() {
   echo "removal) instead of dying with the pane. --now removes at once."
   echo "stop parks a session (no respawn; an agent quitting cleanly does the"
   echo "same) until 'restart NAME' revives it; rm delists it for good."
-  echo "hibernate is demand-driven: only at the hook limit, park the oldest"
-  echo "conservatively quiescent resumable hook. User sessions are never hibernated."
+  echo "hibernate is demand-driven: at the hook limit, or when the supervisor sees"
+  echo "memory pressure (PSI or low MemAvailable), park the oldest conservatively"
+  echo "quiescent resumable hook. User sessions are never hibernated."
   echo "Attach: tmux -L agent-box attach -t NAME, or the browser terminal /<user>/?arg=NAME"
 }
 # The settings daemon's SESSION_RE bounds a name at NAME_MAX and DROPS what
