@@ -39148,6 +39148,14 @@ ICON_MIC = (
     '0 0-1.5 0 5.5 5.5 0 0 0 4.75 5.45V14.5h-1.5a.75.75 0 0 0 0 1.5h4.5a.75.75 0 0 0 0-1.5h-1.5v-1.55'
     'A5.5 5.5 0 0 0 13.5 7.5a.75.75 0 0 0-1.5 0 4 4 0 0 1-8 0Z" transform="translate(0 -.5)"/></svg>'
 )
+ICON_BELL = (
+    '<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">'
+    '<path d="M8 16a2 2 0 0 0 1.985-1.75c.017-.137-.097-.25-.235-.25h-3.5c-.138 0-.252.113-.235.25A2 2 0 0 0 8 16ZM3 5a5 5 0 0 1 10 0v2.947c0 .05.015.098.042.139l1.703 2.555A1.519 1.519 0 0 1 13.482 13H2.518a1.516 1.516 0 0 1-1.263-2.36l1.703-2.554A.255.255 0 0 0 3 7.947Zm5-3.5A3.5 3.5 0 0 0 4.5 5v2.947c0 .346-.102.683-.294.97l-1.703 2.556a.017.017 0 0 0-.003.01l.001.006c0 .002.002.004.004.006l.006.004.007.001h10.964l.007-.001.006-.004.004-.006.001-.007a.017.017 0 0 0-.003-.01l-1.703-2.554a1.745 1.745 0 0 1-.294-.97V5A3.5 3.5 0 0 0 8 1.5Z"/></svg>'
+)
+ICON_TERM = (
+    '<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">'
+    '<path d="M0 2.75C0 1.784.784 1 1.75 1h12.5c.966 0 1.75.784 1.75 1.75v10.5A1.75 1.75 0 0 1 14.25 15H1.75A1.75 1.75 0 0 1 0 13.25Zm1.75-.25a.25.25 0 0 0-.25.25v10.5c0 .138.112.25.25.25h12.5a.25.25 0 0 0 .25-.25V2.75a.25.25 0 0 0-.25-.25ZM7.25 8a.75.75 0 0 1-.22.53l-2.25 2.25a.749.749 0 0 1-1.275-.326.749.749 0 0 1 .215-.734L5.44 8 3.72 6.28a.749.749 0 0 1 .326-1.275.749.749 0 0 1 .734.215l2.25 2.25c.141.14.22.331.22.53Zm1.5 1.5h3a.75.75 0 0 1 0 1.5h-3a.75.75 0 0 1 0-1.5Z"/></svg>'
+)
 ICON_X = (
     '<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">'
     '<path d="M3.72 3.72a.75.75 0 0 1 1.06 0L8 6.94l3.22-3.22a.749.749 0 0 1 1.275.326.749.749 '
@@ -48472,7 +48480,8 @@ header button, header a {
   cursor: pointer;
   text-decoration: none;
 }
-#settings { display: inline-flex; align-items: center; }
+#settings, #workspace, #notify { display: inline-flex; align-items: center; }
+#notify[hidden] { display: none; }
 #signin {
   padding: 10px 14px;
   background: var(--err);
@@ -48517,9 +48526,10 @@ header button, header a {
 .mine .rowtools { order: -1; }
 .row:hover .replybtn, .replybtn:focus-visible { opacity: 0.7; }
 .replybtn:focus-visible { outline: 2px solid var(--accent); }
-.replybtn[aria-pressed="true"] { opacity: 1; }
+.copybtn { display: inline-flex; align-items: center; border-radius: 8px; font-size: 12px; }
+.bubble:focus-visible { outline: 2px solid var(--accent); }
 @media (hover: none) { .replybtn { opacity: 0.45; } }
-.threadbar { position: sticky; top: var(--top-h, 60px); z-index: 1; text-align: center; padding: 4px; font-size: 13px; background: var(--quote); border-radius: 8px; margin-bottom: 4px; }
+#thread { flex: 0 1 auto; min-width: 0; max-width: 45%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .bubble.flash, .row.flash .bubble { box-shadow: 0 0 0 3px var(--accent); }
 .body { white-space: pre-wrap; }
 .theirs .body { white-space: normal; }
@@ -49175,11 +49185,46 @@ CHAT_SCRIPT = """
   // tap-to-reply end
 
   var threadOnly = null;   // session whose messages alone are shown
+  var threadChip = document.getElementById("thread");
+  threadChip.addEventListener("click", function () { threadOnly = null; render(); });
 
   function toggleThread(item) {
     if (!item.session) return;   // not routed yet: no thread to show
     threadOnly = threadOnly === item.session ? null : item.session;
     render();
+  }
+
+  // Octicons (MIT) copy-16 and check-16; static strings, never user data.
+  var SVG_OPEN = '<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="';
+  var ICON_COPY = SVG_OPEN +
+    "M0 6.75C0 5.784.784 5 1.75 5h1.5a.75.75 0 0 1 0 1.5h-1.5a.25.25 0 0 0-.25.25v7.5c0 .138.112.25.25.25h7.5a.25.25 0 0 0 .25-.25v-1.5a.75.75 0 0 1 1.5 0v1.5A1.75 1.75 0 0 1 9.25 16h-7.5A1.75 1.75 0 0 1 0 14.25Z" +
+    "M5 1.75C5 .784 5.784 0 6.75 0h7.5C15.216 0 16 .784 16 1.75v7.5A1.75 1.75 0 0 1 14.25 11h-7.5A1.75 1.75 0 0 1 5 9.25Zm1.75-.25a.25.25 0 0 0-.25.25v7.5c0 .138.112.25.25.25h7.5a.25.25 0 0 0 .25-.25v-7.5a.25.25 0 0 0-.25-.25Z" +
+    '"/></svg>';
+  var ICON_CHECK = SVG_OPEN +
+    'M13.78 4.22a.75.75 0 0 1 0 1.06l-7.25 7.25a.75.75 0 0 1-1.06 0L2.22 9.28a.751.751 0 0 1 .018-1.042.751.751 0 0 1 1.042-.018L6 10.94l6.72-6.72a.75.75 0 0 1 1.06 0Z' +
+    '"/></svg>';
+
+  function copyText(text, button) {
+    function done(ok) {
+      if (ok) button.innerHTML = ICON_CHECK; else button.textContent = "!";
+      button.title = ok ? "Copied" : "Copy failed";
+      setTimeout(function () {
+        button.innerHTML = ICON_COPY;
+        button.title = "Copy the text of this message";
+      }, 1200);
+    }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(function () { done(true); }, function () { done(false); });
+      return;
+    }
+    var ta = el("textarea");
+    ta.value = text;
+    document.body.appendChild(ta);
+    ta.select();
+    var ok = false;
+    try { ok = document.execCommand("copy"); } catch (e) { ok = false; }
+    ta.remove();
+    done(ok);
   }
 
   function bubble(view, item, mine) {
@@ -49227,6 +49272,12 @@ CHAT_SCRIPT = """
     meta.appendChild(el("span", "tm", time(item.at)));
     b.appendChild(meta);
     b.addEventListener("click", tapToReply(item));
+    if (item.session) {
+      b.tabIndex = 0;
+      b.addEventListener("keydown", function (event) {
+        if (event.target === b && event.key === "Enter") toggleThread(item);
+      });
+    }
     var reply = el("button", "replybtn", "\\u21a9\\ufe0e");
     reply.type = "button";
     reply.title = "Reply to this message";
@@ -49236,18 +49287,16 @@ CHAT_SCRIPT = """
       startQuote(item.id, ofItem(item));
     });
     var tools = el("div", "rowtools");
-    if (item.session) {
-      var only = el("button", "replybtn", "\\u29c9");
-      only.type = "button";
-      only.title = "Show only this session";
-      only.setAttribute("aria-label", "Show only " + item.session);
-      only.setAttribute("aria-pressed", threadOnly === item.session ? "true" : "false");
-      only.addEventListener("click", function (event) {
-        event.stopPropagation();
-        toggleThread(item);
-      });
-      tools.appendChild(only);
-    }
+    var copy = el("button", "replybtn copybtn");
+    copy.innerHTML = ICON_COPY;
+    copy.type = "button";
+    copy.title = "Copy the text of this message";
+    copy.setAttribute("aria-label", "Copy the text of this message");
+    copy.addEventListener("click", function (event) {
+      event.stopPropagation();
+      copyText(ofItem(item), copy);
+    });
+    tools.appendChild(copy);
     tools.appendChild(reply);
     row.appendChild(b);
     row.appendChild(tools);
@@ -49259,14 +49308,11 @@ CHAT_SCRIPT = """
     var atBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 80;
     var frag = document.createDocumentFragment();
     var accepted = {};
+    threadChip.hidden = !threadOnly;
     if (threadOnly) {
-      var bar = el("div", "threadbar");
-      bar.appendChild(el("span", null, "Only " + threadOnly + " "));
-      var all = el("button", "cancel", "Show all");
-      all.type = "button";
-      all.addEventListener("click", function () { threadOnly = null; render(); });
-      bar.appendChild(all);
-      frag.appendChild(bar);
+      threadChip.textContent = threadOnly + " \\u00d7";
+      threadChip.title = "Showing only " + threadOnly + ". Tap to show all.";
+      threadChip.setAttribute("aria-label", "Showing only " + threadOnly + ". Show all.");
     }
     view.order.forEach(function (id) {
       var m = view.byId[id];
@@ -50046,8 +50092,9 @@ CHAT_PAGE = """<!doctype html>
 <header>
   <span id="status" title="Connecting"></span>
   <h1>@USER@<small>@HOST@</small></h1>
-  <button type="button" id="notify" hidden>Notify me</button>
-  <a id="workspace" href="@WORKSPACE@" title="Open the terminal workspace">Terminal</a>
+  <button type="button" id="thread" hidden></button>
+  <button type="button" id="notify" title="Notify me" aria-label="Notify me" hidden>@ICON_BELL@</button>
+  <a id="workspace" href="@WORKSPACE@" title="Open the terminal workspace" aria-label="Terminal">@ICON_TERM@</a>
   <a id="settings" href="@SETTINGS@" title="Settings" aria-label="Settings">@ICON_GEAR@</a>
 </header>
 <div id="signin" hidden>Your sign-in to this box expired. <a href="./">Sign in again</a></div>
@@ -51381,7 +51428,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     .replace("@SHORT@", html.escape(USER[:12])).replace("@COLOR@", chat_color(host))
                     .replace("@WORKSPACE@", html.escape(TERM_HOME))
                     .replace("@SETTINGS@", html.escape(BASE + "/")).replace("@ICON_GEAR@", ICON_GEAR)
-                    .replace("@ICON_X@", ICON_X).replace("@ICON_SEND@", ICON_SEND)
+                    .replace("@ICON_BELL@", ICON_BELL).replace("@ICON_TERM@", ICON_TERM).replace("@ICON_X@", ICON_X).replace("@ICON_SEND@", ICON_SEND)
                     .replace("@ICON_CLIP@", ICON_CLIP).replace("@ICON_MIC@", ICON_MIC))
             self._chat_send(page.encode("utf-8"), "text/html; charset=utf-8", "no-store", {
                 "Referrer-Policy": "no-referrer",

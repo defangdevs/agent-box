@@ -479,11 +479,46 @@
   // tap-to-reply end
 
   var threadOnly = null;   // session whose messages alone are shown
+  var threadChip = document.getElementById("thread");
+  threadChip.addEventListener("click", function () { threadOnly = null; render(); });
 
   function toggleThread(item) {
     if (!item.session) return;   // not routed yet: no thread to show
     threadOnly = threadOnly === item.session ? null : item.session;
     render();
+  }
+
+  // Octicons (MIT) copy-16 and check-16; static strings, never user data.
+  var SVG_OPEN = '<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="';
+  var ICON_COPY = SVG_OPEN +
+    "M0 6.75C0 5.784.784 5 1.75 5h1.5a.75.75 0 0 1 0 1.5h-1.5a.25.25 0 0 0-.25.25v7.5c0 .138.112.25.25.25h7.5a.25.25 0 0 0 .25-.25v-1.5a.75.75 0 0 1 1.5 0v1.5A1.75 1.75 0 0 1 9.25 16h-7.5A1.75 1.75 0 0 1 0 14.25Z" +
+    "M5 1.75C5 .784 5.784 0 6.75 0h7.5C15.216 0 16 .784 16 1.75v7.5A1.75 1.75 0 0 1 14.25 11h-7.5A1.75 1.75 0 0 1 5 9.25Zm1.75-.25a.25.25 0 0 0-.25.25v7.5c0 .138.112.25.25.25h7.5a.25.25 0 0 0 .25-.25v-7.5a.25.25 0 0 0-.25-.25Z" +
+    '"/></svg>';
+  var ICON_CHECK = SVG_OPEN +
+    'M13.78 4.22a.75.75 0 0 1 0 1.06l-7.25 7.25a.75.75 0 0 1-1.06 0L2.22 9.28a.751.751 0 0 1 .018-1.042.751.751 0 0 1 1.042-.018L6 10.94l6.72-6.72a.75.75 0 0 1 1.06 0Z' +
+    '"/></svg>';
+
+  function copyText(text, button) {
+    function done(ok) {
+      if (ok) button.innerHTML = ICON_CHECK; else button.textContent = "!";
+      button.title = ok ? "Copied" : "Copy failed";
+      setTimeout(function () {
+        button.innerHTML = ICON_COPY;
+        button.title = "Copy the text of this message";
+      }, 1200);
+    }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(function () { done(true); }, function () { done(false); });
+      return;
+    }
+    var ta = el("textarea");
+    ta.value = text;
+    document.body.appendChild(ta);
+    ta.select();
+    var ok = false;
+    try { ok = document.execCommand("copy"); } catch (e) { ok = false; }
+    ta.remove();
+    done(ok);
   }
 
   function bubble(view, item, mine) {
@@ -531,6 +566,12 @@
     meta.appendChild(el("span", "tm", time(item.at)));
     b.appendChild(meta);
     b.addEventListener("click", tapToReply(item));
+    if (item.session) {
+      b.tabIndex = 0;
+      b.addEventListener("keydown", function (event) {
+        if (event.target === b && event.key === "Enter") toggleThread(item);
+      });
+    }
     var reply = el("button", "replybtn", "\u21a9\ufe0e");
     reply.type = "button";
     reply.title = "Reply to this message";
@@ -540,18 +581,16 @@
       startQuote(item.id, ofItem(item));
     });
     var tools = el("div", "rowtools");
-    if (item.session) {
-      var only = el("button", "replybtn", "\u29c9");
-      only.type = "button";
-      only.title = "Show only this session";
-      only.setAttribute("aria-label", "Show only " + item.session);
-      only.setAttribute("aria-pressed", threadOnly === item.session ? "true" : "false");
-      only.addEventListener("click", function (event) {
-        event.stopPropagation();
-        toggleThread(item);
-      });
-      tools.appendChild(only);
-    }
+    var copy = el("button", "replybtn copybtn");
+    copy.innerHTML = ICON_COPY;
+    copy.type = "button";
+    copy.title = "Copy the text of this message";
+    copy.setAttribute("aria-label", "Copy the text of this message");
+    copy.addEventListener("click", function (event) {
+      event.stopPropagation();
+      copyText(ofItem(item), copy);
+    });
+    tools.appendChild(copy);
     tools.appendChild(reply);
     row.appendChild(b);
     row.appendChild(tools);
@@ -563,14 +602,11 @@
     var atBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 80;
     var frag = document.createDocumentFragment();
     var accepted = {};
+    threadChip.hidden = !threadOnly;
     if (threadOnly) {
-      var bar = el("div", "threadbar");
-      bar.appendChild(el("span", null, "Only " + threadOnly + " "));
-      var all = el("button", "cancel", "Show all");
-      all.type = "button";
-      all.addEventListener("click", function () { threadOnly = null; render(); });
-      bar.appendChild(all);
-      frag.appendChild(bar);
+      threadChip.textContent = threadOnly + " \u00d7";
+      threadChip.title = "Showing only " + threadOnly + ". Tap to show all.";
+      threadChip.setAttribute("aria-label", "Showing only " + threadOnly + ". Show all.");
     }
     view.order.forEach(function (id) {
       var m = view.byId[id];
