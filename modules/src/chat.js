@@ -826,13 +826,16 @@
   // hidden, so take it again when the page is visible and the field is still
   // focused. A browser without the API just keeps the old behavior.
   var wakeLock = null;
+  var wakePending = false;
   function holdScreen() {
-    if (!navigator.wakeLock || wakeLock || document.hidden || document.activeElement !== input) return;
+    if (!navigator.wakeLock || wakeLock || wakePending || document.hidden || document.activeElement !== input) return;
+    wakePending = true;
     navigator.wakeLock.request("screen").then(function (lock) {
+      wakePending = false;
       wakeLock = lock;
       lock.addEventListener("release", function () { if (wakeLock === lock) wakeLock = null; });
-      if (document.activeElement !== input) releaseScreen();
-    }, function () {});
+      if (document.hidden || document.activeElement !== input) releaseScreen();
+    }, function () { wakePending = false; });
   }
   function releaseScreen() {
     var lock = wakeLock;
