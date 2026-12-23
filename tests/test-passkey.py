@@ -603,6 +603,64 @@ class PasskeyTest(unittest.TestCase):
         self.assertEqual((status, self.verify(cookie)), (200, 204))
         self.assertEqual(self.login(self.assertion())[0], 401)         # the other name
 
+    def test_the_sign_in_page_moves_to_the_name_the_passkey_belongs_to(self):
+        import http.client
+        custom = "indigo.example.org"
+        self.assertEqual(self.enroll(host=custom)[0], 200)
+        host, port = self.base.rsplit("//", 1)[1].split(":")
+
+        def get(name, path, headers=None):
+            conn = http.client.HTTPConnection(host, int(port), timeout=5)
+            conn.putrequest("GET", path, skip_host=True)
+            conn.putheader("Host", name)
+            for key, value in (headers or {}).items():
+                conn.putheader(key, value)
+            conn.endheaders()
+            reply = conn.getresponse()
+            reply.read()
+            conn.close()
+            return reply
+        moved = get(HOST, "/agent/auth/passkey/?next=/agent/terminal/x")
+        self.assertEqual(moved.status, 302)
+        self.assertEqual(
+            moved.getheader("Location"),
+            "https://%s/agent/auth/passkey/?next=/agent/terminal/x" % custom)
+        self.assertEqual(get(custom, "/agent/auth/passkey/").status, 200)
+        # The refusal pages' availability probe is answered in place.
+        self.assertEqual(get(HOST, "/agent/auth/passkey/?probe=1").status, 200)
+        # A name that only redirects to the primary is never a target.
+        self.module.WEB_ALIASES.append(custom)
+        self.assertEqual(get(HOST, "/agent/auth/passkey/").status, 200)
+        self.module.WEB_ALIASES.remove(custom)
+        # The settings page links the name the passkey works on.
+        page = self.call("/agent/settings/")[1]
+        self.assertIn('href="https://%s/agent/auth/passkey/"' % custom, page)
+
+    def test_a_refused_session_challenges_only_clients_that_are_not_browsers(self):
+        import http.client
+        host, port = self.base.rsplit("//", 1)[1].split(":")
+
+        def refused(headers):
+            conn = http.client.HTTPConnection(host, int(port), timeout=5)
+            conn.putrequest("GET", "/agent/auth/verify", skip_host=True)
+            conn.putheader("Host", HOST)
+            conn.putheader("Cookie", "__Host-agent_box_session_agent=expired0000")
+            for key, value in headers.items():
+                conn.putheader(key, value)
+            conn.endheaders()
+            reply = conn.getresponse()
+            reply.read()
+            conn.close()
+            return reply
+        plain = refused({})
+        self.assertEqual(plain.status, 401)
+        self.assertIn("Basic", plain.getheader("WWW-Authenticate"))
+        for mode in ("navigate", "cors", "websocket"):
+            reply = refused({"Sec-Fetch-Mode": mode})
+            self.assertEqual(reply.status, 401)
+            self.assertIsNone(reply.getheader("WWW-Authenticate"))
+            self.assertIn("Max-Age=0", reply.getheader("Set-Cookie"))
+
     def test_a_large_declared_body_is_not_buffered_while_passkeys_are_off(self):
         import http.client
         host, port = self.base.rsplit("//", 1)[1].split(":")

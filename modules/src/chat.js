@@ -572,7 +572,7 @@
         if (event.target === b && event.key === "Enter") toggleThread(item);
       });
     }
-    var reply = el("button", "replybtn", "\u21a9");
+    var reply = el("button", "replybtn", "\u21a9\ufe0e");
     reply.type = "button";
     reply.title = "Reply to this message";
     reply.setAttribute("aria-label", "Reply to this message");

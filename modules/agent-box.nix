@@ -1063,6 +1063,8 @@ let
     - `sessions.md` - adding, stopping and restarting sessions; profiles and the
       default profile; Remote Control and daemon mode; the hook session limit
       and hibernation; the secret broker; the `agy` harness; nix registry details.
+    - `disk-cleanup.md` - freeing disk space: Nix store and generations, caches,
+      worktrees; what needs root.
     - `files.md` - large uploads from the user (`agent-box-receive`), audio and
       voice notes (`agent-box-transcribe`), screenshots in GitHub issues.
     - `slash-commands.md` - typing a slash command into your own pane safely.
@@ -1228,6 +1230,74 @@ let
       key grants trusted native-agent execution as this Linux user, including shell
       tools requested through ACP. A profile is scoping, not isolation; use a separate
       Linux user for a separate trust domain.
+    '';
+    "disk-cleanup" = ''
+      # Freeing disk space
+
+      Run this when `df -h /` shows the root filesystem above about 85% full, or a
+      write fails with "No space left on device". Measure first, delete second,
+      and report the before and after `df -h /` numbers.
+
+      `$HOME` is shared by every session here, so name what you delete.
+
+      ## 1. Find what is big
+
+          df -h / /nix
+          du -xh --max-depth=1 ~ 2>/dev/null | sort -h | tail -15
+          du -xsh ~/.cache ~/worktrees ~/.local/share ~/.npm ~/.claude/projects
+
+      ## 2. Nix (usually the biggest, and safe to collect)
+
+      A root systemd timer (unit name agent-box-nix-gc) already runs nix-collect-garbage
+      daily, but your own profile's generations pin store paths, so it cannot free
+      them. Drop old generations first, then collect. Pick ONE collector:
+
+          nix profile wipe-history --older-than 7d    # your profile only
+          nix store gc                                 # collect everything unpinned
+          nix store gc --max 5G                        # alternative: stop after about 5 GiB
+
+      You cannot touch the agent-box system profile
+      (`/nix/var/nix/profiles/agent-box`): root owns it, and `agentbox apply`
+      manages its generations. A GC never removes a path that a profile or a
+      live process still reaches. `nix store gc` is slow on a big store; run it in
+      the background and read the log.
+
+      ## 3. Caches and build output under $HOME
+
+      Each of these rebuilds on demand. Delete only what you can name:
+
+      - `~/.cache/` (pip, uv, node-gyp, chromium, nix eval cache)
+      - Go: `go clean -cache` and `go clean -modcache` (often several GiB)
+      - `npm cache clean --force`; `cargo clean` inside a project;
+        `rm -rf` of a `node_modules` or `target` you can reinstall
+      - Docker (rootless; images live in `~/.local/share/docker`): `docker image prune`
+        and `docker builder prune` only. Do NOT run `docker system prune`: it
+        deletes every stopped container of every session, with their data. List
+        them with `docker ps -a` and ask their owner first.
+
+      ## 4. Git worktrees and clones
+
+          git worktree list                  # from each clone
+          git worktree remove PATH           # only after the branch is pushed
+
+      `$HOME` is shared. A worktree that looks abandoned may belong to a live
+      session: run `agent-box-session peers` and read its pane before you remove
+      it. Never remove one that has uncommitted work. `git worktree remove` also
+      deletes ignored files (`.env`, local config): run `git status --ignored`
+      first and keep what you need.
+
+      ## 5. Needs the operator
+
+      You have no root. `/var/log/journal` is root's on every backend, and on a
+      native (non-NixOS) box so is `/var/cache/apt`. If the root filesystem is
+      still full after the steps above, tell the user which is large
+      (`du -xsh /var/cache/apt /var/log 2>/dev/null`) and that
+      `journalctl --vacuum-size=200M` needs root, as does `apt-get clean` on a
+      native box. On NixOS there is no apt: root's `nix-collect-garbage -d` drops
+      the old system generations.
+
+      Never delete `~/.claude`, `~/.codex`, `~/.config/agent-box` or transcripts to
+      save space without asking: they hold sessions and secrets.
     '';
     "email" = ''
       # Optional inbound email
@@ -38336,7 +38406,7 @@ STYLE = """<style>
 # browser cancels a Basic-auth prompt, so no authenticated asset can be
 # assumed to load. Keep its palette and type scale aligned with the settings
 # and workspace pages without making a second request.
-AUTH_REQUIRED_BODY = """<!doctype html><html lang='en'><meta charset='utf-8'><meta name='viewport' content='width=device-width, initial-scale=1'><meta name='robots' content='noindex'><title>Sign in required - Agent Box</title><body style='margin:0;min-height:100vh;background:#0d1117;color:#e6edf3;font:14px/1.5 -apple-system,BlinkMacSystemFont,system-ui,sans-serif'><main style='max-width:720px;margin:0 auto;padding:32px 20px 48px'><section style='margin:28px 0;padding:20px;border:1px solid #30363d;border-radius:8px;background:#161b22'><p style='margin:0 0 4px;color:#8b949e;font-size:13px'>Agent Box</p><h1 style='margin:0 0 4px;font-size:24px;font-weight:600'>Sign in required</h1><p style='margin:0;color:#8b949e;font-size:13px'>Reload this page to sign in.</p><p id='pk' hidden style='margin:12px 0 0;font-size:14px'><a id='pka' style='color:#58a6ff'>Sign in with a passkey</a></p><script>var p=location.pathname.split('/')[1],u='/'+p+'/auth/passkey/';document.getElementById('pka').href=u+'?next='+encodeURIComponent(location.pathname+location.search);p&&fetch(u).then(r=>r.ok&&(document.getElementById('pk').hidden=false))</script></section></main></body></html>"""
+AUTH_REQUIRED_BODY = """<!doctype html><html lang='en'><meta charset='utf-8'><meta name='viewport' content='width=device-width, initial-scale=1'><meta name='robots' content='noindex'><title>Sign in required - Agent Box</title><body style='margin:0;min-height:100vh;background:#0d1117;color:#e6edf3;font:14px/1.5 -apple-system,BlinkMacSystemFont,system-ui,sans-serif'><main style='max-width:720px;margin:0 auto;padding:32px 20px 48px'><section style='margin:28px 0;padding:20px;border:1px solid #30363d;border-radius:8px;background:#161b22'><p style='margin:0 0 4px;color:#8b949e;font-size:13px'>Agent Box</p><h1 style='margin:0 0 4px;font-size:24px;font-weight:600'>Sign in required</h1><p style='margin:0;color:#8b949e;font-size:13px'>Reload this page to sign in.</p><p id='pk' hidden style='margin:12px 0 0;font-size:14px'><a id='pka' style='color:#58a6ff'>Sign in with a passkey</a></p><script>var p=location.pathname.split('/')[1],u='/'+p+'/auth/passkey/';document.getElementById('pka').href=u+'?next='+encodeURIComponent(location.pathname+location.search);p&&fetch(u+'?probe=1').then(r=>r.ok&&(document.getElementById('pk').hidden=false))</script></section></main></body></html>"""
 
 # The portal link (issue #937) the Caddy 401 page carries too, for a revoked
 # or expired portal session: forward_auth passes this daemon's refusal
@@ -38820,7 +38890,14 @@ def render_passkey_section():
     # The sign-in page answers 404 until a passkey exists, so only link it
     # then; the DNS-name guidance stays visible either way.
     if creds:
-        link = html.escape(TERM_BASE + "/auth/passkey/", quote=True)
+        # A passkey only works on the name it was enrolled on, so link that
+        # name when this page is open on another one.
+        here = passkey_rp_id(getattr(_request_local, "host", ""))
+        names = [c["rp_id"] for c in creds]
+        host = "" if here in names else passkey_signin_host(creds)
+        link = html.escape(
+            (("https://" + host) if host else "") + TERM_BASE + "/auth/passkey/",
+            quote=True)
         signin = ' Sign in with a passkey at <a href="%s">%s</a>.' % (link, link)
     else:
         signin = ""
@@ -47241,6 +47318,20 @@ button[disabled]{opacity:.6;cursor:default}#status{min-height:1.5em;margin-top:1
 """
 
 
+def passkey_signin_host(creds):
+    """The name to send a browser to for a passkey sign-in, or "" to stay.
+    A passkey is bound to the name it was enrolled on (its RP ID), and the
+    session cookie is host-only, so signing in anywhere else cannot work."""
+    for cred in creds:
+        host = cred.get("rp_id", "")
+        # A name that only redirects to the primary cannot host a sign-in:
+        # sending a browser there would bounce back and loop.
+        if host and host != "localhost" and host not in WEB_ALIASES \
+                and PASSKEY_HOST_RE.fullmatch(host):
+            return host
+    return ""
+
+
 def passkey_next(raw):
     """A safe place to go after sign-in: a path inside this user's tree."""
     if (isinstance(raw, str) and raw.startswith(TERM_HOME) and len(raw) <= 2048
@@ -48408,13 +48499,15 @@ header button, header a {
 #messages {
   height: 100%;
   overflow-y: auto;
+  overflow-x: hidden;
   padding: calc(12px + var(--top-h, 60px)) 10px calc(12px + var(--bottom-h, 60px));
   -webkit-overflow-scrolling: touch;
 }
-.row { display: flex; margin: 3px 0; }
+.row { display: flex; margin: 3px 0; min-width: 0; }
 .row.mine { justify-content: flex-end; }
 .bubble {
-  max-width: min(85%, 640px);
+  max-width: min(calc(100% - 84px), 640px);   /* leave room for the two row buttons */
+  min-width: 0;
   padding: 6px 9px 4px;
   border-radius: 10px;
   background: var(--theirs);
@@ -48426,9 +48519,10 @@ header button, header a {
 .mine .bubble { background: var(--mine); }
 .replybtn {
   align-self: center; margin: 0 4px; padding: 2px 6px; border: 0; border-radius: 50%;
+  -webkit-appearance: none; appearance: none; font-family: system-ui, sans-serif;
   background: transparent; color: inherit; font-size: 16px; cursor: pointer; opacity: 0;
 }
-.rowtools { display: flex; align-self: center; }
+.rowtools { display: flex; align-self: center; flex: none; }
 .mine .rowtools { order: -1; }
 .row:hover .replybtn, .replybtn:focus-visible { opacity: 0.7; }
 .replybtn:focus-visible { outline: 2px solid var(--accent); }
@@ -49184,7 +49278,7 @@ CHAT_SCRIPT = """
         if (event.target === b && event.key === "Enter") toggleThread(item);
       });
     }
-    var reply = el("button", "replybtn", "\\u21a9");
+    var reply = el("button", "replybtn", "\\u21a9\\ufe0e");
     reply.type = "button";
     reply.title = "Reply to this message";
     reply.setAttribute("aria-label", "Reply to this message");
@@ -51912,11 +52006,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
             "%s=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax"
             % portal_cookie_name())
         # The realm caddy's own basic_auth uses for this user, so the
-        # prompt the browser raises is the box's usual one.
-        self.send_header(
-            "WWW-Authenticate",
-            'Basic realm="%s"' % os.environ.get(
-                "AGENT_BOX_SETTINGS_USER", "agent"))
+        # prompt the browser raises is the box's usual one. A browser
+        # (it sends Sec-Fetch-Mode) is NOT challenged here: a navigation
+        # gets the sign-in page below, and a sub-request (script, fetch,
+        # WebSocket) must never raise a password prompt of its own, which
+        # is what made the prompt reappear on nested pages. The cookie is
+        # cleared, so reloading or following the passkey link signs in.
+        if not self.headers.get("Sec-Fetch-Mode"):
+            self.send_header(
+                "WWW-Authenticate",
+                'Basic realm="%s"' % os.environ.get(
+                    "AGENT_BOX_SETTINGS_USER", "agent"))
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
@@ -51935,6 +52035,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         # handover or a passkey) rather than the password (issue #999).
         _request_local.session_cookie = bool(
             portal_cookie_value(self.headers.get("Cookie", "")))
+        _request_local.host = self.headers.get("Host", "")
 
     def do_GET(self):
         self._note_sections()
@@ -52218,8 +52319,34 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if not passkey_enabled():
             self._send_html("<h1>404</h1>", status=404)
             return
+        if query.get("probe"):
+            # The refusal pages ask only "is there a passkey?". Answer on
+            # this origin: following the redirect below would make that
+            # fetch cross-origin, which fails and hides the link.
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            return
+        next_path = passkey_next(query.get("next", [""])[0])
+        creds = passkey_load()["credentials"]
+        here = passkey_rp_id(self.headers.get("Host", ""))
+        if here not in [c["rp_id"] for c in creds]:
+            # Opened on a name no passkey was enrolled on (the box's own
+            # name while the passkey belongs to a custom domain): continue
+            # on the name that can use one.
+            target = passkey_signin_host(creds)
+            if target:
+                self.send_response(302)
+                self.send_header(
+                    "Location", "https://%s%s/auth/passkey/?next=%s" % (
+                        target, TERM_BASE, urllib.parse.quote(next_path, safe="/")))
+                self.send_header("Content-Length", "0")
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                return
         nonce = secrets.token_urlsafe(18)
-        data = passkey_page(nonce, passkey_next(query.get("next", [""])[0])).encode("utf-8")
+        data = passkey_page(nonce, next_path).encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
@@ -54672,7 +54799,7 @@ if __name__ == "__main__":
             @auth_error expression {http.error.status_code} == 401
             handle @auth_error {
               header Content-Type "text/html; charset=utf-8"
-              respond "<!doctype html><html lang='en'><meta charset='utf-8'><meta name='viewport' content='width=device-width, initial-scale=1'><meta name='robots' content='noindex'><title>Sign in required - Agent Box</title><body style='margin:0;min-height:100vh;background:#0d1117;color:#e6edf3;font:14px/1.5 -apple-system,BlinkMacSystemFont,system-ui,sans-serif'><main style='max-width:720px;margin:0 auto;padding:32px 20px 48px'><section style='margin:28px 0;padding:20px;border:1px solid #30363d;border-radius:8px;background:#161b22'><p style='margin:0 0 4px;color:#8b949e;font-size:13px'>Agent Box</p><h1 style='margin:0 0 4px;font-size:24px;font-weight:600'>Sign in required</h1><p style='margin:0;color:#8b949e;font-size:13px'>Reload this page to sign in.</p><p id='pk' hidden style='margin:12px 0 0;font-size:14px'><a id='pka' style='color:#58a6ff'>Sign in with a passkey</a></p><script>var p=location.pathname.split('/')[1],u='/'+p+'/auth/passkey/';document.getElementById('pka').href=u+'?next='+encodeURIComponent(location.pathname+location.search);p&&fetch(u).then(r=>r.ok&&(document.getElementById('pk').hidden=false))</script>@PORTAL_HINT@</section></main></body></html>" 401
+              respond "<!doctype html><html lang='en'><meta charset='utf-8'><meta name='viewport' content='width=device-width, initial-scale=1'><meta name='robots' content='noindex'><title>Sign in required - Agent Box</title><body style='margin:0;min-height:100vh;background:#0d1117;color:#e6edf3;font:14px/1.5 -apple-system,BlinkMacSystemFont,system-ui,sans-serif'><main style='max-width:720px;margin:0 auto;padding:32px 20px 48px'><section style='margin:28px 0;padding:20px;border:1px solid #30363d;border-radius:8px;background:#161b22'><p style='margin:0 0 4px;color:#8b949e;font-size:13px'>Agent Box</p><h1 style='margin:0 0 4px;font-size:24px;font-weight:600'>Sign in required</h1><p style='margin:0;color:#8b949e;font-size:13px'>Reload this page to sign in.</p><p id='pk' hidden style='margin:12px 0 0;font-size:14px'><a id='pka' style='color:#58a6ff'>Sign in with a passkey</a></p><script>var p=location.pathname.split('/')[1],u='/'+p+'/auth/passkey/';document.getElementById('pka').href=u+'?next='+encodeURIComponent(location.pathname+location.search);p&&fetch(u+'?probe=1').then(r=>r.ok&&(document.getElementById('pk').hidden=false))</script>@PORTAL_HINT@</section></main></body></html>" 401
             }
           }
           # This fragment ends INSIDE the block on purpose: the module appends one
