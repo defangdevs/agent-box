@@ -38893,14 +38893,18 @@ def render_passkey_section():
         signin = ' Sign in with a passkey at <a href="%s">%s</a>.' % (link, link)
     else:
         signin = ""
-    if in_session:
+    signout = ('<button type="button" class="btn" data-passkey-signout>'
+               'Sign out</button>')
+    fresh = in_session and portal_session_fresh(
+        getattr(_request_local, "session_value", ""))
+    if in_session and not fresh:
         status = ('<p class="note">You are signed in with a passkey or a portal link. '
-                  'Adding a passkey takes the box password: sign out, then sign in with '
-                  'the password. <button type="button" class="btn" data-passkey-signout>'
-                  'Sign out</button></p>')
+                  'Adding a passkey needs a sign-in from the last %d minutes: sign out, '
+                  'then sign in again with the portal link or a passkey. %s</p>'
+                  % (PASSKEY_ADD_FRESH // 60, signout))
         add = ""
     else:
-        status = ""
+        status = '<p class="note">%s</p>' % signout if in_session else ""
         add = '<button type="button" class="btn" data-passkey-add hidden>Add passkey</button>'
     return PASSKEY_SECTION.format(
         base=html.escape(BASE, quote=True), add=add, status=status,
@@ -46704,6 +46708,26 @@ def portal_cookie_value(header):
     return ""
 
 
+# Adding a passkey is a permanent way in, so a session (a portal handover or
+# a passkey sign-in) may add one only while it is this young: a stolen cookie
+# is not enough once its owner signed in more than this long ago. A password
+# login is held to the same bar differently: caddy demands the password again
+# on the add routes (see the settings handle in the Caddyfile).
+PASSKEY_ADD_FRESH = 600
+
+
+def portal_session_fresh(value):
+    """True if `value` names a live session minted within PASSKEY_ADD_FRESH."""
+    if not portal_session_ok(value):
+        return False
+    try:
+        with open(portal_record_path("sessions", value)) as handle:
+            created = int(json.load(handle).get("created", 0))
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False
+    return 0 <= int(time.time()) - created <= PASSKEY_ADD_FRESH
+
+
 # --- Passkey sign-in (issue #999) -----------------------------------------
 # A passkey is a second way in, never the only one: the box password still
 # works everywhere and is the recovery path. A passkey sign-in mints the SAME
@@ -47051,9 +47075,14 @@ def passkey_register_precheck(label):
         raise PasskeyError("this box already has %d passkeys" % PASSKEY_MAX)
 
 
-def passkey_register(body, host):
+def passkey_register(body, host, session=""):
     """Verify a navigator.credentials.create() result and store it. Called
-    only from an authenticated settings request; returns the new entry."""
+    only from an authenticated settings request; returns the new entry.
+
+    `session` is the portal or passkey session cookie that authorized the
+    request, if any. It is judged again under the store lock, because
+    removing the authorizing passkey takes the same lock: an add that passed
+    the check at the door cannot commit after its passkey has been removed."""
     rp_id = passkey_rp_id(host)
     if not rp_id:
         raise PasskeyError("passkeys need the box's DNS name, not an IP address")
@@ -47078,6 +47107,9 @@ def passkey_register(body, host):
         doc = passkey_load(strict=True)
         if doc["epoch"] != epoch:
             raise PasskeyError("the box's sign-in state changed; start again")
+        if session and not portal_session_fresh(session):
+            raise PasskeyError("this sign-in ended or is too old to add a passkey; "
+                               "sign in again")
         if len(doc["credentials"]) >= PASSKEY_MAX:
             raise PasskeyError("this box already has %d passkeys" % PASSKEY_MAX)
         if passkey_find(doc, passkey_b64u(credential)):
@@ -52087,8 +52119,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         _request_local.started = time.monotonic()
         # Whether caddy admitted this request on a session cookie (a portal
         # handover or a passkey) rather than the password (issue #999).
-        _request_local.session_cookie = bool(
-            portal_cookie_value(self.headers.get("Cookie", "")))
+        cookie = portal_cookie_value(self.headers.get("Cookie", ""))
+        _request_local.session_cookie = bool(cookie)
+        _request_local.session_value = cookie
         _request_local.host = self.headers.get("Host", "")
 
     def do_GET(self):
@@ -52536,14 +52569,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._send_json({"ok": ok} if ok else {"ok": False, "reason": "no such passkey"},
                             status=200 if ok else 404)
             return
-        # Adding a passkey is a permanent way in, so it takes the box
-        # PASSWORD: caddy routes a request carrying a session cookie through
-        # that session first, so a request with none here came in on the
-        # password (or the password's own cookie). A stolen session cookie
-        # can therefore never be turned into a passkey.
-        if session:
-            self._send_json({"ok": False, "reason": "sign out of this passkey session and sign in "
-                             "with the box password to add a passkey"}, status=403)
+        # Adding a passkey is a permanent way in, so it takes a fresh proof of
+        # who you are. A request with no session cookie came in on the box
+        # password, which caddy re-checks on these routes whatever cookie the
+        # browser holds. A session (portal or passkey) must be young: a stolen
+        # session cookie cannot be turned into a passkey once it has aged, and
+        # an owner who lost the password can still add a passkey after signing
+        # in again with the portal or an existing passkey.
+        if session and not portal_session_fresh(session):
+            self._send_json({"ok": False, "reason": "this sign-in is older than %d minutes: "
+                             "sign out and sign in again (portal link or passkey) to add a "
+                             "passkey" % (PASSKEY_ADD_FRESH // 60)}, status=403)
             return
         try:
             if action == "options":
@@ -52561,7 +52597,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     "name": os.environ.get("AGENT_BOX_SETTINGS_USER", "agent"),
                     "exclude": [c["id"] for c in doc["credentials"]]})
             elif action == "add":
-                entry = passkey_register(body, self.headers.get("Host", ""))
+                entry = passkey_register(body, self.headers.get("Host", ""), session)
                 self._send_json({"ok": True, "id": entry["id"]})
             else:
                 self._send_json({"ok": False, "reason": "not found"}, status=404)
@@ -54394,7 +54430,15 @@ if __name__ == "__main__":
               reverse_proxy unix/@SETTINGS_SOCKET@
             }
           }
-          @cookie_settings_@USER@ header_regexp Cookie "(^|; )__Host-agent_box_auth_@USER@={$WEB_COOKIE_SECRET_@USER_ENV@}(;|$)"
+          # The password cookie is a static 30-day secret, so it must not be enough
+          # to add a passkey (a permanent way in): those two routes (and a trailing
+          # slash or suffix the daemon would still route to them) skip this branch
+          # and fall through to basic_auth, which asks for the password itself. A
+          # session cookie (portal or passkey) is judged by its age in the daemon.
+          @cookie_settings_@USER@ {
+            header_regexp Cookie "(^|; )__Host-agent_box_auth_@USER@={$WEB_COOKIE_SECRET_@USER_ENV@}(;|$)"
+            not path /@USER@/settings/passkeys/options* /@USER@/settings/passkeys/add*
+          }
           handle @cookie_settings_@USER@ {
             reverse_proxy unix/@SETTINGS_SOCKET@
           }
