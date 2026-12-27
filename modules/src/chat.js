@@ -505,7 +505,7 @@
     render();
   }
 
-  // Octicons (MIT) copy-16 and check-16; static strings, never user data.
+  // Octicons (MIT) copy-16, check-16 and reply-16; static strings, never user data.
   var SVG_OPEN = '<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="';
   var ICON_COPY = SVG_OPEN +
     "M0 6.75C0 5.784.784 5 1.75 5h1.5a.75.75 0 0 1 0 1.5h-1.5a.25.25 0 0 0-.25.25v7.5c0 .138.112.25.25.25h7.5a.25.25 0 0 0 .25-.25v-1.5a.75.75 0 0 1 1.5 0v1.5A1.75 1.75 0 0 1 9.25 16h-7.5A1.75 1.75 0 0 1 0 14.25Z" +
@@ -513,6 +513,10 @@
     '"/></svg>';
   var ICON_CHECK = SVG_OPEN +
     'M13.78 4.22a.75.75 0 0 1 0 1.06l-7.25 7.25a.75.75 0 0 1-1.06 0L2.22 9.28a.751.751 0 0 1 .018-1.042.751.751 0 0 1 1.042-.018L6 10.94l6.72-6.72a.75.75 0 0 1 1.06 0Z' +
+    '"/></svg>';
+
+  var ICON_REPLY = SVG_OPEN +
+    "M6.78 1.97a.75.75 0 0 1 0 1.06L3.81 6h6.44A4.75 4.75 0 0 1 15 10.75v2.5a.75.75 0 0 1-1.5 0v-2.5a3.25 3.25 0 0 0-3.25-3.25H3.81l2.97 2.97a.749.749 0 0 1-.326 1.275.749.749 0 0 1-.734-.215L1.47 7.28a.75.75 0 0 1 0-1.06l4.25-4.25a.75.75 0 0 1 1.06 0Z" +
     '"/></svg>';
 
   function copyText(text, button) {
@@ -589,7 +593,8 @@
         if (event.target === b && event.key === "Enter") toggleThread(item);
       });
     }
-    var reply = el("button", "replybtn", "\u21a9\ufe0e");
+    var reply = el("button", "replybtn");
+    reply.innerHTML = ICON_REPLY;
     reply.type = "button";
     reply.title = "Reply to this message";
     reply.setAttribute("aria-label", "Reply to this message");
