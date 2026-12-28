@@ -452,7 +452,11 @@ let
     # Public by design: only the JWKS and discovery document, served by caddy.
     "d /var/lib/agent-box-oidc 0755 root root - -"
     "d ${oidcPublicDir} 0755 root root - -"
-  ];
+  ] ++ lib.optionals oidcEnabled (lib.mapAttrsToList (name: u:
+    # Bind-mounted read-only into the broker at start (the passkeys the tap is
+    # checked against): it must exist before the broker does.
+    "d ${config.users.users.${name}.home}/.config/agent-box/web-sessions 0700 ${name} ${config.users.users.${name}.group} - -"
+  ) cfg.users);
   webhookSocketDir = "/run/agent-box-webhook";
   webhookSocketOf = name: "${webhookSocketDir}/${name}.sock";
   webhookStateDirOf = name: "/home/${name}/.local/state/local-webhook";
@@ -4144,12 +4148,6 @@ in
     # in further down. Every configured user gets one, not just the ones
     # with a web front door.
     systemd.tmpfiles.rules = secretsTmpfilesRules;
-    assertions = lib.optionals cfg.secrets.oidc.enable [
-      { assertion = cfg.web.enable;
-        message = "services.agent-box.secrets.oidc needs web.enable: caddy serves the discovery files."; }
-      { assertion = builtins.match "https://[A-Za-z0-9.-]+(:[0-9]+)?/oidc" oidcIssuer != null;
-        message = "services.agent-box.secrets.oidc.issuer must be an https URL ending in /oidc, with no query or fragment."; }
-    ];
     # Published HERE, not in the web-gated block: a box with web.enable off
     # still applies these rules, so the inventory has to name them too.
     # mkAfter keeps them after the web rules, the order the golden records.
@@ -5504,6 +5502,18 @@ in
       };
     };
   }
+  # Outside the secretsEnabled block on purpose: with secrets.enable off that
+  # block is dropped whole, and a request for OIDC would silently do nothing.
+  (lib.mkIf cfg.secrets.oidc.enable {
+    assertions = [
+      { assertion = cfg.secrets.enable;
+        message = "services.agent-box.secrets.oidc needs secrets.enable: the secret broker is the issuer."; }
+      { assertion = cfg.web.enable;
+        message = "services.agent-box.secrets.oidc needs web.enable: caddy serves the discovery files."; }
+      { assertion = builtins.match "https://[A-Za-z0-9.-]+(:[0-9]+)?/oidc" oidcIssuer != null;
+        message = "services.agent-box.secrets.oidc.issuer must be an https URL ending in /oidc, with no query or fragment."; }
+    ];
+  })
   (lib.mkIf cfg.email.enable {
     environment.systemPackages = [ emailCli ];
     assertions = [

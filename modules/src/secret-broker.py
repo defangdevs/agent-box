@@ -226,6 +226,13 @@ class Broker:
                     # an honest profile can reach; it is not a security boundary
                     # between sessions of one Linux user.
                     raise SecretError("this profile may not use that oidc target")
+                retry = self.job_manager.existing(profile, req)
+                if retry is not None:
+                    # An idempotent retry gets the ORIGINAL job back, whatever
+                    # has happened to the approval since (a spent single-use
+                    # tap, an expired window): start() returns it without
+                    # using or asking for anything.
+                    return {"ok": True, "jobId": retry}
                 if self.approvals is not None and self.approvals.window(target["name"], profile) is None:
                     # No tap yet: do not block the single accept loop. Reply
                     # with the approval to show the user; the caller retries
@@ -254,7 +261,7 @@ class Broker:
                 extra = {"amr": ["hwk", "user"], "key": digest}
             token = self.oidc.mint(self.user, profile, target["audience"], target["ttlSeconds"],
                                    extra=extra)
-            job_dir = make_oidc_job_dir(self.oidc_run_dir, self.uid)
+            job_dir = make_oidc_job_dir(self.oidc_run_dir)
             try:
                 token_path = os.path.join(job_dir, "token")
                 write_private_file(token_path, token, self.uid)

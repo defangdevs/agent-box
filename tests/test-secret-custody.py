@@ -1306,6 +1306,45 @@ class OidcIssuerChoice(unittest.TestCase):
         self.assertEqual(doc["issuer"], "https://box.example.org/oidc")
 
 
+class OidcHardening(unittest.TestCase):
+    """Review findings (PR 1272): files an agent user controls, root-owned job dirs, gcloud env."""
+
+    @classmethod
+    def setUpClass(cls):
+        check_crypto_available()
+        cls.lib = dict(ns)
+        exec(compile(OIDC, "oidc.py", "exec"), cls.lib)
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+
+    def test_a_fifo_never_blocks_the_broker(self):
+        fifo = os.path.join(self.tmp, "passkeys.json")
+        os.mkfifo(fifo)
+        with self.assertRaises(ns["SecretError"]):
+            self.lib["load_web_passkeys"](fifo)
+        snippet = os.path.join(self.tmp, "agent-box-domain.caddy")
+        os.mkfifo(snippet)
+        self.assertIsNone(self.lib["custom_domain_issuer"]([snippet]))
+
+    def test_a_huge_file_is_refused(self):
+        big = os.path.join(self.tmp, "big.json")
+        Path(big).write_text("x" * (self.lib["OIDC_MAX_FILE"] + 10))
+        with self.assertRaises(ns["SecretError"]):
+            self.lib["read_small_file"](big)
+
+    def test_malformed_base64_is_a_secret_error_not_a_crash(self):
+        with self.assertRaises(ns["SecretError"]):
+            self.lib["_unb64u"]("A")
+
+    def test_job_dir_is_not_writable_by_the_job(self):
+        path = self.lib["make_oidc_job_dir"](os.path.join(self.tmp, "run"))
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o711)
+
+    def test_gcloud_uses_the_same_credential_file(self):
+        self.assertIn("CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE", ns["OIDC_RESERVED_ENV"])
+
+
 class OidcDisabled(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

@@ -196,6 +196,20 @@ class JobManager:
     def _active_count(self):
         return sum(1 for j in self._jobs.values() if j.state in ACTIVE_STATES)
 
+    def existing(self, namespace, req):
+        """The id of the job an idempotent retry of `req` would return, or
+        None. Lets a caller answer a retry before it asks for anything new
+        (an approval, say): the retry must return the original job."""
+        key = req.get("idempotencyKey")
+        if key is None:
+            return None
+        with self._lock:
+            job_id = self._by_idempotency.get((namespace, key))
+            job = self._jobs.get(job_id) if job_id else None
+            if job is not None and job.fingerprint == fingerprint_request(req):
+                return job.id
+        return None
+
     def start(self, namespace, req, resolve_secret, prepare=None):
         fingerprint = fingerprint_request(req)
         key = req.get("idempotencyKey")
@@ -282,7 +296,18 @@ class JobManager:
             job.finished_at = time.time()
             return
         redact_values = list(secret_values.values()) + redact_extra
-        threading.Thread(target=self._drain, args=(job, redact_values), daemon=True).start()
+        try:
+            threading.Thread(target=self._drain, args=(job, redact_values), daemon=True).start()
+        except Exception as exc:
+            # No drain thread means nothing would ever reap the child or run
+            # the cleanup: stop the worker and clean up here, then fail the job.
+            with contextlib.suppress(Exception):
+                self.launcher.kill(job)
+            with job.lock:
+                job.state = "error"
+                job.stderr = f"failed to start: {exc}".encode("utf-8")
+                job.finished_at = time.time()
+            self._run_cleanup(job)
 
     def _drain(self, job, redact_values):
         proc = job.handle

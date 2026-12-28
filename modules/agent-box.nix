@@ -2430,9 +2430,11 @@ let
       StandardInput=null
       ProtectSystem=strict
       ReadWritePaths=/var/lib/agent-box-secrets
-      ProtectHome=true
+      # tmpfs, not true: a bind mount below an inaccessible /home does not work.
+      ProtectHome=tmpfs
       # The OIDC tap is checked against this user's web sign-in passkeys. Read-only,
-      # and "-" so a box without the directory still starts the broker.
+      # and "-" so a box without the directory still starts the broker (the directory
+      # is precreated by tmpfiles, since a mount source made later is never seen).
       BindReadOnlyPaths=-/home/%i/.config/agent-box/web-sessions
       PrivateDevices=true
       ProtectKernelTunables=true
@@ -2702,7 +2704,11 @@ let
     # Public by design: only the JWKS and discovery document, served by caddy.
     "d /var/lib/agent-box-oidc 0755 root root - -"
     "d ${oidcPublicDir} 0755 root root - -"
-  ];
+  ] ++ lib.optionals oidcEnabled (lib.mapAttrsToList (name: u:
+    # Bind-mounted read-only into the broker at start (the passkeys the tap is
+    # checked against): it must exist before the broker does.
+    "d ${config.users.users.${name}.home}/.config/agent-box/web-sessions 0700 ${name} ${config.users.users.${name}.group} - -"
+  ) cfg.users);
   webhookSocketDir = "/run/agent-box-webhook";
   webhookSocketOf = name: "${webhookSocketDir}/${name}.sock";
   webhookStateDirOf = name: "/home/${name}/.local/state/local-webhook";
@@ -3722,7 +3728,8 @@ OIDC_MAX_WINDOW = 28800
 OIDC_RESERVED_ENV = (
     "AGENT_BOX_OIDC_TOKEN", "ARM_OIDC_TOKEN", "AWS_WEB_IDENTITY_TOKEN_FILE",
     "AWS_ROLE_ARN", "AWS_ROLE_SESSION_NAME", "AZURE_FEDERATED_TOKEN_FILE",
-    "AZURE_CLIENT_ID", "AZURE_TENANT_ID", "GOOGLE_APPLICATION_CREDENTIALS")
+    "AZURE_CLIENT_ID", "AZURE_TENANT_ID", "GOOGLE_APPLICATION_CREDENTIALS",
+    "CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE")
 
 
 class SecretError(Exception):
@@ -4471,6 +4478,20 @@ class JobManager:
     def _active_count(self):
         return sum(1 for j in self._jobs.values() if j.state in ACTIVE_STATES)
 
+    def existing(self, namespace, req):
+        """The id of the job an idempotent retry of `req` would return, or
+        None. Lets a caller answer a retry before it asks for anything new
+        (an approval, say): the retry must return the original job."""
+        key = req.get("idempotencyKey")
+        if key is None:
+            return None
+        with self._lock:
+            job_id = self._by_idempotency.get((namespace, key))
+            job = self._jobs.get(job_id) if job_id else None
+            if job is not None and job.fingerprint == fingerprint_request(req):
+                return job.id
+        return None
+
     def start(self, namespace, req, resolve_secret, prepare=None):
         fingerprint = fingerprint_request(req)
         key = req.get("idempotencyKey")
@@ -4557,7 +4578,18 @@ class JobManager:
             job.finished_at = time.time()
             return
         redact_values = list(secret_values.values()) + redact_extra
-        threading.Thread(target=self._drain, args=(job, redact_values), daemon=True).start()
+        try:
+            threading.Thread(target=self._drain, args=(job, redact_values), daemon=True).start()
+        except Exception as exc:
+            # No drain thread means nothing would ever reap the child or run
+            # the cleanup: stop the worker and clean up here, then fail the job.
+            with contextlib.suppress(Exception):
+                self.launcher.kill(job)
+            with job.lock:
+                job.state = "error"
+                job.stderr = f"failed to start: {exc}".encode("utf-8")
+                job.finished_at = time.time()
+            self._run_cleanup(job)
 
     def _drain(self, job, redact_values):
         proc = job.handle
@@ -4915,9 +4947,11 @@ def format_hint(candidates):
 # the helpers of secret-protocol.py, and needs `cryptography`.
 import base64
 import contextlib
+import fcntl
 import json
 import os
 import re
+import stat
 import tempfile
 import threading
 import time
@@ -4929,6 +4963,39 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 
 OIDC_ALG = "ES256"
+
+
+OIDC_MAX_FILE = 262144
+
+
+def read_small_file(path, limit=OIDC_MAX_FILE):
+    """Text of a regular file of at most `limit` bytes; None when absent.
+
+    Several of these files are written by the agent user (the custom-domain
+    snippet, the passkey list) and read by a ROOT process in its single request
+    loop, so a FIFO, a symlink or a huge file must never block or exhaust it:
+    O_NONBLOCK | O_NOFOLLOW, fstat must say regular file, and the read is
+    bounded. Raises SecretError for anything else that is not readable."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise SecretError("unreadable file") from exc
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise SecretError("not a regular file")
+        data = os.read(fd, limit + 1)
+    except OSError as exc:
+        raise SecretError("unreadable file") from exc
+    finally:
+        os.close(fd)
+    if len(data) > limit:
+        raise SecretError("file too large")
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise SecretError("file is not text") from exc
 
 
 def _b64u(data):
@@ -5016,22 +5083,47 @@ class OidcIssuer:
         self.host = parsed.hostname
         self.key = key
         self.jwk = public_jwk(key)
-        if public_dir:
-            # Static, public by design: caddy serves these; no code runs per request.
-            _write_public(public_dir, "jwks.json", {"keys": [self.jwk]})
-            _write_public(public_dir, "openid-configuration.json", discovery_document(self.issuer))
+        self.public_dir = public_dir
+        self._publish()
 
     def subject(self, user, profile):
         q = urllib.parse.quote
         return f"box:{q(self.host, safe=''')}:user:{q(user, safe=''')}:profile:{q(profile, safe=''')}"
 
-    def mint(self, user, profile, audience, ttl=None, now=None, extra=None):
-        if self.pin_path:
-            pinned = read_pin(self.pin_path)
-            if pinned is None:
+    def _publish(self):
+        if self.public_dir:
+            # Static, public by design: caddy serves these; no code runs per request.
+            _write_public(self.public_dir, "jwks.json", {"keys": [self.jwk]})
+            _write_public(self.public_dir, "openid-configuration.json", discovery_document(self.issuer))
+
+    def _ensure_pin(self):
+        """The first token pins this issuer for the whole box. Brokers of
+        several users share the pin and the public files, so deciding the pin
+        and publishing the matching discovery document happen under one lock,
+        and the pin is read back: a broker that lost the race refuses to sign
+        for an issuer that is not the pinned one."""
+        if not self.pin_path:
+            return
+        pinned = read_pin(self.pin_path)
+        if pinned == self.issuer:
+            return
+        if pinned is not None:
+            raise SecretError("oidc issuer changed since the first token; restart the broker")
+        directory = os.path.dirname(self.pin_path) or "."
+        os.makedirs(directory, mode=0o755, exist_ok=True)
+        lock = os.open(self.pin_path + ".lock", os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if read_pin(self.pin_path) is None:
                 write_pin(self.pin_path, self.issuer)
-            elif pinned != self.issuer:
+            if read_pin(self.pin_path) != self.issuer:
                 raise SecretError("oidc issuer changed since the first token; restart the broker")
+            self._publish()
+        finally:
+            os.close(lock)
+
+    def mint(self, user, profile, audience, ttl=None, now=None, extra=None):
+        self._ensure_pin()
         ttl = OIDC_DEFAULT_TTL if ttl is None else ttl
         now = int(time.time() if now is None else now)
         header = {"alg": OIDC_ALG, "typ": "JWT", "kid": self.jwk["kid"]}
@@ -5114,11 +5206,11 @@ def load_targets(path):
     if not path:
         return {}
     try:
-        with open(path, "r", encoding="utf-8") as handle:
-            doc = json.load(handle)
-    except FileNotFoundError:
-        return {}
-    except (OSError, ValueError) as exc:
+        text = read_small_file(path)
+        if text is None:
+            return {}
+        doc = json.loads(text)
+    except (SecretError, ValueError) as exc:
         raise SecretError("oidc targets unreadable") from exc
     items = doc.get("targets") if isinstance(doc, dict) else None
     if not isinstance(items, dict):
@@ -5152,6 +5244,9 @@ def target_env(target, token_path, session, config_path=None, token=None):
                     "AZURE_TENANT_ID": target["tenantId"]})
     else:
         env["GOOGLE_APPLICATION_CREDENTIALS"] = config_path
+        # gcloud's own login does not read ADC: point it at the same file, so
+        # it neither fails on a fresh config nor runs as an existing login.
+        env["CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE"] = config_path
     if target["deliverEnv"]:
         env[OIDC_TOKEN_ENV] = token
         for name in CLOUDS[cloud]["token_env"]:
@@ -5159,13 +5254,13 @@ def target_env(target, token_path, session, config_path=None, token=None):
     return env
 
 
-def make_oidc_job_dir(run_dir, uid):
-    """A fresh 0700 directory the job's user owns, on the broker's tmpfs."""
+def make_oidc_job_dir(run_dir):
+    """A fresh directory on the broker's tmpfs, owned by the broker (root) and
+    only traversable (0711): the job reads the files it is told about but
+    cannot add entries, so removing the files and the directory always works."""
     os.makedirs(run_dir, mode=0o711, exist_ok=True)
     path = tempfile.mkdtemp(prefix="job-", dir=run_dir)
-    os.chmod(path, 0o700)
-    if os.getuid() == 0:
-        os.chown(path, uid, -1)
+    os.chmod(path, 0o711)
     return path
 
 
@@ -5205,19 +5300,21 @@ _LOCAL_ORIGIN_RE = re.compile(r"^http://localhost(:[0-9]{1,5})?\Z")
 def _unb64u(text, limit=8192):
     if not isinstance(text, str) or len(text) > limit or not _B64U_RE.match(text):
         raise SecretError("not base64url")
-    return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+    try:
+        return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+    except (ValueError, TypeError) as exc:  # binascii.Error is a ValueError
+        raise SecretError("not base64url") from exc
 
 
 def load_web_passkeys(path):
     """[{id, spki, rp_id}] from the settings daemon's passkey store. Read on
     every use, never cached: a removed passkey must stop counting at once."""
     try:
-        with open(path, "r", encoding="utf-8") as handle:
-            doc = json.load(handle)
-        items = doc["credentials"]
-    except FileNotFoundError:
-        return []
-    except (OSError, ValueError, KeyError, TypeError) as exc:
+        text = read_small_file(path)
+        if text is None:
+            return []
+        items = json.loads(text)["credentials"]
+    except (SecretError, ValueError, KeyError, TypeError, RecursionError) as exc:
         raise SecretError("passkey list unreadable") from exc
     out = []
     for item in items if isinstance(items, list) else []:
@@ -5310,18 +5407,35 @@ class Approvals:
         for name in [n for n, w in self.windows.items() if w["until"] <= now]:
             self.windows.pop(name)
 
+    def _live(self, key, enrolled):
+        """The window under `key` if it has not run out and its passkey is
+        still enrolled; otherwise it is dropped (a removed passkey must stop
+        counting at once, not at the window's end)."""
+        win = self.windows.get(key)
+        if win is None:
+            return None
+        if win["until"] <= self.clock() or win["key"] not in enrolled:
+            self.windows.pop(key)
+            return None
+        return win
+
+    def _enrolled(self):
+        return {k["id"] for k in load_web_passkeys(self.passkeys_path)}
+
     def window(self, target_name, profile):
         """The open window for a target, or None."""
+        enrolled = self._enrolled()
         with self.lock:
             self._reap()
-            win = self.windows.get((profile, target_name))
+            win = self._live((profile, target_name), enrolled)
             return dict(win) if win is not None else None
 
     def consume(self, target_name, profile):
         """Count one mint against the window; a window of 0 seconds is a
         single-use approval."""
+        enrolled = self._enrolled()
         with self.lock:
-            window = self.windows.get((profile, target_name))
+            window = self._live((profile, target_name), enrolled)
             if window is None:
                 return None
             if window["uses"] is not None:
@@ -5425,10 +5539,12 @@ def custom_domain_issuer(paths):
     """https://<name>/oidc for the first snippet that names a valid DNS name."""
     for path in paths:
         try:
-            with open(path, "r", encoding="utf-8") as handle:
-                first = handle.readline().rstrip("\n")
-        except (OSError, UnicodeDecodeError):
+            text = read_small_file(path, 4096)
+        except SecretError:
+            continue   # a FIFO, a symlink, a huge file: not ours, skip it
+        if text is None:
             continue
+        first = text.split("\n", 1)[0]
         if not first.startswith(CUSTOM_DOMAIN_MARK):
             continue
         name = first[len(CUSTOM_DOMAIN_MARK):].strip().lower()
@@ -5439,13 +5555,10 @@ def custom_domain_issuer(paths):
 
 def read_pin(path):
     try:
-        with open(path, "r", encoding="utf-8") as handle:
-            value = handle.read().strip()
-    except FileNotFoundError:
-        return None
-    except (OSError, UnicodeDecodeError) as exc:
+        value = read_small_file(path, 4096)
+    except SecretError as exc:
         raise SecretError("oidc issuer pin unreadable") from exc
-    return value or None
+    return (value or "").strip() or None
 
 
 def write_pin(path, issuer):
@@ -5902,6 +6015,13 @@ class Broker:
                     # an honest profile can reach; it is not a security boundary
                     # between sessions of one Linux user.
                     raise SecretError("this profile may not use that oidc target")
+                retry = self.job_manager.existing(profile, req)
+                if retry is not None:
+                    # An idempotent retry gets the ORIGINAL job back, whatever
+                    # has happened to the approval since (a spent single-use
+                    # tap, an expired window): start() returns it without
+                    # using or asking for anything.
+                    return {"ok": True, "jobId": retry}
                 if self.approvals is not None and self.approvals.window(target["name"], profile) is None:
                     # No tap yet: do not block the single accept loop. Reply
                     # with the approval to show the user; the caller retries
@@ -5930,7 +6050,7 @@ class Broker:
                 extra = {"amr": ["hwk", "user"], "key": digest}
             token = self.oidc.mint(self.user, profile, target["audience"], target["ttlSeconds"],
                                    extra=extra)
-            job_dir = make_oidc_job_dir(self.oidc_run_dir, self.uid)
+            job_dir = make_oidc_job_dir(self.oidc_run_dir)
             try:
                 token_path = os.path.join(job_dir, "token")
                 write_private_file(token_path, token, self.uid)
@@ -31704,12 +31824,6 @@ in
     # in further down. Every configured user gets one, not just the ones
     # with a web front door.
     systemd.tmpfiles.rules = secretsTmpfilesRules;
-    assertions = lib.optionals cfg.secrets.oidc.enable [
-      { assertion = cfg.web.enable;
-        message = "services.agent-box.secrets.oidc needs web.enable: caddy serves the discovery files."; }
-      { assertion = builtins.match "https://[A-Za-z0-9.-]+(:[0-9]+)?/oidc" oidcIssuer != null;
-        message = "services.agent-box.secrets.oidc.issuer must be an https URL ending in /oidc, with no query or fragment."; }
-    ];
     # Published HERE, not in the web-gated block: a box with web.enable off
     # still applies these rules, so the inventory has to name them too.
     # mkAfter keeps them after the web rules, the order the golden records.
@@ -44491,7 +44605,7 @@ var qrcode = function() {
       var meta = document.querySelector('meta[name="agent-box-oidc"]');
       return meta ? meta.getAttribute("content") : "";
     }
-    var active = null, answered = {}, polling = false, enabled = true;
+    var active = null, answered = {}, dismissed = {}, polling = false, enabled = true, nextDisabledCheck = 0;
     function post(path, body) {
       return fetch(base() + path, {
         method: "POST", credentials: "same-origin",
@@ -44521,7 +44635,11 @@ var qrcode = function() {
         Math.max(1, request.expiresIn || 60) * 1000);
       deny.addEventListener("click", function () {
         me.abort.abort();
-        post("/deny", { id: request.id }).then(done, release);
+        // Only a denial the broker accepted ends the request; if it did not
+        // arrive, the request stays eligible and shows again on the next poll.
+        post("/deny", { id: request.id }).then(function (reply) {
+          if (reply && reply.ok) { done(); } else { release(); }
+        }, release);
       });
       navigator.credentials.get({ signal: me.abort.signal, publicKey: {
         challenge: unb64u(request.challenge), rpId: location.hostname,
@@ -44538,22 +44656,30 @@ var qrcode = function() {
         }).then(function (reply) {
           // A refused tap leaves the request pending: show it again on the next poll.
           if (reply.ok) { done(); } else { release(); }
-        });
+        }, release);   // a network failure releases the prompt, not "answered"
       }, function () {
         // Cancelled or no matching passkey on this host: leave it pending so
-        // another device can answer; the broker expires it by itself.
+        // another device can answer (the broker expires it by itself), but do
+        // not show it again here, or it would starve every later request.
+        dismissed[request.id] = true;
         release();
       });
     }
     function poll() {
-      if (!enabled || active || polling) { return; }
+      if (active || polling) { return; }
+      // "enabled: false" also means the broker was briefly unreachable, so it
+      // only slows the poll down; it never stops it for the life of the page.
+      if (!enabled && Date.now() < nextDisabledCheck) { return; }
       polling = true;
       fetch(base() + "/pending", { credentials: "same-origin" })
         .then(function (r) { return r.json(); })
         .then(function (reply) {
           try {
             enabled = reply.enabled !== false;
-            var fresh = (reply.pending || []).filter(function (item) { return !answered[item.id]; });
+            if (!enabled) { nextDisabledCheck = Date.now() + 30000; }
+            var fresh = (reply.pending || []).filter(function (item) {
+              return !answered[item.id] && !dismissed[item.id];
+            });
             if (fresh.length && !active) { prompt(fresh[0]); }
           } finally { polling = false; }
         }, function () { polling = false; });
@@ -57162,6 +57288,18 @@ if __name__ == "__main__":
       };
     };
   }
+  # Outside the secretsEnabled block on purpose: with secrets.enable off that
+  # block is dropped whole, and a request for OIDC would silently do nothing.
+  (lib.mkIf cfg.secrets.oidc.enable {
+    assertions = [
+      { assertion = cfg.secrets.enable;
+        message = "services.agent-box.secrets.oidc needs secrets.enable: the secret broker is the issuer."; }
+      { assertion = cfg.web.enable;
+        message = "services.agent-box.secrets.oidc needs web.enable: caddy serves the discovery files."; }
+      { assertion = builtins.match "https://[A-Za-z0-9.-]+(:[0-9]+)?/oidc" oidcIssuer != null;
+        message = "services.agent-box.secrets.oidc.issuer must be an https URL ending in /oidc, with no query or fragment."; }
+    ];
+  })
   (lib.mkIf cfg.email.enable {
     environment.systemPackages = [ emailCli ];
     assertions = [

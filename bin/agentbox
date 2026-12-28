@@ -4101,6 +4101,10 @@ class Renderer:
                 f"d {u.home}/.config 0755 {u.name} {u.name} - -",
                 f"d {u.home}/.config/agent-box 0700 {u.name} {u.name} - -",
             ]
+            if self.spec.oidc_active:
+                # The secret broker bind-mounts this (read-only) at start; a
+                # directory created later would never appear in its namespace.
+                lines.append(f"d {u.home}/.config/agent-box/web-sessions 0700 {u.name} {u.name} - -")
         if self.spec.webhook_enable:
             lines.append("d /run/agent-box-webhook 0755 root root - -")
         if self.spec.secrets_enable:
@@ -5117,6 +5121,25 @@ def commit(tree, args):
             # running, so a changed root user would keep the old uid.
             if Path(path).name == REBOOT_HELPER_UNIT:
                 tree.settings_restart.add(REBOOT_HELPER_UNIT)
+            # The secret broker reads its OIDC issuer and targets once, at
+            # start. A changed drop-in (issuer, paths) or targets file would
+            # otherwise leave an ACTIVE broker on the old configuration, e.g.
+            # still answering "oidc is not enabled". An unchanged re-apply
+            # restarts nothing.
+            broker_drop_in = re.fullmatch(
+                rf"{re.escape(SECRET_BROKER_UNIT_PREFIX)}([a-z_][a-z0-9_-]*)\.service\.d",
+                Path(path).parent.name)
+            if broker_drop_in and Path(path).name == "10-host.conf":
+                tree.settings_restart.add(
+                    f"{SECRET_BROKER_UNIT_PREFIX}{broker_drop_in.group(1)}.service")
+            if str(path).endswith(OIDC_TARGETS_FILE):
+                for other in tree.files:
+                    again = re.fullmatch(
+                        rf"{re.escape(SECRET_BROKER_UNIT_PREFIX)}([a-z_][a-z0-9_-]*)\.service\.d",
+                        Path(other).parent.name)
+                    if again and Path(other).name == "10-host.conf":
+                        tree.settings_restart.add(
+                            f"{SECRET_BROKER_UNIT_PREFIX}{again.group(1)}.service")
     for link, target in sorted(tree.links):
         if link_if_changed(link, target, args.dry_run):
             changed += 1

@@ -16,9 +16,11 @@
 # the helpers of secret-protocol.py, and needs `cryptography`.
 import base64
 import contextlib
+import fcntl
 import json
 import os
 import re
+import stat
 import tempfile
 import threading
 import time
@@ -30,6 +32,39 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 
 OIDC_ALG = "ES256"
+
+
+OIDC_MAX_FILE = 262144
+
+
+def read_small_file(path, limit=OIDC_MAX_FILE):
+    """Text of a regular file of at most `limit` bytes; None when absent.
+
+    Several of these files are written by the agent user (the custom-domain
+    snippet, the passkey list) and read by a ROOT process in its single request
+    loop, so a FIFO, a symlink or a huge file must never block or exhaust it:
+    O_NONBLOCK | O_NOFOLLOW, fstat must say regular file, and the read is
+    bounded. Raises SecretError for anything else that is not readable."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise SecretError("unreadable file") from exc
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise SecretError("not a regular file")
+        data = os.read(fd, limit + 1)
+    except OSError as exc:
+        raise SecretError("unreadable file") from exc
+    finally:
+        os.close(fd)
+    if len(data) > limit:
+        raise SecretError("file too large")
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise SecretError("file is not text") from exc
 
 
 def _b64u(data):
@@ -117,22 +152,47 @@ class OidcIssuer:
         self.host = parsed.hostname
         self.key = key
         self.jwk = public_jwk(key)
-        if public_dir:
-            # Static, public by design: caddy serves these; no code runs per request.
-            _write_public(public_dir, "jwks.json", {"keys": [self.jwk]})
-            _write_public(public_dir, "openid-configuration.json", discovery_document(self.issuer))
+        self.public_dir = public_dir
+        self._publish()
 
     def subject(self, user, profile):
         q = urllib.parse.quote
         return f"box:{q(self.host, safe='')}:user:{q(user, safe='')}:profile:{q(profile, safe='')}"
 
-    def mint(self, user, profile, audience, ttl=None, now=None, extra=None):
-        if self.pin_path:
-            pinned = read_pin(self.pin_path)
-            if pinned is None:
+    def _publish(self):
+        if self.public_dir:
+            # Static, public by design: caddy serves these; no code runs per request.
+            _write_public(self.public_dir, "jwks.json", {"keys": [self.jwk]})
+            _write_public(self.public_dir, "openid-configuration.json", discovery_document(self.issuer))
+
+    def _ensure_pin(self):
+        """The first token pins this issuer for the whole box. Brokers of
+        several users share the pin and the public files, so deciding the pin
+        and publishing the matching discovery document happen under one lock,
+        and the pin is read back: a broker that lost the race refuses to sign
+        for an issuer that is not the pinned one."""
+        if not self.pin_path:
+            return
+        pinned = read_pin(self.pin_path)
+        if pinned == self.issuer:
+            return
+        if pinned is not None:
+            raise SecretError("oidc issuer changed since the first token; restart the broker")
+        directory = os.path.dirname(self.pin_path) or "."
+        os.makedirs(directory, mode=0o755, exist_ok=True)
+        lock = os.open(self.pin_path + ".lock", os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if read_pin(self.pin_path) is None:
                 write_pin(self.pin_path, self.issuer)
-            elif pinned != self.issuer:
+            if read_pin(self.pin_path) != self.issuer:
                 raise SecretError("oidc issuer changed since the first token; restart the broker")
+            self._publish()
+        finally:
+            os.close(lock)
+
+    def mint(self, user, profile, audience, ttl=None, now=None, extra=None):
+        self._ensure_pin()
         ttl = OIDC_DEFAULT_TTL if ttl is None else ttl
         now = int(time.time() if now is None else now)
         header = {"alg": OIDC_ALG, "typ": "JWT", "kid": self.jwk["kid"]}
@@ -215,11 +275,11 @@ def load_targets(path):
     if not path:
         return {}
     try:
-        with open(path, "r", encoding="utf-8") as handle:
-            doc = json.load(handle)
-    except FileNotFoundError:
-        return {}
-    except (OSError, ValueError) as exc:
+        text = read_small_file(path)
+        if text is None:
+            return {}
+        doc = json.loads(text)
+    except (SecretError, ValueError) as exc:
         raise SecretError("oidc targets unreadable") from exc
     items = doc.get("targets") if isinstance(doc, dict) else None
     if not isinstance(items, dict):
@@ -253,6 +313,9 @@ def target_env(target, token_path, session, config_path=None, token=None):
                     "AZURE_TENANT_ID": target["tenantId"]})
     else:
         env["GOOGLE_APPLICATION_CREDENTIALS"] = config_path
+        # gcloud's own login does not read ADC: point it at the same file, so
+        # it neither fails on a fresh config nor runs as an existing login.
+        env["CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE"] = config_path
     if target["deliverEnv"]:
         env[OIDC_TOKEN_ENV] = token
         for name in CLOUDS[cloud]["token_env"]:
@@ -260,13 +323,13 @@ def target_env(target, token_path, session, config_path=None, token=None):
     return env
 
 
-def make_oidc_job_dir(run_dir, uid):
-    """A fresh 0700 directory the job's user owns, on the broker's tmpfs."""
+def make_oidc_job_dir(run_dir):
+    """A fresh directory on the broker's tmpfs, owned by the broker (root) and
+    only traversable (0711): the job reads the files it is told about but
+    cannot add entries, so removing the files and the directory always works."""
     os.makedirs(run_dir, mode=0o711, exist_ok=True)
     path = tempfile.mkdtemp(prefix="job-", dir=run_dir)
-    os.chmod(path, 0o700)
-    if os.getuid() == 0:
-        os.chown(path, uid, -1)
+    os.chmod(path, 0o711)
     return path
 
 
@@ -306,19 +369,21 @@ _LOCAL_ORIGIN_RE = re.compile(r"^http://localhost(:[0-9]{1,5})?\Z")
 def _unb64u(text, limit=8192):
     if not isinstance(text, str) or len(text) > limit or not _B64U_RE.match(text):
         raise SecretError("not base64url")
-    return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+    try:
+        return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+    except (ValueError, TypeError) as exc:  # binascii.Error is a ValueError
+        raise SecretError("not base64url") from exc
 
 
 def load_web_passkeys(path):
     """[{id, spki, rp_id}] from the settings daemon's passkey store. Read on
     every use, never cached: a removed passkey must stop counting at once."""
     try:
-        with open(path, "r", encoding="utf-8") as handle:
-            doc = json.load(handle)
-        items = doc["credentials"]
-    except FileNotFoundError:
-        return []
-    except (OSError, ValueError, KeyError, TypeError) as exc:
+        text = read_small_file(path)
+        if text is None:
+            return []
+        items = json.loads(text)["credentials"]
+    except (SecretError, ValueError, KeyError, TypeError, RecursionError) as exc:
         raise SecretError("passkey list unreadable") from exc
     out = []
     for item in items if isinstance(items, list) else []:
@@ -411,18 +476,35 @@ class Approvals:
         for name in [n for n, w in self.windows.items() if w["until"] <= now]:
             self.windows.pop(name)
 
+    def _live(self, key, enrolled):
+        """The window under `key` if it has not run out and its passkey is
+        still enrolled; otherwise it is dropped (a removed passkey must stop
+        counting at once, not at the window's end)."""
+        win = self.windows.get(key)
+        if win is None:
+            return None
+        if win["until"] <= self.clock() or win["key"] not in enrolled:
+            self.windows.pop(key)
+            return None
+        return win
+
+    def _enrolled(self):
+        return {k["id"] for k in load_web_passkeys(self.passkeys_path)}
+
     def window(self, target_name, profile):
         """The open window for a target, or None."""
+        enrolled = self._enrolled()
         with self.lock:
             self._reap()
-            win = self.windows.get((profile, target_name))
+            win = self._live((profile, target_name), enrolled)
             return dict(win) if win is not None else None
 
     def consume(self, target_name, profile):
         """Count one mint against the window; a window of 0 seconds is a
         single-use approval."""
+        enrolled = self._enrolled()
         with self.lock:
-            window = self.windows.get((profile, target_name))
+            window = self._live((profile, target_name), enrolled)
             if window is None:
                 return None
             if window["uses"] is not None:
@@ -526,10 +608,12 @@ def custom_domain_issuer(paths):
     """https://<name>/oidc for the first snippet that names a valid DNS name."""
     for path in paths:
         try:
-            with open(path, "r", encoding="utf-8") as handle:
-                first = handle.readline().rstrip("\n")
-        except (OSError, UnicodeDecodeError):
+            text = read_small_file(path, 4096)
+        except SecretError:
+            continue   # a FIFO, a symlink, a huge file: not ours, skip it
+        if text is None:
             continue
+        first = text.split("\n", 1)[0]
         if not first.startswith(CUSTOM_DOMAIN_MARK):
             continue
         name = first[len(CUSTOM_DOMAIN_MARK):].strip().lower()
@@ -540,13 +624,10 @@ def custom_domain_issuer(paths):
 
 def read_pin(path):
     try:
-        with open(path, "r", encoding="utf-8") as handle:
-            value = handle.read().strip()
-    except FileNotFoundError:
-        return None
-    except (OSError, UnicodeDecodeError) as exc:
+        value = read_small_file(path, 4096)
+    except SecretError as exc:
         raise SecretError("oidc issuer pin unreadable") from exc
-    return value or None
+    return (value or "").strip() or None
 
 
 def write_pin(path, issuer):

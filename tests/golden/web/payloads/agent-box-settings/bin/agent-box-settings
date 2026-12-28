@@ -13315,7 +13315,7 @@ var qrcode = function() {
       var meta = document.querySelector('meta[name="agent-box-oidc"]');
       return meta ? meta.getAttribute("content") : "";
     }
-    var active = null, answered = {}, polling = false, enabled = true;
+    var active = null, answered = {}, dismissed = {}, polling = false, enabled = true, nextDisabledCheck = 0;
     function post(path, body) {
       return fetch(base() + path, {
         method: "POST", credentials: "same-origin",
@@ -13345,7 +13345,11 @@ var qrcode = function() {
         Math.max(1, request.expiresIn || 60) * 1000);
       deny.addEventListener("click", function () {
         me.abort.abort();
-        post("/deny", { id: request.id }).then(done, release);
+        // Only a denial the broker accepted ends the request; if it did not
+        // arrive, the request stays eligible and shows again on the next poll.
+        post("/deny", { id: request.id }).then(function (reply) {
+          if (reply && reply.ok) { done(); } else { release(); }
+        }, release);
       });
       navigator.credentials.get({ signal: me.abort.signal, publicKey: {
         challenge: unb64u(request.challenge), rpId: location.hostname,
@@ -13362,22 +13366,30 @@ var qrcode = function() {
         }).then(function (reply) {
           // A refused tap leaves the request pending: show it again on the next poll.
           if (reply.ok) { done(); } else { release(); }
-        });
+        }, release);   // a network failure releases the prompt, not "answered"
       }, function () {
         // Cancelled or no matching passkey on this host: leave it pending so
-        // another device can answer; the broker expires it by itself.
+        // another device can answer (the broker expires it by itself), but do
+        // not show it again here, or it would starve every later request.
+        dismissed[request.id] = true;
         release();
       });
     }
     function poll() {
-      if (!enabled || active || polling) { return; }
+      if (active || polling) { return; }
+      // "enabled: false" also means the broker was briefly unreachable, so it
+      // only slows the poll down; it never stops it for the life of the page.
+      if (!enabled && Date.now() < nextDisabledCheck) { return; }
       polling = true;
       fetch(base() + "/pending", { credentials: "same-origin" })
         .then(function (r) { return r.json(); })
         .then(function (reply) {
           try {
             enabled = reply.enabled !== false;
-            var fresh = (reply.pending || []).filter(function (item) { return !answered[item.id]; });
+            if (!enabled) { nextDisabledCheck = Date.now() + 30000; }
+            var fresh = (reply.pending || []).filter(function (item) {
+              return !answered[item.id] && !dismissed[item.id];
+            });
             if (fresh.length && !active) { prompt(fresh[0]); }
           } finally { polling = false; }
         }, function () { polling = false; });
