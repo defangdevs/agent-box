@@ -58,6 +58,7 @@ def fingerprint_request(req):
         "cwd": req.get("cwd"),
         "env": req.get("env", {}),
         "timeoutMs": req.get("timeoutMs"),
+        "oidc": req.get("oidc"),
     }
     blob = json.dumps(material, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(blob).hexdigest()
@@ -80,6 +81,7 @@ class Job:
         self.stdout_truncated = False
         self.stderr_truncated = False
         self.handle = None  # set by the Launcher; opaque to everything else
+        self.cleanup = None  # set by `prepare`; run once when the job is over
         self.lock = threading.Lock()
 
     def public(self):
@@ -194,7 +196,21 @@ class JobManager:
     def _active_count(self):
         return sum(1 for j in self._jobs.values() if j.state in ACTIVE_STATES)
 
-    def start(self, namespace, req, resolve_secret):
+    def existing(self, namespace, req):
+        """The id of the job an idempotent retry of `req` would return, or
+        None. Lets a caller answer a retry before it asks for anything new
+        (an approval, say): the retry must return the original job."""
+        key = req.get("idempotencyKey")
+        if key is None:
+            return None
+        with self._lock:
+            job_id = self._by_idempotency.get((namespace, key))
+            job = self._jobs.get(job_id) if job_id else None
+            if job is not None and job.fingerprint == fingerprint_request(req):
+                return job.id
+        return None
+
+    def start(self, namespace, req, resolve_secret, prepare=None):
         fingerprint = fingerprint_request(req)
         key = req.get("idempotencyKey")
         with self._lock:
@@ -216,7 +232,7 @@ class JobManager:
             if key is not None:
                 self._by_idempotency[(namespace, key)] = job.id
         try:
-            self._dispatch(job, req, resolve_secret)
+            self._dispatch(job, req, resolve_secret, prepare)
         except Exception:
             # Anything unexpected (an OSError reading a record, say) must
             # not leave the registered job "pending": two of those would
@@ -228,7 +244,7 @@ class JobManager:
                     job.finished_at = time.time()
         return job.id
 
-    def _dispatch(self, job, req, resolve_secret):
+    def _dispatch(self, job, req, resolve_secret, prepare=None):
         names = req.get("secretNames", [])
         secret_values = {}
         for name in names:
@@ -247,12 +263,29 @@ class JobManager:
             secret_values[name] = value
         argv_or_command = req["argv"] if "argv" in req else req["command"]
         shell = req.get("shell")
+        job_env = req.get("env", {})
+        redact_extra = []
+        if prepare is not None:
+            # Lazy, like resolve_secret: only a job that really starts gets
+            # its files and env (an idempotent retry never reaches here).
+            # `prepare(job)` returns (env, cleanup, redact_values); cleanup runs exactly once
+            # when the job ends, however it ends.
+            try:
+                extra_env, job.cleanup, extra_redact = prepare(job)
+            except SecretError as exc:
+                job.state = "error"
+                job.stderr = str(exc).encode("utf-8")
+                job.finished_at = time.time()
+                return
+            job_env = {**job_env, **extra_env}
+            redact_extra = list(extra_redact)
         job.started_at = time.time()
         job.state = "running"
         try:
             self.launcher.start(job, argv_or_command, shell, secret_values,
-                                req.get("env", {}), req.get("cwd"))
+                                job_env, req.get("cwd"))
         except Exception as exc:
+            self._run_cleanup(job)
             # A job that failed to even START (systemd-run missing, a fork
             # failure, a frame too large for the pipe) must not stay
             # "running" forever: that leaks one of this user's 2 job slots
@@ -262,8 +295,19 @@ class JobManager:
             job.stderr = f"failed to start: {exc}".encode("utf-8")
             job.finished_at = time.time()
             return
-        redact_values = list(secret_values.values())
-        threading.Thread(target=self._drain, args=(job, redact_values), daemon=True).start()
+        redact_values = list(secret_values.values()) + redact_extra
+        try:
+            threading.Thread(target=self._drain, args=(job, redact_values), daemon=True).start()
+        except Exception as exc:
+            # No drain thread means nothing would ever reap the child or run
+            # the cleanup: stop the worker and clean up here, then fail the job.
+            with contextlib.suppress(Exception):
+                self.launcher.kill(job)
+            with job.lock:
+                job.state = "error"
+                job.stderr = f"failed to start: {exc}".encode("utf-8")
+                job.finished_at = time.time()
+            self._run_cleanup(job)
 
     def _drain(self, job, redact_values):
         proc = job.handle
@@ -368,6 +412,15 @@ class JobManager:
                 rc = self.launcher.poll(job)
                 job.exit_code = rc
                 job.state = "done" if rc == 0 else "error"
+        self._run_cleanup(job)
+
+    @staticmethod
+    def _run_cleanup(job):
+        with job.lock:
+            cleanup, job.cleanup = job.cleanup, None
+        if cleanup is not None:
+            with contextlib.suppress(Exception):
+                cleanup()
 
     def status(self, namespace, job_id):
         job = self._jobs.get(job_id)

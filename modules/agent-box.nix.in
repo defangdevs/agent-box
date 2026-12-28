@@ -434,10 +434,29 @@ let
   # these the unit fails 226/NAMESPACE (ReadWritePaths= names a directory
   # that does not exist). The broker block also publishes them in
   # internal.tmpfilesRules, whether or not web is enabled.
+  oidcEnabled = secretsEnabled && cfg.secrets.oidc.enable;
+  oidcPublicDir = "/var/lib/agent-box-oidc/public";
+  # The deployment default; an explicit option or the custom domain Settings
+  # wrote (read by the broker at start, pinned at the first token) wins.
+  oidcDefaultIssuer =
+    "https://${lib.head (lib.optional (cfg.web.alias != "") cfg.web.alias
+                         ++ cfg.web.aliases ++ [ cfg.web.domain ])}/oidc";
+  oidcIssuer =
+    if cfg.secrets.oidc.issuer != null then cfg.secrets.oidc.issuer else oidcDefaultIssuer;
+  oidcTargetsFile = pkgs.writeText "agent-box-oidc-targets.json"
+    (builtins.toJSON { targets = cfg.secrets.oidc.targets; });
   secretsTmpfilesRules = lib.optionals secretsEnabled [
     "d /var/lib/agent-box-secrets 0700 root root - -"
     "d /run/agent-box-secrets 0755 root root - -"
-  ];
+  ] ++ lib.optionals oidcEnabled [
+    # Public by design: only the JWKS and discovery document, served by caddy.
+    "d /var/lib/agent-box-oidc 0755 root root - -"
+    "d ${oidcPublicDir} 0755 root root - -"
+  ] ++ lib.optionals oidcEnabled (lib.mapAttrsToList (name: u:
+    # Bind-mounted read-only into the broker at start (the passkeys the tap is
+    # checked against): it must exist before the broker does.
+    "d ${config.users.users.${name}.home}/.config/agent-box/web-sessions 0700 ${name} ${config.users.users.${name}.group} - -"
+  ) cfg.users);
   webhookSocketDir = "/run/agent-box-webhook";
   webhookSocketOf = name: "${webhookSocketDir}/${name}.sock";
   webhookStateDirOf = name: "/home/${name}/.local/state/local-webhook";
@@ -556,6 +575,11 @@ let
   secretCandidatesLib = ''
 @@include:src/lib/secret-candidates.py@@
   '';
+  # The box OIDC issuer (ES256 key, JWKS, token signing): broker only, since
+  # it needs `cryptography` and holds the private key.
+  secretOidcLib = ''
+@@include:src/lib/oidc.py@@
+  '';
   secretCli = pkgs.writers.writePython3Bin "agent-box-secret" {
     libraries = [ pkgs.python3Packages.cryptography ];
     flakeIgnore = [ "E402" "F811" "E501" "W503" "W504" ];
@@ -576,6 +600,8 @@ let
   } (secretProtocolLib + ''
 
   '' + secretJobsLib + ''
+
+  '' + secretOidcLib + ''
 
 
 @@include:src/secret-broker.py@@
@@ -2464,6 +2490,55 @@ in
           tests/secrets.nix lands and this default flips.
         '';
       };
+
+      oidc = {
+        enable = lib.mkEnableOption ''
+          the box OIDC issuer: the secret broker holds one ES256 signing key
+          and `exec_with_secrets` can inject a short-lived identity token
+          (AGENT_BOX_OIDC_TOKEN, for that command only) that AWS, Azure or
+          GCP exchange for temporary credentials. The public JWKS and the
+          discovery document are static files caddy serves, unauthenticated,
+          under <issuer>/.well-known/. Needs web.enable and secrets.enable.
+        '';
+        issuer = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = null;
+          example = "https://box.example.com/oidc";
+          description = ''
+            The issuer URL a cloud is told to trust: https, no query or
+            fragment, ending in /oidc, on a name this box's caddy serves.
+            When null, the issuer is /oidc on the custom domain set in
+            Settings, else on the first web alias, else on web.domain. The
+            choice is pinned when the first token is minted: a later change
+            of custom domain cannot silently break every cloud trust policy
+            (remove /var/lib/agent-box-oidc/issuer to change it on purpose).
+            Prefer a DNS name: a cloud may refuse a bare IP address.
+          '';
+        };
+        targets = lib.mkOption {
+          type = lib.types.attrsOf (lib.types.attrsOf lib.types.anything);
+          default = { };
+          example = lib.literalExpression ''
+            {
+              "aws:prod" = { roleArn = "arn:aws:iam::123456789012:role/box"; windowSeconds = 3600; };
+              "azure:dev" = { clientId = "..."; tenantId = "..."; };
+              "gcp:ci" = { audience = "//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/p/providers/box";
+                           serviceAccount = "ci@proj.iam.gserviceaccount.com"; };
+            }
+          '';
+          description = ''
+            The cloud targets a job may ask a token for, by name
+            (cloud:label). The audience, the role and the environment come
+            from here, never from the caller. Keys per target: roleArn (aws),
+            clientId and tenantId (azure), audience and serviceAccount (gcp),
+            plus optional ttlSeconds, windowSeconds (how long one passkey tap
+            keeps the target open; 0 = single use), profiles (who may use it)
+            and deliverEnv (also put the raw token in an env var; off by
+            default, the token is a 0400 file). The broker refuses to start
+            on a malformed target.
+          '';
+        };
+      };
     };
 
     web = {
@@ -4090,9 +4165,22 @@ in
       # packaged unit text via systemd's own %i expansion.
       environment = lib.listToAttrs (map
         (e: lib.nameValuePair e.name (contractBin e))
-        secretBrokerContract.env);
+        secretBrokerContract.env) // lib.optionalAttrs oidcEnabled {
+        AGENT_BOX_OIDC_PUBLIC_DIR = oidcPublicDir;
+        AGENT_BOX_OIDC_TARGETS_PATH = "${oidcTargetsFile}";
+        AGENT_BOX_OIDC_PIN_PATH = "/var/lib/agent-box-oidc/issuer";
+        AGENT_BOX_OIDC_CUSTOM_DOMAIN_FILES = lib.concatMapStringsSep ":"
+          (n: "/var/lib/agent-box-sites/${n}/agent-box-domain.caddy") (lib.attrNames cfg.users);
+      } // lib.optionalAttrs oidcEnabled (if cfg.secrets.oidc.issuer != null
+            then { AGENT_BOX_OIDC_ISSUER = cfg.secrets.oidc.issuer; }
+            else { AGENT_BOX_OIDC_DEFAULT_ISSUER = oidcDefaultIssuer; });
       serviceConfig = {
         ExecStart = [ "" (contractBin (lib.elemAt secretBrokerContract.execStart 0)) ];
+      } // lib.optionalAttrs oidcEnabled {
+        # The unit is ProtectSystem=strict; the public JWKS directory is the
+        # one extra place the broker may write.
+        # Plus the per-job token directories under /run/agent-box-secrets.
+        ReadWritePaths = [ "/var/lib/agent-box-oidc" "/run/agent-box-secrets" ];
       };
     }) (lib.attrNames cfg.users));
     # One instance per configured user. The unit is a template, and a
@@ -4455,6 +4543,12 @@ in
       # replaceStrings calls below are the one place the per-user values are
       # bound, and double as the placeholder contract for the future native
       # renderer (Phase 4).
+      # The box OIDC issuer's two static discovery routes (see
+      # src/caddyfile-oidc.caddy); empty unless secrets.oidc.enable.
+      oidcCaddyRoutes = lib.optionalString oidcEnabled (indent "  " ''
+        @@include:src/caddyfile-oidc.caddy@@
+      '');
+
       webhookCaddyBlock = name: lib.optionalString webhookEnabled
         (lib.replaceStrings
           [ "@WEBHOOK_PATH@" "@WEBHOOK_SOCKET@" ]
@@ -4522,13 +4616,17 @@ in
       # can't read /home. See the comment block at the top of the rendered
       # file below (agents will read that from the running box).
       managedCaddyfile = pkgs.writeText "agent-box-caddyfile" (
-      lib.replaceStrings [ "@DOMAIN@" "@MANAGED_BY@" "@APPLY_CMD@" "@RELOAD_CMD@" "@TLS_POLICY@" "@DEFAULT_SNI@" "@PORTAL_HINT@" ]
+      lib.replaceStrings [ "@DOMAIN@" "@MANAGED_BY@" "@APPLY_CMD@" "@RELOAD_CMD@" "@TLS_POLICY@" "@DEFAULT_SNI@" "@PORTAL_HINT@" "@OIDC_ROUTES@" ]
         [ cfg.web.domain "services.agent-box" "nixos-rebuild switch"
           caddyReloadCmd
           (if webDomainIsPrivateIpv4 then "internal_ca"
            else if webDomainIsIpv4 then "acme_ip_shortlived" else "acme_alpn_only")
           (if webDomainIsIpv4 then "  default_sni ${cfg.web.domain}" else "")
-          portalHint ] ''
+          portalHint
+          # Inside the (agent_box_ui) snippet, so every name that imports it
+          # (the primary, the aliases and a custom domain) serves the issuer's
+          # discovery files, unauthenticated, ahead of the login.
+          oidcCaddyRoutes ] ''
         @@include:src/caddyfile-header.caddy@@
       ''
       + lib.concatMapStringsSep "\n"
@@ -5404,6 +5502,18 @@ in
       };
     };
   }
+  # Outside the secretsEnabled block on purpose: with secrets.enable off that
+  # block is dropped whole, and a request for OIDC would silently do nothing.
+  (lib.mkIf cfg.secrets.oidc.enable {
+    assertions = [
+      { assertion = cfg.secrets.enable;
+        message = "services.agent-box.secrets.oidc needs secrets.enable: the secret broker is the issuer."; }
+      { assertion = cfg.web.enable;
+        message = "services.agent-box.secrets.oidc needs web.enable: caddy serves the discovery files."; }
+      { assertion = builtins.match "https://[A-Za-z0-9.-]+(:[0-9]+)?/oidc" oidcIssuer != null;
+        message = "services.agent-box.secrets.oidc.issuer must be an https URL ending in /oidc, with no query or fragment."; }
+    ];
+  })
   (lib.mkIf cfg.email.enable {
     environment.systemPackages = [ emailCli ];
     assertions = [

@@ -34,8 +34,9 @@ ENVSTORE = (SRC / "lib" / "envstore.py").read_text()
 PROTOCOL = (SRC / "lib" / "secret-protocol.py").read_text()
 JOBS = (SRC / "lib" / "secret-jobs.py").read_text()
 CANDIDATES = (SRC / "lib" / "secret-candidates.py").read_text()
+OIDC = (SRC / "lib" / "oidc.py").read_text()
 LIB = PROTOCOL + "\n" + JOBS
-BROKER = LIB + "\n" + (SRC / "secret-broker.py").read_text()
+BROKER = LIB + "\n" + OIDC + "\n" + (SRC / "secret-broker.py").read_text()
 CLI = ENVSTORE + "\n" + PROTOCOL + "\n" + CANDIDATES + "\n" + (SRC / "secret-cli.py").read_text()
 # secret-worker.py is standalone (see its own header) and runs under a bare
 # python3, deliberately without `cryptography` - do not prepend PROTOCOL here.
@@ -69,7 +70,7 @@ def check_crypto_available():
 
 
 class Broker:
-    def __init__(self, tmp, uid=None, user="agent", direct_launcher=True):
+    def __init__(self, tmp, uid=None, user="agent", direct_launcher=True, extra_env=None):
         self.tmp = tmp
         self.sock = os.path.join(tmp, "b.sock")
         self.root = os.path.join(tmp, "store")
@@ -82,6 +83,7 @@ class Broker:
                "--store-root", self.root, "--socket", self.sock,
                "--worker", worker]
         env = dict(os.environ)
+        env.update(extra_env or {})
         if direct_launcher:
             args.append("--dev-direct-launcher")
             env["AGENT_BOX_SECRET_BROKER_ALLOW_DEV_LAUNCHER"] = "1"
@@ -849,6 +851,516 @@ class Bounds(unittest.TestCase):
         # The retention sweep frees the slots again.
         manager.sweep(-1)
         manager.start("p", dict(req), lambda name: None)
+
+
+AWS_ROLE = "arn:aws:iam::123456789012:role/agent-box-test"
+AZ_ID = "11111111-2222-3333-4444-555555555555"
+GCP_AUD = "//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/p/providers/box"
+TARGETS = {"targets": {
+    "aws:test": {"roleArn": AWS_ROLE},
+    "aws:once": {"roleArn": AWS_ROLE, "windowSeconds": 0},
+    "aws:scoped": {"roleArn": AWS_ROLE, "profiles": ["deploy"]},
+    "aws:envtoo": {"roleArn": AWS_ROLE, "deliverEnv": True, "ttlSeconds": 120},
+    "azure:dev": {"clientId": AZ_ID, "tenantId": AZ_ID, "deliverEnv": True},
+    "gcp:ci": {"audience": GCP_AUD, "serviceAccount": "ci@proj.iam.gserviceaccount.com"},
+}}
+
+
+class OidcIssuer(unittest.TestCase):
+    ISSUER = "https://box.example.test/oidc"
+    # Prints each variable the job sees, plus the contents and mode of the token file.
+    SCRIPT = ('printf "%s\\n" "$AWS_WEB_IDENTITY_TOKEN_FILE" > "$OUT.file"; '
+              'printf "%s" "$AGENT_BOX_OIDC_TOKEN" > "$OUT.env"; '
+              'for v in AWS_ROLE_ARN AWS_ROLE_SESSION_NAME AZURE_CLIENT_ID AZURE_FEDERATED_TOKEN_FILE '
+              'GOOGLE_APPLICATION_CREDENTIALS ARM_OIDC_TOKEN; do eval "printf \'%s=%s\\n\' $v \\"\\${$v}\\""; done > "$OUT.vars"; '
+              'for f in "$AWS_WEB_IDENTITY_TOKEN_FILE" "$AZURE_FEDERATED_TOKEN_FILE"; do '
+              '[ -n "$f" ] && cp "$f" "$OUT.tok" && stat -c %a "$f" > "$OUT.mode" && dirname "$f" > "$OUT.dir"; done; '
+              '[ -n "$GOOGLE_APPLICATION_CREDENTIALS" ] && cp "$GOOGLE_APPLICATION_CREDENTIALS" "$OUT.gcp"; '
+              'echo "t=$(cat "$OUT.tok" 2>/dev/null)"')
+
+    @classmethod
+    def setUpClass(cls):
+        check_crypto_available()
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.public = os.path.join(self.tmp, "public")
+        self.run_dir = os.path.join(self.tmp, "run-oidc")
+        self.targets = os.path.join(self.tmp, "targets.json")
+        Path(self.targets).write_text(json.dumps(TARGETS))
+        self.broker = self.start_broker()
+
+    def start_broker(self, **extra):
+        broker = Broker(self.tmp, extra_env={
+            "AGENT_BOX_OIDC_ISSUER": self.ISSUER,
+            "AGENT_BOX_OIDC_PUBLIC_DIR": self.public,
+            "AGENT_BOX_OIDC_TARGETS_PATH": self.targets,
+            "AGENT_BOX_OIDC_RUN_DIR": self.run_dir,
+            "AGENT_BOX_OIDC_PRESENCE": "off", **extra})
+        self.addCleanup(broker.stop)
+        return broker
+
+    def out(self, suffix):
+        return Path(self.tmp, "out" + suffix)
+
+    def run_job(self, target="aws:test", **extra):
+        req = {"op": "exec", "argv": ["sh", "-c", self.SCRIPT],
+               "secretNames": [], "cwd": self.tmp,
+               "env": {"OUT": os.path.join(self.tmp, "out")}, "oidc": {"target": target}}
+        req.update(extra)
+        resp = self.broker.ask(req)
+        self.assertTrue(resp["ok"], resp)
+        return self.broker.wait_job(resp["jobId"])
+
+    def decode(self, token):
+        import base64
+        head, body, sig = token.split(".")
+        pad = lambda v: base64.urlsafe_b64decode(v + "=" * (-len(v) % 4))
+        return json.loads(pad(head)), json.loads(pad(body)), pad(sig), head + "." + body
+
+    def test_aws_target_gives_the_sdk_variables_and_a_token_file_not_an_env_token(self):
+        from cryptography.hazmat.primitives import hashes
+        from cryptography.hazmat.primitives.asymmetric import ec
+        from cryptography.hazmat.primitives.asymmetric.utils import encode_dss_signature
+        status = self.run_job("aws:test")
+        self.assertEqual(status["state"], "done", status)
+        token = self.out(".tok").read_text()
+        # Redacted from captured output, never in the broker's reply, NOT in the env.
+        self.assertNotIn(token, json.dumps(status))
+        self.assertIn("t=***redacted***", status["stdout"])
+        self.assertEqual(self.out(".env").read_text(), "")
+        self.assertEqual(self.out(".mode").read_text().strip(), "400")
+        variables = self.out(".vars").read_text()
+        self.assertIn("AWS_ROLE_ARN=" + AWS_ROLE, variables)
+        self.assertIn("AWS_ROLE_SESSION_NAME=agent-box-", variables)
+        self.assertIn("ARM_OIDC_TOKEN=\n", variables)
+        header, claims, sig, signing_input = self.decode(token)
+        jwks = json.loads(Path(self.public, "jwks.json").read_text())
+        jwk = jwks["keys"][0]
+        self.assertNotIn("d", jwk)
+        self.assertEqual((header["alg"], header["kid"]), ("ES256", jwk["kid"]))
+        import base64
+        num = lambda v: int.from_bytes(base64.urlsafe_b64decode(v + "=" * (-len(v) % 4)), "big")
+        public = ec.EllipticCurvePublicNumbers(num(jwk["x"]), num(jwk["y"]), ec.SECP256R1()).public_key()
+        public.verify(encode_dss_signature(int.from_bytes(sig[:32], "big"), int.from_bytes(sig[32:], "big")),
+                      signing_input.encode(), ec.ECDSA(hashes.SHA256()))
+        self.assertEqual((claims["iss"], claims["aud"]), (self.ISSUER, "sts.amazonaws.com"))
+        self.assertEqual(claims["sub"], "box:box.example.test:user:agent:profile:testprofile")
+        self.assertEqual(claims["exp"] - claims["iat"], 300)
+        discovery = json.loads(Path(self.public, "openid-configuration.json").read_text())
+        self.assertEqual(discovery["jwks_uri"], self.ISSUER + "/.well-known/jwks.json")
+
+    def test_the_token_file_is_gone_when_the_job_ends(self):
+        self.run_job("aws:test")
+        job_dir = self.out(".dir").read_text().strip()
+        for _ in range(100):
+            if not os.path.exists(job_dir):
+                break
+            time.sleep(0.05)
+        self.assertFalse(os.path.exists(job_dir))
+
+    def test_env_delivery_is_opt_in_and_ttl_comes_from_the_target(self):
+        status = self.run_job("aws:envtoo")
+        self.assertEqual(status["state"], "done", status)
+        env_token = self.out(".env").read_text()
+        self.assertEqual(env_token, self.out(".tok").read_text())
+        _, claims, _, _ = self.decode(env_token)
+        self.assertEqual(claims["exp"] - claims["iat"], 120)
+        self.assertNotIn(env_token, json.dumps(status))
+
+    def test_azure_target_uses_the_azure_audience_and_variables(self):
+        status = self.run_job("azure:dev")
+        self.assertEqual(status["state"], "done", status)
+        variables = self.out(".vars").read_text()
+        self.assertIn("AZURE_CLIENT_ID=" + AZ_ID, variables)
+        self.assertIn("AZURE_FEDERATED_TOKEN_FILE=/", variables)
+        _, claims, _, _ = self.decode(self.out(".tok").read_text())
+        self.assertEqual(claims["aud"], "api://AzureADTokenExchange")
+        self.assertEqual(self.out(".env").read_text(), claims and self.out(".tok").read_text())
+
+    def test_gcp_target_writes_an_external_account_config_pointing_at_the_file(self):
+        status = self.run_job("gcp:ci")
+        self.assertEqual(status["state"], "done", status)
+        config = json.loads(self.out(".gcp").read_text())
+        self.assertEqual(config["type"], "external_account")
+        self.assertEqual(config["audience"], GCP_AUD)
+        self.assertTrue(os.path.isabs(config["credential_source"]["file"]))
+        self.assertIn("ci@proj.iam.gserviceaccount.com", config["service_account_impersonation_url"])
+
+    def test_signing_key_is_private_and_stable_across_restart(self):
+        key_path = os.path.join(self.tmp, ".oidc-key.pem")
+        self.assertEqual(os.stat(key_path).st_mode & 0o777, 0o600)
+        first = json.loads(Path(self.public, "jwks.json").read_text())
+        self.broker.stop()
+        os.unlink(self.broker.sock)
+        self.broker = self.start_broker()
+        self.assertEqual(json.loads(Path(self.public, "jwks.json").read_text()), first)
+
+    def test_a_request_may_only_name_a_declared_target(self):
+        for bad in ({"audience": "sts.amazonaws.com"}, {"target": "aws:test", "audience": "x"},
+                    {"target": "aws:test", "ttlSeconds": 600}, {"target": "aws:nope"},
+                    {"target": "a b"}, {"target": ""}, {}):
+            resp = self.broker.ask({"op": "exec", "argv": ["true"], "oidc": bad})
+            self.assertFalse(resp["ok"], bad)
+
+    def test_the_reserved_env_names_cannot_be_set_or_named_as_secrets(self):
+        self.broker.ask({"op": "set", "name": "AGENT_BOX_OIDC_TOKEN", "value": CANARY})
+        for name in ("AGENT_BOX_OIDC_TOKEN", "AWS_ROLE_ARN", "AWS_WEB_IDENTITY_TOKEN_FILE",
+                     "AZURE_FEDERATED_TOKEN_FILE", "GOOGLE_APPLICATION_CREDENTIALS", "ARM_OIDC_TOKEN"):
+            for extra in ({"secretNames": [name]}, {"env": {name: "x"}}):
+                resp = self.broker.ask({"op": "exec", "argv": ["true"],
+                                        "oidc": {"target": "aws:test"}, **extra})
+                self.assertFalse(resp["ok"], (name, extra))
+
+    def test_a_request_cannot_choose_the_subject(self):
+        for extra in ({"user": "root"}, {"oidc": {"target": "aws:test", "sub": "root"}}):
+            req = {"op": "exec", "argv": ["true"], "oidc": {"target": "aws:test"}}
+            req.update(extra)
+            self.assertFalse(self.broker.ask(req)["ok"])
+
+    def test_profile_is_part_of_the_subject(self):
+        resp = self.broker.ask({"op": "exec", "profile": "other-1", "argv": ["sh", "-c", self.SCRIPT],
+                                "env": {"OUT": os.path.join(self.tmp, "out")},
+                                "oidc": {"target": "aws:test"}, "cwd": self.tmp})
+        self.broker.wait_job(resp["jobId"], profile="other-1")
+        _, claims, _, _ = self.decode(self.out(".tok").read_text())
+        self.assertTrue(claims["sub"].endswith(":profile:other-1"))
+
+    def test_a_bad_targets_file_stops_the_broker(self):
+        self.broker.stop()
+        os.unlink(self.broker.sock)
+        for doc in ({"targets": {"aws:x": {"roleArn": "not-an-arn"}}},
+                    {"targets": {"aws:x": {"roleArn": AWS_ROLE, "audience": "evil"}}},
+                    {"targets": {"aws:x": {"roleArn": AWS_ROLE, "windowSeconds": 10 ** 9}}},
+                    {"targets": {"nope": {}}}, {"targets": []}):
+            Path(self.targets).write_text(json.dumps(doc))
+            with self.assertRaises(RuntimeError, msg=doc):
+                self.start_broker()
+
+
+class OidcPresence(unittest.TestCase):
+    """The tap: a software WebAuthn authenticator stands in for the YubiKey."""
+    ISSUER = "https://box.example.test/oidc"
+    RP = "box.example.test"
+
+    @classmethod
+    def setUpClass(cls):
+        check_crypto_available()
+
+    def setUp(self):
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import ec
+        self.ec = ec
+        self.tmp = tempfile.mkdtemp()
+        self.priv = ec.generate_private_key(ec.SECP256R1())
+        self.cred = self.b64u(b"credential-one")
+        spki = self.priv.public_key().public_bytes(
+            serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+        self.passkeys = os.path.join(self.tmp, "passkeys.json")
+        Path(self.passkeys).write_text(json.dumps({"credentials": [
+            {"id": self.cred, "spki": self.b64u(spki), "rp_id": self.RP, "label": "k", "sign_count": 0}]}))
+        self.targets = os.path.join(self.tmp, "targets.json")
+        Path(self.targets).write_text(json.dumps(TARGETS))
+        self.count = 0
+        self.broker = Broker(self.tmp, extra_env={
+            "AGENT_BOX_OIDC_ISSUER": self.ISSUER,
+            "AGENT_BOX_OIDC_PUBLIC_DIR": os.path.join(self.tmp, "public"),
+            "AGENT_BOX_OIDC_TARGETS_PATH": self.targets,
+            "AGENT_BOX_OIDC_RUN_DIR": os.path.join(self.tmp, "run-oidc"),
+            "AGENT_BOX_OIDC_PASSKEYS_PATH": self.passkeys})
+        self.addCleanup(self.broker.stop)
+
+    @staticmethod
+    def b64u(raw):
+        import base64
+        return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+
+    def sha(self, data):
+        import hashlib
+        return hashlib.sha256(data).digest()
+
+    def assertion(self, challenge, flags=0x05, rp=None, origin=None, kind="webauthn.get",
+                  count=None, priv=None):
+        self.count = self.count + 1 if count is None else count
+        auth = self.sha((rp or self.RP).encode()) + bytes([flags]) + self.count.to_bytes(4, "big")
+        client = json.dumps({"type": kind, "challenge": challenge,
+                             "origin": origin or "https://" + self.RP}).encode()
+        sig = (priv or self.priv).sign(auth + self.sha(client), self.ec.ECDSA(__import__("cryptography.hazmat.primitives.hashes", fromlist=["SHA256"]).SHA256()))
+        return {"authenticator_data": self.b64u(auth), "client_data_json": self.b64u(client),
+                "signature": self.b64u(sig)}
+
+    def exec_req(self, target):
+        return {"op": "exec", "argv": ["sh", "-c", 'cat "$AWS_WEB_IDENTITY_TOKEN_FILE" > "$OUT"'],
+                "secretNames": [], "cwd": self.tmp, "env": {"OUT": os.path.join(self.tmp, "tok")},
+                "oidc": {"target": target}}
+
+    def need_approval(self, target="aws:test"):
+        resp = self.broker.ask(self.exec_req(target))
+        self.assertEqual((resp["ok"], resp["error"]), (False, "approval required"), resp)
+        pending = self.broker.ask({"op": "oidc_pending"})["pending"]
+        item = [p for p in pending if p["id"] == resp["approvalId"]][0]
+        self.assertEqual(item["target"], target)
+        return item
+
+    def tap(self, item, **kw):
+        body = self.assertion(item["challenge"], **kw)
+        return self.broker.ask({"op": "oidc_answer", "id": item["id"], "credentialId": self.cred, **body})
+
+    def run_ok(self, target="aws:test"):
+        resp = self.broker.ask(self.exec_req(target))
+        self.assertTrue(resp["ok"], resp)
+        self.assertEqual(self.broker.wait_job(resp["jobId"])["state"], "done")
+        return json.loads(__import__("base64").urlsafe_b64decode(
+            (lambda b: b + "=" * (-len(b) % 4))(Path(self.tmp, "tok").read_text().split(".")[1])))
+
+    def test_no_token_without_a_tap_then_a_window_opens(self):
+        item = self.need_approval()
+        self.assertEqual(self.broker.ask({"op": "oidc_state", "id": item["id"]})["state"], "pending")
+        self.assertTrue(self.tap(item)["ok"])
+        self.assertEqual(self.broker.ask({"op": "oidc_state", "id": item["id"]})["state"], "approved")
+        claims = self.run_ok()
+        self.assertEqual(claims["amr"], ["hwk", "user"])
+        self.assertEqual(claims["key"], __import__("hashlib").sha256(self.cred.encode()).hexdigest()[:16])
+        self.run_ok()  # inside the window: no second tap
+        windows = self.broker.ask({"op": "oidc_windows"})["windows"]
+        self.assertEqual([w["target"] for w in windows], ["aws:test"])
+        self.assertGreater(windows[0]["expiresIn"], 3500)
+
+    def ask_as(self, profile, target):
+        return self.broker.ask({**self.exec_req(target), "profile": profile})
+
+    def test_a_window_belongs_to_one_profile(self):
+        self.tap(self.need_approval())          # profile "testprofile"
+        self.run_ok()
+        resp = self.ask_as("other-1", "aws:test")
+        self.assertEqual((resp["ok"], resp["error"]), (False, "approval required"), resp)
+        pending = self.broker.ask({"op": "oidc_pending"})["pending"]
+        self.assertEqual([p["profile"] for p in pending], ["other-1"])
+        windows = self.broker.ask({"op": "oidc_windows"})["windows"]
+        self.assertEqual([(w["profile"], w["target"]) for w in windows], [("testprofile", "aws:test")])
+
+    def test_revoke_can_be_limited_to_one_profile(self):
+        self.tap(self.need_approval())
+        self.assertTrue(self.broker.ask({"op": "oidc_revoke", "forProfile": "other-1"})["ok"])
+        self.run_ok()                            # testprofile's window is still open
+        self.assertTrue(self.broker.ask({"op": "oidc_revoke", "forProfile": "testprofile"})["ok"])
+        self.need_approval()
+
+    def test_a_target_can_be_limited_to_named_profiles(self):
+        resp = self.broker.ask(self.exec_req("aws:scoped"))
+        self.assertEqual((resp["ok"], resp["error"]), (False, "this profile may not use that oidc target"))
+        resp = self.ask_as("deploy", "aws:scoped")
+        self.assertEqual(resp["error"], "approval required")
+
+    def test_a_zero_second_window_is_single_use(self):
+        self.tap(self.need_approval("aws:once"))
+        self.run_ok("aws:once")
+        self.need_approval("aws:once")
+
+    def test_revoke_closes_the_window(self):
+        self.tap(self.need_approval())
+        self.run_ok()
+        self.assertTrue(self.broker.ask({"op": "oidc_revoke", "target": "aws:test"})["ok"])
+        self.need_approval()
+
+    def test_a_bad_assertion_never_opens_a_window(self):
+        item = self.need_approval()
+        other = self.ec.generate_private_key(self.ec.SECP256R1())
+        cases = {
+            "no user verification": dict(flags=0x01),
+            "no user presence": dict(flags=0x04),
+            "wrong type": dict(kind="webauthn.create"),
+            "wrong origin": dict(origin="https://evil.example"),
+            "wrong rp": dict(rp="evil.example"),
+            "other key": dict(priv=other),
+        }
+        for name, kw in cases.items():
+            self.assertFalse(self.tap(item, **kw)["ok"], name)
+        body = self.assertion(self.b64u(b"another challenge"))
+        self.assertFalse(self.broker.ask({"op": "oidc_answer", "id": item["id"],
+                                          "credentialId": self.cred, **body})["ok"])
+        resp = self.broker.ask({"op": "oidc_answer", "id": item["id"], "credentialId": "unknown",
+                                **self.assertion(item["challenge"])})
+        self.assertFalse(resp["ok"])
+        self.assertIsNone(self.broker.ask({"op": "oidc_windows"})["windows"] or None)
+        self.assertTrue(self.tap(item)["ok"])  # still pending: a real tap works
+
+    def test_a_replayed_assertion_is_refused(self):
+        item = self.need_approval()
+        body = self.assertion(item["challenge"], count=5)
+        ask = {"op": "oidc_answer", "id": item["id"], "credentialId": self.cred, **body}
+        self.assertTrue(self.broker.ask(ask)["ok"])
+        self.broker.ask({"op": "oidc_revoke"})
+        again = self.need_approval()
+        # The same counter value again (a captured assertion re-sent) must fail.
+        self.assertFalse(self.broker.ask({"op": "oidc_answer", "id": again["id"],
+                                          "credentialId": self.cred,
+                                          **self.assertion(again["challenge"], count=5)})["ok"])
+
+    def test_a_tap_for_one_target_does_not_open_another(self):
+        item = self.need_approval("aws:test")
+        self.tap(item)
+        self.need_approval("aws:envtoo")
+
+    def test_the_challenge_is_bound_to_the_request(self):
+        first = self.need_approval("aws:test")
+        second = self.need_approval("aws:envtoo")
+        self.assertNotEqual(first["challenge"], second["challenge"])
+        wrong = self.assertion(first["challenge"])
+        resp = self.broker.ask({"op": "oidc_answer", "id": second["id"], "credentialId": self.cred, **wrong})
+        self.assertFalse(resp["ok"])
+
+    def test_deny_ends_the_request(self):
+        item = self.need_approval()
+        self.assertTrue(self.broker.ask({"op": "oidc_deny", "id": item["id"]})["ok"])
+        self.assertEqual(self.broker.ask({"op": "oidc_state", "id": item["id"]})["state"], "denied")
+        self.assertFalse(self.tap(item)["ok"])
+
+    def test_no_enrolled_passkey_means_no_token(self):
+        Path(self.passkeys).write_text(json.dumps({"credentials": []}))
+        resp = self.broker.ask(self.exec_req("aws:test"))
+        self.assertFalse(resp["ok"])
+        self.assertIn("no passkey enrolled", resp["error"])
+
+    def test_a_removed_passkey_stops_counting_at_once(self):
+        item = self.need_approval()
+        Path(self.passkeys).write_text(json.dumps({"credentials": []}))
+        self.assertFalse(self.tap(item)["ok"])
+
+    def test_approval_ops_are_strict(self):
+        self.assertFalse(self.broker.ask({"op": "oidc_pending", "extra": 1})["ok"])
+        self.assertFalse(self.broker.ask({"op": "oidc_answer", "id": "x"})["ok"])
+
+
+class OidcIssuerChoice(unittest.TestCase):
+    """Which issuer URL: explicit, else the custom domain, else the default; pinned at the first token."""
+
+    @classmethod
+    def setUpClass(cls):
+        check_crypto_available()
+        cls.lib = dict(ns)
+        exec(compile(OIDC, "oidc.py", "exec"), cls.lib)
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+
+    def snippet(self, name, first_line):
+        path = os.path.join(self.tmp, name)
+        Path(path).write_text(first_line + "\nbox.example {\n}\n")
+        return path
+
+    def test_custom_domain_beats_the_default_and_explicit_beats_both(self):
+        good = self.snippet("a.caddy", "# agent-box custom domain: Box.Example.COM")
+        resolve = self.lib["resolve_issuer"]
+        self.assertEqual(resolve(None, "https://d.test/oidc", [good], None)[0], "https://box.example.com/oidc")
+        self.assertEqual(resolve("https://x.test/oidc", "https://d.test/oidc", [good], None)[0], "https://x.test/oidc")
+        self.assertEqual(resolve(None, "https://d.test/oidc", [], None)[0], "https://d.test/oidc")
+
+    def test_only_a_settings_written_dns_name_counts(self):
+        resolve = self.lib["resolve_issuer"]
+        for first in ("# something else: box.example.com", "# agent-box custom domain: 10.1.2.3",
+                      "# agent-box custom domain: bad_name.example", "# agent-box custom domain: a b.example",
+                      "# agent-box custom domain: "):
+            path = self.snippet("b.caddy", first)
+            self.assertEqual(resolve(None, "https://d.test/oidc", [path], None)[0], "https://d.test/oidc", first)
+        first_user = self.snippet("u1.caddy", "# agent-box custom domain: one.example.com")
+        second_user = self.snippet("u2.caddy", "# agent-box custom domain: two.example.com")
+        self.assertEqual(resolve(None, "https://d.test/oidc", [os.path.join(self.tmp, "none"), first_user, second_user], None)[0],
+                         "https://one.example.com/oidc")
+
+    def test_the_first_token_pins_the_issuer(self):
+        pin = os.path.join(self.tmp, "issuer")
+        lib = self.lib
+        key = lib["load_oidc_key"](os.path.join(self.tmp, "k.pem"))
+        issuer = lib["OidcIssuer"]("https://one.example.com/oidc", key, None, pin)
+        self.assertIsNone(lib["read_pin"](pin))
+        issuer.mint("agent", "p", "aud")
+        self.assertEqual(lib["read_pin"](pin), "https://one.example.com/oidc")
+        # A later custom domain is not adopted, and the reason is reported.
+        chosen, note = lib["resolve_issuer"](None, "https://d.test/oidc",
+                                             [self.snippet("c.caddy", "# agent-box custom domain: two.example.com")], pin)
+        self.assertEqual(chosen, "https://one.example.com/oidc")
+        self.assertIn("pinned", note)
+        # An issuer object for another URL refuses to mint under the pin.
+        other = lib["OidcIssuer"]("https://two.example.com/oidc", key, None, pin)
+        with self.assertRaises(lib["SecretError"]):
+            other.mint("agent", "p", "aud")
+
+    def test_before_the_first_token_the_custom_domain_is_followed(self):
+        pin = os.path.join(self.tmp, "issuer")
+        chosen, note = self.lib["resolve_issuer"](None, "https://d.test/oidc",
+                                                  [self.snippet("c.caddy", "# agent-box custom domain: now.example.com")], pin)
+        self.assertEqual((chosen, note), ("https://now.example.com/oidc", None))
+
+    def test_the_broker_publishes_the_custom_domain_issuer(self):
+        domain = self.snippet("d.caddy", "# agent-box custom domain: box.example.org")
+        public = os.path.join(self.tmp, "public")
+        broker = Broker(self.tmp, extra_env={
+            "AGENT_BOX_OIDC_DEFAULT_ISSUER": "https://default.test/oidc",
+            "AGENT_BOX_OIDC_CUSTOM_DOMAIN_FILES": domain,
+            "AGENT_BOX_OIDC_PUBLIC_DIR": public,
+            "AGENT_BOX_OIDC_PIN_PATH": os.path.join(self.tmp, "pin"),
+            "AGENT_BOX_OIDC_PRESENCE": "off"})
+        self.addCleanup(broker.stop)
+        doc = json.loads(Path(public, "openid-configuration.json").read_text())
+        self.assertEqual(doc["issuer"], "https://box.example.org/oidc")
+
+
+class OidcHardening(unittest.TestCase):
+    """Review findings (PR 1272): files an agent user controls, root-owned job dirs, gcloud env."""
+
+    @classmethod
+    def setUpClass(cls):
+        check_crypto_available()
+        cls.lib = dict(ns)
+        exec(compile(OIDC, "oidc.py", "exec"), cls.lib)
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+
+    def test_a_fifo_never_blocks_the_broker(self):
+        fifo = os.path.join(self.tmp, "passkeys.json")
+        os.mkfifo(fifo)
+        with self.assertRaises(ns["SecretError"]):
+            self.lib["load_web_passkeys"](fifo)
+        snippet = os.path.join(self.tmp, "agent-box-domain.caddy")
+        os.mkfifo(snippet)
+        self.assertIsNone(self.lib["custom_domain_issuer"]([snippet]))
+
+    def test_a_huge_file_is_refused(self):
+        big = os.path.join(self.tmp, "big.json")
+        Path(big).write_text("x" * (self.lib["OIDC_MAX_FILE"] + 10))
+        with self.assertRaises(ns["SecretError"]):
+            self.lib["read_small_file"](big)
+
+    def test_malformed_base64_is_a_secret_error_not_a_crash(self):
+        with self.assertRaises(ns["SecretError"]):
+            self.lib["_unb64u"]("A")
+
+    def test_job_dir_is_not_writable_by_the_job(self):
+        path = self.lib["make_oidc_job_dir"](os.path.join(self.tmp, "run"))
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o711)
+
+    def test_gcloud_uses_the_same_credential_file(self):
+        self.assertIn("CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE", ns["OIDC_RESERVED_ENV"])
+
+
+class OidcDisabled(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        check_crypto_available()
+
+    def test_oidc_request_is_refused_when_no_issuer_is_configured(self):
+        tmp = tempfile.mkdtemp()
+        broker = Broker(tmp)
+        self.addCleanup(broker.stop)
+        resp = broker.ask({"op": "exec", "argv": ["true"], "oidc": {"target": "aws:x"}})
+        self.assertEqual(resp, {"ok": False, "error": "oidc is not enabled on this box"})
+        self.assertFalse(os.path.exists(os.path.join(tmp, ".oidc-key.pem")))
+
+    def test_a_non_https_issuer_stops_the_broker(self):
+        with self.assertRaises(RuntimeError):
+            Broker(tempfile.mkdtemp(), extra_env={"AGENT_BOX_OIDC_ISSUER": "http://box.example.test/oidc"})
 
 
 if __name__ == "__main__":

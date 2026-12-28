@@ -163,6 +163,42 @@ PROFILE_BIN = os.environ.get("AGENT_BOX_PROFILE_BIN", "")
 # has no broker, and the page then shows no secrets half at all.
 SECRET_BIN = os.environ.get("AGENT_BOX_SECRET_BIN", "")
 SECRET_SOCKET = os.environ.get("AGENT_BOX_SECRET_SOCKET", "")
+OIDC_APPROVAL_FIELDS = ("id", "credentialId", "authenticator_data", "client_data_json",
+                        "signature")
+
+
+def oidc_call(message):
+    """One round trip to this user's secret broker for the cloud-access tap
+    (the broker verifies the assertion itself; this daemon only relays it, so
+    it can deny or delay an approval but never grant one). None when the
+    broker cannot be reached."""
+    if not SECRET_SOCKET:
+        return None
+    body = json.dumps(message, separators=(",", ":")).encode("utf-8")
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
+            conn.settimeout(10)
+            conn.connect(SECRET_SOCKET)
+            conn.sendall(struct.pack(">I", len(body)) + body)
+            head = b""
+            while len(head) < 4:
+                chunk = conn.recv(4 - len(head))
+                if not chunk:
+                    return None
+                head += chunk
+            (size,) = struct.unpack(">I", head)
+            if size > 1 << 20:
+                return None
+            data = b""
+            while len(data) < size:
+                chunk = conn.recv(min(65536, size - len(data)))
+                if not chunk:
+                    return None
+                data += chunk
+        reply = json.loads(data.decode("utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+    return reply if isinstance(reply, dict) else None
 # Same charset and length the CLI's valid_name() enforces (profile-cli.sh):
 # one file per profile, so the name is also a path component.
 PROFILE_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}\Z")
@@ -5738,6 +5774,7 @@ HEAD_TPL = """<!doctype html>
 <meta name="robots" content="noindex">
 <meta name="agent-box-events" content="{events}" data-fp="{fp}">
 <meta name="agent-box-sk" content="{sk}">
+<meta name="agent-box-oidc" content="{oidc}">
 <link rel="icon" href="{favicon}">
 <title>{title}</title>
 """
@@ -8590,6 +8627,7 @@ def render_head(title):
         title=title,
         events=html.escape(SESS_BASE + "/sessions/events"),
         sk=html.escape(BASE + "/sk", quote=True),
+        oidc=html.escape(BASE + "/oidc", quote=True),
         fp=session_fingerprint(),
         favicon=html.escape(FAVICON, quote=True),
     )
@@ -12955,6 +12993,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 reply["agent"] = True
             self._send_json(reply)
             return
+        if parsed.path.rstrip("/") == BASE + "/oidc/pending":
+            reply = oidc_call({"op": "oidc_pending"})
+            if reply is None or not reply.get("ok"):
+                # Feature off, or the broker is down: nothing to approve.
+                reply = {"ok": True, "pending": [], "enabled": False}
+            else:
+                reply["enabled"] = True
+            self._send_json(reply)
+            return
+        if parsed.path.rstrip("/") == BASE + "/oidc/windows":
+            reply = oidc_call({"op": "oidc_windows"})
+            self._send_json(reply if reply and reply.get("ok") else {"ok": True, "windows": []})
+            return
         if parsed.path.rstrip("/") == BASE + "/webhooks/secret" and WEBHOOKS:
             source = (params.get("source", [""])[0]).strip()
             secret = webhook_secret(source) if SOURCE_RE.match(source or "") else ""
@@ -13278,6 +13329,44 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._send_json({"ok": False, "reason": "the box could not complete that; "
                              "try again"}, status=503)
 
+    def _oidc_post(self, path):
+        """JSON routes for the cloud-access tap. Same-origin only; every field
+        is passed on as a string and validated again by the broker."""
+        try:
+            declared = int(self.headers.get("Content-Length", "0") or "0")
+        except ValueError:
+            declared = -1
+        if declared < 0 or declared > TOKEN_MAX_BYTES:
+            self.close_connection = True
+            self._send_json({"ok": False, "reason": "too large"},
+                            status=400 if declared < 0 else 413)
+            return
+        try:
+            doc = json.loads(self.rfile.read(declared) if declared else b"")
+        except ValueError:
+            doc = None
+        if not isinstance(doc, dict):
+            self._send_json({"ok": False, "reason": "bad request"}, status=400)
+            return
+        if path.endswith("/deny"):
+            message = {"op": "oidc_deny", "id": doc.get("id")}
+        elif path.endswith("/revoke"):
+            message = {"op": "oidc_revoke"}
+            for field, name in (("target", "target"), ("profile", "forProfile")):
+                if isinstance(doc.get(field), str):
+                    message[name] = doc[field]
+        else:
+            message = {"op": "oidc_answer"}
+            for field in OIDC_APPROVAL_FIELDS:
+                message[field] = doc.get(field)
+        reply = oidc_call(message)
+        if reply is None:
+            self._send_json({"ok": False, "reason": "broker unavailable"}, status=503)
+            return
+        ok = bool(reply.get("ok"))
+        self._send_json({"ok": ok, "reason": "" if ok else str(reply.get("error") or "refused")},
+                        status=200 if ok else 400)
+
     def _sk_post(self, path):
         """JSON routes for security keys (issue #1117). Same-origin only."""
         try:
@@ -13468,6 +13557,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path in (BASE + "/sk/enroll", BASE + "/sk/delete",
                     BASE + "/sk/answer"):
             self._sk_post(path)
+            return
+        if path in (BASE + "/oidc/answer", BASE + "/oidc/deny", BASE + "/oidc/revoke"):
+            self._oidc_post(path)
             return
         # Passkeys (issue #999). The sign-in pair is unauthenticated at
         # caddy, and is still same-origin: only its own page calls it.

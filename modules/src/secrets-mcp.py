@@ -65,6 +65,7 @@ def exec_with_secrets(
     env: dict[str, str] | None = None,
     timeoutMs: int | None = None,
     idempotencyKey: str | None = None,
+    oidc: dict | None = None,
 ) -> dict:
     """Run a command with ONLY the named secrets injected into its
     environment. Give either argv (a literal argument list, preferred) or
@@ -74,7 +75,14 @@ def exec_with_secrets(
     value's exact text redacted. Returns before the job may have finished
     for a long-running command; poll with exec_with_secrets_status using
     the returned jobId. idempotencyKey makes a retried call with the exact
-    same request return the original job instead of starting a second one."""
+    same request return the original job instead of starting a second one.
+    oidc={"target": "aws:prod"} names one of this box's declared cloud targets
+    and gives this command, only, a short-lived identity token for this box:
+    a 0400 file plus the variables the cloud's own SDK reads (for example
+    AWS_WEB_IDENTITY_TOKEN_FILE and AWS_ROLE_ARN), so `aws`, the Azure SDKs
+    and gcloud work unchanged. The file is removed when the command ends; the
+    token is redacted from output. The caller cannot choose the audience or any
+    variable name: the target does. secretNames may be empty."""
     req = {"op": "exec", "secretNames": secretNames}
     if argv is not None:
         req["argv"] = argv
@@ -90,6 +98,8 @@ def exec_with_secrets(
         req["timeoutMs"] = timeoutMs
     if idempotencyKey is not None:
         req["idempotencyKey"] = idempotencyKey
+    if oidc is not None:
+        req["oidc"] = oidc
     try:
         profile = resolve_profile(os.environ.get("AGENT_BOX_PROFILE") or None)
     except SecretError as exc:

@@ -241,6 +241,8 @@ let
   # neither `cryptography` nor the heavier interpreter below.
   secretProtocolLib = readSrc "lib/secret-protocol.py";
   secretJobsLib = readSrc "lib/secret-jobs.py";
+  # The box OIDC issuer (signing key, JWKS, token): broker only.
+  secretOidcLib = readSrc "lib/oidc.py";
   # The plaintext-candidate scanner (issue #922): advisory only, never a
   # migration - see its own header. Only secret-cli.py needs it.
   secretCandidatesLib = readSrc "lib/secret-candidates.py";
@@ -420,7 +422,7 @@ let
     (pkgs.writers.writePython3Bin "agent-box-secret-broker" {
       libraries = [ pkgs.python3Packages.cryptography ];
       flakeIgnore = [ "E402" "F811" "E501" "E302" "E305" "W503" "W504" ];
-    } (secretProtocolLib + "\n\n" + secretJobsLib + "\n\n" + readSrc "secret-broker.py"))
+    } (secretProtocolLib + "\n\n" + secretJobsLib + "\n\n" + secretOidcLib + "\n\n" + readSrc "secret-broker.py"))
     # Browser-signed SSH agent (issue #1117). Shipped ahead of the unit
     # instances that start it, like the secret broker above.
     (pkgs.writers.writePython3Bin "agent-box-sk-agent" {

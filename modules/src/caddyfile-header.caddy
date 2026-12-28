@@ -115,7 +115,7 @@ https:// {
 # The primary block that imports it follows the per-user routes below. TLS is
 # chosen by each importing block, never here.
 (agent_box_ui) {
-  # Delete separately: adding this to the block below would defer all of its
+@OIDC_ROUTES@  # Delete separately: adding this to the block below would defer all of its
   # headers and override the downloads route's stricter CSP.
   header {
     -Server

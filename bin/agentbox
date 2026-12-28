@@ -208,6 +208,11 @@ SK_CONTROL_UNIT_PREFIX = "agent-box-sk-control@"
 SK_SOCKET_DIR = "/run/agent-box-sk"
 SECRET_STORE_ROOT = "/var/lib/agent-box-secrets"
 SECRET_SOCKET_DIR = "/run/agent-box-secrets"
+# The box OIDC issuer's public files (JWKS + discovery), written by the root
+# broker and served by caddy; see modules/src/caddyfile-oidc.caddy.
+OIDC_STATE_DIR = "/var/lib/agent-box-oidc"
+OIDC_PUBLIC_DIR = OIDC_STATE_DIR + "/public"
+OIDC_TARGETS_FILE = "/etc/agent-box/oidc-targets.json"
 # Ubuntu 23.10 and later refuse an unprivileged user namespace outright
 # unless an AppArmor profile grants the binary `userns`. This sysctl is
 # the capability probe as well as the reason: a box that does not have it
@@ -649,6 +654,7 @@ PORT = _Scalar("a TCP port (1-65535)", _is_port)
 DOMAIN_SUFFIX = _Scalar(
     "empty/null or a DNS suffix (e.g. sslip.example.com)",
     lambda v: _is_str(v) and (v == "" or bool(DOMAIN_SUFFIX_RE.match(v))))
+INT = _Scalar("an integer", lambda v: isinstance(v, int) and not isinstance(v, bool))
 STR_LIST = _Scalar("a list of strings",
                    lambda v: isinstance(v, list) and all(map(_is_str, v)))
 # osUpdates.automaticReboot is `false` or an "HH:MM" time. WHICH strings are
@@ -840,7 +846,13 @@ BOX_SCHEMA = _Obj({
     # _Obj-with-a-hint shape as containers above; ON by default (see
     # Spec.__init__).
     "secrets": _Obj(
-        {"enable": BOOL},
+        {"enable": BOOL,
+         "oidc": _Obj({"enable": BOOL, "issuer": STR,
+                       "targets": _Map("target", _Obj({
+                           "roleArn": STR, "clientId": STR, "tenantId": STR,
+                           "audience": STR, "serviceAccount": STR,
+                           "ttlSeconds": INT, "windowSeconds": INT,
+                           "profiles": STR_LIST, "deliverEnv": BOOL}))})},
         hint=" - to turn the secret broker off, write "
              "`secrets: {enable: false}`"),
     "users": _Map("user", USER_SCHEMA),
@@ -1015,6 +1027,23 @@ class Spec:
         # turns it off.
         secrets = data.get("secrets") or {}
         self.secrets_enable = bool(secrets.get("enable", True))
+        # Box OIDC issuer (workload identity for cloud access): OFF by
+        # default, like services.agent-box.secrets.oidc.enable. Needs the
+        # broker and the web front door; the issuer URL is validated once.
+        oidc = secrets.get("oidc") or {}
+        self.oidc_enable = bool(oidc.get("enable", False))
+        self.oidc_issuer = oidc.get("issuer") or None
+        # Validated for real by the broker at start; here only the shape.
+        self.oidc_targets = {k: dict(v or {}) for k, v in (oidc.get("targets") or {}).items()}
+        if self.oidc_enable and not (self.secrets_enable and self.web_enable):
+            raise ConfigError(
+                "secrets.oidc needs secrets.enable and web.enable: the broker "
+                "signs, and caddy serves the discovery files")
+        if self.oidc_issuer and not re.fullmatch(
+                r"https://[A-Za-z0-9.-]+(:[0-9]+)?/oidc", self.oidc_issuer):
+            raise ConfigError(
+                "secrets.oidc.issuer must be an https URL ending in /oidc, "
+                "with no query or fragment")
         # Base-OS patching (see APT_CONF). Default on, because the failure
         # it prevents is silent: an unattended patch run that installs a
         # fix and restarts nothing looks exactly like one that worked.
@@ -1162,6 +1191,19 @@ class Spec:
     def webhook_enable(self):
         return bool(self._webhook_enable and self.web_enable
                     and self.webhook_repo and self.webhook_script)
+
+    @property
+    def oidc_active(self):
+        # The issuer needs the broker (the signer) and caddy (the public files).
+        return bool(self.oidc_enable and self.secrets_enable and self.web_enable)
+
+    @property
+    def oidc_issuer_url(self):
+        """Explicit issuer, else /oidc on the first web alias, else the domain.
+        Read late: first-boot resolves domain/aliases after construction."""
+        if self.oidc_issuer:
+            return self.oidc_issuer
+        return f"https://{(self.web_aliases or [self.domain])[0]}/oidc"
 
 
 class User:
@@ -3641,6 +3683,12 @@ class Renderer:
             # (agent-box-secret-broker), already resolvable on PATH, same
             # as every other shared-unit %i template.
             contract = self.load_contract("agent-box-secret-broker")
+            if self.spec.oidc_active and u is self.spec.users[0]:
+                # One box-wide file (the same JSON the module renders); the
+                # broker validates every target at start and refuses a bad one.
+                t.file(self.p(OIDC_TARGETS_FILE),
+                       json.dumps({"targets": self.spec.oidc_targets},
+                                  sort_keys=True) + "\n")
             t.file(self.p("/etc/systemd/system",
                           f"{SECRET_BROKER_UNIT_PREFIX}{u.name}.service.d",
                           "10-host.conf"),
@@ -3651,7 +3699,23 @@ class Renderer:
                    ] + [
                        f'Environment="{e["name"]}={self.contract_bin(e)}"'
                        for e in contract["env"]
-                   ] + [
+                   ] + ([
+                       # Explicit option, else the custom domain (read by the
+                       # broker, pinned at the first token), else the default.
+                       (f'Environment="AGENT_BOX_OIDC_ISSUER={self.spec.oidc_issuer}"'
+                        if self.spec.oidc_issuer else
+                        f'Environment="AGENT_BOX_OIDC_DEFAULT_ISSUER='
+                        f'{self.spec.oidc_issuer_url}"'),
+                       f'Environment="AGENT_BOX_OIDC_PUBLIC_DIR={OIDC_PUBLIC_DIR}"',
+                       f'Environment="AGENT_BOX_OIDC_TARGETS_PATH={OIDC_TARGETS_FILE}"',
+                       f'Environment="AGENT_BOX_OIDC_PIN_PATH={OIDC_STATE_DIR}/issuer"',
+                       'Environment="AGENT_BOX_OIDC_CUSTOM_DOMAIN_FILES=' + ":".join(
+                           f"/var/lib/agent-box-sites/{x.name}/agent-box-domain.caddy"
+                           for x in self.spec.users) + '"',
+                       # ProtectSystem=strict: the extra writable places (the
+                       # public files, and the per-job token directories).
+                       f"ReadWritePaths={OIDC_STATE_DIR} {SECRET_SOCKET_DIR}",
+                   ] if self.spec.oidc_active else []) + [
                        "ExecStart=",
                        f"ExecStart={self.contract_bin(contract['execStart'][0])}",
                    ]))
@@ -4037,6 +4101,10 @@ class Renderer:
                 f"d {u.home}/.config 0755 {u.name} {u.name} - -",
                 f"d {u.home}/.config/agent-box 0700 {u.name} {u.name} - -",
             ]
+            if self.spec.oidc_active:
+                # The secret broker bind-mounts this (read-only) at start; a
+                # directory created later would never appear in its namespace.
+                lines.append(f"d {u.home}/.config/agent-box/web-sessions 0700 {u.name} {u.name} - -")
         if self.spec.webhook_enable:
             lines.append("d /run/agent-box-webhook 0755 root root - -")
         if self.spec.secrets_enable:
@@ -4048,6 +4116,9 @@ class Renderer:
                 f"d {SECRET_STORE_ROOT} 0700 root root - -",
                 f"d {SECRET_SOCKET_DIR} 0755 root root - -",
             ]
+            if self.spec.oidc_active:
+                lines += [f"d {OIDC_STATE_DIR} 0755 root root - -",
+                          f"d {OIDC_PUBLIC_DIR} 0755 root root - -"]
         t.file(self.p("/etc/tmpfiles.d/agent-box.conf"),
                "\n".join(lines) + "\n")
 
@@ -4290,7 +4361,7 @@ class Renderer:
                     text = text.replace(token, value)
             left = re.findall(r"@[A-Z_]+@", text.replace(
                 "@WEBHOOK_ROUTES@", "").replace("@PORTAL_HINT@", "")
-                .replace("@PORTAL_ROUTES@", ""))
+                .replace("@PORTAL_ROUTES@", "").replace("@OIDC_ROUTES@", ""))
             if left:
                 raise ConfigError(
                     f"caddyfile-{name}.caddy has unbound token(s) "
@@ -4300,7 +4371,14 @@ class Renderer:
             # remains literal, matching Nix's non-recursive replaceStrings.
             return text.replace("@PORTAL_HINT@", self.portal_hint())
 
-        parts = [bind("header")]
+        # The issuer's static discovery routes, inside the (agent_box_ui) snippet, so the primary,
+        # every alias and a custom domain all serve them.
+        oidc_routes = ""
+        if self.spec.oidc_active:
+            oidc_routes = "".join(
+                f"  {line}\n" if line else "\n"
+                for line in bind("oidc").splitlines())
+        parts = [bind("header").replace("@OIDC_ROUTES@", oidc_routes)]
         for u in self.spec.users:
             if self.spec.webhook_enable:
                 parts.append(bind("webhook", u))
@@ -5043,6 +5121,25 @@ def commit(tree, args):
             # running, so a changed root user would keep the old uid.
             if Path(path).name == REBOOT_HELPER_UNIT:
                 tree.settings_restart.add(REBOOT_HELPER_UNIT)
+            # The secret broker reads its OIDC issuer and targets once, at
+            # start. A changed drop-in (issuer, paths) or targets file would
+            # otherwise leave an ACTIVE broker on the old configuration, e.g.
+            # still answering "oidc is not enabled". An unchanged re-apply
+            # restarts nothing.
+            broker_drop_in = re.fullmatch(
+                rf"{re.escape(SECRET_BROKER_UNIT_PREFIX)}([a-z_][a-z0-9_-]*)\.service\.d",
+                Path(path).parent.name)
+            if broker_drop_in and Path(path).name == "10-host.conf":
+                tree.settings_restart.add(
+                    f"{SECRET_BROKER_UNIT_PREFIX}{broker_drop_in.group(1)}.service")
+            if str(path).endswith(OIDC_TARGETS_FILE):
+                for other in tree.files:
+                    again = re.fullmatch(
+                        rf"{re.escape(SECRET_BROKER_UNIT_PREFIX)}([a-z_][a-z0-9_-]*)\.service\.d",
+                        Path(other).parent.name)
+                    if again and Path(other).name == "10-host.conf":
+                        tree.settings_restart.add(
+                            f"{SECRET_BROKER_UNIT_PREFIX}{again.group(1)}.service")
     for link, target in sorted(tree.links):
         if link_if_changed(link, target, args.dry_run):
             changed += 1

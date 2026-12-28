@@ -111,12 +111,17 @@ class Broker:
     # SECRET_MAX_NAMESPACES_PER_USER in Store.
     MAX_OPEN_STORES = 64
 
-    def __init__(self, user, uid, store_root, root_key, job_manager):
+    def __init__(self, user, uid, store_root, root_key, job_manager, oidc=None,
+                 oidc_targets=None, oidc_run_dir=None, approvals=None):
         self.user = user
         self.uid = uid
         self.store_root = store_root
         self.root_key = root_key
         self.job_manager = job_manager
+        self.oidc = oidc
+        self.oidc_targets = oidc_targets or {}
+        self.oidc_run_dir = oidc_run_dir
+        self.approvals = approvals
         self._stores = {}
         self._stores_lock = threading.Lock()
 
@@ -144,7 +149,50 @@ class Broker:
                 self._stores.pop(evicted_name).close()
             return store
 
+    OIDC_OPS = {"oidc_pending", "oidc_answer", "oidc_deny", "oidc_state", "oidc_windows",
+                "oidc_revoke"}
+
+    def _oidc_op(self, req):
+        """Approval plumbing. Callable by any session of this user: it can
+        list, deny, revoke and DELIVER an assertion, but only a valid tap by an
+        enrolled passkey - checked here, as root - opens a window."""
+        if self.approvals is None:
+            raise SecretError("oidc approvals are not enabled on this box")
+        op = req["op"]
+        fields = {"oidc_pending": set(), "oidc_windows": set(), "oidc_revoke": {"target", "forProfile"},
+                  "oidc_deny": {"id"}, "oidc_state": {"id"},
+                  "oidc_answer": {"id", "credentialId", "authenticator_data",
+                                  "client_data_json", "signature"}}[op]
+        if set(req) - fields - {"op", "profile"}:
+            raise SecretError("unexpected field")
+        for name in fields - {"target", "forProfile"}:
+            if not isinstance(req.get(name), str) or len(req[name]) > 8192:
+                raise SecretError("invalid " + name)
+        if op == "oidc_pending":
+            return {"ok": True, "pending": self.approvals.list_pending()}
+        if op == "oidc_windows":
+            return {"ok": True, "windows": self.approvals.list_windows()}
+        if op == "oidc_state":
+            return {"ok": True, "state": self.approvals.state(req["id"])}
+        if op == "oidc_deny":
+            self.approvals.deny(req["id"])
+            return {"ok": True}
+        if op == "oidc_revoke":
+            target = req.get("target")
+            if target is not None and not isinstance(target, str):
+                raise SecretError("invalid target")
+            for_profile = req.get("forProfile")
+            if for_profile is not None and not valid_profile(for_profile):
+                raise SecretError("invalid forProfile")
+            self.approvals.revoke(target, for_profile)
+            return {"ok": True}
+        self.approvals.answer(req["id"], req["credentialId"],
+                              {k: req[k] for k in ("authenticator_data", "client_data_json", "signature")})
+        return {"ok": True}
+
     def handle(self, req):
+        if req.get("op") in self.OIDC_OPS:
+            return self._oidc_op(req)
         op = validate_request(req)
         profile = req.get("profile")
         # status/cancel only need the job manager, which keys jobs by the
@@ -165,9 +213,68 @@ class Broker:
             # "no such secret: NAME" for each; with no secretNames the job
             # simply runs.
             resolve = store.get if store is not None else (lambda name: None)
-            job_id = self.job_manager.start(profile, req, resolve)
+            spec = req.get("oidc")
+            prepare = None
+            if spec is not None:
+                if self.oidc is None:
+                    raise SecretError("oidc is not enabled on this box")
+                target = self.oidc_targets.get(spec["target"])
+                if target is None:
+                    raise SecretError("unknown oidc target")
+                if "profiles" in target and profile not in target["profiles"]:
+                    # The profile is a caller-chosen label, so this narrows what
+                    # an honest profile can reach; it is not a security boundary
+                    # between sessions of one Linux user.
+                    raise SecretError("this profile may not use that oidc target")
+                retry = self.job_manager.existing(profile, req)
+                if retry is not None:
+                    # An idempotent retry gets the ORIGINAL job back, whatever
+                    # has happened to the approval since (a spent single-use
+                    # tap, an expired window): start() returns it without
+                    # using or asking for anything.
+                    return {"ok": True, "jobId": retry}
+                if self.approvals is not None and self.approvals.window(target["name"], profile) is None:
+                    # No tap yet: do not block the single accept loop. Reply
+                    # with the approval to show the user; the caller retries
+                    # the same exec once /oidc_state says "approved".
+                    approval_id, wait = self.approvals.request(profile, target)
+                    return {"ok": False, "error": "approval required",
+                            "approvalId": approval_id, "expiresIn": wait}
+                # `sub` comes from this broker's own user plus the validated
+                # profile; the audience and env come from the declared target.
+                prepare = self._oidc_prepare(target, profile)
+            job_id = self.job_manager.start(profile, req, resolve, prepare)
             return {"ok": True, "jobId": job_id}
         raise SecretError("unsupported operation")
+
+    def _oidc_prepare(self, target, profile):
+        """Mint lazily for a job that really starts: the token goes into a
+        0400 file in a per-job directory on tmpfs (removed when the job ends),
+        and the job's env names the file the way the cloud's own SDK expects."""
+        def prepare(job):
+            extra = None
+            if self.approvals is not None:
+                key_id = self.approvals.consume(target["name"], profile)
+                if key_id is None:
+                    raise SecretError("approval expired; tap again")
+                digest = hashlib.sha256(key_id.encode()).hexdigest()[:16]
+                extra = {"amr": ["hwk", "user"], "key": digest}
+            token = self.oidc.mint(self.user, profile, target["audience"], target["ttlSeconds"],
+                                   extra=extra)
+            job_dir = make_oidc_job_dir(self.oidc_run_dir)
+            try:
+                token_path = os.path.join(job_dir, "token")
+                write_private_file(token_path, token, self.uid)
+                config_path = None
+                if target["cloud"] == "gcp":
+                    config_path = os.path.join(job_dir, "credentials.json")
+                    write_private_file(config_path, json.dumps(gcp_credential_config(target, token_path)), self.uid)
+                env = target_env(target, token_path, "agent-box-" + job.id[:12], config_path, token)
+            except BaseException:
+                remove_oidc_job_dir(job_dir)
+                raise
+            return env, (lambda: remove_oidc_job_dir(job_dir)), [token]
+        return prepare
 
 
 def _safe_send(conn, reply):
@@ -297,6 +404,26 @@ def main():
                 "AGENT_BOX_SECRET_BROKER_ALLOW_DEV_LAUNCHER=1 in the environment\n")
             raise SystemExit(2)
 
+    oidc = None
+    oidc_targets = load_targets(os.environ.get("AGENT_BOX_OIDC_TARGETS_PATH"))
+    issuer = os.environ.get("AGENT_BOX_OIDC_ISSUER")
+    default_issuer = os.environ.get("AGENT_BOX_OIDC_DEFAULT_ISSUER")
+    pin_path = os.environ.get("AGENT_BOX_OIDC_PIN_PATH") or None
+    if issuer or default_issuer:
+        # Explicit option, else the custom domain, else the default; pinned at
+        # the first token. Built BEFORE the socket exists, so a bad issuer or
+        # key can never leave a listening broker that silently lacks the
+        # feature. One key per box, beside the box-wide root key. Fail closed.
+        domain_files = [p for p in (os.environ.get("AGENT_BOX_OIDC_CUSTOM_DOMAIN_FILES") or "").split(":") if p]
+        issuer, note = resolve_issuer(issuer, default_issuer, domain_files, pin_path)
+        if note:
+            sys.stderr.write("agent-box-secret-broker: %s\n" % note)
+        oidc = OidcIssuer(
+            issuer,
+            load_oidc_key(os.environ.get("AGENT_BOX_OIDC_KEY_PATH") or os.path.join(
+                os.path.dirname(os.path.normpath(args.store_root)), ".oidc-key.pem")),
+            os.environ.get("AGENT_BOX_OIDC_PUBLIC_DIR") or None, pin_path)
+
     if args.socket:
         listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         listener.bind(args.socket)
@@ -323,7 +450,13 @@ def main():
     job_manager = JobManager(launcher, SECRET_MAX_OUTPUT_BYTES, SECRET_MAX_JOBS_PER_USER)
     threading.Thread(target=_sweeper, args=(job_manager,), daemon=True).start()
 
-    broker = Broker(args.user, args.uid, args.store_root, root_key, job_manager)
+    approvals = None
+    if oidc is not None and os.environ.get("AGENT_BOX_OIDC_PRESENCE") != "off":
+        approvals = Approvals(oidc.issuer, args.user, os.environ.get("AGENT_BOX_OIDC_PASSKEYS_PATH")
+                              or "/home/%s/.config/agent-box/web-sessions/passkeys.json" % args.user)
+    broker = Broker(args.user, args.uid, args.store_root, root_key, job_manager, oidc,
+                    oidc_targets, os.environ.get("AGENT_BOX_OIDC_RUN_DIR") or "/run/agent-box-secrets/oidc",
+                    approvals)
     while True:
         serve_one(listener, broker, args.uid)
 
