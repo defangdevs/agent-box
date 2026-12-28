@@ -3680,27 +3680,57 @@ class OidcIssuerRenderTest(unittest.TestCase):
     def test_off_by_default_renders_nothing(self):
         dropin, tmpfiles, caddy = self.render(None)
         for text in (dropin, tmpfiles, caddy):
+            # The rendered tmp path may itself contain the word, so look only
+            # at what the renderer wrote.
+            text = text.replace(str(tempfile.gettempdir()), "")
             self.assertNotIn("OIDC", text.upper().replace("WEB-OIDC", ""))
             self.assertNotIn("agent-box-oidc", text)
 
     def test_on_wires_env_dirs_and_routes_on_primary_and_alias(self):
         dropin, tmpfiles, caddy = self.render(
             {"enable": True}, aliases=["box.example.org"])
-        self.assertIn('AGENT_BOX_OIDC_ISSUER=https://box.example.org/oidc', dropin)
+        # No explicit issuer: the broker gets the default and picks the custom
+        # domain (if Settings wrote one) itself, pinned at the first token.
+        self.assertIn('AGENT_BOX_OIDC_DEFAULT_ISSUER=https://box.example.org/oidc', dropin)
+        self.assertNotIn('AGENT_BOX_OIDC_ISSUER=', dropin)
         self.assertIn("AGENT_BOX_OIDC_PUBLIC_DIR=/var/lib/agent-box-oidc/public", dropin)
-        self.assertIn("ReadWritePaths=/var/lib/agent-box-oidc", dropin)
+        self.assertIn("AGENT_BOX_OIDC_TARGETS_PATH=/etc/agent-box/oidc-targets.json", dropin)
+        self.assertIn("AGENT_BOX_OIDC_PIN_PATH=/var/lib/agent-box-oidc/issuer", dropin)
+        self.assertIn("/var/lib/agent-box-sites/agent/agent-box-domain.caddy", dropin)
+        self.assertIn("ReadWritePaths=/var/lib/agent-box-oidc /run/agent-box-secrets", dropin)
         self.assertIn("d /var/lib/agent-box-oidc 0755 root root", tmpfiles)
         self.assertIn("d /var/lib/agent-box-oidc/public 0755 root root", tmpfiles)
-        # the public discovery routes, once on the primary vhost and once on the alias
-        self.assertEqual(2, caddy.count("handle /oidc/.well-known/jwks.json"))
-        self.assertEqual(2, caddy.count("handle /oidc/.well-known/openid-configuration"))
+        # The public discovery routes sit once, in the (agent_box_ui) snippet,
+        # so the primary, every alias and a custom domain all serve them.
+        self.assertEqual(1, caddy.count("handle /oidc/.well-known/jwks.json"))
+        self.assertEqual(1, caddy.count("handle /oidc/.well-known/openid-configuration"))
+        self.assertLess(caddy.index("handle /oidc/.well-known/jwks.json"),
+                        caddy.index("# Delete separately"))
 
     def test_issuer_defaults_to_the_domain_and_can_be_set(self):
         dropin, _, _ = self.render({"enable": True}, domain="box.example.org")
-        self.assertIn("AGENT_BOX_OIDC_ISSUER=https://box.example.org/oidc", dropin)
+        self.assertIn("AGENT_BOX_OIDC_DEFAULT_ISSUER=https://box.example.org/oidc", dropin)
         dropin, _, _ = self.render(
             {"enable": True, "issuer": "https://idp.example.org/oidc"})
         self.assertIn("AGENT_BOX_OIDC_ISSUER=https://idp.example.org/oidc", dropin)
+        self.assertNotIn("AGENT_BOX_OIDC_DEFAULT_ISSUER", dropin)
+
+    def test_targets_are_written_once_as_json(self):
+        targets = {"aws:prod": {"roleArn": "arn:aws:iam::123456789012:role/box", "windowSeconds": 3600}}
+        mod = load_agentbox()
+        config = json.loads(CONFIG_JSON.read_text())
+        config["secrets"] = {"oidc": {"enable": True, "targets": targets}}
+        with tempfile.TemporaryDirectory(dir="/tmp") as tmp:
+            prof = build_fake_profile(tmp)
+            out = Path(tmp) / "root"
+            cfg = Path(tmp) / "config.json"
+            cfg.write_text(json.dumps(config))
+            proc = subprocess.run(
+                [sys.executable, str(AGENTBOX), "apply", "--config", str(cfg),
+                 "--profile", str(prof), "--root", str(out)], capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            doc = json.loads(out.joinpath("etc/agent-box/oidc-targets.json").read_text())
+        self.assertEqual(doc, {"targets": targets})
 
     def test_bad_issuer_and_missing_prerequisites_are_refused(self):
         mod = load_agentbox()
