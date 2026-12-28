@@ -436,10 +436,15 @@ let
   # internal.tmpfilesRules, whether or not web is enabled.
   oidcEnabled = secretsEnabled && cfg.secrets.oidc.enable;
   oidcPublicDir = "/var/lib/agent-box-oidc/public";
+  # The deployment default; an explicit option or the custom domain Settings
+  # wrote (read by the broker at start, pinned at the first token) wins.
+  oidcDefaultIssuer =
+    "https://${lib.head (lib.optional (cfg.web.alias != "") cfg.web.alias
+                         ++ cfg.web.aliases ++ [ cfg.web.domain ])}/oidc";
   oidcIssuer =
-    if cfg.secrets.oidc.issuer != null then cfg.secrets.oidc.issuer
-    else "https://${lib.head (lib.optional (cfg.web.alias != "") cfg.web.alias
-                              ++ cfg.web.aliases ++ [ cfg.web.domain ])}/oidc";
+    if cfg.secrets.oidc.issuer != null then cfg.secrets.oidc.issuer else oidcDefaultIssuer;
+  oidcTargetsFile = pkgs.writeText "agent-box-oidc-targets.json"
+    (builtins.toJSON { targets = cfg.secrets.oidc.targets; });
   secretsTmpfilesRules = lib.optionals secretsEnabled [
     "d /var/lib/agent-box-secrets 0700 root root - -"
     "d /run/agent-box-secrets 0755 root root - -"
@@ -2497,10 +2502,36 @@ in
           example = "https://box.example.com/oidc";
           description = ''
             The issuer URL a cloud is told to trust: https, no query or
-            fragment, ending in /oidc, on a name this box's caddy serves
-            (web.domain or one of its aliases). Defaults to /oidc on the
-            first web alias, else on web.domain. Prefer a DNS name: a cloud
-            may refuse a bare IP address as an issuer.
+            fragment, ending in /oidc, on a name this box's caddy serves.
+            When null, the issuer is /oidc on the custom domain set in
+            Settings, else on the first web alias, else on web.domain. The
+            choice is pinned when the first token is minted: a later change
+            of custom domain cannot silently break every cloud trust policy
+            (remove /var/lib/agent-box-oidc/issuer to change it on purpose).
+            Prefer a DNS name: a cloud may refuse a bare IP address.
+          '';
+        };
+        targets = lib.mkOption {
+          type = lib.types.attrsOf (lib.types.attrsOf lib.types.anything);
+          default = { };
+          example = lib.literalExpression ''
+            {
+              "aws:prod" = { roleArn = "arn:aws:iam::123456789012:role/box"; windowSeconds = 3600; };
+              "azure:dev" = { clientId = "..."; tenantId = "..."; };
+              "gcp:ci" = { audience = "//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/p/providers/box";
+                           serviceAccount = "ci@proj.iam.gserviceaccount.com"; };
+            }
+          '';
+          description = ''
+            The cloud targets a job may ask a token for, by name
+            (cloud:label). The audience, the role and the environment come
+            from here, never from the caller. Keys per target: roleArn (aws),
+            clientId and tenantId (azure), audience and serviceAccount (gcp),
+            plus optional ttlSeconds, windowSeconds (how long one passkey tap
+            keeps the target open; 0 = single use), profiles (who may use it)
+            and deliverEnv (also put the raw token in an env var; off by
+            default, the token is a 0400 file). The broker refuses to start
+            on a malformed target.
           '';
         };
       };
@@ -4137,15 +4168,21 @@ in
       environment = lib.listToAttrs (map
         (e: lib.nameValuePair e.name (contractBin e))
         secretBrokerContract.env) // lib.optionalAttrs oidcEnabled {
-        AGENT_BOX_OIDC_ISSUER = oidcIssuer;
         AGENT_BOX_OIDC_PUBLIC_DIR = oidcPublicDir;
-      };
+        AGENT_BOX_OIDC_TARGETS_PATH = "${oidcTargetsFile}";
+        AGENT_BOX_OIDC_PIN_PATH = "/var/lib/agent-box-oidc/issuer";
+        AGENT_BOX_OIDC_CUSTOM_DOMAIN_FILES = lib.concatMapStringsSep ":"
+          (n: "/var/lib/agent-box-sites/${n}/agent-box-domain.caddy") (lib.attrNames cfg.users);
+      } // (if cfg.secrets.oidc.issuer != null
+            then { AGENT_BOX_OIDC_ISSUER = cfg.secrets.oidc.issuer; }
+            else { AGENT_BOX_OIDC_DEFAULT_ISSUER = oidcDefaultIssuer; });
       serviceConfig = {
         ExecStart = [ "" (contractBin (lib.elemAt secretBrokerContract.execStart 0)) ];
       } // lib.optionalAttrs oidcEnabled {
         # The unit is ProtectSystem=strict; the public JWKS directory is the
         # one extra place the broker may write.
-        ReadWritePaths = [ "/var/lib/agent-box-oidc" ];
+        # Plus the per-job token directories under /run/agent-box-secrets.
+        ReadWritePaths = [ "/var/lib/agent-box-oidc" "/run/agent-box-secrets" ];
       };
     }) (lib.attrNames cfg.users));
     # One instance per configured user. The unit is a template, and a

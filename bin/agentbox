@@ -212,6 +212,7 @@ SECRET_SOCKET_DIR = "/run/agent-box-secrets"
 # broker and served by caddy; see modules/src/caddyfile-oidc.caddy.
 OIDC_STATE_DIR = "/var/lib/agent-box-oidc"
 OIDC_PUBLIC_DIR = OIDC_STATE_DIR + "/public"
+OIDC_TARGETS_FILE = "/etc/agent-box/oidc-targets.json"
 # Ubuntu 23.10 and later refuse an unprivileged user namespace outright
 # unless an AppArmor profile grants the binary `userns`. This sysctl is
 # the capability probe as well as the reason: a box that does not have it
@@ -653,6 +654,7 @@ PORT = _Scalar("a TCP port (1-65535)", _is_port)
 DOMAIN_SUFFIX = _Scalar(
     "empty/null or a DNS suffix (e.g. sslip.example.com)",
     lambda v: _is_str(v) and (v == "" or bool(DOMAIN_SUFFIX_RE.match(v))))
+INT = _Scalar("an integer", lambda v: isinstance(v, int) and not isinstance(v, bool))
 STR_LIST = _Scalar("a list of strings",
                    lambda v: isinstance(v, list) and all(map(_is_str, v)))
 # osUpdates.automaticReboot is `false` or an "HH:MM" time. WHICH strings are
@@ -845,7 +847,12 @@ BOX_SCHEMA = _Obj({
     # Spec.__init__).
     "secrets": _Obj(
         {"enable": BOOL,
-         "oidc": _Obj({"enable": BOOL, "issuer": STR})},
+         "oidc": _Obj({"enable": BOOL, "issuer": STR,
+                       "targets": _Map("target", _Obj({
+                           "roleArn": STR, "clientId": STR, "tenantId": STR,
+                           "audience": STR, "serviceAccount": STR,
+                           "ttlSeconds": INT, "windowSeconds": INT,
+                           "profiles": STR_LIST, "deliverEnv": BOOL}))})},
         hint=" - to turn the secret broker off, write "
              "`secrets: {enable: false}`"),
     "users": _Map("user", USER_SCHEMA),
@@ -1026,6 +1033,8 @@ class Spec:
         oidc = secrets.get("oidc") or {}
         self.oidc_enable = bool(oidc.get("enable", False))
         self.oidc_issuer = oidc.get("issuer") or None
+        # Validated for real by the broker at start; here only the shape.
+        self.oidc_targets = {k: dict(v or {}) for k, v in (oidc.get("targets") or {}).items()}
         if self.oidc_enable and not (self.secrets_enable and self.web_enable):
             raise ConfigError(
                 "secrets.oidc needs secrets.enable and web.enable: the broker "
@@ -3674,6 +3683,12 @@ class Renderer:
             # (agent-box-secret-broker), already resolvable on PATH, same
             # as every other shared-unit %i template.
             contract = self.load_contract("agent-box-secret-broker")
+            if self.spec.oidc_active and u is self.spec.users[0]:
+                # One box-wide file (the same JSON the module renders); the
+                # broker validates every target at start and refuses a bad one.
+                t.file(self.p(OIDC_TARGETS_FILE),
+                       json.dumps({"targets": self.spec.oidc_targets},
+                                  sort_keys=True) + "\n")
             t.file(self.p("/etc/systemd/system",
                           f"{SECRET_BROKER_UNIT_PREFIX}{u.name}.service.d",
                           "10-host.conf"),
@@ -3685,11 +3700,21 @@ class Renderer:
                        f'Environment="{e["name"]}={self.contract_bin(e)}"'
                        for e in contract["env"]
                    ] + ([
-                       f'Environment="AGENT_BOX_OIDC_ISSUER='
-                       f'{self.spec.oidc_issuer_url}"',
+                       # Explicit option, else the custom domain (read by the
+                       # broker, pinned at the first token), else the default.
+                       (f'Environment="AGENT_BOX_OIDC_ISSUER={self.spec.oidc_issuer}"'
+                        if self.spec.oidc_issuer else
+                        f'Environment="AGENT_BOX_OIDC_DEFAULT_ISSUER='
+                        f'{self.spec.oidc_issuer_url}"'),
                        f'Environment="AGENT_BOX_OIDC_PUBLIC_DIR={OIDC_PUBLIC_DIR}"',
-                       # ProtectSystem=strict: the one extra writable place.
-                       f"ReadWritePaths={OIDC_STATE_DIR}",
+                       f'Environment="AGENT_BOX_OIDC_TARGETS_PATH={OIDC_TARGETS_FILE}"',
+                       f'Environment="AGENT_BOX_OIDC_PIN_PATH={OIDC_STATE_DIR}/issuer"',
+                       'Environment="AGENT_BOX_OIDC_CUSTOM_DOMAIN_FILES=' + ":".join(
+                           f"/var/lib/agent-box-sites/{x.name}/agent-box-domain.caddy"
+                           for x in self.spec.users) + '"',
+                       # ProtectSystem=strict: the extra writable places (the
+                       # public files, and the per-job token directories).
+                       f"ReadWritePaths={OIDC_STATE_DIR} {SECRET_SOCKET_DIR}",
                    ] if self.spec.oidc_active else []) + [
                        "ExecStart=",
                        f"ExecStart={self.contract_bin(contract['execStart'][0])}",

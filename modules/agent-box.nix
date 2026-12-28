@@ -2431,6 +2431,9 @@ let
       ProtectSystem=strict
       ReadWritePaths=/var/lib/agent-box-secrets
       ProtectHome=true
+      # The OIDC tap is checked against this user's web sign-in passkeys. Read-only,
+      # and "-" so a box without the directory still starts the broker.
+      BindReadOnlyPaths=-/home/%i/.config/agent-box/web-sessions
       PrivateDevices=true
       ProtectKernelTunables=true
       ProtectKernelModules=true
@@ -2683,10 +2686,15 @@ let
   # internal.tmpfilesRules, whether or not web is enabled.
   oidcEnabled = secretsEnabled && cfg.secrets.oidc.enable;
   oidcPublicDir = "/var/lib/agent-box-oidc/public";
+  # The deployment default; an explicit option or the custom domain Settings
+  # wrote (read by the broker at start, pinned at the first token) wins.
+  oidcDefaultIssuer =
+    "https://${lib.head (lib.optional (cfg.web.alias != "") cfg.web.alias
+                         ++ cfg.web.aliases ++ [ cfg.web.domain ])}/oidc";
   oidcIssuer =
-    if cfg.secrets.oidc.issuer != null then cfg.secrets.oidc.issuer
-    else "https://${lib.head (lib.optional (cfg.web.alias != "") cfg.web.alias
-                              ++ cfg.web.aliases ++ [ cfg.web.domain ])}/oidc";
+    if cfg.secrets.oidc.issuer != null then cfg.secrets.oidc.issuer else oidcDefaultIssuer;
+  oidcTargetsFile = pkgs.writeText "agent-box-oidc-targets.json"
+    (builtins.toJSON { targets = cfg.secrets.oidc.targets; });
   secretsTmpfilesRules = lib.optionals secretsEnabled [
     "d /var/lib/agent-box-secrets 0700 root root - -"
     "d /run/agent-box-secrets 0755 root root - -"
@@ -3709,8 +3717,12 @@ IDEMPOTENCY_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,%d}$" % SECRET_MAX_IDEMPOTENCY_
 OIDC_TOKEN_ENV = "AGENT_BOX_OIDC_TOKEN"
 OIDC_DEFAULT_TTL = 300
 OIDC_MAX_TTL = 600
-OIDC_AUDIENCE_MAX = 1024
-OIDC_CTRL_OR_SPACE = re.compile(r"[\x00-\x20\x7f-\x9f\u2028\u2029]")
+OIDC_DEFAULT_WINDOW = 3600
+OIDC_MAX_WINDOW = 28800
+OIDC_RESERVED_ENV = (
+    "AGENT_BOX_OIDC_TOKEN", "ARM_OIDC_TOKEN", "AWS_WEB_IDENTITY_TOKEN_FILE",
+    "AWS_ROLE_ARN", "AWS_ROLE_SESSION_NAME", "AZURE_FEDERATED_TOKEN_FILE",
+    "AZURE_CLIENT_ID", "AZURE_TENANT_ID", "GOOGLE_APPLICATION_CREDENTIALS")
 
 
 class SecretError(Exception):
@@ -3728,20 +3740,13 @@ def valid_secret_value(value):
 
 
 def valid_oidc_request(spec):
-    """{"audience": str, "ttlSeconds"?: int}. The audience must be an
-    exact external audience: no whitespace/control characters, bounded."""
-    if not isinstance(spec, dict) or set(spec) - {"audience", "ttlSeconds"}:
+    """{"target": "aws:prod"}: only a NAME. The audience, the role and the
+    environment all come from the box's declared target, never the caller."""
+    if not isinstance(spec, dict) or set(spec) != {"target"}:
         return False
-    audience = spec.get("audience")
-    if (not isinstance(audience, str) or not audience
-            or len(audience) > OIDC_AUDIENCE_MAX
-            or OIDC_CTRL_OR_SPACE.search(audience)):
-        return False
-    if "ttlSeconds" in spec:
-        ttl = spec["ttlSeconds"]
-        if not isinstance(ttl, int) or isinstance(ttl, bool) or not (0 < ttl <= OIDC_MAX_TTL):
-            return False
-    return True
+    target = spec["target"]
+    return (isinstance(target, str) and len(target) <= 80
+            and re.match(r"^(aws|azure|gcp):[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\Z", target) is not None)
 
 
 def valid_profile(name):
@@ -3936,8 +3941,9 @@ def _validate_exec_request(req):
         # secret nor set it, so nothing but the broker decides its value.
         if not valid_oidc_request(req["oidc"]):
             raise SecretError("invalid oidc")
-        if OIDC_TOKEN_ENV in names or OIDC_TOKEN_ENV in req.get("env", {}):
-            raise SecretError("AGENT_BOX_OIDC_TOKEN is reserved")
+        reserved = set(OIDC_RESERVED_ENV)
+        if reserved & set(names) or reserved & set(req.get("env", {})):
+            raise SecretError("oidc environment names are reserved")
     if "idempotencyKey" in req:
         key = req["idempotencyKey"]
         if not isinstance(key, str) or not IDEMPOTENCY_RE.match(key):
@@ -4350,6 +4356,7 @@ class Job:
         self.stdout_truncated = False
         self.stderr_truncated = False
         self.handle = None  # set by the Launcher; opaque to everything else
+        self.cleanup = None  # set by `prepare`; run once when the job is over
         self.lock = threading.Lock()
 
     def public(self):
@@ -4464,7 +4471,7 @@ class JobManager:
     def _active_count(self):
         return sum(1 for j in self._jobs.values() if j.state in ACTIVE_STATES)
 
-    def start(self, namespace, req, resolve_secret):
+    def start(self, namespace, req, resolve_secret, prepare=None):
         fingerprint = fingerprint_request(req)
         key = req.get("idempotencyKey")
         with self._lock:
@@ -4486,7 +4493,7 @@ class JobManager:
             if key is not None:
                 self._by_idempotency[(namespace, key)] = job.id
         try:
-            self._dispatch(job, req, resolve_secret)
+            self._dispatch(job, req, resolve_secret, prepare)
         except Exception:
             # Anything unexpected (an OSError reading a record, say) must
             # not leave the registered job "pending": two of those would
@@ -4498,7 +4505,7 @@ class JobManager:
                     job.finished_at = time.time()
         return job.id
 
-    def _dispatch(self, job, req, resolve_secret):
+    def _dispatch(self, job, req, resolve_secret, prepare=None):
         names = req.get("secretNames", [])
         secret_values = {}
         for name in names:
@@ -4517,12 +4524,29 @@ class JobManager:
             secret_values[name] = value
         argv_or_command = req["argv"] if "argv" in req else req["command"]
         shell = req.get("shell")
+        job_env = req.get("env", {})
+        redact_extra = []
+        if prepare is not None:
+            # Lazy, like resolve_secret: only a job that really starts gets
+            # its files and env (an idempotent retry never reaches here).
+            # `prepare(job)` returns (env, cleanup, redact_values); cleanup runs exactly once
+            # when the job ends, however it ends.
+            try:
+                extra_env, job.cleanup, extra_redact = prepare(job)
+            except SecretError as exc:
+                job.state = "error"
+                job.stderr = str(exc).encode("utf-8")
+                job.finished_at = time.time()
+                return
+            job_env = {**job_env, **extra_env}
+            redact_extra = list(extra_redact)
         job.started_at = time.time()
         job.state = "running"
         try:
             self.launcher.start(job, argv_or_command, shell, secret_values,
-                                req.get("env", {}), req.get("cwd"))
+                                job_env, req.get("cwd"))
         except Exception as exc:
+            self._run_cleanup(job)
             # A job that failed to even START (systemd-run missing, a fork
             # failure, a frame too large for the pipe) must not stay
             # "running" forever: that leaks one of this user's 2 job slots
@@ -4532,7 +4556,7 @@ class JobManager:
             job.stderr = f"failed to start: {exc}".encode("utf-8")
             job.finished_at = time.time()
             return
-        redact_values = list(secret_values.values())
+        redact_values = list(secret_values.values()) + redact_extra
         threading.Thread(target=self._drain, args=(job, redact_values), daemon=True).start()
 
     def _drain(self, job, redact_values):
@@ -4638,6 +4662,15 @@ class JobManager:
                 rc = self.launcher.poll(job)
                 job.exit_code = rc
                 job.state = "done" if rc == 0 else "error"
+        self._run_cleanup(job)
+
+    @staticmethod
+    def _run_cleanup(job):
+        with job.lock:
+            cleanup, job.cleanup = job.cleanup, None
+        if cleanup is not None:
+            with contextlib.suppress(Exception):
+                cleanup()
 
     def status(self, namespace, job_id):
         job = self._jobs.get(job_id)
@@ -4884,6 +4917,9 @@ import base64
 import contextlib
 import json
 import os
+import re
+import tempfile
+import threading
 import time
 import urllib.parse
 import uuid
@@ -4970,12 +5006,13 @@ def _write_public(directory, name, document):
 
 
 class OidcIssuer:
-    def __init__(self, issuer, key, public_dir=None):
+    def __init__(self, issuer, key, public_dir=None, pin_path=None):
         issuer = issuer.rstrip("/")
         parsed = urllib.parse.urlsplit(issuer)
         if parsed.scheme != "https" or not parsed.hostname or parsed.query or parsed.fragment:
             raise SecretError("oidc issuer must be an https URL")
         self.issuer = issuer
+        self.pin_path = pin_path
         self.host = parsed.hostname
         self.key = key
         self.jwk = public_jwk(key)
@@ -4988,18 +5025,460 @@ class OidcIssuer:
         q = urllib.parse.quote
         return f"box:{q(self.host, safe=''')}:user:{q(user, safe=''')}:profile:{q(profile, safe=''')}"
 
-    def mint(self, user, profile, audience, ttl=None, now=None):
+    def mint(self, user, profile, audience, ttl=None, now=None, extra=None):
+        if self.pin_path:
+            pinned = read_pin(self.pin_path)
+            if pinned is None:
+                write_pin(self.pin_path, self.issuer)
+            elif pinned != self.issuer:
+                raise SecretError("oidc issuer changed since the first token; restart the broker")
         ttl = OIDC_DEFAULT_TTL if ttl is None else ttl
         now = int(time.time() if now is None else now)
         header = {"alg": OIDC_ALG, "typ": "JWT", "kid": self.jwk["kid"]}
         claims = {"iss": self.issuer, "sub": self.subject(user, profile), "aud": audience,
                   "iat": now, "nbf": now, "exp": now + ttl, "jti": str(uuid.uuid4()),
-                  "box": self.host, "user": user, "profile": profile}
+                  "box": self.host, "user": user, "profile": profile, **(extra or {})}
         signing_input = (_b64u(json.dumps(header, separators=(",", ":")).encode())
                          + "." + _b64u(json.dumps(claims, separators=(",", ":")).encode()))
         r, s = decode_dss_signature(self.key.sign(signing_input.encode("ascii"),
                                                   ec.ECDSA(hashes.SHA256())))
         return signing_input + "." + _b64u(r.to_bytes(32, "big") + s.to_bytes(32, "big"))
+
+
+# ---- Targets: what a caller may ask a token FOR ---------------------------
+# The caller names a target; the audience, the cloud parameters and the
+# environment the job sees all come from the box's declared configuration.
+# A caller can neither pick an audience nor an env var name.
+TARGET_NAME_RE = re.compile(r"^(aws|azure|gcp):[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\Z")
+# Per cloud: the default audience, the parameters a target must carry
+# (name -> validating regex) and the opt-in env names for the raw token.
+CLOUDS = {
+    "aws": {"audience": "sts.amazonaws.com",
+            "params": {"roleArn": re.compile(r"^arn:aws[a-z-]*:iam::[0-9]{12}:role/[A-Za-z0-9+=,.@_/-]{1,512}\Z")},
+            "token_env": ()},
+    "azure": {"audience": "api://AzureADTokenExchange",
+              "params": {"clientId": re.compile(r"^[0-9a-fA-F-]{36}\Z"),
+                         "tenantId": re.compile(r"^[0-9a-fA-F-]{36}\Z")},
+              "token_env": ("ARM_OIDC_TOKEN",)},
+    "gcp": {"audience": None,
+            "params": {"audience": re.compile(r"^//iam\.googleapis\.com/projects/[0-9]+/locations/global/workloadIdentityPools/[A-Za-z0-9-]+/providers/[A-Za-z0-9-]+\Z"),
+                       "serviceAccount": re.compile(r"^[A-Za-z0-9-]+@[A-Za-z0-9-]+\.iam\.gserviceaccount\.com\Z")},
+            "token_env": ()},
+}
+OIDC_TARGET_KEYS = {"profiles", "cloud", "ttlSeconds", "windowSeconds", "deliverEnv", "audience",
+                    "roleArn", "clientId", "tenantId", "serviceAccount"}
+
+
+def validate_target(name, spec):
+    """Return the normalised target or raise SecretError (never partly valid)."""
+    if not isinstance(name, str) or not TARGET_NAME_RE.match(name) or not isinstance(spec, dict):
+        raise SecretError("invalid oidc target")
+    cloud = name.split(":", 1)[0]
+    if spec.get("cloud", cloud) != cloud or set(spec) - OIDC_TARGET_KEYS:
+        raise SecretError("invalid oidc target")
+    kind = CLOUDS[cloud]
+    out = {"cloud": cloud, "name": name}
+    audience = spec.get("audience") if cloud == "gcp" else kind["audience"]
+    if cloud != "gcp" and "audience" in spec:
+        raise SecretError("invalid oidc target")
+    for param, rx in kind["params"].items():
+        value = spec.get(param)
+        if param == "audience":
+            value = audience
+        if not isinstance(value, str) or not rx.match(value):
+            raise SecretError("invalid oidc target")
+        out[param] = value
+    out["audience"] = audience or out["audience"]
+    for key, low, high, default in (("ttlSeconds", 60, OIDC_MAX_TTL, OIDC_DEFAULT_TTL),
+                                    ("windowSeconds", 0, OIDC_MAX_WINDOW, OIDC_DEFAULT_WINDOW)):
+        value = spec.get(key, default)
+        if not isinstance(value, int) or isinstance(value, bool) or not low <= value <= high:
+            raise SecretError("invalid oidc target")
+        out[key] = value
+    profiles = spec.get("profiles")
+    if profiles is not None:
+        # Which profiles may ask for this target; absent means any profile.
+        if (not isinstance(profiles, list) or not profiles or len(profiles) > 32
+                or not all(isinstance(x, str) and PROFILE_NAME_RE.match(x) for x in profiles)):
+            raise SecretError("invalid oidc target")
+        out["profiles"] = sorted(set(profiles))
+    deliver = spec.get("deliverEnv", False)
+    if not isinstance(deliver, bool):
+        raise SecretError("invalid oidc target")
+    out["deliverEnv"] = deliver
+    return out
+
+
+def load_targets(path):
+    """The declared targets, {} when no file. A bad file stops the broker."""
+    if not path:
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            doc = json.load(handle)
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as exc:
+        raise SecretError("oidc targets unreadable") from exc
+    items = doc.get("targets") if isinstance(doc, dict) else None
+    if not isinstance(items, dict):
+        raise SecretError("oidc targets unreadable")
+    return {name: validate_target(name, spec) for name, spec in items.items()}
+
+
+def gcp_credential_config(target, token_path):
+    return {"type": "external_account", "audience": target["audience"],
+            "subject_token_type": "urn:ietf:params:oauth:token-type:jwt",
+            "token_url": "https://sts.googleapis.com/v1/token",
+            "service_account_impersonation_url": (
+                "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/"
+                + target["serviceAccount"] + ":generateAccessToken"),
+            "credential_source": {"file": token_path}}
+
+
+def target_env(target, token_path, session, config_path=None, token=None):
+    """The env a job gets for a target: the cloud SDKs' own variables, pointing
+    at the token FILE. The raw token goes into an env var only for a target
+    that opts in (deliverEnv)."""
+    cloud = target["cloud"]
+    env = {}
+    if cloud == "aws":
+        env.update({"AWS_WEB_IDENTITY_TOKEN_FILE": token_path,
+                    "AWS_ROLE_ARN": target["roleArn"],
+                    "AWS_ROLE_SESSION_NAME": session})
+    elif cloud == "azure":
+        env.update({"AZURE_FEDERATED_TOKEN_FILE": token_path,
+                    "AZURE_CLIENT_ID": target["clientId"],
+                    "AZURE_TENANT_ID": target["tenantId"]})
+    else:
+        env["GOOGLE_APPLICATION_CREDENTIALS"] = config_path
+    if target["deliverEnv"]:
+        env[OIDC_TOKEN_ENV] = token
+        for name in CLOUDS[cloud]["token_env"]:
+            env[name] = token
+    return env
+
+
+def make_oidc_job_dir(run_dir, uid):
+    """A fresh 0700 directory the job's user owns, on the broker's tmpfs."""
+    os.makedirs(run_dir, mode=0o711, exist_ok=True)
+    path = tempfile.mkdtemp(prefix="job-", dir=run_dir)
+    os.chmod(path, 0o700)
+    if os.getuid() == 0:
+        os.chown(path, uid, -1)
+    return path
+
+
+def write_private_file(path, text, uid):
+    """Create-exclusive, 0400, owned by the job's user, fsynced content."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o400)
+    with os.fdopen(fd, "w") as handle:
+        handle.write(text)
+    if os.getuid() == 0:
+        os.chown(path, uid, -1)
+
+
+def remove_oidc_job_dir(path):
+    with contextlib.suppress(OSError):
+        for name in os.listdir(path):
+            with contextlib.suppress(OSError):
+                os.unlink(os.path.join(path, name))
+        os.rmdir(path)
+
+
+# ---- Presence: a WebAuthn tap gates the mint --------------------------------
+# The ROOT broker verifies the assertion itself; the browser and the settings
+# daemon only relay it, so a relay can deny or delay but never approve. One tap
+# opens a window for (this user, one target); inside it the broker mints
+# without asking again. The challenge is bound to the request, so a tap cannot
+# be replayed for another target or another approval.
+#
+# MVP: the keys that count are this user's web sign-in passkeys. That file is
+# owned by the user the agent sessions run as, so a session could add a key to
+# it; see docs for the root-owned list that replaces this.
+OIDC_APPROVAL_WAIT = 120
+OIDC_MAX_PENDING = 8
+_B64U_RE = re.compile(r"^[A-Za-z0-9_-]*\Z")
+_LOCAL_ORIGIN_RE = re.compile(r"^http://localhost(:[0-9]{1,5})?\Z")
+
+
+def _unb64u(text, limit=8192):
+    if not isinstance(text, str) or len(text) > limit or not _B64U_RE.match(text):
+        raise SecretError("not base64url")
+    return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+
+
+def load_web_passkeys(path):
+    """[{id, spki, rp_id}] from the settings daemon's passkey store. Read on
+    every use, never cached: a removed passkey must stop counting at once."""
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            doc = json.load(handle)
+        items = doc["credentials"]
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise SecretError("passkey list unreadable") from exc
+    out = []
+    for item in items if isinstance(items, list) else []:
+        try:
+            if all(isinstance(item.get(k), str) for k in ("id", "spki", "rp_id")):
+                out.append({"id": item["id"], "spki": _unb64u(item["spki"]),
+                            "rp_id": item["rp_id"]})
+        except (SecretError, AttributeError):
+            continue
+    return out
+
+
+def approval_challenge(approval_id, nonce, issuer, user, profile, target):
+    material = {"v": 1, "id": approval_id, "nonce": nonce, "iss": issuer, "user": user,
+                "profile": profile, "target": target["name"], "aud": target["audience"],
+                "window": target["windowSeconds"]}
+    blob = json.dumps(material, sort_keys=True, separators=(",", ":")).encode()
+    digest = hashes.Hash(hashes.SHA256())
+    digest.update(blob)
+    return digest.finalize()
+
+
+def verify_assertion(key, challenge, answer, last_counts):
+    """Raise SecretError unless `answer` is a fresh user-verified assertion over
+    `challenge` by `key`. Returns the new signature counter."""
+    try:
+        auth = _unb64u(answer.get("authenticator_data"))
+        client_raw = _unb64u(answer.get("client_data_json"))
+        signature = _unb64u(answer.get("signature"), 256)
+        client = json.loads(client_raw.decode("utf-8"))
+    except (ValueError, AttributeError, UnicodeDecodeError) as exc:
+        raise SecretError("malformed assertion") from exc
+    if not isinstance(client, dict) or client.get("type") != "webauthn.get":
+        raise SecretError("wrong assertion type")
+    if client.get("challenge") != _b64u(challenge):
+        raise SecretError("challenge mismatch")
+    origin = client.get("origin")
+    if origin != "https://" + key["rp_id"] and not (
+            key["rp_id"] == "localhost" and isinstance(origin, str) and _LOCAL_ORIGIN_RE.match(origin)):
+        raise SecretError("origin mismatch")
+    if len(auth) < 37:
+        raise SecretError("authenticator data too short")
+    digest = hashes.Hash(hashes.SHA256())
+    digest.update(key["rp_id"].encode())
+    if digest.finalize() != auth[:32]:
+        raise SecretError("rp id mismatch")
+    if not auth[32] & 0x01:
+        raise SecretError("user presence flag not set")
+    if not auth[32] & 0x04:
+        raise SecretError("user verification flag not set")
+    count = int.from_bytes(auth[33:37], "big")
+    previous = last_counts.get(key["id"], 0)
+    if (count or previous) and count <= previous:
+        raise SecretError("signature counter did not increase")
+    digest = hashes.Hash(hashes.SHA256())
+    digest.update(client_raw)
+    try:
+        public = serialization.load_der_public_key(key["spki"])
+        if not isinstance(public, ec.EllipticCurvePublicKey) or public.curve.name != "secp256r1":
+            raise ValueError("not P-256")
+        public.verify(signature, auth + digest.finalize(), ec.ECDSA(hashes.SHA256()))
+    except Exception as exc:  # noqa: BLE001 - any failure is a refusal
+        raise SecretError("bad signature") from exc
+    last_counts[key["id"]] = count
+    return count
+
+
+class Approvals:
+    """Pending taps and open windows for ONE user's broker. In memory on
+    purpose: a restart closes every window."""
+
+    def __init__(self, issuer, user, passkeys_path, clock=time.monotonic):
+        self.issuer = issuer
+        self.user = user
+        self.passkeys_path = passkeys_path
+        self.clock = clock
+        self.lock = threading.Lock()
+        self.pending = {}
+        self.windows = {}      # target name -> {"until", "key", "uses"}
+        self.results = {}      # approval id -> state, kept briefly
+        self.counts = {}
+
+    def _reap(self):
+        now = self.clock()
+        for rid in [r for r, p in self.pending.items() if p["deadline"] <= now]:
+            self.pending.pop(rid)
+            self.results[rid] = {"state": "expired", "keep": now + 300}
+        for rid in [r for r, v in self.results.items() if v["keep"] <= now]:
+            self.results.pop(rid)
+        for name in [n for n, w in self.windows.items() if w["until"] <= now]:
+            self.windows.pop(name)
+
+    def window(self, target_name, profile):
+        """The open window for a target, or None."""
+        with self.lock:
+            self._reap()
+            win = self.windows.get((profile, target_name))
+            return dict(win) if win is not None else None
+
+    def consume(self, target_name, profile):
+        """Count one mint against the window; a window of 0 seconds is a
+        single-use approval."""
+        with self.lock:
+            window = self.windows.get((profile, target_name))
+            if window is None:
+                return None
+            if window["uses"] is not None:
+                window["uses"] -= 1
+                if window["uses"] <= 0:
+                    self.windows.pop((profile, target_name))
+            return window["key"]
+
+    def request(self, profile, target):
+        keys = load_web_passkeys(self.passkeys_path)
+        if not keys:
+            raise SecretError("no passkey enrolled; add one on the settings page")
+        with self.lock:
+            self._reap()
+            for rid, p in self.pending.items():
+                if p["target"]["name"] == target["name"] and p["profile"] == profile:
+                    return rid, int(p["deadline"] - self.clock())
+            if len(self.pending) >= OIDC_MAX_PENDING:
+                raise SecretError("too many pending approvals")
+            rid = uuid.uuid4().hex[:16]
+            nonce = _b64u(os.urandom(16))
+            challenge = approval_challenge(rid, nonce, self.issuer, self.user, profile, target)
+            self.pending[rid] = {"target": target, "profile": profile, "challenge": challenge,
+                                 "deadline": self.clock() + OIDC_APPROVAL_WAIT}
+            return rid, OIDC_APPROVAL_WAIT
+
+    def list_pending(self):
+        keys = load_web_passkeys(self.passkeys_path)
+        with self.lock:
+            self._reap()
+            return [{"id": rid, "target": p["target"]["name"], "profile": p["profile"],
+                     "windowSeconds": p["target"]["windowSeconds"],
+                     "challenge": _b64u(p["challenge"]),
+                     "credentials": [{"id": k["id"], "rp_id": k["rp_id"]} for k in keys],
+                     "expiresIn": max(1, int(p["deadline"] - self.clock()))}
+                    for rid, p in self.pending.items()]
+
+    def answer(self, rid, credential_id, answer):
+        """Verify and, on success, open the window. A bad answer leaves the
+        request pending (the user may tap again); only expiry or success ends it."""
+        keys = {k["id"]: k for k in load_web_passkeys(self.passkeys_path)}
+        key = keys.get(credential_id)
+        if key is None:
+            raise SecretError("unknown passkey")
+        with self.lock:
+            self._reap()
+            p = self.pending.get(rid)
+            if p is None:
+                raise SecretError("no such approval")
+            verify_assertion(key, p["challenge"], answer, self.counts)
+            self.pending.pop(rid)
+            target = p["target"]
+            seconds = target["windowSeconds"]
+            self.windows[(p["profile"], target["name"])] = {
+                "until": self.clock() + (seconds if seconds else OIDC_APPROVAL_WAIT),
+                "key": key["id"], "uses": None if seconds else 1}
+            self.results[rid] = {"state": "approved", "keep": self.clock() + 300}
+
+    def deny(self, rid):
+        with self.lock:
+            if self.pending.pop(rid, None) is None:
+                raise SecretError("no such approval")
+            self.results[rid] = {"state": "denied", "keep": self.clock() + 300}
+
+    def state(self, rid):
+        with self.lock:
+            self._reap()
+            if rid in self.pending:
+                return "pending"
+            return self.results.get(rid, {}).get("state", "unknown")
+
+    def list_windows(self):
+        with self.lock:
+            self._reap()
+            now = self.clock()
+            return [{"profile": n[0], "target": n[1], "key": w["key"],
+                     "expiresIn": int(w["until"] - now)}
+                    for n, w in self.windows.items()]
+
+    def revoke(self, target_name=None, profile=None):
+        """Close windows: all, or those of one target and/or one profile."""
+        with self.lock:
+            for key in [k for k in self.windows
+                        if (target_name is None or k[1] == target_name)
+                        and (profile is None or k[0] == profile)]:
+                self.windows.pop(key)
+
+
+# ---- Which issuer URL --------------------------------------------------------
+# One issuer per box: every cloud trust policy contains it, and the key and the
+# public files are shared by every user's broker. Order: the explicit option,
+# else the custom domain Settings wrote (the first user that has one), else the
+# deployment default. The choice is PINNED when the first token is minted: a
+# later change of custom domain must not silently break every trust policy,
+# so after the first mint the broker keeps the pinned issuer and says so.
+CUSTOM_DOMAIN_MARK = "# agent-box custom domain: "
+_DNS_NAME_RE = re.compile(r"^(?=.{1,253}\Z)[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+\Z")
+
+
+def custom_domain_issuer(paths):
+    """https://<name>/oidc for the first snippet that names a valid DNS name."""
+    for path in paths:
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                first = handle.readline().rstrip("\n")
+        except (OSError, UnicodeDecodeError):
+            continue
+        if not first.startswith(CUSTOM_DOMAIN_MARK):
+            continue
+        name = first[len(CUSTOM_DOMAIN_MARK):].strip().lower()
+        if _DNS_NAME_RE.match(name) and not re.fullmatch(r"[0-9.]+", name):
+            return "https://%s/oidc" % name
+    return None
+
+
+def read_pin(path):
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            value = handle.read().strip()
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeDecodeError) as exc:
+        raise SecretError("oidc issuer pin unreadable") from exc
+    return value or None
+
+
+def write_pin(path, issuer):
+    """Create-exclusive; an existing pin is never overwritten."""
+    directory = os.path.dirname(path) or "."
+    os.makedirs(directory, mode=0o755, exist_ok=True)
+    tmp = "%s.tmp.%d" % (path, os.getpid())
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+    try:
+        with os.fdopen(fd, "w") as handle:
+            handle.write(issuer + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        try:
+            os.link(tmp, path)
+        except FileExistsError:
+            pass
+    finally:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+
+
+def resolve_issuer(explicit, default, domain_files, pin_path):
+    """(issuer, note). The pin wins once it exists."""
+    wanted = explicit or custom_domain_issuer(domain_files) or default
+    pinned = read_pin(pin_path) if pin_path else None
+    if pinned is None:
+        return wanted, None
+    if wanted and wanted != pinned:
+        return pinned, ("issuer stays %s (pinned at the first token); %s was not adopted. "
+                        "Clouds trust the pinned issuer; remove %s to change it on purpose."
+                        % (pinned, wanted, pin_path))
+    return pinned, None
   '';
   secretCli = pkgs.writers.writePython3Bin "agent-box-secret" {
     libraries = [ pkgs.python3Packages.cryptography ];
@@ -5308,13 +5787,17 @@ class Broker:
     # SECRET_MAX_NAMESPACES_PER_USER in Store.
     MAX_OPEN_STORES = 64
 
-    def __init__(self, user, uid, store_root, root_key, job_manager, oidc=None):
+    def __init__(self, user, uid, store_root, root_key, job_manager, oidc=None,
+                 oidc_targets=None, oidc_run_dir=None, approvals=None):
         self.user = user
         self.uid = uid
         self.store_root = store_root
         self.root_key = root_key
         self.job_manager = job_manager
         self.oidc = oidc
+        self.oidc_targets = oidc_targets or {}
+        self.oidc_run_dir = oidc_run_dir
+        self.approvals = approvals
         self._stores = {}
         self._stores_lock = threading.Lock()
 
@@ -5342,7 +5825,50 @@ class Broker:
                 self._stores.pop(evicted_name).close()
             return store
 
+    OIDC_OPS = {"oidc_pending", "oidc_answer", "oidc_deny", "oidc_state", "oidc_windows",
+                "oidc_revoke"}
+
+    def _oidc_op(self, req):
+        """Approval plumbing. Callable by any session of this user: it can
+        list, deny, revoke and DELIVER an assertion, but only a valid tap by an
+        enrolled passkey - checked here, as root - opens a window."""
+        if self.approvals is None:
+            raise SecretError("oidc approvals are not enabled on this box")
+        op = req["op"]
+        fields = {"oidc_pending": set(), "oidc_windows": set(), "oidc_revoke": {"target", "forProfile"},
+                  "oidc_deny": {"id"}, "oidc_state": {"id"},
+                  "oidc_answer": {"id", "credentialId", "authenticator_data",
+                                  "client_data_json", "signature"}}[op]
+        if set(req) - fields - {"op", "profile"}:
+            raise SecretError("unexpected field")
+        for name in fields - {"target", "forProfile"}:
+            if not isinstance(req.get(name), str) or len(req[name]) > 8192:
+                raise SecretError("invalid " + name)
+        if op == "oidc_pending":
+            return {"ok": True, "pending": self.approvals.list_pending()}
+        if op == "oidc_windows":
+            return {"ok": True, "windows": self.approvals.list_windows()}
+        if op == "oidc_state":
+            return {"ok": True, "state": self.approvals.state(req["id"])}
+        if op == "oidc_deny":
+            self.approvals.deny(req["id"])
+            return {"ok": True}
+        if op == "oidc_revoke":
+            target = req.get("target")
+            if target is not None and not isinstance(target, str):
+                raise SecretError("invalid target")
+            for_profile = req.get("forProfile")
+            if for_profile is not None and not valid_profile(for_profile):
+                raise SecretError("invalid forProfile")
+            self.approvals.revoke(target, for_profile)
+            return {"ok": True}
+        self.approvals.answer(req["id"], req["credentialId"],
+                              {k: req[k] for k in ("authenticator_data", "client_data_json", "signature")})
+        return {"ok": True}
+
     def handle(self, req):
+        if req.get("op") in self.OIDC_OPS:
+            return self._oidc_op(req)
         op = validate_request(req)
         profile = req.get("profile")
         # status/cancel only need the job manager, which keys jobs by the
@@ -5364,22 +5890,60 @@ class Broker:
             # simply runs.
             resolve = store.get if store is not None else (lambda name: None)
             spec = req.get("oidc")
+            prepare = None
             if spec is not None:
                 if self.oidc is None:
                     raise SecretError("oidc is not enabled on this box")
-                # The token is just one more secret value of THIS job: the
-                # job engine redacts it from output and hands it only to the
-                # worker. It is minted lazily (only for a job that really
-                # starts, not for an idempotent retry), and `sub` comes from
-                # this broker's own user plus the validated profile.
-                inner, user, profile = resolve, self.user, profile
-                resolve = (lambda name: self.oidc.mint(user, profile, spec["audience"],
-                                                       spec.get("ttlSeconds"))
-                           if name == OIDC_TOKEN_ENV else inner(name))
-                req = dict(req, secretNames=[*req.get("secretNames", []), OIDC_TOKEN_ENV])
-            job_id = self.job_manager.start(profile, req, resolve)
+                target = self.oidc_targets.get(spec["target"])
+                if target is None:
+                    raise SecretError("unknown oidc target")
+                if "profiles" in target and profile not in target["profiles"]:
+                    # The profile is a caller-chosen label, so this narrows what
+                    # an honest profile can reach; it is not a security boundary
+                    # between sessions of one Linux user.
+                    raise SecretError("this profile may not use that oidc target")
+                if self.approvals is not None and self.approvals.window(target["name"], profile) is None:
+                    # No tap yet: do not block the single accept loop. Reply
+                    # with the approval to show the user; the caller retries
+                    # the same exec once /oidc_state says "approved".
+                    approval_id, wait = self.approvals.request(profile, target)
+                    return {"ok": False, "error": "approval required",
+                            "approvalId": approval_id, "expiresIn": wait}
+                # `sub` comes from this broker's own user plus the validated
+                # profile; the audience and env come from the declared target.
+                prepare = self._oidc_prepare(target, profile)
+            job_id = self.job_manager.start(profile, req, resolve, prepare)
             return {"ok": True, "jobId": job_id}
         raise SecretError("unsupported operation")
+
+    def _oidc_prepare(self, target, profile):
+        """Mint lazily for a job that really starts: the token goes into a
+        0400 file in a per-job directory on tmpfs (removed when the job ends),
+        and the job's env names the file the way the cloud's own SDK expects."""
+        def prepare(job):
+            extra = None
+            if self.approvals is not None:
+                key_id = self.approvals.consume(target["name"], profile)
+                if key_id is None:
+                    raise SecretError("approval expired; tap again")
+                digest = hashlib.sha256(key_id.encode()).hexdigest()[:16]
+                extra = {"amr": ["hwk", "user"], "key": digest}
+            token = self.oidc.mint(self.user, profile, target["audience"], target["ttlSeconds"],
+                                   extra=extra)
+            job_dir = make_oidc_job_dir(self.oidc_run_dir, self.uid)
+            try:
+                token_path = os.path.join(job_dir, "token")
+                write_private_file(token_path, token, self.uid)
+                config_path = None
+                if target["cloud"] == "gcp":
+                    config_path = os.path.join(job_dir, "credentials.json")
+                    write_private_file(config_path, json.dumps(gcp_credential_config(target, token_path)), self.uid)
+                env = target_env(target, token_path, "agent-box-" + job.id[:12], config_path, token)
+            except BaseException:
+                remove_oidc_job_dir(job_dir)
+                raise
+            return env, (lambda: remove_oidc_job_dir(job_dir)), [token]
+        return prepare
 
 
 def _safe_send(conn, reply):
@@ -5510,17 +6074,24 @@ def main():
             raise SystemExit(2)
 
     oidc = None
+    oidc_targets = load_targets(os.environ.get("AGENT_BOX_OIDC_TARGETS_PATH"))
     issuer = os.environ.get("AGENT_BOX_OIDC_ISSUER")
-    if issuer:
-        # Built BEFORE the socket exists, so a bad issuer/key can never leave
-        # a listening broker that silently lacks the feature.
-        # One key per box, beside the box-wide root key. Fail closed: a bad
-        # issuer or key stops the broker rather than silently disabling it.
+    default_issuer = os.environ.get("AGENT_BOX_OIDC_DEFAULT_ISSUER")
+    pin_path = os.environ.get("AGENT_BOX_OIDC_PIN_PATH") or None
+    if issuer or default_issuer:
+        # Explicit option, else the custom domain, else the default; pinned at
+        # the first token. Built BEFORE the socket exists, so a bad issuer or
+        # key can never leave a listening broker that silently lacks the
+        # feature. One key per box, beside the box-wide root key. Fail closed.
+        domain_files = [p for p in (os.environ.get("AGENT_BOX_OIDC_CUSTOM_DOMAIN_FILES") or "").split(":") if p]
+        issuer, note = resolve_issuer(issuer, default_issuer, domain_files, pin_path)
+        if note:
+            sys.stderr.write("agent-box-secret-broker: %s\n" % note)
         oidc = OidcIssuer(
             issuer,
             load_oidc_key(os.environ.get("AGENT_BOX_OIDC_KEY_PATH") or os.path.join(
                 os.path.dirname(os.path.normpath(args.store_root)), ".oidc-key.pem")),
-            os.environ.get("AGENT_BOX_OIDC_PUBLIC_DIR") or None)
+            os.environ.get("AGENT_BOX_OIDC_PUBLIC_DIR") or None, pin_path)
 
     if args.socket:
         listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -5548,7 +6119,13 @@ def main():
     job_manager = JobManager(launcher, SECRET_MAX_OUTPUT_BYTES, SECRET_MAX_JOBS_PER_USER)
     threading.Thread(target=_sweeper, args=(job_manager,), daemon=True).start()
 
-    broker = Broker(args.user, args.uid, args.store_root, root_key, job_manager, oidc)
+    approvals = None
+    if oidc is not None and os.environ.get("AGENT_BOX_OIDC_PRESENCE") != "off":
+        approvals = Approvals(oidc.issuer, args.user, os.environ.get("AGENT_BOX_OIDC_PASSKEYS_PATH")
+                              or "/home/%s/.config/agent-box/web-sessions/passkeys.json" % args.user)
+    broker = Broker(args.user, args.uid, args.store_root, root_key, job_manager, oidc,
+                    oidc_targets, os.environ.get("AGENT_BOX_OIDC_RUN_DIR") or "/run/agent-box-secrets/oidc",
+                    approvals)
     while True:
         serve_one(listener, broker, args.uid)
 
@@ -6922,10 +7499,13 @@ def exec_with_secrets(
     for a long-running command; poll with exec_with_secrets_status using
     the returned jobId. idempotencyKey makes a retried call with the exact
     same request return the original job instead of starting a second one.
-    oidc={"audience": "<exact audience>", "ttlSeconds": 300} also injects a
-    short-lived OIDC identity token for this box as AGENT_BOX_OIDC_TOKEN, for
-    this command only (redacted from output); a cloud that trusts this box's
-    issuer exchanges it for temporary credentials. secretNames may be empty."""
+    oidc={"target": "aws:prod"} names one of this box's declared cloud targets
+    and gives this command, only, a short-lived identity token for this box:
+    a 0400 file plus the variables the cloud's own SDK reads (for example
+    AWS_WEB_IDENTITY_TOKEN_FILE and AWS_ROLE_ARN), so `aws`, the Azure SDKs
+    and gcloud work unchanged. The file is removed when the command ends; the
+    token is redacted from output. The caller cannot choose the audience or any
+    variable name: the target does. secretNames may be empty."""
     req = {"op": "exec", "secretNames": secretNames}
     if argv is not None:
         req["argv"] = argv
@@ -29471,10 +30051,36 @@ in
           example = "https://box.example.com/oidc";
           description = ''
             The issuer URL a cloud is told to trust: https, no query or
-            fragment, ending in /oidc, on a name this box's caddy serves
-            (web.domain or one of its aliases). Defaults to /oidc on the
-            first web alias, else on web.domain. Prefer a DNS name: a cloud
-            may refuse a bare IP address as an issuer.
+            fragment, ending in /oidc, on a name this box's caddy serves.
+            When null, the issuer is /oidc on the custom domain set in
+            Settings, else on the first web alias, else on web.domain. The
+            choice is pinned when the first token is minted: a later change
+            of custom domain cannot silently break every cloud trust policy
+            (remove /var/lib/agent-box-oidc/issuer to change it on purpose).
+            Prefer a DNS name: a cloud may refuse a bare IP address.
+          '';
+        };
+        targets = lib.mkOption {
+          type = lib.types.attrsOf (lib.types.attrsOf lib.types.anything);
+          default = { };
+          example = lib.literalExpression ''
+            {
+              "aws:prod" = { roleArn = "arn:aws:iam::123456789012:role/box"; windowSeconds = 3600; };
+              "azure:dev" = { clientId = "..."; tenantId = "..."; };
+              "gcp:ci" = { audience = "//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/p/providers/box";
+                           serviceAccount = "ci@proj.iam.gserviceaccount.com"; };
+            }
+          '';
+          description = ''
+            The cloud targets a job may ask a token for, by name
+            (cloud:label). The audience, the role and the environment come
+            from here, never from the caller. Keys per target: roleArn (aws),
+            clientId and tenantId (azure), audience and serviceAccount (gcp),
+            plus optional ttlSeconds, windowSeconds (how long one passkey tap
+            keeps the target open; 0 = single use), profiles (who may use it)
+            and deliverEnv (also put the raw token in an env var; off by
+            default, the token is a 0400 file). The broker refuses to start
+            on a malformed target.
           '';
         };
       };
@@ -31122,15 +31728,21 @@ in
       environment = lib.listToAttrs (map
         (e: lib.nameValuePair e.name (contractBin e))
         secretBrokerContract.env) // lib.optionalAttrs oidcEnabled {
-        AGENT_BOX_OIDC_ISSUER = oidcIssuer;
         AGENT_BOX_OIDC_PUBLIC_DIR = oidcPublicDir;
-      };
+        AGENT_BOX_OIDC_TARGETS_PATH = "${oidcTargetsFile}";
+        AGENT_BOX_OIDC_PIN_PATH = "/var/lib/agent-box-oidc/issuer";
+        AGENT_BOX_OIDC_CUSTOM_DOMAIN_FILES = lib.concatMapStringsSep ":"
+          (n: "/var/lib/agent-box-sites/${n}/agent-box-domain.caddy") (lib.attrNames cfg.users);
+      } // (if cfg.secrets.oidc.issuer != null
+            then { AGENT_BOX_OIDC_ISSUER = cfg.secrets.oidc.issuer; }
+            else { AGENT_BOX_OIDC_DEFAULT_ISSUER = oidcDefaultIssuer; });
       serviceConfig = {
         ExecStart = [ "" (contractBin (lib.elemAt secretBrokerContract.execStart 0)) ];
       } // lib.optionalAttrs oidcEnabled {
         # The unit is ProtectSystem=strict; the public JWKS directory is the
         # one extra place the broker may write.
-        ReadWritePaths = [ "/var/lib/agent-box-oidc" ];
+        # Plus the per-job token directories under /run/agent-box-secrets.
+        ReadWritePaths = [ "/var/lib/agent-box-oidc" "/run/agent-box-secrets" ];
       };
     }) (lib.attrNames cfg.users));
     # One instance per configured user. The unit is a template, and a
@@ -55008,13 +55620,17 @@ if __name__ == "__main__":
       # can't read /home. See the comment block at the top of the rendered
       # file below (agents will read that from the running box).
       managedCaddyfile = pkgs.writeText "agent-box-caddyfile" (
-      lib.replaceStrings [ "@DOMAIN@" "@MANAGED_BY@" "@APPLY_CMD@" "@RELOAD_CMD@" "@TLS_POLICY@" "@DEFAULT_SNI@" "@PORTAL_HINT@" ]
+      lib.replaceStrings [ "@DOMAIN@" "@MANAGED_BY@" "@APPLY_CMD@" "@RELOAD_CMD@" "@TLS_POLICY@" "@DEFAULT_SNI@" "@PORTAL_HINT@" "@OIDC_ROUTES@" ]
         [ cfg.web.domain "services.agent-box" "nixos-rebuild switch"
           caddyReloadCmd
           (if webDomainIsPrivateIpv4 then "internal_ca"
            else if webDomainIsIpv4 then "acme_ip_shortlived" else "acme_alpn_only")
           (if webDomainIsIpv4 then "  default_sni ${cfg.web.domain}" else "")
-          portalHint ] ''
+          portalHint
+          # Inside the (agent_box_ui) snippet, so every name that imports it
+          # (the primary, the aliases and a custom domain) serves the issuer's
+          # discovery files, unauthenticated, ahead of the login.
+          oidcCaddyRoutes ] ''
         # This file is managed by @MANAGED_BY@ — edits here get OVERWRITTEN on
         # the next @APPLY_CMD@. To add your own virtual host,
         # drop a *.caddy snippet into ~/sites/ (which is a symlink into
@@ -55132,7 +55748,7 @@ if __name__ == "__main__":
         # The primary block that imports it follows the per-user routes below. TLS is
         # chosen by each importing block, never here.
         (agent_box_ui) {
-          # Delete separately: adding this to the block below would defer all of its
+        @OIDC_ROUTES@  # Delete separately: adding this to the block below would defer all of its
           # headers and override the downloads route's stricter CSP.
           header {
             -Server
@@ -55209,25 +55825,23 @@ if __name__ == "__main__":
       + "\n"
       + lib.optionalString (rootUser != null) (indent "  " (rootBlock rootUser))
       + "}\n\n"
-      + lib.replaceStrings [ "@DOMAIN@" "@TLS_POLICY@" "@PORTAL_ROUTES@" "@OIDC_ROUTES@" ]
+      + lib.replaceStrings [ "@DOMAIN@" "@TLS_POLICY@" "@PORTAL_ROUTES@" ]
           [ cfg.web.domain
             (if webDomainIsPrivateIpv4 then "internal_ca"
              else if webDomainIsIpv4 then "acme_ip_shortlived" else "acme_alpn_only")
             # The portal handover stays on the primary address only; it is not
             # part of the (agent_box_ui) snippet a custom name imports.
-            (lib.concatMapStrings (name: indent "  " (portalCaddyBlock name)) terminalUsers)
-            oidcCaddyRoutes ] ''
+            (lib.concatMapStrings (name: indent "  " (portalCaddyBlock name)) terminalUsers) ] ''
         @DOMAIN@ {
           import @TLS_POLICY@
-        @PORTAL_ROUTES@@OIDC_ROUTES@  import agent_box_ui
+        @PORTAL_ROUTES@  import agent_box_ui
         }
       '' + "\n"
       + lib.concatMapStrings (alias:
-        lib.replaceStrings [ "@ALIAS@" "@DOMAIN@" "@WEBHOOK_ROUTES@" "@OIDC_ROUTES@" ]
+        lib.replaceStrings [ "@ALIAS@" "@DOMAIN@" "@WEBHOOK_ROUTES@" ]
           [ alias cfg.web.domain
             (lib.concatMapStrings (name: indent "  " (webhookCaddyBlock name))
-              terminalUsers)
-            oidcCaddyRoutes ] ''
+              terminalUsers) ] ''
           # A DNS alias is served only when configured. Its certificate is requested
           # on the first TLS handshake, so an unused sslip.io name consumes no quota.
           # Webhook routes are served here, not redirected: a sender such as GitHub
@@ -55251,7 +55865,7 @@ if __name__ == "__main__":
               }
               on_demand
             }
-          @WEBHOOK_ROUTES@@OIDC_ROUTES@  # Caddy runs `redir` before `handle`, so the redirect must be a handle of
+          @WEBHOOK_ROUTES@  # Caddy runs `redir` before `handle`, so the redirect must be a handle of
             # its own or it would shadow the routes above.
             handle {
               redir https://@DOMAIN@{uri} permanent
