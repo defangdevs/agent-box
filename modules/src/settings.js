@@ -2076,6 +2076,96 @@
       }
     });
   })();
+  // Cloud access (box OIDC issuer): when a job asks for a cloud token and no
+  // approval window is open, the box's secret broker holds a request that this
+  // tab shows as a prompt. The passkey tap is verified by the broker, not here.
+  (function () {
+    if (!(window.PublicKeyCredential && navigator.credentials)) { return; }
+    function b64u(buf) {
+      var bytes = new Uint8Array(buf), text = "";
+      for (var i = 0; i < bytes.length; i++) { text += String.fromCharCode(bytes[i]); }
+      return btoa(text).replace(/\+/g, "-").replace(/\//g, "_").replace(/={1,2}$/, "");
+    }
+    function unb64u(text) {
+      var pad = text.replace(/-/g, "+").replace(/_/g, "/");
+      while (pad.length % 4) { pad += "="; }
+      var raw = atob(pad), out = new Uint8Array(raw.length);
+      for (var i = 0; i < raw.length; i++) { out[i] = raw.charCodeAt(i); }
+      return out;
+    }
+    function base() {
+      var meta = document.querySelector('meta[name="agent-box-oidc"]');
+      return meta ? meta.getAttribute("content") : "";
+    }
+    var active = null, answered = {}, polling = false, enabled = true;
+    function post(path, body) {
+      return fetch(base() + path, {
+        method: "POST", credentials: "same-origin",
+        headers: { "Content-Type": "application/json" }, body: JSON.stringify(body)
+      }).then(function (r) { return r.json().catch(function () { return { ok: false }; }); });
+    }
+    function prompt(request) {
+      var me = { abort: new AbortController() };
+      active = me;
+      var bar = document.createElement("div");
+      bar.id = "oidc-prompt";
+      bar.setAttribute("role", "alertdialog");
+      bar.setAttribute("aria-label", "Cloud access request");
+      bar.style.cssText = "position:fixed;left:16px;right:16px;bottom:16px;z-index:1000;padding:12px 16px;border:1px solid #30363d;border-radius:8px;background:#161b22;color:#e6edf3";
+      var text = document.createElement("span");
+      var minutes = request.windowSeconds ? Math.round(request.windowSeconds / 60) + " minutes" : "one use";
+      text.textContent = "Approve cloud access: " + request.target + " for profile " + request.profile +
+        " (" + minutes + "). Verify with your passkey. ";
+      var deny = document.createElement("button");
+      deny.type = "button"; deny.className = "btn"; deny.textContent = "Deny";
+      bar.appendChild(text); bar.appendChild(deny);
+      document.body.appendChild(bar);
+      var timer;
+      var release = function () { clearTimeout(timer); bar.remove(); if (active === me) { active = null; } };
+      var done = function () { answered[request.id] = true; release(); };
+      timer = setTimeout(function () { me.abort.abort(); done(); },
+        Math.max(1, request.expiresIn || 60) * 1000);
+      deny.addEventListener("click", function () {
+        me.abort.abort();
+        post("/deny", { id: request.id }).then(done, release);
+      });
+      navigator.credentials.get({ signal: me.abort.signal, publicKey: {
+        challenge: unb64u(request.challenge), rpId: location.hostname,
+        allowCredentials: (request.credentials || []).filter(function (c) {
+          return c.rp_id === location.hostname;
+        }).map(function (c) { return { type: "public-key", id: unb64u(c.id) }; }),
+        userVerification: "required"
+      } }).then(function (assertion) {
+        return post("/answer", {
+          id: request.id, credentialId: b64u(assertion.rawId),
+          authenticator_data: b64u(assertion.response.authenticatorData),
+          client_data_json: b64u(assertion.response.clientDataJSON),
+          signature: b64u(assertion.response.signature)
+        }).then(function (reply) {
+          // A refused tap leaves the request pending: show it again on the next poll.
+          if (reply.ok) { done(); } else { release(); }
+        });
+      }, function () {
+        // Cancelled or no matching passkey on this host: leave it pending so
+        // another device can answer; the broker expires it by itself.
+        release();
+      });
+    }
+    function poll() {
+      if (!enabled || active || polling) { return; }
+      polling = true;
+      fetch(base() + "/pending", { credentials: "same-origin" })
+        .then(function (r) { return r.json(); })
+        .then(function (reply) {
+          try {
+            enabled = reply.enabled !== false;
+            var fresh = (reply.pending || []).filter(function (item) { return !answered[item.id]; });
+            if (fresh.length && !active) { prompt(fresh[0]); }
+          } finally { polling = false; }
+        }, function () { polling = false; });
+    }
+    if (base()) { setInterval(poll, 3000); poll(); }
+  })();
   // Security keys (issue #1117): enrollment, removal, and the touch prompt
   // for SSH sign requests that the box's ssh-agent hands to this tab.
   (function () {

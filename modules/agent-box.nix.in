@@ -4173,7 +4173,7 @@ in
         AGENT_BOX_OIDC_PIN_PATH = "/var/lib/agent-box-oidc/issuer";
         AGENT_BOX_OIDC_CUSTOM_DOMAIN_FILES = lib.concatMapStringsSep ":"
           (n: "/var/lib/agent-box-sites/${n}/agent-box-domain.caddy") (lib.attrNames cfg.users);
-      } // (if cfg.secrets.oidc.issuer != null
+      } // lib.optionalAttrs oidcEnabled (if cfg.secrets.oidc.issuer != null
             then { AGENT_BOX_OIDC_ISSUER = cfg.secrets.oidc.issuer; }
             else { AGENT_BOX_OIDC_DEFAULT_ISSUER = oidcDefaultIssuer; });
       serviceConfig = {
