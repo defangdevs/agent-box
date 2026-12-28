@@ -16972,7 +16972,7 @@ button[disabled]{opacity:.6;cursor:default}#status{min-height:1.5em;margin-top:1
 <button id="go" type="button">Continue with passkey</button>
 <div id="status" role="status" aria-live="polite"></div>
 <p style="margin-top:18px">No passkey on this device? <a href="@HOME@?pw=1">Sign in with the box password</a>.</p>
-</section></main>
+@PORTAL@</section></main>
 <script nonce="@NONCE@">
 (function () {
   "use strict";
@@ -17064,11 +17064,15 @@ def passkey_next(raw):
 
 def passkey_page(nonce, next_path):
     user = os.environ.get("AGENT_BOX_SETTINGS_USER", "agent")
+    # One sign-in page: a portal box keeps its portal link here too.
+    portal = ('<p><a href="%s">Open this box from your portal page</a>.</p>'
+              % html.escape(_PORTAL_TARGET, quote=True)) if _PORTAL_TARGET else ""
     return (PASSKEY_PAGE.replace("@NONCE@", nonce)
             .replace("@USER@", html.escape(user))
             .replace("@HOME@", html.escape(TERM_HOME, quote=True))
             .replace("@API@", json.dumps(TERM_BASE + "/auth/passkey/")[1:-1])
-            .replace("@NEXT@", json.dumps(next_path)[1:-1]))
+            .replace("@NEXT@", json.dumps(next_path)[1:-1])
+            .replace("@PORTAL@", portal))
 
 
 def passkey_session_new(credential_id, epoch):
