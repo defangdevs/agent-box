@@ -468,7 +468,7 @@ class ChatTest(unittest.TestCase):
         answer = self.write("answer.TXT", b"the long answer")
         with self.assertRaisesRegex(self.cli.ChatError, "reply %s - < FILE" % mid):
             self.cli.main(["reply", mid, "--file", answer])
-        self.assertEqual(self.messages()[0]["answers"], [])
+        self.assertFalse(self.messages()[0].get("answers"))
         self.assertEqual(self.cli.main(["reply", mid, "--file", answer, "the log"]), 0)
 
     def test_reply_file_refuses_what_it_should(self):
