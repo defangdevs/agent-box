@@ -159,13 +159,13 @@ class Broker:
         if self.approvals is None:
             raise SecretError("oidc approvals are not enabled on this box")
         op = req["op"]
-        fields = {"oidc_pending": set(), "oidc_windows": set(), "oidc_revoke": {"target"},
+        fields = {"oidc_pending": set(), "oidc_windows": set(), "oidc_revoke": {"target", "forProfile"},
                   "oidc_deny": {"id"}, "oidc_state": {"id"},
                   "oidc_answer": {"id", "credentialId", "authenticator_data",
                                   "client_data_json", "signature"}}[op]
         if set(req) - fields - {"op", "profile"}:
             raise SecretError("unexpected field")
-        for name in fields - {"target"}:
+        for name in fields - {"target", "forProfile"}:
             if not isinstance(req.get(name), str) or len(req[name]) > 8192:
                 raise SecretError("invalid " + name)
         if op == "oidc_pending":
@@ -181,7 +181,10 @@ class Broker:
             target = req.get("target")
             if target is not None and not isinstance(target, str):
                 raise SecretError("invalid target")
-            self.approvals.revoke(target)
+            for_profile = req.get("forProfile")
+            if for_profile is not None and not valid_profile(for_profile):
+                raise SecretError("invalid forProfile")
+            self.approvals.revoke(target, for_profile)
             return {"ok": True}
         self.approvals.answer(req["id"], req["credentialId"],
                               {k: req[k] for k in ("authenticator_data", "client_data_json", "signature")})
@@ -218,7 +221,12 @@ class Broker:
                 target = self.oidc_targets.get(spec["target"])
                 if target is None:
                     raise SecretError("unknown oidc target")
-                if self.approvals is not None and self.approvals.window(target["name"]) is None:
+                if "profiles" in target and profile not in target["profiles"]:
+                    # The profile is a caller-chosen label, so this narrows what
+                    # an honest profile can reach; it is not a security boundary
+                    # between sessions of one Linux user.
+                    raise SecretError("this profile may not use that oidc target")
+                if self.approvals is not None and self.approvals.window(target["name"], profile) is None:
                     # No tap yet: do not block the single accept loop. Reply
                     # with the approval to show the user; the caller retries
                     # the same exec once /oidc_state says "approved".
@@ -239,7 +247,7 @@ class Broker:
         def prepare(job):
             extra = None
             if self.approvals is not None:
-                key_id = self.approvals.consume(target["name"])
+                key_id = self.approvals.consume(target["name"], profile)
                 if key_id is None:
                     raise SecretError("approval expired; tap again")
                 digest = hashlib.sha256(key_id.encode()).hexdigest()[:16]

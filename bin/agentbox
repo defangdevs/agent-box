@@ -4342,7 +4342,14 @@ class Renderer:
             # remains literal, matching Nix's non-recursive replaceStrings.
             return text.replace("@PORTAL_HINT@", self.portal_hint())
 
-        parts = [bind("header")]
+        # The issuer's static discovery routes, inside the (agent_box_ui) snippet, so the primary,
+        # every alias and a custom domain all serve them.
+        oidc_routes = ""
+        if self.spec.oidc_active:
+            oidc_routes = "".join(
+                f"  {line}\n" if line else "\n"
+                for line in bind("oidc").splitlines())
+        parts = [bind("header").replace("@OIDC_ROUTES@", oidc_routes)]
         for u in self.spec.users:
             if self.spec.webhook_enable:
                 parts.append(bind("webhook", u))
@@ -4355,23 +4362,14 @@ class Renderer:
         # of the (agent_box_ui) snippet a custom name imports.
         portal = "".join(bind("portal", u) for u in self.spec.users
                          if self.portal_handoff(u))
-        # The issuer's static discovery routes, on the primary address and on
-        # every alias (the issuer URL may name either).
-        oidc_routes = ""
-        if self.spec.oidc_active:
-            oidc_routes = "".join(
-                f"  {line}\n" if line else "\n"
-                for line in bind("oidc").splitlines())
-        parts.append(bind("primary").replace("@PORTAL_ROUTES@", portal)
-                     .replace("@OIDC_ROUTES@", oidc_routes))
+        parts.append(bind("primary").replace("@PORTAL_ROUTES@", portal))
         routes = "".join(
             "".join(f"  {line}\n" if line else "\n"
                     for line in bind("webhook", u).splitlines())
             for u in self.spec.users if self.spec.webhook_enable)
         for alias in self.spec.web_aliases:
             parts.append(bind("alias", alias=alias).replace(
-                "@WEBHOOK_ROUTES@", routes).replace(
-                "@OIDC_ROUTES@", oidc_routes))
+                "@WEBHOOK_ROUTES@", routes))
         # The self-serve extension point the header fragment documents, and
         # the reason caddy_reload_policy() permits `systemctl reload
         # caddy.service`: one `import` per user, since Caddyfile's `import`

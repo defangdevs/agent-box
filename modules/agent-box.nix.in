@@ -4578,13 +4578,17 @@ in
       # can't read /home. See the comment block at the top of the rendered
       # file below (agents will read that from the running box).
       managedCaddyfile = pkgs.writeText "agent-box-caddyfile" (
-      lib.replaceStrings [ "@DOMAIN@" "@MANAGED_BY@" "@APPLY_CMD@" "@RELOAD_CMD@" "@TLS_POLICY@" "@DEFAULT_SNI@" "@PORTAL_HINT@" ]
+      lib.replaceStrings [ "@DOMAIN@" "@MANAGED_BY@" "@APPLY_CMD@" "@RELOAD_CMD@" "@TLS_POLICY@" "@DEFAULT_SNI@" "@PORTAL_HINT@" "@OIDC_ROUTES@" ]
         [ cfg.web.domain "services.agent-box" "nixos-rebuild switch"
           caddyReloadCmd
           (if webDomainIsPrivateIpv4 then "internal_ca"
            else if webDomainIsIpv4 then "acme_ip_shortlived" else "acme_alpn_only")
           (if webDomainIsIpv4 then "  default_sni ${cfg.web.domain}" else "")
-          portalHint ] ''
+          portalHint
+          # Inside the (agent_box_ui) snippet, so every name that imports it
+          # (the primary, the aliases and a custom domain) serves the issuer's
+          # discovery files, unauthenticated, ahead of the login.
+          oidcCaddyRoutes ] ''
         @@include:src/caddyfile-header.caddy@@
       ''
       + lib.concatMapStringsSep "\n"
@@ -4593,22 +4597,20 @@ in
       + "\n"
       + lib.optionalString (rootUser != null) (indent "  " (rootBlock rootUser))
       + "}\n\n"
-      + lib.replaceStrings [ "@DOMAIN@" "@TLS_POLICY@" "@PORTAL_ROUTES@" "@OIDC_ROUTES@" ]
+      + lib.replaceStrings [ "@DOMAIN@" "@TLS_POLICY@" "@PORTAL_ROUTES@" ]
           [ cfg.web.domain
             (if webDomainIsPrivateIpv4 then "internal_ca"
              else if webDomainIsIpv4 then "acme_ip_shortlived" else "acme_alpn_only")
             # The portal handover stays on the primary address only; it is not
             # part of the (agent_box_ui) snippet a custom name imports.
-            (lib.concatMapStrings (name: indent "  " (portalCaddyBlock name)) terminalUsers)
-            oidcCaddyRoutes ] ''
+            (lib.concatMapStrings (name: indent "  " (portalCaddyBlock name)) terminalUsers) ] ''
         @@include:src/caddyfile-primary.caddy@@
       '' + "\n"
       + lib.concatMapStrings (alias:
-        lib.replaceStrings [ "@ALIAS@" "@DOMAIN@" "@WEBHOOK_ROUTES@" "@OIDC_ROUTES@" ]
+        lib.replaceStrings [ "@ALIAS@" "@DOMAIN@" "@WEBHOOK_ROUTES@" ]
           [ alias cfg.web.domain
             (lib.concatMapStrings (name: indent "  " (webhookCaddyBlock name))
-              terminalUsers)
-            oidcCaddyRoutes ] ''
+              terminalUsers) ] ''
           @@include:src/caddyfile-alias.caddy@@
         '' + "\n") webAliases
       # The same fragment the native renderer binds (issue #154 Phase 2), so

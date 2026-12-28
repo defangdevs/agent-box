@@ -859,6 +859,7 @@ GCP_AUD = "//iam.googleapis.com/projects/123/locations/global/workloadIdentityPo
 TARGETS = {"targets": {
     "aws:test": {"roleArn": AWS_ROLE},
     "aws:once": {"roleArn": AWS_ROLE, "windowSeconds": 0},
+    "aws:scoped": {"roleArn": AWS_ROLE, "profiles": ["deploy"]},
     "aws:envtoo": {"roleArn": AWS_ROLE, "deliverEnv": True, "ttlSeconds": 120},
     "azure:dev": {"clientId": AZ_ID, "tenantId": AZ_ID, "deliverEnv": True},
     "gcp:ci": {"audience": GCP_AUD, "serviceAccount": "ci@proj.iam.gserviceaccount.com"},
@@ -1124,6 +1125,32 @@ class OidcPresence(unittest.TestCase):
         windows = self.broker.ask({"op": "oidc_windows"})["windows"]
         self.assertEqual([w["target"] for w in windows], ["aws:test"])
         self.assertGreater(windows[0]["expiresIn"], 3500)
+
+    def ask_as(self, profile, target):
+        return self.broker.ask({**self.exec_req(target), "profile": profile})
+
+    def test_a_window_belongs_to_one_profile(self):
+        self.tap(self.need_approval())          # profile "testprofile"
+        self.run_ok()
+        resp = self.ask_as("other-1", "aws:test")
+        self.assertEqual((resp["ok"], resp["error"]), (False, "approval required"), resp)
+        pending = self.broker.ask({"op": "oidc_pending"})["pending"]
+        self.assertEqual([p["profile"] for p in pending], ["other-1"])
+        windows = self.broker.ask({"op": "oidc_windows"})["windows"]
+        self.assertEqual([(w["profile"], w["target"]) for w in windows], [("testprofile", "aws:test")])
+
+    def test_revoke_can_be_limited_to_one_profile(self):
+        self.tap(self.need_approval())
+        self.assertTrue(self.broker.ask({"op": "oidc_revoke", "forProfile": "other-1"})["ok"])
+        self.run_ok()                            # testprofile's window is still open
+        self.assertTrue(self.broker.ask({"op": "oidc_revoke", "forProfile": "testprofile"})["ok"])
+        self.need_approval()
+
+    def test_a_target_can_be_limited_to_named_profiles(self):
+        resp = self.broker.ask(self.exec_req("aws:scoped"))
+        self.assertEqual((resp["ok"], resp["error"]), (False, "this profile may not use that oidc target"))
+        resp = self.ask_as("deploy", "aws:scoped")
+        self.assertEqual(resp["error"], "approval required")
 
     def test_a_zero_second_window_is_single_use(self):
         self.tap(self.need_approval("aws:once"))

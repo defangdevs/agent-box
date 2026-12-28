@@ -21,7 +21,7 @@
     }
     on_demand
   }
-@WEBHOOK_ROUTES@@OIDC_ROUTES@  # Caddy runs `redir` before `handle`, so the redirect must be a handle of
+@WEBHOOK_ROUTES@  # Caddy runs `redir` before `handle`, so the redirect must be a handle of
   # its own or it would shadow the routes above.
   handle {
     redir https://@DOMAIN@{uri} permanent

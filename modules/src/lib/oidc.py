@@ -159,7 +159,7 @@ CLOUDS = {
                        "serviceAccount": re.compile(r"^[A-Za-z0-9-]+@[A-Za-z0-9-]+\.iam\.gserviceaccount\.com\Z")},
             "token_env": ()},
 }
-OIDC_TARGET_KEYS = {"cloud", "ttlSeconds", "windowSeconds", "deliverEnv", "audience",
+OIDC_TARGET_KEYS = {"profiles", "cloud", "ttlSeconds", "windowSeconds", "deliverEnv", "audience",
                     "roleArn", "clientId", "tenantId", "serviceAccount"}
 
 
@@ -189,6 +189,13 @@ def validate_target(name, spec):
         if not isinstance(value, int) or isinstance(value, bool) or not low <= value <= high:
             raise SecretError("invalid oidc target")
         out[key] = value
+    profiles = spec.get("profiles")
+    if profiles is not None:
+        # Which profiles may ask for this target; absent means any profile.
+        if (not isinstance(profiles, list) or not profiles or len(profiles) > 32
+                or not all(isinstance(x, str) and PROFILE_NAME_RE.match(x) for x in profiles)):
+            raise SecretError("invalid oidc target")
+        out["profiles"] = sorted(set(profiles))
     deliver = spec.get("deliverEnv", False)
     if not isinstance(deliver, bool):
         raise SecretError("invalid oidc target")
@@ -397,23 +404,24 @@ class Approvals:
         for name in [n for n, w in self.windows.items() if w["until"] <= now]:
             self.windows.pop(name)
 
-    def window(self, target_name):
+    def window(self, target_name, profile):
         """The open window for a target, or None."""
         with self.lock:
             self._reap()
-            return dict(self.windows[target_name]) if target_name in self.windows else None
+            win = self.windows.get((profile, target_name))
+            return dict(win) if win is not None else None
 
-    def consume(self, target_name):
+    def consume(self, target_name, profile):
         """Count one mint against the window; a window of 0 seconds is a
         single-use approval."""
         with self.lock:
-            window = self.windows.get(target_name)
+            window = self.windows.get((profile, target_name))
             if window is None:
                 return None
             if window["uses"] is not None:
                 window["uses"] -= 1
                 if window["uses"] <= 0:
-                    self.windows.pop(target_name)
+                    self.windows.pop((profile, target_name))
             return window["key"]
 
     def request(self, profile, target):
@@ -461,7 +469,7 @@ class Approvals:
             self.pending.pop(rid)
             target = p["target"]
             seconds = target["windowSeconds"]
-            self.windows[target["name"]] = {
+            self.windows[(p["profile"], target["name"])] = {
                 "until": self.clock() + (seconds if seconds else OIDC_APPROVAL_WAIT),
                 "key": key["id"], "uses": None if seconds else 1}
             self.results[rid] = {"state": "approved", "keep": self.clock() + 300}
@@ -483,12 +491,14 @@ class Approvals:
         with self.lock:
             self._reap()
             now = self.clock()
-            return [{"target": n, "key": w["key"], "expiresIn": int(w["until"] - now)}
+            return [{"profile": n[0], "target": n[1], "key": w["key"],
+                     "expiresIn": int(w["until"] - now)}
                     for n, w in self.windows.items()]
 
-    def revoke(self, target_name=None):
+    def revoke(self, target_name=None, profile=None):
+        """Close windows: all, or those of one target and/or one profile."""
         with self.lock:
-            if target_name is None:
-                self.windows.clear()
-            else:
-                self.windows.pop(target_name, None)
+            for key in [k for k in self.windows
+                        if (target_name is None or k[1] == target_name)
+                        and (profile is None or k[0] == profile)]:
+                self.windows.pop(key)
