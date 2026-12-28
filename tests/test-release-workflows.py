@@ -4,6 +4,7 @@ import itertools
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -72,8 +73,16 @@ class ReleaseWorkflows(unittest.TestCase):
 
     def test_no_workflow_dispatches_publication(self):
         # publish-template.yml is workflow_call only; a dispatch fails at run time.
+        # Any argument order or quoting, across backslash continuations.
+        dispatch = re.compile(r"workflow[ \t]{1,8}run\b[^\n]{0,200}publish-template")
+        for bad in ["gh workflow run publish-template.yml",
+                    'gh workflow run "publish-template.yml"',
+                    "gh workflow run --ref main publish-template.yml",
+                    "gh workflow run \\\n  publish-template.yml"]:
+            self.assertRegex(bad.replace("\\\n", " "), dispatch)
         for path in (ROOT / ".github/workflows").glob("*.yml"):
-            self.assertNotIn("workflow run publish-template.yml", path.read_text(), path.name)
+            text = path.read_text().replace("\\\n", " ")
+            self.assertNotRegex(text, dispatch, path.name)
 
     def test_absent_failed_pending_and_other_app_checks_block_promotion(self):
         script = step("candidate", "Require every aggregate CI gate to be green for that sha")
