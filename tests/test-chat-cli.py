@@ -463,6 +463,14 @@ class ChatTest(unittest.TestCase):
             self.cli.main(["reply", mid, "--file", self.write("a.png", self.PNG)])
         self.assertEqual(self.messages()[0]["answers"][0]["text"], "")
 
+    def test_a_text_file_alone_is_refused_as_a_mistaken_answer(self):
+        mid = self.accept("x")
+        answer = self.write("answer.TXT", b"the long answer")
+        with self.assertRaisesRegex(self.cli.ChatError, "reply %s - < FILE" % mid):
+            self.cli.main(["reply", mid, "--file", answer])
+        self.assertEqual(self.messages()[0]["answers"], [])
+        self.assertEqual(self.cli.main(["reply", mid, "--file", answer, "the log"]), 0)
+
     def test_reply_file_refuses_what_it_should(self):
         mid = self.accept("x")
         with self.assertRaises(self.cli.ChatError):

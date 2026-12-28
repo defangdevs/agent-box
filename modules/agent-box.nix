@@ -14327,7 +14327,9 @@ Everything after that happens here, outside the web request:
              remaining arguments, or stdin with "-" or none) is appended as an
              answer that quotes ID, and the open app shows it at once. Each
              `--file PATH` (up to 5, 10 MB each) attaches a file; with files
-             and no text the answer is the files alone.
+             and no text the answer is the files alone, except that .txt and
+             .md files need a line of text: to send a file's content as the
+             message, use `reply ID - < PATH`.
   ack ID     what the session runs when it starts on message ID.
   status     the log's counts, as JSON.
 
@@ -14666,6 +14668,12 @@ def reply(mid, words, paths=()):
         raise ChatError("nothing to reply: give the text as arguments or on stdin")
     if len(paths) > CHAT_MEDIA_COUNT:
         raise ChatError("at most %d files per answer" % CHAT_MEDIA_COUNT)
+    # `--file answer.txt` with no words is nearly always a long answer written
+    # to a file first: the owner gets an empty bubble and a download.
+    if not text and all(path.lower().endswith((".txt", ".md")) for path in paths):
+        raise ChatError("--file attaches a file, it does not send its content. To send the "
+                        "content as your answer: reply %s - < FILE. To attach it anyway, add "
+                        "a line of text." % mid)
     chat_check_text(text)
     if len(text) > CHAT_REPLY_MAX:
         raise ChatError("reply longer than %d characters" % CHAT_REPLY_MAX)
