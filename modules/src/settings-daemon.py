@@ -5751,7 +5751,7 @@ STYLE = """<style>
 # browser cancels a Basic-auth prompt, so no authenticated asset can be
 # assumed to load. Keep its palette and type scale aligned with the settings
 # and workspace pages without making a second request.
-AUTH_REQUIRED_BODY = """<!doctype html><html lang='en'><meta charset='utf-8'><meta name='viewport' content='width=device-width, initial-scale=1'><meta name='robots' content='noindex'><title>Sign in required - Agent Box</title><body style='margin:0;min-height:100vh;background:#0d1117;color:#e6edf3;font:14px/1.5 -apple-system,BlinkMacSystemFont,system-ui,sans-serif'><main style='max-width:720px;margin:0 auto;padding:32px 20px 48px'><section style='margin:28px 0;padding:20px;border:1px solid #30363d;border-radius:8px;background:#161b22'><p style='margin:0 0 4px;color:#8b949e;font-size:13px'>Agent Box</p><h1 style='margin:0 0 4px;font-size:24px;font-weight:600'>Sign in required</h1><p style='margin:0;color:#8b949e;font-size:13px'>Reload this page to sign in.</p><p id='pk' hidden style='margin:12px 0 0;font-size:14px'><a id='pka' style='color:#58a6ff'>Sign in with a passkey</a></p><script>var p=location.pathname.split('/')[1],u='/'+p+'/auth/passkey/';document.getElementById('pka').href=u+'?next='+encodeURIComponent(location.pathname+location.search);p&&fetch(u+'?probe=1').then(r=>r.ok&&(document.getElementById('pk').hidden=false))</script></section></main></body></html>"""
+AUTH_REQUIRED_BODY = """<!doctype html><html lang='en'><meta charset='utf-8'><meta name='viewport' content='width=device-width, initial-scale=1'><meta name='robots' content='noindex'><title>Sign in required - Agent Box</title><body style='margin:0;min-height:100vh;background:#0d1117;color:#e6edf3;font:14px/1.5 -apple-system,BlinkMacSystemFont,system-ui,sans-serif'><main style='max-width:720px;margin:0 auto;padding:32px 20px 48px'><section style='margin:28px 0;padding:20px;border:1px solid #30363d;border-radius:8px;background:#161b22'><p style='margin:0 0 4px;color:#8b949e;font-size:13px'>Agent Box</p><h1 style='margin:0 0 4px;font-size:24px;font-weight:600'>Sign in required</h1><p style='margin:0;color:#8b949e;font-size:13px'>Reload this page to sign in.</p><p id='pk' hidden style='margin:12px 0 0;font-size:14px'><a id='pka' style='color:#58a6ff'>Sign in with a passkey</a></p><script>var p=location.pathname.split('/')[1],u='/'+p+'/auth/passkey/';document.getElementById('pka').href=u+'?next='+encodeURIComponent(location.pathname+location.search);p&&fetch(u+'?probe=1').then(r=>r.ok&&(document.getElementById('pk').hidden=false,/[?&]pw=1/.test(location.search)||top!=self||!r.headers.get('X-Passkey-Local')||location.replace(document.getElementById('pka').href)))</script></section></main></body></html>"""
 
 # The portal link (issue #937) the Caddy 401 page carries too, for a revoked
 # or expired portal session: forward_auth passes this daemon's refusal
@@ -9944,8 +9944,8 @@ button[disabled]{opacity:.6;cursor:default}#status{min-height:1.5em;margin-top:1
 <p>Agent Box &middot; @USER@</p><h1>Sign in</h1>
 <button id="go" type="button">Continue with passkey</button>
 <div id="status" role="status" aria-live="polite"></div>
-<p style="margin-top:18px">No passkey on this device? <a href="@HOME@">Sign in with the box password</a>.</p>
-</section></main>
+<p style="margin-top:18px">No passkey on this device? <a href="@HOME@?pw=1">Sign in with the box password</a>.</p>
+@PORTAL@</section></main>
 <script nonce="@NONCE@">
 (function () {
   "use strict";
@@ -9974,7 +9974,7 @@ button[disabled]{opacity:.6;cursor:default}#status{min-height:1.5em;margin-top:1
     say("This browser cannot use passkeys.", true);
     return;
   }
-  go.addEventListener("click", function () {
+  function start() {
     go.disabled = true;
     say("Waiting for your passkey...");
     post("options", {}).then(function (options) {
@@ -10000,7 +10000,12 @@ button[disabled]{opacity:.6;cursor:default}#status{min-height:1.5em;margin-top:1
       if (error && error.name === "NotAllowedError") say("Cancelled. Try again, or use the box password.");
       else say("That did not work: " + (error && error.message || "unknown error"), true);
     });
-  });
+  }
+  go.addEventListener("click", start);
+  // Arriving here means the visitor was refused and a passkey exists, so
+  // ask at once instead of waiting for a second click. A browser that
+  // wants a tap first refuses with NotAllowedError and the button stays.
+  start();
 })();
 </script></body></html>
 """
@@ -10032,11 +10037,21 @@ def passkey_next(raw):
 
 def passkey_page(nonce, next_path):
     user = os.environ.get("AGENT_BOX_SETTINGS_USER", "agent")
-    return (PASSKEY_PAGE.replace("@NONCE@", nonce)
-            .replace("@USER@", html.escape(user))
-            .replace("@HOME@", html.escape(TERM_HOME, quote=True))
-            .replace("@API@", json.dumps(TERM_BASE + "/auth/passkey/")[1:-1])
-            .replace("@NEXT@", json.dumps(next_path)[1:-1]))
+    # One sign-in page: a portal box keeps its portal link here too.
+    portal = ('<p><a href="%s">Open this box from your portal page</a>.</p>'
+              % html.escape(_PORTAL_TARGET, quote=True)) if _PORTAL_TARGET else ""
+    values = {
+        "@NONCE@": nonce,
+        "@USER@": html.escape(user),
+        "@HOME@": html.escape(TERM_HOME, quote=True),
+        "@API@": json.dumps(TERM_BASE + "/auth/passkey/")[1:-1],
+        "@NEXT@": json.dumps(next_path)[1:-1],
+        "@PORTAL@": portal,
+    }
+    # One pass, so a marker inside an inserted value (a return path may
+    # contain "@PORTAL@") is never substituted again.
+    return re.sub("|".join(map(re.escape, values)),
+                  lambda m: values[m.group(0)], PASSKEY_PAGE)
 
 
 def passkey_session_new(credential_id, epoch):
@@ -13058,6 +13073,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             # this origin: following the redirect below would make that
             # fetch cross-origin, which fails and hides the link.
             self.send_response(200)
+            # Only a passkey enrolled on THIS name may start an automatic
+            # redirect; sending a browser to another host is the visitor's
+            # choice (the link), never something a refusal page does alone.
+            if passkey_rp_id(self.headers.get("Host", "")) in [
+                    c["rp_id"] for c in passkey_load()["credentials"]]:
+                self.send_header("X-Passkey-Local", "1")
             self.send_header("Content-Length", "0")
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
