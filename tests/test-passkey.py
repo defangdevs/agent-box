@@ -679,7 +679,13 @@ class PasskeyTest(unittest.TestCase):
             "https://%s/agent/auth/passkey/?next=/agent/terminal/x" % custom)
         self.assertEqual(get(custom, "/agent/auth/passkey/").status, 200)
         # The refusal pages' availability probe is answered in place.
-        self.assertEqual(get(HOST, "/agent/auth/passkey/?probe=1").status, 200)
+        probe = get(HOST, "/agent/auth/passkey/?probe=1")
+        self.assertEqual(probe.status, 200)
+        # ...and only a passkey enrolled on the asking name allows the
+        # automatic redirect; the other name gets the link, not the jump.
+        self.assertIsNone(probe.getheader("X-Passkey-Local"))
+        self.assertEqual(get(custom, "/agent/auth/passkey/?probe=1")
+                         .getheader("X-Passkey-Local"), "1")
         # A name that only redirects to the primary is never a target.
         self.module.WEB_ALIASES.append(custom)
         self.assertEqual(get(HOST, "/agent/auth/passkey/").status, 200)
