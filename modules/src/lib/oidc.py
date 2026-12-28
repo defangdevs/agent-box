@@ -329,7 +329,7 @@ def make_oidc_job_dir(run_dir):
     cannot add entries, so removing the files and the directory always works."""
     os.makedirs(run_dir, mode=0o711, exist_ok=True)
     path = tempfile.mkdtemp(prefix="job-", dir=run_dir)
-    os.chmod(path, 0o711)
+    os.chmod(path, 0o711)  # NOSONAR - reviewed: execute-only for others; the files inside are 0400 to one uid
     return path
 
 
