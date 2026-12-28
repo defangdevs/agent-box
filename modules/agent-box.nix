@@ -38398,7 +38398,7 @@ STYLE = """<style>
 # browser cancels a Basic-auth prompt, so no authenticated asset can be
 # assumed to load. Keep its palette and type scale aligned with the settings
 # and workspace pages without making a second request.
-AUTH_REQUIRED_BODY = """<!doctype html><html lang='en'><meta charset='utf-8'><meta name='viewport' content='width=device-width, initial-scale=1'><meta name='robots' content='noindex'><title>Sign in required - Agent Box</title><body style='margin:0;min-height:100vh;background:#0d1117;color:#e6edf3;font:14px/1.5 -apple-system,BlinkMacSystemFont,system-ui,sans-serif'><main style='max-width:720px;margin:0 auto;padding:32px 20px 48px'><section style='margin:28px 0;padding:20px;border:1px solid #30363d;border-radius:8px;background:#161b22'><p style='margin:0 0 4px;color:#8b949e;font-size:13px'>Agent Box</p><h1 style='margin:0 0 4px;font-size:24px;font-weight:600'>Sign in required</h1><p style='margin:0;color:#8b949e;font-size:13px'>Reload this page to sign in.</p><p id='pk' hidden style='margin:12px 0 0;font-size:14px'><a id='pka' style='color:#58a6ff'>Sign in with a passkey</a></p><script>var p=location.pathname.split('/')[1],u='/'+p+'/auth/passkey/';document.getElementById('pka').href=u+'?next='+encodeURIComponent(location.pathname+location.search);p&&fetch(u+'?probe=1').then(r=>r.ok&&(document.getElementById('pk').hidden=false))</script></section></main></body></html>"""
+AUTH_REQUIRED_BODY = """<!doctype html><html lang='en'><meta charset='utf-8'><meta name='viewport' content='width=device-width, initial-scale=1'><meta name='robots' content='noindex'><title>Sign in required - Agent Box</title><body style='margin:0;min-height:100vh;background:#0d1117;color:#e6edf3;font:14px/1.5 -apple-system,BlinkMacSystemFont,system-ui,sans-serif'><main style='max-width:720px;margin:0 auto;padding:32px 20px 48px'><section style='margin:28px 0;padding:20px;border:1px solid #30363d;border-radius:8px;background:#161b22'><p style='margin:0 0 4px;color:#8b949e;font-size:13px'>Agent Box</p><h1 style='margin:0 0 4px;font-size:24px;font-weight:600'>Sign in required</h1><p style='margin:0;color:#8b949e;font-size:13px'>Reload this page to sign in.</p><p id='pk' hidden style='margin:12px 0 0;font-size:14px'><a id='pka' style='color:#58a6ff'>Sign in with a passkey</a></p><script>var p=location.pathname.split('/')[1],u='/'+p+'/auth/passkey/';document.getElementById('pka').href=u+'?next='+encodeURIComponent(location.pathname+location.search);p&&fetch(u+'?probe=1').then(r=>r.ok&&(document.getElementById('pk').hidden=false,/[?&]pw=1/.test(location.search)||location.replace(document.getElementById('pka').href)))</script></section></main></body></html>"""
 
 # The portal link (issue #937) the Caddy 401 page carries too, for a revoked
 # or expired portal session: forward_auth passes this daemon's refusal
@@ -47280,7 +47280,7 @@ button[disabled]{opacity:.6;cursor:default}#status{min-height:1.5em;margin-top:1
 <p>Agent Box &middot; @USER@</p><h1>Sign in</h1>
 <button id="go" type="button">Continue with passkey</button>
 <div id="status" role="status" aria-live="polite"></div>
-<p style="margin-top:18px">No passkey on this device? <a href="@HOME@">Sign in with the box password</a>.</p>
+<p style="margin-top:18px">No passkey on this device? <a href="@HOME@?pw=1">Sign in with the box password</a>.</p>
 </section></main>
 <script nonce="@NONCE@">
 (function () {
@@ -47310,7 +47310,7 @@ button[disabled]{opacity:.6;cursor:default}#status{min-height:1.5em;margin-top:1
     say("This browser cannot use passkeys.", true);
     return;
   }
-  go.addEventListener("click", function () {
+  function start() {
     go.disabled = true;
     say("Waiting for your passkey...");
     post("options", {}).then(function (options) {
@@ -47336,7 +47336,12 @@ button[disabled]{opacity:.6;cursor:default}#status{min-height:1.5em;margin-top:1
       if (error && error.name === "NotAllowedError") say("Cancelled. Try again, or use the box password.");
       else say("That did not work: " + (error && error.message || "unknown error"), true);
     });
-  });
+  }
+  go.addEventListener("click", start);
+  // Arriving here means the visitor was refused and a passkey exists, so
+  // ask at once instead of waiting for a second click. A browser that
+  // wants a tap first refuses with NotAllowedError and the button stays.
+  start();
 })();
 </script></body></html>
 """
@@ -54901,7 +54906,7 @@ if __name__ == "__main__":
             @auth_error expression {http.error.status_code} == 401
             handle @auth_error {
               header Content-Type "text/html; charset=utf-8"
-              respond "<!doctype html><html lang='en'><meta charset='utf-8'><meta name='viewport' content='width=device-width, initial-scale=1'><meta name='robots' content='noindex'><title>Sign in required - Agent Box</title><body style='margin:0;min-height:100vh;background:#0d1117;color:#e6edf3;font:14px/1.5 -apple-system,BlinkMacSystemFont,system-ui,sans-serif'><main style='max-width:720px;margin:0 auto;padding:32px 20px 48px'><section style='margin:28px 0;padding:20px;border:1px solid #30363d;border-radius:8px;background:#161b22'><p style='margin:0 0 4px;color:#8b949e;font-size:13px'>Agent Box</p><h1 style='margin:0 0 4px;font-size:24px;font-weight:600'>Sign in required</h1><p style='margin:0;color:#8b949e;font-size:13px'>Reload this page to sign in.</p><p id='pk' hidden style='margin:12px 0 0;font-size:14px'><a id='pka' style='color:#58a6ff'>Sign in with a passkey</a></p><script>var p=location.pathname.split('/')[1],u='/'+p+'/auth/passkey/';document.getElementById('pka').href=u+'?next='+encodeURIComponent(location.pathname+location.search);p&&fetch(u+'?probe=1').then(r=>r.ok&&(document.getElementById('pk').hidden=false))</script>@PORTAL_HINT@</section></main></body></html>" 401
+              respond "<!doctype html><html lang='en'><meta charset='utf-8'><meta name='viewport' content='width=device-width, initial-scale=1'><meta name='robots' content='noindex'><title>Sign in required - Agent Box</title><body style='margin:0;min-height:100vh;background:#0d1117;color:#e6edf3;font:14px/1.5 -apple-system,BlinkMacSystemFont,system-ui,sans-serif'><main style='max-width:720px;margin:0 auto;padding:32px 20px 48px'><section style='margin:28px 0;padding:20px;border:1px solid #30363d;border-radius:8px;background:#161b22'><p style='margin:0 0 4px;color:#8b949e;font-size:13px'>Agent Box</p><h1 style='margin:0 0 4px;font-size:24px;font-weight:600'>Sign in required</h1><p style='margin:0;color:#8b949e;font-size:13px'>Reload this page to sign in.</p><p id='pk' hidden style='margin:12px 0 0;font-size:14px'><a id='pka' style='color:#58a6ff'>Sign in with a passkey</a></p><script>var p=location.pathname.split('/')[1],u='/'+p+'/auth/passkey/';document.getElementById('pka').href=u+'?next='+encodeURIComponent(location.pathname+location.search);p&&fetch(u+'?probe=1').then(r=>r.ok&&(document.getElementById('pk').hidden=false,/[?&]pw=1/.test(location.search)||location.replace(document.getElementById('pka').href)))</script>@PORTAL_HINT@</section></main></body></html>" 401
             }
           }
           # This fragment ends INSIDE the block on purpose: the module appends one
