@@ -269,13 +269,65 @@ class PasskeyTest(unittest.TestCase):
         self.assertEqual(self.call("/agent/settings/passkeys/options", {}, site="cross-site")[0], 403)
         self.assertEqual(self.call("/agent/auth/passkey/options", {}, site="cross-site")[0], 403)
 
-    def test_a_session_cookie_cannot_add_a_passkey(self):
+    def age_session(self, cookie, seconds):
+        path = self.module.portal_record_path("sessions", cookie)
+        with open(path) as handle:
+            record = json.load(handle)
+        record["created"] -= seconds
+        with open(path, "w") as handle:
+            json.dump(record, handle)
+
+    def test_a_fresh_passkey_session_can_add_a_passkey(self):
+        # No password recovery exists, so a passkey is allowed to add the next one.
         self.assertEqual(self.enroll()[0], 200)
         _, _, cookie, _ = self.login(self.assertion())
         second = Authenticator(self.root, "second")
         status, reply = self.enroll(device=second, cookie=cookie)
+        self.assertEqual(status, 200, reply)
+        self.assertEqual(len(self.module.passkey_load()["credentials"]), 2)
+
+    def test_an_old_session_cookie_cannot_add_a_passkey(self):
+        self.assertEqual(self.enroll()[0], 200)
+        _, _, cookie, _ = self.login(self.assertion())
+        self.age_session(cookie, self.module.PASSKEY_ADD_FRESH + 5)
+        self.assertEqual(self.verify(cookie), 204)          # still signed in
+        second = Authenticator(self.root, "second")
+        status, reply = self.enroll(device=second, cookie=cookie)
         self.assertEqual(status, 403, reply)
         self.assertEqual(len(self.module.passkey_load()["credentials"]), 1)
+
+    def test_removing_the_authorizing_passkey_stops_a_pending_add(self):
+        self.assertEqual(self.enroll()[0], 200)
+        first = self.module.passkey_load()["credentials"][0]["id"]
+        _, _, cookie, _ = self.login(self.assertion())
+        real = self.module.portal_session_fresh
+        calls = []
+
+        def removed_after_the_door_check(value):
+            # Calls: options (door), add (door), add (under the store lock).
+            # The owner removes the authorizing passkey right after the add
+            # request passed its door check.
+            ok = real(value)
+            calls.append(ok)
+            if len(calls) == 2:
+                self.module.passkey_remove(first)
+            return ok if len(calls) < 3 else real(value)
+        self.module.portal_session_fresh = removed_after_the_door_check
+        try:
+            status, reply = self.enroll(device=Authenticator(self.root, "second"),
+                                        cookie=cookie)
+        finally:
+            self.module.portal_session_fresh = real
+        self.assertEqual(status, 400, reply)
+        self.assertEqual(self.module.passkey_load()["credentials"], [])
+
+    def test_fresh_session_page_keeps_sign_out(self):
+        self.assertEqual(self.enroll()[0], 200)
+        _, _, cookie, _ = self.login(self.assertion())
+        self.module._request_local.session_cookie = True
+        self.module._request_local.session_value = cookie
+        self.assertIn("data-passkey-signout", self.module.render_passkey_section())
+        self.assertIn("data-passkey-add", self.module.render_passkey_section())
 
     def test_removing_a_passkey_ends_its_sessions(self):
         self.assertEqual(self.enroll()[0], 200)
@@ -602,6 +654,70 @@ class PasskeyTest(unittest.TestCase):
         status, _, cookie, _ = self.login(self.assertion(origin=origin, rp_id=custom))
         self.assertEqual((status, self.verify(cookie)), (200, 204))
         self.assertEqual(self.login(self.assertion())[0], 401)         # the other name
+
+    def test_the_sign_in_page_moves_to_the_name_the_passkey_belongs_to(self):
+        import http.client
+        custom = "indigo.example.org"
+        self.assertEqual(self.enroll(host=custom)[0], 200)
+        host, port = self.base.rsplit("//", 1)[1].split(":")
+
+        def get(name, path, headers=None):
+            conn = http.client.HTTPConnection(host, int(port), timeout=5)
+            conn.putrequest("GET", path, skip_host=True)
+            conn.putheader("Host", name)
+            for key, value in (headers or {}).items():
+                conn.putheader(key, value)
+            conn.endheaders()
+            reply = conn.getresponse()
+            reply.read()
+            conn.close()
+            return reply
+        moved = get(HOST, "/agent/auth/passkey/?next=/agent/terminal/x")
+        self.assertEqual(moved.status, 302)
+        self.assertEqual(
+            moved.getheader("Location"),
+            "https://%s/agent/auth/passkey/?next=/agent/terminal/x" % custom)
+        self.assertEqual(get(custom, "/agent/auth/passkey/").status, 200)
+        # The refusal pages' availability probe is answered in place.
+        probe = get(HOST, "/agent/auth/passkey/?probe=1")
+        self.assertEqual(probe.status, 200)
+        # ...and only a passkey enrolled on the asking name allows the
+        # automatic redirect; the other name gets the link, not the jump.
+        self.assertIsNone(probe.getheader("X-Passkey-Local"))
+        self.assertEqual(get(custom, "/agent/auth/passkey/?probe=1")
+                         .getheader("X-Passkey-Local"), "1")
+        # A name that only redirects to the primary is never a target.
+        self.module.WEB_ALIASES.append(custom)
+        self.assertEqual(get(HOST, "/agent/auth/passkey/").status, 200)
+        self.module.WEB_ALIASES.remove(custom)
+        # The settings page links the name the passkey works on.
+        page = self.call("/agent/settings/")[1]
+        self.assertIn('href="https://%s/agent/auth/passkey/"' % custom, page)
+
+    def test_a_refused_session_challenges_only_clients_that_are_not_browsers(self):
+        import http.client
+        host, port = self.base.rsplit("//", 1)[1].split(":")
+
+        def refused(headers):
+            conn = http.client.HTTPConnection(host, int(port), timeout=5)
+            conn.putrequest("GET", "/agent/auth/verify", skip_host=True)
+            conn.putheader("Host", HOST)
+            conn.putheader("Cookie", "__Host-agent_box_session_agent=expired0000")
+            for key, value in headers.items():
+                conn.putheader(key, value)
+            conn.endheaders()
+            reply = conn.getresponse()
+            reply.read()
+            conn.close()
+            return reply
+        plain = refused({})
+        self.assertEqual(plain.status, 401)
+        self.assertIn("Basic", plain.getheader("WWW-Authenticate"))
+        for mode in ("navigate", "cors", "websocket"):
+            reply = refused({"Sec-Fetch-Mode": mode})
+            self.assertEqual(reply.status, 401)
+            self.assertIsNone(reply.getheader("WWW-Authenticate"))
+            self.assertIn("Max-Age=0", reply.getheader("Set-Cookie"))
 
     def test_a_large_declared_body_is_not_buffered_while_passkeys_are_off(self):
         import http.client

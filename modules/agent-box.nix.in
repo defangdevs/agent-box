@@ -171,6 +171,9 @@ let
     "acp" = ''
       @@include:src/guide-topics/acp.md@@
     '';
+    "disk-cleanup" = ''
+      @@include:src/guide-topics/disk-cleanup.md@@
+    '';
     "email" = ''
       @@include:src/guide-topics/email.md@@
     '';

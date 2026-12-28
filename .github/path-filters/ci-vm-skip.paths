@@ -1,0 +1,62 @@
+# Paths no VM test exercises (the opposite polarity of ci.paths).
+#
+# ci.yml's `changes` job asks changed_paths.py --outside: "did anything
+# change that is NOT listed here?". If every changed path is listed, the
+# five VM lanes (about 47 of a run's ~53 job-minutes) are skipped; the
+# native checks still run, and so does the gate. One path outside this list
+# runs every lane. An unreadable range runs every lane.
+#
+# An entry belongs here only when no VM test installs, calls or serves what
+# it changes, and a native check covers it. Checked on 2026-12-22 by
+# grepping tests/*.nix for each file's commands, units and assets:
+#   - chat, WhatsApp, Slack, transcribe, ACP and security-key (sk) sources
+#     have no reference in any tests/*.nix. chat.js, chat.css, chat-sw.js and
+#     the icon are only spliced into settings-daemon.py as strings, so a
+#     breakage there shows up as a native failure (module-generated-up-to-
+#     date, settings-json, chat-api, sk-ui), not as a VM one.
+#   - Committed fixtures and unit tests are read by native checks only.
+# When in doubt leave the path out: a wrong entry skips a test, a missing
+# one only costs a run. Only pull requests use this list: master pushes and
+# the nightly run always run every lane, so a wrong entry here costs one red
+# master, not a lost test.
+#
+# Left out on purpose: lib/sk-keys.py (executable code in the settings daemon,
+# run at its start-up), lib/chat-store.py (spliced into the settings daemon the
+# settings-page VM test serves) and lib/router-common.py (spliced into the
+# watch-route CLI the webhook VM test spawns through).
+
+modules/src/chat-cli.py
+modules/src/chat.js
+modules/src/chat.css
+modules/src/chat-sw.js
+modules/src/chat-icon-glyph.b64
+modules/src/whatsapp-cli.py
+modules/src/slack-cli.py
+modules/src/transcribe-cli.py
+modules/src/transcribe/**
+modules/src/acp-cli.py
+modules/src/sk-agent.py
+
+# Generated from modules/src. A hand edit to it that no source explains is
+# caught by the native module-generated-up-to-date check.
+modules/agent-box.nix
+
+# Native-only fixtures and unit tests. Not tests/*.nix, and not the helper
+# scripts the VM tests call (tests/ipv4-tcp-mitigation.py, ttyd-probe.py).
+tests/golden/**
+tests/native/**
+tests/test-*
+tests/test_*
+
+# Documentation and deployment templates. Not docs/potato.svg: the settings
+# daemon embeds it.
+README.md
+AGENTS.md
+CLAUDE.md
+docs/*.md
+docs/index.html
+docs/launch-passwords.js
+docs/architecture/**
+docs/proof/**
+docs/screenshots/**
+deploy/**

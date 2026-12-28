@@ -96,7 +96,8 @@ header button, header a {
   cursor: pointer;
   text-decoration: none;
 }
-#settings { display: inline-flex; align-items: center; }
+#settings, #workspace, #notify { display: inline-flex; align-items: center; }
+#notify[hidden] { display: none; }
 #signin {
   padding: 10px 14px;
   background: var(--err);
@@ -114,13 +115,15 @@ header button, header a {
 #messages {
   height: 100%;
   overflow-y: auto;
+  overflow-x: hidden;
   padding: calc(12px + var(--top-h, 60px)) 10px calc(12px + var(--bottom-h, 60px));
   -webkit-overflow-scrolling: touch;
 }
-.row { display: flex; margin: 3px 0; }
+.row { display: flex; margin: 3px 0; min-width: 0; }
 .row.mine { justify-content: flex-end; }
 .bubble {
-  max-width: min(85%, 640px);
+  max-width: min(calc(100% - 84px), 640px);   /* leave room for the two row buttons */
+  min-width: 0;
   padding: 6px 9px 4px;
   border-radius: 10px;
   background: var(--theirs);
@@ -130,6 +133,18 @@ header button, header a {
   transition: box-shadow 0.3s;
 }
 .mine .bubble { background: var(--mine); }
+.replybtn {
+  display: inline-flex; align-items: center; align-self: center; margin: 0 4px; padding: 2px 6px; border: 0; border-radius: 8px;
+  -webkit-appearance: none; appearance: none; font-family: system-ui, sans-serif;
+  background: transparent; color: inherit; font-size: 12px; cursor: pointer; opacity: 0;
+}
+.rowtools { display: flex; align-self: center; flex: none; }
+.mine .rowtools { order: -1; }
+.row:hover .replybtn, .replybtn:focus-visible { opacity: 0.7; }
+.replybtn:focus-visible { outline: 2px solid var(--accent); }
+.bubble:focus-visible { outline: 2px solid var(--accent); }
+@media (hover: none) { .replybtn { opacity: 0.45; } }
+#thread { flex: 0 1 auto; min-width: 0; max-width: 45%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .bubble.flash, .row.flash .bubble { box-shadow: 0 0 0 3px var(--accent); }
 .body { white-space: pre-wrap; }
 .theirs .body { white-space: normal; }
@@ -301,3 +316,14 @@ svg { width: 18px; height: 18px; fill: currentColor; }
 .files a.file .nm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .files a.file .sz { color: var(--muted); flex: none; }
 #dropzone { outline: 3px dashed var(--accent); outline-offset: -6px; }
+
+/* Single-session view: the whole page takes on the accent, so it is plain at
+   a glance that the list is filtered and that a reply goes to one session.
+   The accent is already tuned for each scheme, so one rule serves both. */
+#chat.threaded #messages { background: color-mix(in srgb, var(--accent) 16%, var(--bg)); }
+#chat.threaded #top { background: color-mix(in srgb, var(--accent) 20%, var(--panel)); }
+#chat.threaded #top { box-shadow: inset 0 -3px 0 var(--accent); }
+#chat.threaded #thread { background: var(--accent); color: #fff; border-color: var(--accent); font-weight: 600; }
+@media (prefers-color-scheme: dark) {
+  #chat.threaded #thread { color: #04202b; }
+}

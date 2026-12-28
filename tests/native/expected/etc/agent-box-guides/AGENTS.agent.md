@@ -23,6 +23,8 @@ its subject comes up; do not guess from this summary.
 - `sessions.md` - adding, stopping and restarting sessions; profiles and the
   default profile; Remote Control and daemon mode; the hook session limit
   and hibernation; the secret broker; the `agy` harness; nix registry details.
+- `disk-cleanup.md` - freeing disk space: Nix store and generations, caches,
+  worktrees; what needs root.
 - `files.md` - large uploads from the user (`agent-box-receive`), audio and
   voice notes (`agent-box-transcribe`), screenshots in GitHub issues.
 - `slash-commands.md` - typing a slash command into your own pane safely.

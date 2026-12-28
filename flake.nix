@@ -2267,16 +2267,11 @@ open(sys.argv[3], "w").write(header + yaml.safe_dump(data, sort_keys=True))' \
             pkgs.runCommand "agent-box-changed-paths"
               {
                 nativeBuildInputs = [ pkgs.python3 pkgs.git ];
-                matcher = ./scripts/changed_paths.py;
-                tests = ./tests/test-changed-paths.py;
-                filters = ./.github/path-filters;
-                workflows = ./.github/workflows;
+                # The whole tree: the VM-skip filter's tests check that its
+                # entries exist and that no tests/*.nix names a skipped source.
+                src = ./.;
               } ''
-              install -d repo/scripts repo/tests repo/.github
-              cp "$matcher" repo/scripts/changed_paths.py
-              cp "$tests" repo/tests/test-changed-paths.py
-              cp -r "$filters" repo/.github/path-filters
-              cp -r "$workflows" repo/.github/workflows
+              cp -r --no-preserve=mode "$src" repo
               # Not piped into tee: the log has to reach the build output
               # whether the tests pass or fail, and the exit status has to
               # be python's own.

@@ -456,7 +456,8 @@
   }
 
   // tap-to-reply begin
-  // A tap on a bubble quotes it. The decision waits a moment: a double-click
+  // A tap on a bubble shows only its session's messages (a second tap shows
+  // all again); the reply button on the bubble quotes it. The decision waits a moment: a double-click
   // (its second click cancels the first) selects a word, and a tap inside
   // selected text clears the selection only after the click event, so the
   // selection is read when the timer fires, not at click time. Text that is
@@ -466,16 +467,80 @@
     var timer = null;
     return function (event) {
       if (event.target.closest("a, button")) return;
+      // Focus now, inside the tap: iOS opens the keyboard only for a focus()
+      // made during the gesture, not from the timer below.
+      input.focus({preventScroll: true});
       if (timer !== null) { clearTimeout(timer); timer = null; return; }
       timer = setTimeout(function () {
         timer = null;
         var sel = window.getSelection && window.getSelection();
         if (sel && !sel.isCollapsed && sel.toString().length > 0) return;
-        startQuote(item.id, ofItem(item));
+        toggleThread(item);
       }, TAP_DELAY);
     };
   }
   // tap-to-reply end
+
+  var sentFrom = {};       // cid -> thread it was sent from, until the router names the session
+  var threadOnly = null;   // session whose messages alone are shown
+  var threadChip = document.getElementById("thread");
+  threadChip.addEventListener("click", function () { threadOnly = null; render(); });
+
+  // In a single-thread view a message with no quote of its own goes to the
+  // viewed session: it quotes the newest message there, which is what routes it.
+  function threadTarget() {
+    if (!threadOnly) return null;
+    var view = fold();
+    var last = null;
+    view.order.forEach(function (id) {
+      if (view.byId[id].session === threadOnly) last = view.byId[id];
+    });
+    if (!last) return null;
+    return last.answers.length ? last.answers[last.answers.length - 1].id : last.id;
+  }
+
+  function toggleThread(item) {
+    if (!item.session) return;   // not routed yet: no thread to show
+    threadOnly = threadOnly === item.session ? null : item.session;
+    render();
+  }
+
+  // Octicons (MIT) copy-16, check-16 and reply-16; static strings, never user data.
+  var SVG_OPEN = '<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="';
+  var ICON_COPY = SVG_OPEN +
+    "M0 6.75C0 5.784.784 5 1.75 5h1.5a.75.75 0 0 1 0 1.5h-1.5a.25.25 0 0 0-.25.25v7.5c0 .138.112.25.25.25h7.5a.25.25 0 0 0 .25-.25v-1.5a.75.75 0 0 1 1.5 0v1.5A1.75 1.75 0 0 1 9.25 16h-7.5A1.75 1.75 0 0 1 0 14.25Z" +
+    "M5 1.75C5 .784 5.784 0 6.75 0h7.5C15.216 0 16 .784 16 1.75v7.5A1.75 1.75 0 0 1 14.25 11h-7.5A1.75 1.75 0 0 1 5 9.25Zm1.75-.25a.25.25 0 0 0-.25.25v7.5c0 .138.112.25.25.25h7.5a.25.25 0 0 0 .25-.25v-7.5a.25.25 0 0 0-.25-.25Z" +
+    '"/></svg>';
+  var ICON_CHECK = SVG_OPEN +
+    'M13.78 4.22a.75.75 0 0 1 0 1.06l-7.25 7.25a.75.75 0 0 1-1.06 0L2.22 9.28a.751.751 0 0 1 .018-1.042.751.751 0 0 1 1.042-.018L6 10.94l6.72-6.72a.75.75 0 0 1 1.06 0Z' +
+    '"/></svg>';
+
+  var ICON_REPLY = SVG_OPEN +
+    "M6.78 1.97a.75.75 0 0 1 0 1.06L3.81 6h6.44A4.75 4.75 0 0 1 15 10.75v2.5a.75.75 0 0 1-1.5 0v-2.5a3.25 3.25 0 0 0-3.25-3.25H3.81l2.97 2.97a.749.749 0 0 1-.326 1.275.749.749 0 0 1-.734-.215L1.47 7.28a.75.75 0 0 1 0-1.06l4.25-4.25a.75.75 0 0 1 1.06 0Z" +
+    '"/></svg>';
+
+  function copyText(text, button) {
+    function done(ok) {
+      if (ok) button.innerHTML = ICON_CHECK; else button.textContent = "!";
+      button.title = ok ? "Copied" : "Copy failed";
+      setTimeout(function () {
+        button.innerHTML = ICON_COPY;
+        button.title = "Copy the text of this message";
+      }, 1200);
+    }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(function () { done(true); }, function () { done(false); });
+      return;
+    }
+    var ta = el("textarea");
+    ta.value = text;
+    document.body.appendChild(ta);
+    ta.select();
+    var ok = false;
+    try { ok = document.execCommand("copy"); } catch (e) { ok = false; }
+    ta.remove();
+    done(ok);
+  }
 
   function bubble(view, item, mine) {
     var row = el("div", "row " + (mine ? "mine" : "theirs"));
@@ -522,7 +587,35 @@
     meta.appendChild(el("span", "tm", time(item.at)));
     b.appendChild(meta);
     b.addEventListener("click", tapToReply(item));
+    if (item.session) {
+      b.tabIndex = 0;
+      b.addEventListener("keydown", function (event) {
+        if (event.target === b && event.key === "Enter") toggleThread(item);
+      });
+    }
+    var reply = el("button", "replybtn");
+    reply.innerHTML = ICON_REPLY;
+    reply.type = "button";
+    reply.title = "Reply to this message";
+    reply.setAttribute("aria-label", "Reply to this message");
+    reply.addEventListener("click", function (event) {
+      event.stopPropagation();
+      startQuote(item.id, ofItem(item));
+    });
+    var tools = el("div", "rowtools");
+    var copy = el("button", "replybtn copybtn");
+    copy.innerHTML = ICON_COPY;
+    copy.type = "button";
+    copy.title = "Copy the text of this message";
+    copy.setAttribute("aria-label", "Copy the text of this message");
+    copy.addEventListener("click", function (event) {
+      event.stopPropagation();
+      copyText(ofItem(item), copy);
+    });
+    tools.appendChild(copy);
+    tools.appendChild(reply);
     row.appendChild(b);
+    row.appendChild(tools);
     return row;
   }
 
@@ -531,16 +624,25 @@
     var atBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 80;
     var frag = document.createDocumentFragment();
     var accepted = {};
+    threadChip.hidden = !threadOnly;
+    root.classList.toggle("threaded", !!threadOnly);
+    if (threadOnly) {
+      threadChip.textContent = threadOnly + " \u00d7";
+      threadChip.title = "Showing only " + threadOnly + ". Tap to show all.";
+      threadChip.setAttribute("aria-label", "Showing only " + threadOnly + ". Show all.");
+    }
     view.order.forEach(function (id) {
       var m = view.byId[id];
       if (m.cid) accepted[m.cid] = true;
+      if (threadOnly && m.session !== threadOnly && !(m.state === "pending" && sentFrom[m.cid] === threadOnly)) return;
       frag.appendChild(bubble(view, m, true));
-      m.answers.forEach(function (a) { frag.appendChild(bubble(view, a, false)); });
+      m.answers.forEach(function (a) { a.session = m.session; frag.appendChild(bubble(view, a, false)); });
     });
     // Messages still on their way to the box.
     outbox.forEach(function (o) {
-      if (accepted[o.cid]) return;
-      var row = bubble(view, {id: "local-" + o.cid, text: o.text, files: o.files, re: o.re, at: o.at}, true);
+      // Refusals and broken quotes stay visible; so does a message sent from this thread.
+      if (accepted[o.cid] || (threadOnly && o.thread !== threadOnly && !o.failed && !(quoteProblem(o) || {}).broken)) return;
+      var row = bubble(view, {id: "local-" + o.cid, text: o.text, files: o.files, re: o.thread ? null : o.re, at: o.at}, true);
       var meta = row.querySelector(".meta");
       var tm = row.querySelector(".tm");
       if (o.failed) {
@@ -587,7 +689,7 @@
     if (!view.order.length && !outbox.length) {
       var empty = el("div", "empty");
       empty.appendChild(el("p", null, "Send a message to this workspace. The box picks the session it belongs to, or starts a new one, and the answer appears here quoting your message."));
-      empty.appendChild(el("p", null, "Tap any message to reply to it: the reply goes to the same session."));
+      empty.appendChild(el("p", null, "Tap a message to show only its session; use the reply arrow beside it to reply to it. The reply goes to the same session."));
       frag.appendChild(empty);
     }
     list.replaceChildren(frag);
@@ -819,6 +921,34 @@
   });
   window.addEventListener("online", function () { sync(); flush(); });
 
+  // wake-lock begin
+  // iOS dims and locks the screen while the owner dictates, because dictation
+  // is not touch input, and that ends the dictation. Hold a screen wake lock
+  // while the field has the focus. The browser drops it when the page is
+  // hidden, so take it again when the page is visible and the field is still
+  // focused. A browser without the API just keeps the old behavior.
+  var wakeLock = null;
+  var wakePending = false;
+  function holdScreen() {
+    if (!navigator.wakeLock || wakeLock || wakePending || document.hidden || document.activeElement !== input) return;
+    wakePending = true;
+    navigator.wakeLock.request("screen").then(function (lock) {
+      wakePending = false;
+      wakeLock = lock;
+      lock.addEventListener("release", function () { if (wakeLock === lock) wakeLock = null; });
+      if (document.hidden || document.activeElement !== input) releaseScreen();
+    }, function () { wakePending = false; });
+  }
+  function releaseScreen() {
+    var lock = wakeLock;
+    wakeLock = null;
+    if (lock) lock.release().catch(function () {});
+  }
+  input.addEventListener("focus", holdScreen);
+  input.addEventListener("blur", releaseScreen);
+  document.addEventListener("visibilitychange", holdScreen);
+  // wake-lock end
+
   // ------------------------------------------------------------ floating bars
 
   // The header and composer float over the list (see chat.css); tell the list
@@ -860,6 +990,10 @@
     if (staged.some(function (s) { return s.error; })) return;
     var quoteAtSend = quoteVersion;
     var item = {cid: newCid(), text: text, re: quoting, at: Math.floor(Date.now() / 1000)};
+    if (!item.re && threadOnly) {
+      item.re = threadTarget();
+      if (item.re) { item.thread = threadOnly; sentFrom[item.cid] = threadOnly; }
+    }
     function clearDraft() {
       // Text or a quote changed while the files were uploading is the next
       // draft: only what was submitted is cleared.

@@ -1244,6 +1244,7 @@ def chat_fold(records):
 #                                 All six empty = no handover route at all.
 
 import base64
+import colorsys
 import concurrent.futures
 import contextlib
 import email.utils
@@ -2331,10 +2332,44 @@ def secrets_enabled():
     return bool(SECRET_BIN and SECRET_SOCKET)
 
 
+# `list` answers are served stale-while-revalidate: the Profiles panel asks
+# once per profile on every render and each ask forks a CLI (about 100 ms).
+# An answer younger than SECRET_LIST_FRESH is used as is; an older one, up
+# to SECRET_LIST_STALE, is used too while ONE background call replaces it.
+# Any other verb changes what a list would say, so it bumps the generation:
+# every cached answer from before it is then too old to use and the next
+# render waits for a real one.
+SECRET_LIST_FRESH = 30.0
+SECRET_LIST_STALE = 300.0
+_secret_list_cache = {}      # profile -> (generation, stamp, entries)
+_secret_list_refreshing = set()
+_secret_generation = 0
+_secret_list_lock = threading.Lock()
+
+
 def secret_call(profile, verb, name="", value=None):
     """One `agent-box-secret` call for `profile`: (True, payload) or
     (False, message). The value goes in on stdin, never argv, and no
     response carries one (the broker has no verb that reads a value back)."""
+    if verb == "list":
+        return _secret_call(profile, verb, name, value)
+    # Bumped before AND after: a list that started in between read the
+    # pre-edit state and must not be accepted as fresh, and a call that
+    # failed or timed out may still have changed the broker.
+    _bump_secret_generation()
+    try:
+        return _secret_call(profile, verb, name, value)
+    finally:
+        _bump_secret_generation()
+
+
+def _bump_secret_generation():
+    global _secret_generation
+    with _secret_list_lock:
+        _secret_generation += 1
+
+
+def _secret_call(profile, verb, name, value):
     cmd = [SECRET_BIN, "--socket", SECRET_SOCKET, "--profile", profile,
            "--json", verb]
     if name:
@@ -2357,19 +2392,57 @@ def secret_call(profile, verb, name="", value=None):
     return True, payload if isinstance(payload, dict) else {}
 
 
-def secret_entries(profile):
+def secret_entries(profile, fresh=False):
     """[{name, configured}] for one profile, or None when the broker is off or
     cannot be asked. A removed secret stays listed (configured false): the
     broker keeps its name reserved, and env-exec still strips that name from
-    the assistant's environment."""
+    the assistant's environment. `fresh` skips the cache, for a check whose
+    wrong answer would be saved (a cached list is only good for display)."""
     if not secrets_enabled():
         return None
+    if fresh:
+        return _fetch_secret_list(profile)
+    now = time.monotonic()
+    with _secret_list_lock:
+        hit = _secret_list_cache.get(profile)
+        generation = _secret_generation
+        if hit is not None and hit[0] == generation:
+            age = now - hit[1]
+            if age < SECRET_LIST_FRESH:
+                return [dict(item) for item in hit[2]]
+            if (age < SECRET_LIST_STALE
+                    and profile not in _secret_list_refreshing):
+                _secret_list_refreshing.add(profile)
+                threading.Thread(target=_refresh_secret_list,
+                                 args=(profile,), daemon=True).start()
+                return [dict(item) for item in hit[2]]
+            if age < SECRET_LIST_STALE:
+                return [dict(item) for item in hit[2]]
+    return _fetch_secret_list(profile)
+
+
+def _fetch_secret_list(profile):
+    with _secret_list_lock:
+        generation = _secret_generation
     ok, payload = secret_call(profile, "list")
     if not ok:
         return None
-    return [{"name": item.get("name", ""),
-             "configured": bool(item.get("configured"))}
-            for item in payload.get("secrets", []) if isinstance(item, dict)]
+    entries = [{"name": item.get("name", ""),
+                "configured": bool(item.get("configured"))}
+               for item in payload.get("secrets", []) if isinstance(item, dict)]
+    with _secret_list_lock:
+        if generation == _secret_generation:
+            _secret_list_cache[profile] = (generation, time.monotonic(),
+                                           entries)
+    return [dict(item) for item in entries]
+
+
+def _refresh_secret_list(profile):
+    try:
+        _fetch_secret_list(profile)
+    finally:
+        with _secret_list_lock:
+            _secret_list_refreshing.discard(profile)
 
 
 def read_profile_secrets(profiles):
@@ -2389,7 +2462,7 @@ def harness_key_taken_by_secret(profile, key):
     profile, else "". env-exec strips every broker name from the assistant's
     environment, so a harness setting of that name would silently never
     arrive - refuse it where it is written instead."""
-    for item in secret_entries(profile) or []:
+    for item in secret_entries(profile, fresh=True) or []:
         if item["name"] == key:
             return ("%s is already a secret of profile %s, which the assistant "
                     "never sees, so it cannot also be a harness setting. A "
@@ -3033,6 +3106,10 @@ CODEX_MARKER_RE = re.compile(rb"agent-box session ([0-9a-fA-F-]{36})")
 # that a segment rotation or a fresh codex rollout shows up while the operator
 # is still looking at the page.
 TRANSCRIPT_TTL = 5.0
+# A transcript that WAS found does not move: its size and mtime are read
+# fresh on every render, so only the expensive search for the path may be
+# remembered for long. A miss keeps the short TTL so a new one appears soon.
+TRANSCRIPT_PATH_TTL = 300.0
 _transcript_cache = {}
 _codex_index = (-1e9, {})
 
@@ -3214,7 +3291,13 @@ def transcript_of(name, entry):
     agent = str((entry or {}).get("agent") or "")
     now = time.monotonic()
     cached = _transcript_cache.get(box_id)
-    if cached and now - cached[0] < TRANSCRIPT_TTL:
+    # A rotation (clear, compact, resume) moves a claude session to a new
+    # transcript without touching the old one, so a remembered path is only
+    # good while the live-id record it was found under is unchanged. One
+    # small file read, cheaper than the glob it saves.
+    live = read_live_id(box_id) if agent == "claude" else None
+    if cached and cached[2] == live and now - cached[0] < (
+            TRANSCRIPT_PATH_TTL if cached[1] else TRANSCRIPT_TTL):
         # A cache HIT does not refresh the stamp: renders can arrive faster
         # than the TTL (the live feed re-renders on every state change), and
         # a stamp pushed forward by each of them would pin the first answer
@@ -3237,7 +3320,7 @@ def transcript_of(name, entry):
             # so the keyspace grows for the life of the daemon. Nothing here
             # is worth an eviction policy: drop the lot and re-resolve.
             _transcript_cache.clear()
-        _transcript_cache[box_id] = (now, path)
+        _transcript_cache[box_id] = (now, path, live)
     if not path:
         return None
     try:
@@ -8006,7 +8089,7 @@ STYLE = """<style>
 # browser cancels a Basic-auth prompt, so no authenticated asset can be
 # assumed to load. Keep its palette and type scale aligned with the settings
 # and workspace pages without making a second request.
-AUTH_REQUIRED_BODY = """<!doctype html><html lang='en'><meta charset='utf-8'><meta name='viewport' content='width=device-width, initial-scale=1'><meta name='robots' content='noindex'><title>Sign in required - Agent Box</title><body style='margin:0;min-height:100vh;background:#0d1117;color:#e6edf3;font:14px/1.5 -apple-system,BlinkMacSystemFont,system-ui,sans-serif'><main style='max-width:720px;margin:0 auto;padding:32px 20px 48px'><section style='margin:28px 0;padding:20px;border:1px solid #30363d;border-radius:8px;background:#161b22'><p style='margin:0 0 4px;color:#8b949e;font-size:13px'>Agent Box</p><h1 style='margin:0 0 4px;font-size:24px;font-weight:600'>Sign in required</h1><p style='margin:0;color:#8b949e;font-size:13px'>Reload this page to sign in.</p></section></main></body></html>"""
+AUTH_REQUIRED_BODY = """<!doctype html><html lang='en'><meta charset='utf-8'><meta name='viewport' content='width=device-width, initial-scale=1'><meta name='robots' content='noindex'><title>Sign in required - Agent Box</title><body style='margin:0;min-height:100vh;background:#0d1117;color:#e6edf3;font:14px/1.5 -apple-system,BlinkMacSystemFont,system-ui,sans-serif'><main style='max-width:720px;margin:0 auto;padding:32px 20px 48px'><section style='margin:28px 0;padding:20px;border:1px solid #30363d;border-radius:8px;background:#161b22'><p style='margin:0 0 4px;color:#8b949e;font-size:13px'>Agent Box</p><h1 style='margin:0 0 4px;font-size:24px;font-weight:600'>Sign in required</h1><p style='margin:0;color:#8b949e;font-size:13px'>Reload this page to sign in.</p><p id='pk' hidden style='margin:12px 0 0;font-size:14px'><a id='pka' style='color:#58a6ff'>Sign in with a passkey</a></p><script>var p=location.pathname.split('/')[1],u='/'+p+'/auth/passkey/';document.getElementById('pka').href=u+'?next='+encodeURIComponent(location.pathname+location.search);p&&fetch(u+'?probe=1').then(r=>r.ok&&(document.getElementById('pk').hidden=false,/[?&]pw=1/.test(location.search)||top!=self||!r.headers.get('X-Passkey-Local')||location.replace(document.getElementById('pka').href)))</script></section></main></body></html>"""
 
 # The portal link (issue #937) the Caddy 401 page carries too, for a revoked
 # or expired portal session: forward_auth passes this daemon's refusal
@@ -8490,18 +8573,29 @@ def render_passkey_section():
     # The sign-in page answers 404 until a passkey exists, so only link it
     # then; the DNS-name guidance stays visible either way.
     if creds:
-        link = html.escape(TERM_BASE + "/auth/passkey/", quote=True)
+        # A passkey only works on the name it was enrolled on, so link that
+        # name when this page is open on another one.
+        here = passkey_rp_id(getattr(_request_local, "host", ""))
+        names = [c["rp_id"] for c in creds]
+        host = "" if here in names else passkey_signin_host(creds)
+        link = html.escape(
+            (("https://" + host) if host else "") + TERM_BASE + "/auth/passkey/",
+            quote=True)
         signin = ' Sign in with a passkey at <a href="%s">%s</a>.' % (link, link)
     else:
         signin = ""
-    if in_session:
+    signout = ('<button type="button" class="btn" data-passkey-signout>'
+               'Sign out</button>')
+    fresh = in_session and portal_session_fresh(
+        getattr(_request_local, "session_value", ""))
+    if in_session and not fresh:
         status = ('<p class="note">You are signed in with a passkey or a portal link. '
-                  'Adding a passkey takes the box password: sign out, then sign in with '
-                  'the password. <button type="button" class="btn" data-passkey-signout>'
-                  'Sign out</button></p>')
+                  'Adding a passkey needs a sign-in from the last %d minutes: sign out, '
+                  'then sign in again with the portal link or a passkey. %s</p>'
+                  % (PASSKEY_ADD_FRESH // 60, signout))
         add = ""
     else:
-        status = ""
+        status = '<p class="note">%s</p>' % signout if in_session else ""
         add = '<button type="button" class="btn" data-passkey-add hidden>Add passkey</button>'
     return PASSKEY_SECTION.format(
         base=html.escape(BASE, quote=True), add=add, status=status,
@@ -8740,6 +8834,14 @@ ICON_MIC = (
     '<path d="M8 1a2.5 2.5 0 0 0-2.5 2.5v4a2.5 2.5 0 0 0 5 0v-4A2.5 2.5 0 0 0 8 1Zm-4 6.5a.75.75 0 '
     '0 0-1.5 0 5.5 5.5 0 0 0 4.75 5.45V14.5h-1.5a.75.75 0 0 0 0 1.5h4.5a.75.75 0 0 0 0-1.5h-1.5v-1.55'
     'A5.5 5.5 0 0 0 13.5 7.5a.75.75 0 0 0-1.5 0 4 4 0 0 1-8 0Z" transform="translate(0 -.5)"/></svg>'
+)
+ICON_BELL = (
+    '<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">'
+    '<path d="M8 16a2 2 0 0 0 1.985-1.75c.017-.137-.097-.25-.235-.25h-3.5c-.138 0-.252.113-.235.25A2 2 0 0 0 8 16ZM3 5a5 5 0 0 1 10 0v2.947c0 .05.015.098.042.139l1.703 2.555A1.519 1.519 0 0 1 13.482 13H2.518a1.516 1.516 0 0 1-1.263-2.36l1.703-2.554A.255.255 0 0 0 3 7.947Zm5-3.5A3.5 3.5 0 0 0 4.5 5v2.947c0 .346-.102.683-.294.97l-1.703 2.556a.017.017 0 0 0-.003.01l.001.006c0 .002.002.004.004.006l.006.004.007.001h10.964l.007-.001.006-.004.004-.006.001-.007a.017.017 0 0 0-.003-.01l-1.703-2.554a1.745 1.745 0 0 1-.294-.97V5A3.5 3.5 0 0 0 8 1.5Z"/></svg>'
+)
+ICON_TERM = (
+    '<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">'
+    '<path d="M0 2.75C0 1.784.784 1 1.75 1h12.5c.966 0 1.75.784 1.75 1.75v10.5A1.75 1.75 0 0 1 14.25 15H1.75A1.75 1.75 0 0 1 0 13.25Zm1.75-.25a.25.25 0 0 0-.25.25v10.5c0 .138.112.25.25.25h12.5a.25.25 0 0 0 .25-.25V2.75a.25.25 0 0 0-.25-.25ZM7.25 8a.75.75 0 0 1-.22.53l-2.25 2.25a.749.749 0 0 1-1.275-.326.749.749 0 0 1 .215-.734L5.44 8 3.72 6.28a.749.749 0 0 1 .326-1.275.749.749 0 0 1 .734.215l2.25 2.25c.141.14.22.331.22.53Zm1.5 1.5h3a.75.75 0 0 1 0 1.5h-3a.75.75 0 0 1 0-1.5Z"/></svg>'
 )
 ICON_X = (
     '<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">'
@@ -15531,6 +15633,22 @@ def render_head(title):
 # screen. No header (or no known name in it) is the full page, as before:
 # the no-JS form flow and every other client see no difference.
 SECTIONS_HEADER = "X-Agent-Box-Sections"
+# Render metering: each costly stage of render_page() records how long it
+# took on the request thread. _send_html() reports the list as a
+# Server-Timing header (browser devtools show it) and logs one line when the
+# whole render was slow, so the next slowdown names its cause.
+SLOW_RENDER_SECONDS = 1.0
+
+
+@contextlib.contextmanager
+def render_stage(name):
+    started = time.monotonic()
+    try:
+        yield
+    finally:
+        stages = getattr(_request_local, "timings", None)
+        if stages is not None:
+            stages.append((name, time.monotonic() - started))
 PAGE_SECTIONS = frozenset((
     "msg-slot", "restart-banner", "secrets-list", "sessions-list",
     "profile-picker",
@@ -15538,6 +15656,11 @@ PAGE_SECTIONS = frozenset((
 ))
 _request_local = threading.local()
 _FROM_REQUEST = object()
+
+
+def _staged(name, func, *args):
+    with render_stage(name):
+        return func(*args)
 
 
 def parse_sections(value):
@@ -15592,12 +15715,14 @@ def render_page(message="", kind="ok", prefer_connect_feedback=False,
         unavailable = webhook_unavailable()
         if not unavailable and want("sessions-list", "profiles-list",
                                     "webhooks-list"):
-            subs, watches = webhook_view()
+            with render_stage("webhooks"):
+                subs, watches = webhook_view()
     # One directory scan per render, feeding the picker in the Sessions row
     # and the panel below it — the same rule the subscription pass above
     # states, for the same reason.
-    profiles = read_profiles() if want(
-        "sessions-list", "profile-picker", "profiles-list") else {}
+    with render_stage("profiles-read"):
+        profiles = read_profiles() if want(
+            "sessions-list", "profile-picker", "profiles-list") else {}
     # Which of those profiles a standing watch is actually spending right
     # now (#582) - computed once here, from the same `watches` the webhooks
     # panel below already walks, so the profiles panel's delete warning and
@@ -15625,16 +15750,17 @@ def render_page(message="", kind="ok", prefer_connect_feedback=False,
             # Every user, primary included: the HOME root page is the
             # terminal workspace, so session CRUD lives here.
             sessions_section=(
-                render_sessions_section(subs, profiles)
+                _staged("sessions", render_sessions_section, subs, profiles)
                 if want("sessions-list", "profile-picker") else ""),
             profiles_section=PROFILES_SECTION_TPL.format(
                 base=html.escape(BASE),
                 harnesses=render_harness_options(),
                 effort=render_effort_options(),
-                profiles=render_profiles(profiles, usage,
-                                         read_profile_secrets(profiles),
-                                         usage_unknown),
-                modelhints=render_model_hints(profiles),
+                profiles=_staged(
+                    "profiles", render_profiles, profiles, usage,
+                    _staged("secrets", read_profile_secrets, profiles),
+                    usage_unknown),
+                modelhints=_staged("model-hints", render_model_hints, profiles),
                 new_secrets=NEW_PROFILE_SECRETS if secrets_enabled() else "",
                 kv_dialog=kv_dialog_html(html.escape(BASE)),
             ) if want("profiles-list") else "",
@@ -16273,6 +16399,26 @@ def portal_cookie_value(header):
     return ""
 
 
+# Adding a passkey is a permanent way in, so a session (a portal handover or
+# a passkey sign-in) may add one only while it is this young: a stolen cookie
+# is not enough once its owner signed in more than this long ago. A password
+# login is held to the same bar differently: caddy demands the password again
+# on the add routes (see the settings handle in the Caddyfile).
+PASSKEY_ADD_FRESH = 600
+
+
+def portal_session_fresh(value):
+    """True if `value` names a live session minted within PASSKEY_ADD_FRESH."""
+    if not portal_session_ok(value):
+        return False
+    try:
+        with open(portal_record_path("sessions", value)) as handle:
+            created = int(json.load(handle).get("created", 0))
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False
+    return 0 <= int(time.time()) - created <= PASSKEY_ADD_FRESH
+
+
 # --- Passkey sign-in (issue #999) -----------------------------------------
 # A passkey is a second way in, never the only one: the box password still
 # works everywhere and is the recovery path. A passkey sign-in mints the SAME
@@ -16620,9 +16766,14 @@ def passkey_register_precheck(label):
         raise PasskeyError("this box already has %d passkeys" % PASSKEY_MAX)
 
 
-def passkey_register(body, host):
+def passkey_register(body, host, session=""):
     """Verify a navigator.credentials.create() result and store it. Called
-    only from an authenticated settings request; returns the new entry."""
+    only from an authenticated settings request; returns the new entry.
+
+    `session` is the portal or passkey session cookie that authorized the
+    request, if any. It is judged again under the store lock, because
+    removing the authorizing passkey takes the same lock: an add that passed
+    the check at the door cannot commit after its passkey has been removed."""
     rp_id = passkey_rp_id(host)
     if not rp_id:
         raise PasskeyError("passkeys need the box's DNS name, not an IP address")
@@ -16647,6 +16798,9 @@ def passkey_register(body, host):
         doc = passkey_load(strict=True)
         if doc["epoch"] != epoch:
             raise PasskeyError("the box's sign-in state changed; start again")
+        if session and not portal_session_fresh(session):
+            raise PasskeyError("this sign-in ended or is too old to add a passkey; "
+                               "sign in again")
         if len(doc["credentials"]) >= PASSKEY_MAX:
             raise PasskeyError("this box already has %d passkeys" % PASSKEY_MAX)
         if passkey_find(doc, passkey_b64u(credential)):
@@ -16817,8 +16971,8 @@ button[disabled]{opacity:.6;cursor:default}#status{min-height:1.5em;margin-top:1
 <p>Agent Box &middot; @USER@</p><h1>Sign in</h1>
 <button id="go" type="button">Continue with passkey</button>
 <div id="status" role="status" aria-live="polite"></div>
-<p style="margin-top:18px">No passkey on this device? <a href="@HOME@">Sign in with the box password</a>.</p>
-</section></main>
+<p style="margin-top:18px">No passkey on this device? <a href="@HOME@?pw=1">Sign in with the box password</a>.</p>
+@PORTAL@</section></main>
 <script nonce="@NONCE@">
 (function () {
   "use strict";
@@ -16847,7 +17001,7 @@ button[disabled]{opacity:.6;cursor:default}#status{min-height:1.5em;margin-top:1
     say("This browser cannot use passkeys.", true);
     return;
   }
-  go.addEventListener("click", function () {
+  function start() {
     go.disabled = true;
     say("Waiting for your passkey...");
     post("options", {}).then(function (options) {
@@ -16873,10 +17027,29 @@ button[disabled]{opacity:.6;cursor:default}#status{min-height:1.5em;margin-top:1
       if (error && error.name === "NotAllowedError") say("Cancelled. Try again, or use the box password.");
       else say("That did not work: " + (error && error.message || "unknown error"), true);
     });
-  });
+  }
+  go.addEventListener("click", start);
+  // Arriving here means the visitor was refused and a passkey exists, so
+  // ask at once instead of waiting for a second click. A browser that
+  // wants a tap first refuses with NotAllowedError and the button stays.
+  start();
 })();
 </script></body></html>
 """
+
+
+def passkey_signin_host(creds):
+    """The name to send a browser to for a passkey sign-in, or "" to stay.
+    A passkey is bound to the name it was enrolled on (its RP ID), and the
+    session cookie is host-only, so signing in anywhere else cannot work."""
+    for cred in creds:
+        host = cred.get("rp_id", "")
+        # A name that only redirects to the primary cannot host a sign-in:
+        # sending a browser there would bounce back and loop.
+        if host and host != "localhost" and host not in WEB_ALIASES \
+                and PASSKEY_HOST_RE.fullmatch(host):
+            return host
+    return ""
 
 
 def passkey_next(raw):
@@ -16891,11 +17064,21 @@ def passkey_next(raw):
 
 def passkey_page(nonce, next_path):
     user = os.environ.get("AGENT_BOX_SETTINGS_USER", "agent")
-    return (PASSKEY_PAGE.replace("@NONCE@", nonce)
-            .replace("@USER@", html.escape(user))
-            .replace("@HOME@", html.escape(TERM_HOME, quote=True))
-            .replace("@API@", json.dumps(TERM_BASE + "/auth/passkey/")[1:-1])
-            .replace("@NEXT@", json.dumps(next_path)[1:-1]))
+    # One sign-in page: a portal box keeps its portal link here too.
+    portal = ('<p><a href="%s">Open this box from your portal page</a>.</p>'
+              % html.escape(_PORTAL_TARGET, quote=True)) if _PORTAL_TARGET else ""
+    values = {
+        "@NONCE@": nonce,
+        "@USER@": html.escape(user),
+        "@HOME@": html.escape(TERM_HOME, quote=True),
+        "@API@": json.dumps(TERM_BASE + "/auth/passkey/")[1:-1],
+        "@NEXT@": json.dumps(next_path)[1:-1],
+        "@PORTAL@": portal,
+    }
+    # One pass, so a marker inside an inserted value (a return path may
+    # contain "@PORTAL@") is never substituted again.
+    return re.sub("|".join(map(re.escape, values)),
+                  lambda m: values[m.group(0)], PASSKEY_PAGE)
 
 
 def passkey_session_new(credential_id, epoch):
@@ -17926,7 +18109,6 @@ CHAT_HISTORY_MESSAGES = 200   # how far back a fresh app load goes
 CHAT_CID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
 CHAT_ICON_RE = re.compile(r"icon-(180|192|512)\.png")
 CHAT_HOST_RE = re.compile(r"[A-Za-z0-9.:-]{1,200}")
-CHAT_COLORS = ("#1f7a5a", "#2563eb", "#7c3aed", "#c2410c", "#0f766e", "#be123c", "#4d7c0f", "#a16207")
 CHAT_ICONS = {}
 
 CHAT_STYLE = """
@@ -18028,7 +18210,8 @@ header button, header a {
   cursor: pointer;
   text-decoration: none;
 }
-#settings { display: inline-flex; align-items: center; }
+#settings, #workspace, #notify { display: inline-flex; align-items: center; }
+#notify[hidden] { display: none; }
 #signin {
   padding: 10px 14px;
   background: var(--err);
@@ -18046,13 +18229,15 @@ header button, header a {
 #messages {
   height: 100%;
   overflow-y: auto;
+  overflow-x: hidden;
   padding: calc(12px + var(--top-h, 60px)) 10px calc(12px + var(--bottom-h, 60px));
   -webkit-overflow-scrolling: touch;
 }
-.row { display: flex; margin: 3px 0; }
+.row { display: flex; margin: 3px 0; min-width: 0; }
 .row.mine { justify-content: flex-end; }
 .bubble {
-  max-width: min(85%, 640px);
+  max-width: min(calc(100% - 84px), 640px);   /* leave room for the two row buttons */
+  min-width: 0;
   padding: 6px 9px 4px;
   border-radius: 10px;
   background: var(--theirs);
@@ -18062,6 +18247,18 @@ header button, header a {
   transition: box-shadow 0.3s;
 }
 .mine .bubble { background: var(--mine); }
+.replybtn {
+  display: inline-flex; align-items: center; align-self: center; margin: 0 4px; padding: 2px 6px; border: 0; border-radius: 8px;
+  -webkit-appearance: none; appearance: none; font-family: system-ui, sans-serif;
+  background: transparent; color: inherit; font-size: 12px; cursor: pointer; opacity: 0;
+}
+.rowtools { display: flex; align-self: center; flex: none; }
+.mine .rowtools { order: -1; }
+.row:hover .replybtn, .replybtn:focus-visible { opacity: 0.7; }
+.replybtn:focus-visible { outline: 2px solid var(--accent); }
+.bubble:focus-visible { outline: 2px solid var(--accent); }
+@media (hover: none) { .replybtn { opacity: 0.45; } }
+#thread { flex: 0 1 auto; min-width: 0; max-width: 45%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .bubble.flash, .row.flash .bubble { box-shadow: 0 0 0 3px var(--accent); }
 .body { white-space: pre-wrap; }
 .theirs .body { white-space: normal; }
@@ -18233,6 +18430,17 @@ svg { width: 18px; height: 18px; fill: currentColor; }
 .files a.file .nm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .files a.file .sz { color: var(--muted); flex: none; }
 #dropzone { outline: 3px dashed var(--accent); outline-offset: -6px; }
+
+/* Single-session view: the whole page takes on the accent, so it is plain at
+   a glance that the list is filtered and that a reply goes to one session.
+   The accent is already tuned for each scheme, so one rule serves both. */
+#chat.threaded #messages { background: color-mix(in srgb, var(--accent) 16%, var(--bg)); }
+#chat.threaded #top { background: color-mix(in srgb, var(--accent) 20%, var(--panel)); }
+#chat.threaded #top { box-shadow: inset 0 -3px 0 var(--accent); }
+#chat.threaded #thread { background: var(--accent); color: #fff; border-color: var(--accent); font-weight: 600; }
+@media (prefers-color-scheme: dark) {
+  #chat.threaded #thread { color: #04202b; }
+}
 """
 
 CHAT_SCRIPT = """
@@ -18694,7 +18902,8 @@ CHAT_SCRIPT = """
   }
 
   // tap-to-reply begin
-  // A tap on a bubble quotes it. The decision waits a moment: a double-click
+  // A tap on a bubble shows only its session's messages (a second tap shows
+  // all again); the reply button on the bubble quotes it. The decision waits a moment: a double-click
   // (its second click cancels the first) selects a word, and a tap inside
   // selected text clears the selection only after the click event, so the
   // selection is read when the timer fires, not at click time. Text that is
@@ -18704,16 +18913,80 @@ CHAT_SCRIPT = """
     var timer = null;
     return function (event) {
       if (event.target.closest("a, button")) return;
+      // Focus now, inside the tap: iOS opens the keyboard only for a focus()
+      // made during the gesture, not from the timer below.
+      input.focus({preventScroll: true});
       if (timer !== null) { clearTimeout(timer); timer = null; return; }
       timer = setTimeout(function () {
         timer = null;
         var sel = window.getSelection && window.getSelection();
         if (sel && !sel.isCollapsed && sel.toString().length > 0) return;
-        startQuote(item.id, ofItem(item));
+        toggleThread(item);
       }, TAP_DELAY);
     };
   }
   // tap-to-reply end
+
+  var sentFrom = {};       // cid -> thread it was sent from, until the router names the session
+  var threadOnly = null;   // session whose messages alone are shown
+  var threadChip = document.getElementById("thread");
+  threadChip.addEventListener("click", function () { threadOnly = null; render(); });
+
+  // In a single-thread view a message with no quote of its own goes to the
+  // viewed session: it quotes the newest message there, which is what routes it.
+  function threadTarget() {
+    if (!threadOnly) return null;
+    var view = fold();
+    var last = null;
+    view.order.forEach(function (id) {
+      if (view.byId[id].session === threadOnly) last = view.byId[id];
+    });
+    if (!last) return null;
+    return last.answers.length ? last.answers[last.answers.length - 1].id : last.id;
+  }
+
+  function toggleThread(item) {
+    if (!item.session) return;   // not routed yet: no thread to show
+    threadOnly = threadOnly === item.session ? null : item.session;
+    render();
+  }
+
+  // Octicons (MIT) copy-16, check-16 and reply-16; static strings, never user data.
+  var SVG_OPEN = '<svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="';
+  var ICON_COPY = SVG_OPEN +
+    "M0 6.75C0 5.784.784 5 1.75 5h1.5a.75.75 0 0 1 0 1.5h-1.5a.25.25 0 0 0-.25.25v7.5c0 .138.112.25.25.25h7.5a.25.25 0 0 0 .25-.25v-1.5a.75.75 0 0 1 1.5 0v1.5A1.75 1.75 0 0 1 9.25 16h-7.5A1.75 1.75 0 0 1 0 14.25Z" +
+    "M5 1.75C5 .784 5.784 0 6.75 0h7.5C15.216 0 16 .784 16 1.75v7.5A1.75 1.75 0 0 1 14.25 11h-7.5A1.75 1.75 0 0 1 5 9.25Zm1.75-.25a.25.25 0 0 0-.25.25v7.5c0 .138.112.25.25.25h7.5a.25.25 0 0 0 .25-.25v-7.5a.25.25 0 0 0-.25-.25Z" +
+    '"/></svg>';
+  var ICON_CHECK = SVG_OPEN +
+    'M13.78 4.22a.75.75 0 0 1 0 1.06l-7.25 7.25a.75.75 0 0 1-1.06 0L2.22 9.28a.751.751 0 0 1 .018-1.042.751.751 0 0 1 1.042-.018L6 10.94l6.72-6.72a.75.75 0 0 1 1.06 0Z' +
+    '"/></svg>';
+
+  var ICON_REPLY = SVG_OPEN +
+    "M6.78 1.97a.75.75 0 0 1 0 1.06L3.81 6h6.44A4.75 4.75 0 0 1 15 10.75v2.5a.75.75 0 0 1-1.5 0v-2.5a3.25 3.25 0 0 0-3.25-3.25H3.81l2.97 2.97a.749.749 0 0 1-.326 1.275.749.749 0 0 1-.734-.215L1.47 7.28a.75.75 0 0 1 0-1.06l4.25-4.25a.75.75 0 0 1 1.06 0Z" +
+    '"/></svg>';
+
+  function copyText(text, button) {
+    function done(ok) {
+      if (ok) button.innerHTML = ICON_CHECK; else button.textContent = "!";
+      button.title = ok ? "Copied" : "Copy failed";
+      setTimeout(function () {
+        button.innerHTML = ICON_COPY;
+        button.title = "Copy the text of this message";
+      }, 1200);
+    }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(function () { done(true); }, function () { done(false); });
+      return;
+    }
+    var ta = el("textarea");
+    ta.value = text;
+    document.body.appendChild(ta);
+    ta.select();
+    var ok = false;
+    try { ok = document.execCommand("copy"); } catch (e) { ok = false; }
+    ta.remove();
+    done(ok);
+  }
 
   function bubble(view, item, mine) {
     var row = el("div", "row " + (mine ? "mine" : "theirs"));
@@ -18760,7 +19033,35 @@ CHAT_SCRIPT = """
     meta.appendChild(el("span", "tm", time(item.at)));
     b.appendChild(meta);
     b.addEventListener("click", tapToReply(item));
+    if (item.session) {
+      b.tabIndex = 0;
+      b.addEventListener("keydown", function (event) {
+        if (event.target === b && event.key === "Enter") toggleThread(item);
+      });
+    }
+    var reply = el("button", "replybtn");
+    reply.innerHTML = ICON_REPLY;
+    reply.type = "button";
+    reply.title = "Reply to this message";
+    reply.setAttribute("aria-label", "Reply to this message");
+    reply.addEventListener("click", function (event) {
+      event.stopPropagation();
+      startQuote(item.id, ofItem(item));
+    });
+    var tools = el("div", "rowtools");
+    var copy = el("button", "replybtn copybtn");
+    copy.innerHTML = ICON_COPY;
+    copy.type = "button";
+    copy.title = "Copy the text of this message";
+    copy.setAttribute("aria-label", "Copy the text of this message");
+    copy.addEventListener("click", function (event) {
+      event.stopPropagation();
+      copyText(ofItem(item), copy);
+    });
+    tools.appendChild(copy);
+    tools.appendChild(reply);
     row.appendChild(b);
+    row.appendChild(tools);
     return row;
   }
 
@@ -18769,16 +19070,25 @@ CHAT_SCRIPT = """
     var atBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 80;
     var frag = document.createDocumentFragment();
     var accepted = {};
+    threadChip.hidden = !threadOnly;
+    root.classList.toggle("threaded", !!threadOnly);
+    if (threadOnly) {
+      threadChip.textContent = threadOnly + " \\u00d7";
+      threadChip.title = "Showing only " + threadOnly + ". Tap to show all.";
+      threadChip.setAttribute("aria-label", "Showing only " + threadOnly + ". Show all.");
+    }
     view.order.forEach(function (id) {
       var m = view.byId[id];
       if (m.cid) accepted[m.cid] = true;
+      if (threadOnly && m.session !== threadOnly && !(m.state === "pending" && sentFrom[m.cid] === threadOnly)) return;
       frag.appendChild(bubble(view, m, true));
-      m.answers.forEach(function (a) { frag.appendChild(bubble(view, a, false)); });
+      m.answers.forEach(function (a) { a.session = m.session; frag.appendChild(bubble(view, a, false)); });
     });
     // Messages still on their way to the box.
     outbox.forEach(function (o) {
-      if (accepted[o.cid]) return;
-      var row = bubble(view, {id: "local-" + o.cid, text: o.text, files: o.files, re: o.re, at: o.at}, true);
+      // Refusals and broken quotes stay visible; so does a message sent from this thread.
+      if (accepted[o.cid] || (threadOnly && o.thread !== threadOnly && !o.failed && !(quoteProblem(o) || {}).broken)) return;
+      var row = bubble(view, {id: "local-" + o.cid, text: o.text, files: o.files, re: o.thread ? null : o.re, at: o.at}, true);
       var meta = row.querySelector(".meta");
       var tm = row.querySelector(".tm");
       if (o.failed) {
@@ -18825,7 +19135,7 @@ CHAT_SCRIPT = """
     if (!view.order.length && !outbox.length) {
       var empty = el("div", "empty");
       empty.appendChild(el("p", null, "Send a message to this workspace. The box picks the session it belongs to, or starts a new one, and the answer appears here quoting your message."));
-      empty.appendChild(el("p", null, "Tap any message to reply to it: the reply goes to the same session."));
+      empty.appendChild(el("p", null, "Tap a message to show only its session; use the reply arrow beside it to reply to it. The reply goes to the same session."));
       frag.appendChild(empty);
     }
     list.replaceChildren(frag);
@@ -19057,6 +19367,34 @@ CHAT_SCRIPT = """
   });
   window.addEventListener("online", function () { sync(); flush(); });
 
+  // wake-lock begin
+  // iOS dims and locks the screen while the owner dictates, because dictation
+  // is not touch input, and that ends the dictation. Hold a screen wake lock
+  // while the field has the focus. The browser drops it when the page is
+  // hidden, so take it again when the page is visible and the field is still
+  // focused. A browser without the API just keeps the old behavior.
+  var wakeLock = null;
+  var wakePending = false;
+  function holdScreen() {
+    if (!navigator.wakeLock || wakeLock || wakePending || document.hidden || document.activeElement !== input) return;
+    wakePending = true;
+    navigator.wakeLock.request("screen").then(function (lock) {
+      wakePending = false;
+      wakeLock = lock;
+      lock.addEventListener("release", function () { if (wakeLock === lock) wakeLock = null; });
+      if (document.hidden || document.activeElement !== input) releaseScreen();
+    }, function () { wakePending = false; });
+  }
+  function releaseScreen() {
+    var lock = wakeLock;
+    wakeLock = null;
+    if (lock) lock.release().catch(function () {});
+  }
+  input.addEventListener("focus", holdScreen);
+  input.addEventListener("blur", releaseScreen);
+  document.addEventListener("visibilitychange", holdScreen);
+  // wake-lock end
+
   // ------------------------------------------------------------ floating bars
 
   // The header and composer float over the list (see chat.css); tell the list
@@ -19098,6 +19436,10 @@ CHAT_SCRIPT = """
     if (staged.some(function (s) { return s.error; })) return;
     var quoteAtSend = quoteVersion;
     var item = {cid: newCid(), text: text, re: quoting, at: Math.floor(Date.now() / 1000)};
+    if (!item.re && threadOnly) {
+      item.re = threadTarget();
+      if (item.re) { item.thread = threadOnly; sentFrom[item.cid] = threadOnly; }
+    }
     function clearDraft() {
       // Text or a quote changed while the files were uploading is the next
       // draft: only what was submitted is cleared.
@@ -19518,8 +19860,9 @@ CHAT_PAGE = """<!doctype html>
 <header>
   <span id="status" title="Connecting"></span>
   <h1>@USER@<small>@HOST@</small></h1>
-  <button type="button" id="notify" hidden>Notify me</button>
-  <a id="workspace" href="@WORKSPACE@" title="Open the terminal workspace">Terminal</a>
+  <button type="button" id="thread" hidden></button>
+  <button type="button" id="notify" title="Notify me" aria-label="Notify me" hidden>@ICON_BELL@</button>
+  <a id="workspace" href="@WORKSPACE@" title="Open the terminal workspace" aria-label="Terminal">@ICON_TERM@</a>
   <a id="settings" href="@SETTINGS@" title="Settings" aria-label="Settings">@ICON_GEAR@</a>
 </header>
 <div id="signin" hidden>Your sign-in to this box expired. <a href="./">Sign in again</a></div>
@@ -19554,7 +19897,12 @@ def chat_color(host):
     """One colour per workspace, so two installed apps are told apart at a
     glance on a home screen."""
     digest = hashlib.sha256((USER + "@" + host).encode()).digest()
-    return CHAT_COLORS[digest[0] % len(CHAT_COLORS)]
+    # A hue from the hash, not a pick from a short palette: eight fixed
+    # colours collided one box in eight. Fixed lightness and saturation keep
+    # the white glyph readable on every hue.
+    hue = int.from_bytes(digest[:2], "big") % 360
+    red, green, blue = colorsys.hls_to_rgb(hue / 360, 0.36, 0.65)
+    return "#%02x%02x%02x" % (round(red * 255), round(green * 255), round(blue * 255))
 
 
 def chat_manifest(host):
@@ -20080,7 +20428,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
         that carried a body would be read as the start of the next
         one."""
         data = body.encode("utf-8")
+        stages = getattr(_request_local, "timings", None) or []
         self.send_response(status)
+        if stages:
+            self.send_header("Server-Timing", ", ".join(
+                "%s;dur=%.1f" % (re.sub(r"[^A-Za-z0-9_-]", "_", n), d * 1000)
+                for n, d in stages))
+            # Wall clock, not the sum: stages nest (secrets run inside
+            # profiles), so adding them up would count that time twice.
+            if (time.monotonic() - getattr(_request_local, "started",
+                                           time.monotonic())
+                    >= SLOW_RENDER_SECONDS):
+                sys.stderr.write("settings: slow render %s\n" % " ".join(
+                    "%s=%.2fs" % (n, d) for n, d in stages))
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
@@ -20836,7 +21196,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     .replace("@SHORT@", html.escape(USER[:12])).replace("@COLOR@", chat_color(host))
                     .replace("@WORKSPACE@", html.escape(TERM_HOME))
                     .replace("@SETTINGS@", html.escape(BASE + "/")).replace("@ICON_GEAR@", ICON_GEAR)
-                    .replace("@ICON_X@", ICON_X).replace("@ICON_SEND@", ICON_SEND)
+                    .replace("@ICON_BELL@", ICON_BELL).replace("@ICON_TERM@", ICON_TERM).replace("@ICON_X@", ICON_X).replace("@ICON_SEND@", ICON_SEND)
                     .replace("@ICON_CLIP@", ICON_CLIP).replace("@ICON_MIC@", ICON_MIC))
             self._chat_send(page.encode("utf-8"), "text/html; charset=utf-8", "no-store", {
                 "Referrer-Policy": "no-referrer",
@@ -21442,11 +21802,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
             "%s=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax"
             % portal_cookie_name())
         # The realm caddy's own basic_auth uses for this user, so the
-        # prompt the browser raises is the box's usual one.
-        self.send_header(
-            "WWW-Authenticate",
-            'Basic realm="%s"' % os.environ.get(
-                "AGENT_BOX_SETTINGS_USER", "agent"))
+        # prompt the browser raises is the box's usual one. A browser
+        # (it sends Sec-Fetch-Mode) is NOT challenged here: a navigation
+        # gets the sign-in page below, and a sub-request (script, fetch,
+        # WebSocket) must never raise a password prompt of its own, which
+        # is what made the prompt reappear on nested pages. The cookie is
+        # cleared, so reloading or following the passkey link signs in.
+        if not self.headers.get("Sec-Fetch-Mode"):
+            self.send_header(
+                "WWW-Authenticate",
+                'Basic realm="%s"' % os.environ.get(
+                    "AGENT_BOX_SETTINGS_USER", "agent"))
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
@@ -21459,10 +21825,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
         without each passing it along."""
         _request_local.sections = parse_sections(
             self.headers.get(SECTIONS_HEADER))
+        _request_local.timings = []
+        _request_local.started = time.monotonic()
         # Whether caddy admitted this request on a session cookie (a portal
         # handover or a passkey) rather than the password (issue #999).
-        _request_local.session_cookie = bool(
-            portal_cookie_value(self.headers.get("Cookie", "")))
+        cookie = portal_cookie_value(self.headers.get("Cookie", ""))
+        _request_local.session_cookie = bool(cookie)
+        _request_local.session_value = cookie
+        _request_local.host = self.headers.get("Host", "")
 
     def do_GET(self):
         self._note_sections()
@@ -21746,8 +22116,40 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if not passkey_enabled():
             self._send_html("<h1>404</h1>", status=404)
             return
+        if query.get("probe"):
+            # The refusal pages ask only "is there a passkey?". Answer on
+            # this origin: following the redirect below would make that
+            # fetch cross-origin, which fails and hides the link.
+            self.send_response(200)
+            # Only a passkey enrolled on THIS name may start an automatic
+            # redirect; sending a browser to another host is the visitor's
+            # choice (the link), never something a refusal page does alone.
+            if passkey_rp_id(self.headers.get("Host", "")) in [
+                    c["rp_id"] for c in passkey_load()["credentials"]]:
+                self.send_header("X-Passkey-Local", "1")
+            self.send_header("Content-Length", "0")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            return
+        next_path = passkey_next(query.get("next", [""])[0])
+        creds = passkey_load()["credentials"]
+        here = passkey_rp_id(self.headers.get("Host", ""))
+        if here not in [c["rp_id"] for c in creds]:
+            # Opened on a name no passkey was enrolled on (the box's own
+            # name while the passkey belongs to a custom domain): continue
+            # on the name that can use one.
+            target = passkey_signin_host(creds)
+            if target:
+                self.send_response(302)
+                self.send_header(
+                    "Location", "https://%s%s/auth/passkey/?next=%s" % (
+                        target, TERM_BASE, urllib.parse.quote(next_path, safe="/")))
+                self.send_header("Content-Length", "0")
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                return
         nonce = secrets.token_urlsafe(18)
-        data = passkey_page(nonce, passkey_next(query.get("next", [""])[0])).encode("utf-8")
+        data = passkey_page(nonce, next_path).encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
@@ -21883,14 +22285,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._send_json({"ok": ok} if ok else {"ok": False, "reason": "no such passkey"},
                             status=200 if ok else 404)
             return
-        # Adding a passkey is a permanent way in, so it takes the box
-        # PASSWORD: caddy routes a request carrying a session cookie through
-        # that session first, so a request with none here came in on the
-        # password (or the password's own cookie). A stolen session cookie
-        # can therefore never be turned into a passkey.
-        if session:
-            self._send_json({"ok": False, "reason": "sign out of this passkey session and sign in "
-                             "with the box password to add a passkey"}, status=403)
+        # Adding a passkey is a permanent way in, so it takes a fresh proof of
+        # who you are. A request with no session cookie came in on the box
+        # password, which caddy re-checks on these routes whatever cookie the
+        # browser holds. A session (portal or passkey) must be young: a stolen
+        # session cookie cannot be turned into a passkey once it has aged, and
+        # an owner who lost the password can still add a passkey after signing
+        # in again with the portal or an existing passkey.
+        if session and not portal_session_fresh(session):
+            self._send_json({"ok": False, "reason": "this sign-in is older than %d minutes: "
+                             "sign out and sign in again (portal link or passkey) to add a "
+                             "passkey" % (PASSKEY_ADD_FRESH // 60)}, status=403)
             return
         try:
             if action == "options":
@@ -21908,7 +22313,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     "name": os.environ.get("AGENT_BOX_SETTINGS_USER", "agent"),
                     "exclude": [c["id"] for c in doc["credentials"]]})
             elif action == "add":
-                entry = passkey_register(body, self.headers.get("Host", ""))
+                entry = passkey_register(body, self.headers.get("Host", ""), session)
                 self._send_json({"ok": True, "id": entry["id"]})
             else:
                 self._send_json({"ok": False, "reason": "not found"}, status=404)
@@ -23255,6 +23660,11 @@ def warm_probes():
             webhook_view()
         if WEBHOOKS and os.path.isfile(EMAIL_CONFIG):
             PROBES.get("email", email_list_files(), email_list_text)
+        profiles = read_profiles()
+        read_profile_secrets(profiles)
+        render_model_hints(profiles)
+        for name, entry in read_sessions().items():
+            transcript_of(name, entry)
     except Exception as exc:  # noqa: BLE001 - never stop the daemon starting
         sys.stderr.write("settings: probe warm-up failed: %s\n" % exc)
 

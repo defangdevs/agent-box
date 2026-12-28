@@ -316,12 +316,7 @@ fi
 # remote-control daemon as a new thread there instead of a standalone
 # agent-box session (see codex_daemon_start_thread below) - the only way a
 # codex conversation ever reaches that app. Unresolved (unset, or neither
-# "true" nor "false") must fall back to each harness's OWN current default
-# rather than one shared guess: `agent-box-session add` already defaults
-# remote_control to true for claude and false for codex when no flag is
-# given, and silently overriding that box-wide would change every existing
-# watch's reachability the moment this wrapper updates. Resolved below, once
-# the harness is known.
+# "true" nor "false") means false for every harness, resolved below.
 watch_remote_control=""
 if [ -n "$watch_config" ]; then
   v=$("$JQ" -r \
@@ -395,14 +390,11 @@ if [ -n "$hook_profile" ]; then
 fi
 
 # The resolved remote-control setting: the watch's own answer if it gave one,
-# else this harness's EXISTING default (claude: remote_control defaults to
-# true; codex: to false - session-cli.sh's own precedence, matched here so a
-# box that never sets spawnConfig.remoteControl sees no behavior change at
-# all).
+# else false for every harness: a spawned hook session is fire-and-forget, and
+# Remote Control would notify the owner's phone for each one. A watch that
+# wants the mirror sets spawnConfig.remoteControl=true.
 if [ -n "$watch_remote_control" ]; then
   hook_remote_control="$watch_remote_control"
-elif [ "$hook_harness" = claude ]; then
-  hook_remote_control=true
 else
   hook_remote_control=false
 fi
