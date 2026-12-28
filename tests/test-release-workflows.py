@@ -70,6 +70,11 @@ class ReleaseWorkflows(unittest.TestCase):
                                   cwd=root, env=env, capture_output=True, text=True,
                                   timeout=10)
 
+    def test_no_workflow_dispatches_publication(self):
+        # publish-template.yml is workflow_call only; a dispatch fails at run time.
+        for path in (ROOT / ".github/workflows").glob("*.yml"):
+            self.assertNotIn("workflow run publish-template.yml", path.read_text(), path.name)
+
     def test_absent_failed_pending_and_other_app_checks_block_promotion(self):
         script = step("candidate", "Require every aggregate CI gate to be green for that sha")
         good = [{"name": name, "status": "completed", "conclusion": "success",

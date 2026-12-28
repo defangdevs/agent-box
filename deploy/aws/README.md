@@ -579,8 +579,9 @@ auth). AMIs are garbage-collected ~90d after publication, so the template's
 channel, `aarch64-linux` (Graviton), and only the 4 regions we support
 today (us-east-1, us-west-2, eu-central-1, eu-west-1).
 
-CI runs it weekly via `.github/workflows/refresh-amis.yml` and pushes a
-commit if anything changed.
+CI runs it weekly via `.github/workflows/refresh-amis.yml`, which opens a
+PR if anything changed. The new ids reach the public templates with the next
+promotion (see below).
 
 ## Publishing to S3
 

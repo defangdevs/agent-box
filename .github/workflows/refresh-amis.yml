@@ -8,7 +8,7 @@ on:
 permissions:
   contents: write        # push the AMI-map bump to a branch and merge its PR
   pull-requests: write   # open + merge that PR (master requires PRs — ruleset 21491459)
-  actions: write         # dispatch publish-template.yml (see "Publish the bump" below)
+  actions: write         # dispatch the gating workflows on the bump branch
 
 concurrency:
   group: refresh-amis
@@ -25,14 +25,15 @@ jobs:
       - name: Regenerate AMI map
         run: python3 scripts/refresh_amis.py
 
+      # This job stops at the merge. The new AMI ids reach the public 1-click
+      # templates with the next promotion (promote.yml), which is the only
+      # path to publish-template.yml (issue #632).
       - name: Commit if changed
-        id: commit
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           if git diff --quiet deploy/aws/template.yaml; then
             echo "No AMI changes."
-            echo "changed=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           git config user.name  'github-actions[bot]'
@@ -46,11 +47,12 @@ jobs:
             --title "Refresh NixOS AMI map (26.05)" \
             --body "Automated weekly AMI map refresh."
           # master now requires CI gate, AWS/Azure template gates, CodeRabbit
-          # and SonarCloud. A PR opened with GITHUB_TOKEN triggers no
-          # pull_request workflows, so those gates never report and an
-          # immediate merge is refused ("base branch policy prohibits the
-          # merge", run 42653103734). Dispatch the gating workflows on the
-          # branch: their check runs attach to the PR's head commit.
+          # and SonarCloud. A PR opened with GITHUB_TOKEN runs no
+          # pull_request workflows on its own, so those gates do not report
+          # (run 42653103734). Dispatch the gating workflows on the branch:
+          # their check runs attach to the PR's head commit. The
+          # pull_request runs can still appear as "action_required"; see
+          # issue #1107 for why the PR then waits for a person.
           for wf in ci.yml aws-ci.yml azure-ci.yml; do
             gh workflow run "$wf" --ref "$branch"
           done
@@ -62,33 +64,3 @@ jobs:
             sleep 30
           done
           [ "$state" = MERGED ] || { echo "PR not merged after 60 min"; exit 1; }
-          echo "changed=true" >> "$GITHUB_OUTPUT"
-
-      # master's "Require conversation resolution" ruleset (21491459, added
-      # 2026-08-25) rejects a direct push with GH013 — every change now has to
-      # go through a PR. The step above opens one from a throwaway branch and
-      # merges it immediately: the ruleset requires 0 approving reviews, so
-      # nothing blocks a same-run merge, and this stays inside the same
-      # trust boundary as before (GITHUB_TOKEN, own repo, generated content).
-      #
-      # Commits pushed (or merged) with GITHUB_TOKEN do not trigger workflows,
-      # so neither the old direct push nor this merge fires publish-template.yml
-      # (which watches pushes touching deploy/aws/template.yaml) — the refreshed AMI
-      # map would stay on master and never reach the S3 template the 1-click
-      # Launch buttons serve. That is not theoretical: 5542d8f (2026-07-06)
-      # landed the only AMI bump so far, and there was no publish run for it in
-      # 60 runs going back to 2026-07-04.
-      #
-      # Dispatching explicitly closes the loop while keeping this job on
-      # GITHUB_TOKEN. The alternative — pushing under a PAT or GitHub App so the
-      # push itself triggers downstream workflows — would also give the AMI bump
-      # a review gate, but it re-enables workflow cascades for every job sharing
-      # that identity. Not worth it for a job whose output is a generated map.
-      #
-      # publish-template.yml runs `cfn-lint deploy/aws/template.yaml` before uploading,
-      # so the dispatched run validates the map it is about to publish.
-      - name: Publish the bump
-        if: steps.commit.outputs.changed == 'true'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh workflow run publish-template.yml --ref "$GITHUB_REF_NAME"
