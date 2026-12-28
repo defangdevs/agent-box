@@ -858,6 +858,7 @@ AZ_ID = "11111111-2222-3333-4444-555555555555"
 GCP_AUD = "//iam.googleapis.com/projects/123/locations/global/workloadIdentityPools/p/providers/box"
 TARGETS = {"targets": {
     "aws:test": {"roleArn": AWS_ROLE},
+    "aws:once": {"roleArn": AWS_ROLE, "windowSeconds": 0},
     "aws:envtoo": {"roleArn": AWS_ROLE, "deliverEnv": True, "ttlSeconds": 120},
     "azure:dev": {"clientId": AZ_ID, "tenantId": AZ_ID, "deliverEnv": True},
     "gcp:ci": {"audience": GCP_AUD, "serviceAccount": "ci@proj.iam.gserviceaccount.com"},
@@ -893,7 +894,8 @@ class OidcIssuer(unittest.TestCase):
             "AGENT_BOX_OIDC_ISSUER": self.ISSUER,
             "AGENT_BOX_OIDC_PUBLIC_DIR": self.public,
             "AGENT_BOX_OIDC_TARGETS_PATH": self.targets,
-            "AGENT_BOX_OIDC_RUN_DIR": self.run_dir, **extra})
+            "AGENT_BOX_OIDC_RUN_DIR": self.run_dir,
+            "AGENT_BOX_OIDC_PRESENCE": "off", **extra})
         self.addCleanup(broker.stop)
         return broker
 
@@ -1033,6 +1035,174 @@ class OidcIssuer(unittest.TestCase):
             Path(self.targets).write_text(json.dumps(doc))
             with self.assertRaises(RuntimeError, msg=doc):
                 self.start_broker()
+
+
+class OidcPresence(unittest.TestCase):
+    """The tap: a software WebAuthn authenticator stands in for the YubiKey."""
+    ISSUER = "https://box.example.test/oidc"
+    RP = "box.example.test"
+
+    @classmethod
+    def setUpClass(cls):
+        check_crypto_available()
+
+    def setUp(self):
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import ec
+        self.ec = ec
+        self.tmp = tempfile.mkdtemp()
+        self.priv = ec.generate_private_key(ec.SECP256R1())
+        self.cred = self.b64u(b"credential-one")
+        spki = self.priv.public_key().public_bytes(
+            serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo)
+        self.passkeys = os.path.join(self.tmp, "passkeys.json")
+        Path(self.passkeys).write_text(json.dumps({"credentials": [
+            {"id": self.cred, "spki": self.b64u(spki), "rp_id": self.RP, "label": "k", "sign_count": 0}]}))
+        self.targets = os.path.join(self.tmp, "targets.json")
+        Path(self.targets).write_text(json.dumps(TARGETS))
+        self.count = 0
+        self.broker = Broker(self.tmp, extra_env={
+            "AGENT_BOX_OIDC_ISSUER": self.ISSUER,
+            "AGENT_BOX_OIDC_PUBLIC_DIR": os.path.join(self.tmp, "public"),
+            "AGENT_BOX_OIDC_TARGETS_PATH": self.targets,
+            "AGENT_BOX_OIDC_RUN_DIR": os.path.join(self.tmp, "run-oidc"),
+            "AGENT_BOX_OIDC_PASSKEYS_PATH": self.passkeys})
+        self.addCleanup(self.broker.stop)
+
+    @staticmethod
+    def b64u(raw):
+        import base64
+        return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+
+    def sha(self, data):
+        import hashlib
+        return hashlib.sha256(data).digest()
+
+    def assertion(self, challenge, flags=0x05, rp=None, origin=None, kind="webauthn.get",
+                  count=None, priv=None):
+        self.count = self.count + 1 if count is None else count
+        auth = self.sha((rp or self.RP).encode()) + bytes([flags]) + self.count.to_bytes(4, "big")
+        client = json.dumps({"type": kind, "challenge": challenge,
+                             "origin": origin or "https://" + self.RP}).encode()
+        sig = (priv or self.priv).sign(auth + self.sha(client), self.ec.ECDSA(__import__("cryptography.hazmat.primitives.hashes", fromlist=["SHA256"]).SHA256()))
+        return {"authenticator_data": self.b64u(auth), "client_data_json": self.b64u(client),
+                "signature": self.b64u(sig)}
+
+    def exec_req(self, target):
+        return {"op": "exec", "argv": ["sh", "-c", 'cat "$AWS_WEB_IDENTITY_TOKEN_FILE" > "$OUT"'],
+                "secretNames": [], "cwd": self.tmp, "env": {"OUT": os.path.join(self.tmp, "tok")},
+                "oidc": {"target": target}}
+
+    def need_approval(self, target="aws:test"):
+        resp = self.broker.ask(self.exec_req(target))
+        self.assertEqual((resp["ok"], resp["error"]), (False, "approval required"), resp)
+        pending = self.broker.ask({"op": "oidc_pending"})["pending"]
+        item = [p for p in pending if p["id"] == resp["approvalId"]][0]
+        self.assertEqual(item["target"], target)
+        return item
+
+    def tap(self, item, **kw):
+        body = self.assertion(item["challenge"], **kw)
+        return self.broker.ask({"op": "oidc_answer", "id": item["id"], "credentialId": self.cred, **body})
+
+    def run_ok(self, target="aws:test"):
+        resp = self.broker.ask(self.exec_req(target))
+        self.assertTrue(resp["ok"], resp)
+        self.assertEqual(self.broker.wait_job(resp["jobId"])["state"], "done")
+        return json.loads(__import__("base64").urlsafe_b64decode(
+            (lambda b: b + "=" * (-len(b) % 4))(Path(self.tmp, "tok").read_text().split(".")[1])))
+
+    def test_no_token_without_a_tap_then_a_window_opens(self):
+        item = self.need_approval()
+        self.assertEqual(self.broker.ask({"op": "oidc_state", "id": item["id"]})["state"], "pending")
+        self.assertTrue(self.tap(item)["ok"])
+        self.assertEqual(self.broker.ask({"op": "oidc_state", "id": item["id"]})["state"], "approved")
+        claims = self.run_ok()
+        self.assertEqual(claims["amr"], ["hwk", "user"])
+        self.assertEqual(claims["key"], __import__("hashlib").sha256(self.cred.encode()).hexdigest()[:16])
+        self.run_ok()  # inside the window: no second tap
+        windows = self.broker.ask({"op": "oidc_windows"})["windows"]
+        self.assertEqual([w["target"] for w in windows], ["aws:test"])
+        self.assertGreater(windows[0]["expiresIn"], 3500)
+
+    def test_a_zero_second_window_is_single_use(self):
+        self.tap(self.need_approval("aws:once"))
+        self.run_ok("aws:once")
+        self.need_approval("aws:once")
+
+    def test_revoke_closes_the_window(self):
+        self.tap(self.need_approval())
+        self.run_ok()
+        self.assertTrue(self.broker.ask({"op": "oidc_revoke", "target": "aws:test"})["ok"])
+        self.need_approval()
+
+    def test_a_bad_assertion_never_opens_a_window(self):
+        item = self.need_approval()
+        other = self.ec.generate_private_key(self.ec.SECP256R1())
+        cases = {
+            "no user verification": dict(flags=0x01),
+            "no user presence": dict(flags=0x04),
+            "wrong type": dict(kind="webauthn.create"),
+            "wrong origin": dict(origin="https://evil.example"),
+            "wrong rp": dict(rp="evil.example"),
+            "other key": dict(priv=other),
+        }
+        for name, kw in cases.items():
+            self.assertFalse(self.tap(item, **kw)["ok"], name)
+        body = self.assertion(self.b64u(b"another challenge"))
+        self.assertFalse(self.broker.ask({"op": "oidc_answer", "id": item["id"],
+                                          "credentialId": self.cred, **body})["ok"])
+        resp = self.broker.ask({"op": "oidc_answer", "id": item["id"], "credentialId": "unknown",
+                                **self.assertion(item["challenge"])})
+        self.assertFalse(resp["ok"])
+        self.assertIsNone(self.broker.ask({"op": "oidc_windows"})["windows"] or None)
+        self.assertTrue(self.tap(item)["ok"])  # still pending: a real tap works
+
+    def test_a_replayed_assertion_is_refused(self):
+        item = self.need_approval()
+        body = self.assertion(item["challenge"], count=5)
+        ask = {"op": "oidc_answer", "id": item["id"], "credentialId": self.cred, **body}
+        self.assertTrue(self.broker.ask(ask)["ok"])
+        self.broker.ask({"op": "oidc_revoke"})
+        again = self.need_approval()
+        # The same counter value again (a captured assertion re-sent) must fail.
+        self.assertFalse(self.broker.ask({"op": "oidc_answer", "id": again["id"],
+                                          "credentialId": self.cred,
+                                          **self.assertion(again["challenge"], count=5)})["ok"])
+
+    def test_a_tap_for_one_target_does_not_open_another(self):
+        item = self.need_approval("aws:test")
+        self.tap(item)
+        self.need_approval("aws:envtoo")
+
+    def test_the_challenge_is_bound_to_the_request(self):
+        first = self.need_approval("aws:test")
+        second = self.need_approval("aws:envtoo")
+        self.assertNotEqual(first["challenge"], second["challenge"])
+        wrong = self.assertion(first["challenge"])
+        resp = self.broker.ask({"op": "oidc_answer", "id": second["id"], "credentialId": self.cred, **wrong})
+        self.assertFalse(resp["ok"])
+
+    def test_deny_ends_the_request(self):
+        item = self.need_approval()
+        self.assertTrue(self.broker.ask({"op": "oidc_deny", "id": item["id"]})["ok"])
+        self.assertEqual(self.broker.ask({"op": "oidc_state", "id": item["id"]})["state"], "denied")
+        self.assertFalse(self.tap(item)["ok"])
+
+    def test_no_enrolled_passkey_means_no_token(self):
+        Path(self.passkeys).write_text(json.dumps({"credentials": []}))
+        resp = self.broker.ask(self.exec_req("aws:test"))
+        self.assertFalse(resp["ok"])
+        self.assertIn("no passkey enrolled", resp["error"])
+
+    def test_a_removed_passkey_stops_counting_at_once(self):
+        item = self.need_approval()
+        Path(self.passkeys).write_text(json.dumps({"credentials": []}))
+        self.assertFalse(self.tap(item)["ok"])
+
+    def test_approval_ops_are_strict(self):
+        self.assertFalse(self.broker.ask({"op": "oidc_pending", "extra": 1})["ok"])
+        self.assertFalse(self.broker.ask({"op": "oidc_answer", "id": "x"})["ok"])
 
 
 class OidcDisabled(unittest.TestCase):
