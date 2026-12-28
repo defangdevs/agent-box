@@ -1232,6 +1232,80 @@ class OidcPresence(unittest.TestCase):
         self.assertFalse(self.broker.ask({"op": "oidc_answer", "id": "x"})["ok"])
 
 
+class OidcIssuerChoice(unittest.TestCase):
+    """Which issuer URL: explicit, else the custom domain, else the default; pinned at the first token."""
+
+    @classmethod
+    def setUpClass(cls):
+        check_crypto_available()
+        cls.lib = dict(ns)
+        exec(compile(OIDC, "oidc.py", "exec"), cls.lib)
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+
+    def snippet(self, name, first_line):
+        path = os.path.join(self.tmp, name)
+        Path(path).write_text(first_line + "\nbox.example {\n}\n")
+        return path
+
+    def test_custom_domain_beats_the_default_and_explicit_beats_both(self):
+        good = self.snippet("a.caddy", "# agent-box custom domain: Box.Example.COM")
+        resolve = self.lib["resolve_issuer"]
+        self.assertEqual(resolve(None, "https://d.test/oidc", [good], None)[0], "https://box.example.com/oidc")
+        self.assertEqual(resolve("https://x.test/oidc", "https://d.test/oidc", [good], None)[0], "https://x.test/oidc")
+        self.assertEqual(resolve(None, "https://d.test/oidc", [], None)[0], "https://d.test/oidc")
+
+    def test_only_a_settings_written_dns_name_counts(self):
+        resolve = self.lib["resolve_issuer"]
+        for first in ("# something else: box.example.com", "# agent-box custom domain: 10.1.2.3",
+                      "# agent-box custom domain: bad_name.example", "# agent-box custom domain: a b.example",
+                      "# agent-box custom domain: "):
+            path = self.snippet("b.caddy", first)
+            self.assertEqual(resolve(None, "https://d.test/oidc", [path], None)[0], "https://d.test/oidc", first)
+        first_user = self.snippet("u1.caddy", "# agent-box custom domain: one.example.com")
+        second_user = self.snippet("u2.caddy", "# agent-box custom domain: two.example.com")
+        self.assertEqual(resolve(None, "https://d.test/oidc", [os.path.join(self.tmp, "none"), first_user, second_user], None)[0],
+                         "https://one.example.com/oidc")
+
+    def test_the_first_token_pins_the_issuer(self):
+        pin = os.path.join(self.tmp, "issuer")
+        lib = self.lib
+        key = lib["load_oidc_key"](os.path.join(self.tmp, "k.pem"))
+        issuer = lib["OidcIssuer"]("https://one.example.com/oidc", key, None, pin)
+        self.assertIsNone(lib["read_pin"](pin))
+        issuer.mint("agent", "p", "aud")
+        self.assertEqual(lib["read_pin"](pin), "https://one.example.com/oidc")
+        # A later custom domain is not adopted, and the reason is reported.
+        chosen, note = lib["resolve_issuer"](None, "https://d.test/oidc",
+                                             [self.snippet("c.caddy", "# agent-box custom domain: two.example.com")], pin)
+        self.assertEqual(chosen, "https://one.example.com/oidc")
+        self.assertIn("pinned", note)
+        # An issuer object for another URL refuses to mint under the pin.
+        other = lib["OidcIssuer"]("https://two.example.com/oidc", key, None, pin)
+        with self.assertRaises(lib["SecretError"]):
+            other.mint("agent", "p", "aud")
+
+    def test_before_the_first_token_the_custom_domain_is_followed(self):
+        pin = os.path.join(self.tmp, "issuer")
+        chosen, note = self.lib["resolve_issuer"](None, "https://d.test/oidc",
+                                                  [self.snippet("c.caddy", "# agent-box custom domain: now.example.com")], pin)
+        self.assertEqual((chosen, note), ("https://now.example.com/oidc", None))
+
+    def test_the_broker_publishes_the_custom_domain_issuer(self):
+        domain = self.snippet("d.caddy", "# agent-box custom domain: box.example.org")
+        public = os.path.join(self.tmp, "public")
+        broker = Broker(self.tmp, extra_env={
+            "AGENT_BOX_OIDC_DEFAULT_ISSUER": "https://default.test/oidc",
+            "AGENT_BOX_OIDC_CUSTOM_DOMAIN_FILES": domain,
+            "AGENT_BOX_OIDC_PUBLIC_DIR": public,
+            "AGENT_BOX_OIDC_PIN_PATH": os.path.join(self.tmp, "pin"),
+            "AGENT_BOX_OIDC_PRESENCE": "off"})
+        self.addCleanup(broker.stop)
+        doc = json.loads(Path(public, "openid-configuration.json").read_text())
+        self.assertEqual(doc["issuer"], "https://box.example.org/oidc")
+
+
 class OidcDisabled(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

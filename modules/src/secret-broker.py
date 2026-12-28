@@ -400,16 +400,22 @@ def main():
     oidc = None
     oidc_targets = load_targets(os.environ.get("AGENT_BOX_OIDC_TARGETS_PATH"))
     issuer = os.environ.get("AGENT_BOX_OIDC_ISSUER")
-    if issuer:
-        # Built BEFORE the socket exists, so a bad issuer/key can never leave
-        # a listening broker that silently lacks the feature.
-        # One key per box, beside the box-wide root key. Fail closed: a bad
-        # issuer or key stops the broker rather than silently disabling it.
+    default_issuer = os.environ.get("AGENT_BOX_OIDC_DEFAULT_ISSUER")
+    pin_path = os.environ.get("AGENT_BOX_OIDC_PIN_PATH") or None
+    if issuer or default_issuer:
+        # Explicit option, else the custom domain, else the default; pinned at
+        # the first token. Built BEFORE the socket exists, so a bad issuer or
+        # key can never leave a listening broker that silently lacks the
+        # feature. One key per box, beside the box-wide root key. Fail closed.
+        domain_files = [p for p in (os.environ.get("AGENT_BOX_OIDC_CUSTOM_DOMAIN_FILES") or "").split(":") if p]
+        issuer, note = resolve_issuer(issuer, default_issuer, domain_files, pin_path)
+        if note:
+            sys.stderr.write("agent-box-secret-broker: %s\n" % note)
         oidc = OidcIssuer(
             issuer,
             load_oidc_key(os.environ.get("AGENT_BOX_OIDC_KEY_PATH") or os.path.join(
                 os.path.dirname(os.path.normpath(args.store_root)), ".oidc-key.pem")),
-            os.environ.get("AGENT_BOX_OIDC_PUBLIC_DIR") or None)
+            os.environ.get("AGENT_BOX_OIDC_PUBLIC_DIR") or None, pin_path)
 
     if args.socket:
         listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)

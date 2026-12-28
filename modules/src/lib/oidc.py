@@ -107,12 +107,13 @@ def _write_public(directory, name, document):
 
 
 class OidcIssuer:
-    def __init__(self, issuer, key, public_dir=None):
+    def __init__(self, issuer, key, public_dir=None, pin_path=None):
         issuer = issuer.rstrip("/")
         parsed = urllib.parse.urlsplit(issuer)
         if parsed.scheme != "https" or not parsed.hostname or parsed.query or parsed.fragment:
             raise SecretError("oidc issuer must be an https URL")
         self.issuer = issuer
+        self.pin_path = pin_path
         self.host = parsed.hostname
         self.key = key
         self.jwk = public_jwk(key)
@@ -126,6 +127,12 @@ class OidcIssuer:
         return f"box:{q(self.host, safe='')}:user:{q(user, safe='')}:profile:{q(profile, safe='')}"
 
     def mint(self, user, profile, audience, ttl=None, now=None, extra=None):
+        if self.pin_path:
+            pinned = read_pin(self.pin_path)
+            if pinned is None:
+                write_pin(self.pin_path, self.issuer)
+            elif pinned != self.issuer:
+                raise SecretError("oidc issuer changed since the first token; restart the broker")
         ttl = OIDC_DEFAULT_TTL if ttl is None else ttl
         now = int(time.time() if now is None else now)
         header = {"alg": OIDC_ALG, "typ": "JWT", "kid": self.jwk["kid"]}
@@ -502,3 +509,74 @@ class Approvals:
                         if (target_name is None or k[1] == target_name)
                         and (profile is None or k[0] == profile)]:
                 self.windows.pop(key)
+
+
+# ---- Which issuer URL --------------------------------------------------------
+# One issuer per box: every cloud trust policy contains it, and the key and the
+# public files are shared by every user's broker. Order: the explicit option,
+# else the custom domain Settings wrote (the first user that has one), else the
+# deployment default. The choice is PINNED when the first token is minted: a
+# later change of custom domain must not silently break every trust policy,
+# so after the first mint the broker keeps the pinned issuer and says so.
+CUSTOM_DOMAIN_MARK = "# agent-box custom domain: "
+_DNS_NAME_RE = re.compile(r"^(?=.{1,253}\Z)[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+\Z")
+
+
+def custom_domain_issuer(paths):
+    """https://<name>/oidc for the first snippet that names a valid DNS name."""
+    for path in paths:
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                first = handle.readline().rstrip("\n")
+        except (OSError, UnicodeDecodeError):
+            continue
+        if not first.startswith(CUSTOM_DOMAIN_MARK):
+            continue
+        name = first[len(CUSTOM_DOMAIN_MARK):].strip().lower()
+        if _DNS_NAME_RE.match(name) and not re.fullmatch(r"[0-9.]+", name):
+            return "https://%s/oidc" % name
+    return None
+
+
+def read_pin(path):
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            value = handle.read().strip()
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeDecodeError) as exc:
+        raise SecretError("oidc issuer pin unreadable") from exc
+    return value or None
+
+
+def write_pin(path, issuer):
+    """Create-exclusive; an existing pin is never overwritten."""
+    directory = os.path.dirname(path) or "."
+    os.makedirs(directory, mode=0o755, exist_ok=True)
+    tmp = "%s.tmp.%d" % (path, os.getpid())
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+    try:
+        with os.fdopen(fd, "w") as handle:
+            handle.write(issuer + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        try:
+            os.link(tmp, path)
+        except FileExistsError:
+            pass
+    finally:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+
+
+def resolve_issuer(explicit, default, domain_files, pin_path):
+    """(issuer, note). The pin wins once it exists."""
+    wanted = explicit or custom_domain_issuer(domain_files) or default
+    pinned = read_pin(pin_path) if pin_path else None
+    if pinned is None:
+        return wanted, None
+    if wanted and wanted != pinned:
+        return pinned, ("issuer stays %s (pinned at the first token); %s was not adopted. "
+                        "Clouds trust the pinned issuer; remove %s to change it on purpose."
+                        % (pinned, wanted, pin_path))
+    return pinned, None
