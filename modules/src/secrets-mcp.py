@@ -76,10 +76,13 @@ def exec_with_secrets(
     for a long-running command; poll with exec_with_secrets_status using
     the returned jobId. idempotencyKey makes a retried call with the exact
     same request return the original job instead of starting a second one.
-    oidc={"audience": "<exact audience>", "ttlSeconds": 300} also injects a
-    short-lived OIDC identity token for this box as AGENT_BOX_OIDC_TOKEN, for
-    this command only (redacted from output); a cloud that trusts this box's
-    issuer exchanges it for temporary credentials. secretNames may be empty."""
+    oidc={"target": "aws:prod"} names one of this box's declared cloud targets
+    and gives this command, only, a short-lived identity token for this box:
+    a 0400 file plus the variables the cloud's own SDK reads (for example
+    AWS_WEB_IDENTITY_TOKEN_FILE and AWS_ROLE_ARN), so `aws`, the Azure SDKs
+    and gcloud work unchanged. The file is removed when the command ends; the
+    token is redacted from output. The caller cannot choose the audience or any
+    variable name: the target does. secretNames may be empty."""
     req = {"op": "exec", "secretNames": secretNames}
     if argv is not None:
         req["argv"] = argv

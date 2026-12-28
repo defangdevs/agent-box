@@ -111,13 +111,16 @@ class Broker:
     # SECRET_MAX_NAMESPACES_PER_USER in Store.
     MAX_OPEN_STORES = 64
 
-    def __init__(self, user, uid, store_root, root_key, job_manager, oidc=None):
+    def __init__(self, user, uid, store_root, root_key, job_manager, oidc=None,
+                 oidc_targets=None, oidc_run_dir=None):
         self.user = user
         self.uid = uid
         self.store_root = store_root
         self.root_key = root_key
         self.job_manager = job_manager
         self.oidc = oidc
+        self.oidc_targets = oidc_targets or {}
+        self.oidc_run_dir = oidc_run_dir
         self._stores = {}
         self._stores_lock = threading.Lock()
 
@@ -167,22 +170,40 @@ class Broker:
             # simply runs.
             resolve = store.get if store is not None else (lambda name: None)
             spec = req.get("oidc")
+            prepare = None
             if spec is not None:
                 if self.oidc is None:
                     raise SecretError("oidc is not enabled on this box")
-                # The token is just one more secret value of THIS job: the
-                # job engine redacts it from output and hands it only to the
-                # worker. It is minted lazily (only for a job that really
-                # starts, not for an idempotent retry), and `sub` comes from
-                # this broker's own user plus the validated profile.
-                inner, user, profile = resolve, self.user, profile
-                resolve = (lambda name: self.oidc.mint(user, profile, spec["audience"],
-                                                       spec.get("ttlSeconds"))
-                           if name == OIDC_TOKEN_ENV else inner(name))
-                req = dict(req, secretNames=[*req.get("secretNames", []), OIDC_TOKEN_ENV])
-            job_id = self.job_manager.start(profile, req, resolve)
+                target = self.oidc_targets.get(spec["target"])
+                if target is None:
+                    raise SecretError("unknown oidc target")
+                # `sub` comes from this broker's own user plus the validated
+                # profile; the audience and env come from the declared target.
+                prepare = self._oidc_prepare(target, profile)
+            job_id = self.job_manager.start(profile, req, resolve, prepare)
             return {"ok": True, "jobId": job_id}
         raise SecretError("unsupported operation")
+
+    def _oidc_prepare(self, target, profile):
+        """Mint lazily for a job that really starts: the token goes into a
+        0400 file in a per-job directory on tmpfs (removed when the job ends),
+        and the job's env names the file the way the cloud's own SDK expects."""
+        def prepare(job):
+            token = self.oidc.mint(self.user, profile, target["audience"], target["ttlSeconds"])
+            job_dir = make_oidc_job_dir(self.oidc_run_dir, self.uid)
+            try:
+                token_path = os.path.join(job_dir, "token")
+                write_private_file(token_path, token, self.uid)
+                config_path = None
+                if target["cloud"] == "gcp":
+                    config_path = os.path.join(job_dir, "credentials.json")
+                    write_private_file(config_path, json.dumps(gcp_credential_config(target, token_path)), self.uid)
+                env = target_env(target, token_path, "agent-box-" + job.id[:12], config_path, token)
+            except BaseException:
+                remove_oidc_job_dir(job_dir)
+                raise
+            return env, (lambda: remove_oidc_job_dir(job_dir)), [token]
+        return prepare
 
 
 def _safe_send(conn, reply):
@@ -313,6 +334,7 @@ def main():
             raise SystemExit(2)
 
     oidc = None
+    oidc_targets = load_targets(os.environ.get("AGENT_BOX_OIDC_TARGETS_PATH"))
     issuer = os.environ.get("AGENT_BOX_OIDC_ISSUER")
     if issuer:
         # Built BEFORE the socket exists, so a bad issuer/key can never leave
@@ -351,7 +373,8 @@ def main():
     job_manager = JobManager(launcher, SECRET_MAX_OUTPUT_BYTES, SECRET_MAX_JOBS_PER_USER)
     threading.Thread(target=_sweeper, args=(job_manager,), daemon=True).start()
 
-    broker = Broker(args.user, args.uid, args.store_root, root_key, job_manager, oidc)
+    broker = Broker(args.user, args.uid, args.store_root, root_key, job_manager, oidc,
+                    oidc_targets, os.environ.get("AGENT_BOX_OIDC_RUN_DIR") or "/run/agent-box-secrets/oidc")
     while True:
         serve_one(listener, broker, args.uid)
 

@@ -78,8 +78,12 @@ IDEMPOTENCY_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,%d}$" % SECRET_MAX_IDEMPOTENCY_
 OIDC_TOKEN_ENV = "AGENT_BOX_OIDC_TOKEN"
 OIDC_DEFAULT_TTL = 300
 OIDC_MAX_TTL = 600
-OIDC_AUDIENCE_MAX = 1024
-OIDC_CTRL_OR_SPACE = re.compile(r"[\x00-\x20\x7f-\x9f\u2028\u2029]")
+OIDC_DEFAULT_WINDOW = 3600
+OIDC_MAX_WINDOW = 28800
+OIDC_RESERVED_ENV = (
+    "AGENT_BOX_OIDC_TOKEN", "ARM_OIDC_TOKEN", "AWS_WEB_IDENTITY_TOKEN_FILE",
+    "AWS_ROLE_ARN", "AWS_ROLE_SESSION_NAME", "AZURE_FEDERATED_TOKEN_FILE",
+    "AZURE_CLIENT_ID", "AZURE_TENANT_ID", "GOOGLE_APPLICATION_CREDENTIALS")
 
 
 class SecretError(Exception):
@@ -97,20 +101,13 @@ def valid_secret_value(value):
 
 
 def valid_oidc_request(spec):
-    """{"audience": str, "ttlSeconds"?: int}. The audience must be an
-    exact external audience: no whitespace/control characters, bounded."""
-    if not isinstance(spec, dict) or set(spec) - {"audience", "ttlSeconds"}:
+    """{"target": "aws:prod"}: only a NAME. The audience, the role and the
+    environment all come from the box's declared target, never the caller."""
+    if not isinstance(spec, dict) or set(spec) != {"target"}:
         return False
-    audience = spec.get("audience")
-    if (not isinstance(audience, str) or not audience
-            or len(audience) > OIDC_AUDIENCE_MAX
-            or OIDC_CTRL_OR_SPACE.search(audience)):
-        return False
-    if "ttlSeconds" in spec:
-        ttl = spec["ttlSeconds"]
-        if not isinstance(ttl, int) or isinstance(ttl, bool) or not (0 < ttl <= OIDC_MAX_TTL):
-            return False
-    return True
+    target = spec["target"]
+    return (isinstance(target, str) and len(target) <= 80
+            and re.match(r"^(aws|azure|gcp):[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\Z", target) is not None)
 
 
 def valid_profile(name):
@@ -305,8 +302,9 @@ def _validate_exec_request(req):
         # secret nor set it, so nothing but the broker decides its value.
         if not valid_oidc_request(req["oidc"]):
             raise SecretError("invalid oidc")
-        if OIDC_TOKEN_ENV in names or OIDC_TOKEN_ENV in req.get("env", {}):
-            raise SecretError("AGENT_BOX_OIDC_TOKEN is reserved")
+        reserved = set(OIDC_RESERVED_ENV)
+        if reserved & set(names) or reserved & set(req.get("env", {})):
+            raise SecretError("oidc environment names are reserved")
     if "idempotencyKey" in req:
         key = req["idempotencyKey"]
         if not isinstance(key, str) or not IDEMPOTENCY_RE.match(key):
