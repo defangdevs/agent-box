@@ -44547,7 +44547,7 @@ var qrcode = function() {
     function prepare() {
       if (preparing) { return; }
       preparing = true;
-      post("/options", { label: "Passkey" }).then(function (options) {
+      void post("/options", { label: "Passkey" }).then(function (options) {
         prepared = options.ok ? { options: options, at: Date.now() } : null;
       }).catch(function () { prepared = null; }).then(function () { preparing = false; });
     }
