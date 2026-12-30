@@ -44539,31 +44539,36 @@ var qrcode = function() {
     // tap that asked for it: a window.prompt() and a fetch() in front of it
     // used up that tap, the system sheet never opened, and the page said "No
     // passkey was added." So the options are fetched BEFORE the tap (the
-    // challenge lives PASSKEY_CHALLENGE_TTL = 300 s, so refresh after 240 s)
-    // and create() is the first thing the tap does. The name is asked for
-    // afterwards, when the credential exists: /add is what stores the label.
+    // challenge lives PASSKEY_CHALLENGE_TTL = 300 s: a tap is accepted up to
+    // 150 s after the fetch, which leaves the 120 s device timeout and the
+    // /add call inside the lifetime) and create() is the first thing the tap
+    // does. No name prompt follows: it would have no time limit. The label is
+    // the date, as the box shows it next to each passkey.
     var prepared = null;
     var preparing = false;
+    var prepareError = "";
     function prepare() {
       if (preparing) { return; }
       preparing = true;
       void post("/options", { label: "Passkey" }).then(function (options) {
         prepared = options.ok ? { options: options, at: Date.now() } : null;
-      }).catch(function () { prepared = null; }).then(function () { preparing = false; });
+        prepareError = options.ok ? "" : (options.reason || "unavailable");
+      }).catch(function () { prepared = null; prepareError = "the box did not answer"; }).then(function () { preparing = false; });
     }
     if (add && !add.hidden) {
       prepare();
       setInterval(function () {
-        if (!prepared || Date.now() - prepared.at > 200000) { prepare(); }
+        if (!prepared || Date.now() - prepared.at > 100000) { prepare(); }
       }, 30000);
     }
     if (add) {
       add.addEventListener("click", function () {
-        var ready = prepared && Date.now() - prepared.at < 240000 ? prepared.options : null;
+        var ready = prepared && Date.now() - prepared.at < 150000 ? prepared.options : null;
         if (!ready) {
           prepared = null;
           prepare();
-          say("Getting ready. Tap Add passkey again in a moment.");
+          say(prepareError ? "Could not add the passkey: " + prepareError :
+            "Getting ready. Tap Add passkey again in a moment.");
           return;
         }
         prepared = null;   // a challenge is single-use
@@ -44581,8 +44586,7 @@ var qrcode = function() {
           } });
         } catch (error) { created = Promise.reject(error); }
         created.then(function (cred) {
-          var label = (window.prompt("Name this passkey (for example the device it is on)", "") || "").trim();
-          if (!label || label.length > 64 || /[\\u0000-\\u001f\\u007f]/.test(label)) { label = "Passkey"; }
+          var label = "Passkey " + new Date().toISOString().slice(0, 10);
           var r = cred.response;
           return post("/add", {
             id: b64u(cred.rawId), clientDataJSON: b64u(r.clientDataJSON),
