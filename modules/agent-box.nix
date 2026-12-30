@@ -44535,30 +44535,54 @@ var qrcode = function() {
       return typeof AuthenticatorAttestationResponse !== "undefined" &&
         typeof AuthenticatorAttestationResponse.prototype.getPublicKey === "function";
     }
+    // Safari (iPhone) only lets navigator.credentials.create() run in the
+    // tap that asked for it: a window.prompt() and a fetch() in front of it
+    // used up that tap, the system sheet never opened, and the page said "No
+    // passkey was added." So the options are fetched BEFORE the tap (the
+    // challenge lives PASSKEY_CHALLENGE_TTL = 300 s, so refresh after 240 s)
+    // and create() is the first thing the tap does. The name is asked for
+    // afterwards, when the credential exists: /add is what stores the label.
+    var prepared = null;
+    var preparing = false;
+    function prepare() {
+      if (preparing) { return; }
+      preparing = true;
+      post("/options", { label: "Passkey" }).then(function (options) {
+        prepared = options.ok ? { options: options, at: Date.now() } : null;
+      }).catch(function () { prepared = null; }).then(function () { preparing = false; });
+    }
+    if (add && !add.hidden) {
+      prepare();
+      setInterval(function () {
+        if (!prepared || Date.now() - prepared.at > 200000) { prepare(); }
+      }, 30000);
+    }
     if (add) {
       add.addEventListener("click", function () {
-        var label = window.prompt("Name this passkey (for example the device it is on)", "");
-        if (!label) { return; }
-        label = label.trim();
-        // The box refuses these in /add; say so now, before the device has
-        // made a credential the box would not recognise.
-        if (!label || label.length > 64 || /[\\u0000-\\u001f\\u007f]/.test(label)) {
-          say("Give the passkey a name of 1 to 64 characters."); return;
+        var ready = prepared && Date.now() - prepared.at < 240000 ? prepared.options : null;
+        if (!ready) {
+          prepared = null;
+          prepare();
+          say("Getting ready. Tap Add passkey again in a moment.");
+          return;
         }
+        prepared = null;   // a challenge is single-use
         say("Follow your device's prompt...");
-        // /options checks the label and the 20-passkey limit first.
-        post("/options", { label: label }).then(function (options) {
-          if (!options.ok) { throw new Error(options.reason || "unavailable"); }
-          return navigator.credentials.create({ publicKey: {
-            rp: { id: options.rp_id, name: "Agent Box" },
-            user: { id: unb64u(options.user), name: options.name + "@" + options.rp_id, displayName: options.name },
-            challenge: unb64u(options.challenge),
+        var created;
+        try {
+          created = navigator.credentials.create({ publicKey: {
+            rp: { id: ready.rp_id, name: "Agent Box" },
+            user: { id: unb64u(ready.user), name: ready.name + "@" + ready.rp_id, displayName: ready.name },
+            challenge: unb64u(ready.challenge),
             pubKeyCredParams: [{ type: "public-key", alg: -7 }],
-            excludeCredentials: options.exclude.map(function (id) { return { type: "public-key", id: unb64u(id) }; }),
+            excludeCredentials: ready.exclude.map(function (id) { return { type: "public-key", id: unb64u(id) }; }),
             authenticatorSelection: { residentKey: "required", requireResidentKey: true, userVerification: "required" },
             attestation: "none", timeout: 120000
           } });
-        }).then(function (cred) {
+        } catch (error) { created = Promise.reject(error); }
+        created.then(function (cred) {
+          var label = (window.prompt("Name this passkey (for example the device it is on)", "") || "").trim();
+          if (!label || label.length > 64 || /[\\u0000-\\u001f\\u007f]/.test(label)) { label = "Passkey"; }
           var r = cred.response;
           return post("/add", {
             id: b64u(cred.rawId), clientDataJSON: b64u(r.clientDataJSON),
@@ -44570,6 +44594,7 @@ var qrcode = function() {
           say("Passkey added.");
           location.reload();
         }).catch(function (error) {
+          prepare();
           say(error && error.name === "NotAllowedError" ? "No passkey was added." :
             "Could not add the passkey: " + (error && error.message || "failed"));
         });
